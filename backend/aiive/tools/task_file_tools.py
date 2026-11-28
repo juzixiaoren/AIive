@@ -31,6 +31,26 @@ def _file_owner(reader: TaskReadRepository, task: AgentTask, identity: str, kind
     return task.id
 
 
+class ReadContinuationReportTool(DatabaseTool):
+    @override
+    def _run(self, db: Session, ctx: RunContext | None, cursor: str):
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+        from aiive.task_runtime.continuation import visible_continuation_parent
+        from aiive.task_runtime.report_pages import report_page
+
+        acquire_forget_shared_lock(db)
+        reader = TaskReadRepository(db)
+        task = _task(reader, ctx)
+        link = WorkContinuation.from_state(task.task_state)
+        parent = visible_continuation_parent(reader, task, link) if link else None
+        summary = (parent.report or {}).get("summary") if parent else None
+        if parent is None or not isinstance(summary, str):
+            return {"ok": False, "error_type": "continuation_source_unavailable"}
+        if ctx and ctx.action_id:
+            inherit_sources(db, "agent_action", ctx.action_id, [("agent_task", parent.id)])
+        return {"ok": True, **report_page(parent.id, summary, limit=4000, cursor=cursor)}
+
+
 class ListTaskFilesTool(DatabaseTool):
     @override
     def _run(self, db: Session, ctx: RunContext | None, kind: str, cursor: str = "", limit: int = 10):

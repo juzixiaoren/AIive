@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path", "target_file"})
 URL_ARGUMENTS = frozenset({"url"})
 TASK_READ_CAPABILITIES = frozenset({
-    "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
+    "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
 })
 
 

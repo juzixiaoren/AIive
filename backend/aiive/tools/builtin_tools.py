@@ -141,7 +141,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     from aiive.tool_discovery.builtins import builtin_discovery
     from aiive.tools.builtin_knowledge import ReadKnowledgeChunkTool
     from aiive.memory.recall_config import RecallConfig
-    from aiive.tools.task_file_tools import ListTaskFilesTool, ReadTaskArtifactTool, ReadTaskEvidenceTool
+    from aiive.tools.task_file_tools import ListTaskFilesTool, ReadContinuationReportTool, ReadTaskArtifactTool, ReadTaskEvidenceTool
 
     register_attachment_tools(registry, worker=True)
     task_file_range = {
@@ -153,6 +153,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("list_task_files", ListTaskFilesTool, "分页列出本任务成果或证据，使用 next_cursor 续页。",
          {"kind": {"type": "str", "enum": ["artifacts", "evidence"], "required": True},
           "cursor": {"type": "str", "maxLength": 512}, "limit": {"type": "int", "minimum": 1, "maximum": 10}}, "low", False, False),
+        ("read_continuation_report", ReadContinuationReportTool, "按游标续读本次续作的原工作报告。",
+         {"cursor": {"type": "str", "minLength": 1, "maxLength": 100, "required": True}}, "low", False, False),
         ("read_task_evidence", ReadTaskEvidenceTool, "按 ID 分段读取当前任务的持久证据。",
          {"evidence_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
         ("read_task_artifact", ReadTaskArtifactTool, "按 ID 分段读取当前任务的文本产物、Shell 日志或用户选中的续作产物。",

@@ -172,10 +172,12 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     thread_id = _thread(db)
     parent = TaskRepository(db).create_task(
         thread_id=thread_id, goal="Write the weekly report", enqueue=False,
-        task_brief={"scope": {"allow_network": True, "allow_secrets": True}},
+        task_brief={"scope": {"allow_network": True, "allow_secrets": True},
+                    "initial_input": {"user_timezone": "Asia/Shanghai", "private_hint": "source only"}},
     )
-    parent.status = "succeeded"
-    parent.report = {"summary": "Previous report"}
+    parent.status = "partial"
+    original = "Previous report 🌱\n" * 800
+    parent.report = {"summary": original, "risks": ["Coverage gap"], "unresolved": ["Review appendix"]}
     source = Event(thread_id=thread_id, trace_id="source", event_type="user_message", payload={"content": "Risk data"})
     db.add(source)
     payload = b"# Risks\nCurrent status"
@@ -213,17 +215,36 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     child = db.get(AgentTask, child_id)
     scope = TaskScope.from_brief(child.task_brief)
     assert not scope.allow_network and not scope.allow_secrets and not scope.allows_capability("run_shell")
-    assert child.goal == request["instruction"] and parent.report["summary"] == "Previous report"
+    assert child.goal == request["instruction"] and parent.report["summary"] == original
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").json()["continuation"]["source_task_id"] == parent.id
     assembler = TaskContextAssembler(db)
     snapshot = assembler.snapshot(child, [], reporting=True)
-    assert snapshot["continuation"]["report"] == "Previous report"
+    assert snapshot["continuation"]["report"] == original[:8000]
+    assert snapshot["continuation"]["source_status"] == "partial"
+    assert snapshot["continuation"]["unresolved"] == ["Review appendix"]
+    assert snapshot["continuation"]["risks"] == ["Coverage gap"]
+    assert child.task_brief["initial_input"] == {"user_timezone": "Asia/Shanghai"}
     assert [item["id"] for item in snapshot["continuation"]["artifacts"]] == [artifacts[0].id]
     ctx = RunContext(thread_id=thread_id, trace_id="revision", task_id=child.id)
     registry = get_tool_registry()
     artifact_tool = registry.get("read_task_artifact")
     evidence_tool = registry.get("read_task_evidence")
     assert isinstance(artifact_tool, ReadTaskArtifactTool) and isinstance(evidence_tool, ReadTaskEvidenceTool)
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.tools.task_file_tools import ReadContinuationReportTool
+
+    report_tool = CapabilityBroker(db).registry_for(child).get("read_continuation_report")
+    assert isinstance(report_tool, ReadContinuationReportTool)
+    cursor = snapshot["continuation"]["report_next_cursor"]
+    text = snapshot["continuation"]["report"]
+    while cursor:
+        page = report_tool._run(db, ctx, cursor)
+        assert page["ok"] and 0 < len(page["content"]) <= 4000
+        text += page["content"]
+        cursor = page["next_cursor"]
+    assert text == original
+    other_ctx = RunContext(thread_id=thread_id, trace_id="original", task_id=parent.id)
+    assert not report_tool._run(db, other_ctx, snapshot["continuation"]["report_next_cursor"])["ok"]
     assert artifact_tool._run(db, ctx, artifacts[0].id)["content"] == payload.decode()
     assert artifact_tool._run(db, ctx, artifacts[1].id)["error_type"] == "task_file_unavailable"
     assert "coverage" in evidence_tool._run(db, ctx, evidence.id)["content"]
@@ -236,7 +257,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
             )
 
         def generate_report(self, task, _outcome, **_kwargs):
-            assert assembler.snapshot(task, [], reporting=True)["continuation"]["report"] == "Previous report"
+            assert assembler.snapshot(task, [], reporting=True)["continuation"]["report"] == original[:8000]
             return "Revised risk section", {}, False
 
     assert PersistentTaskRuntime(db, agent_executor=Revise()).run(child_id)["status"] == "succeeded"
@@ -248,3 +269,5 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     assert client.get(f"/api/agent-tasks/{parent.id}/work-view").status_code == 200
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").status_code == 404
     assert client.post(endpoint, json=request).status_code == 404
+    with pytest.raises(ValueError, match="task_files_unavailable"):
+        report_tool._run(db, ctx, snapshot["continuation"]["report_next_cursor"])
