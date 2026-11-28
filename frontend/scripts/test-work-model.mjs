@@ -880,3 +880,37 @@ test("execution idle refresh does not relabel Android chat status as a connectio
     assert.deepEqual(flags, [true, false, false]);
   } finally { dispose(); Object.assign(globalThis, original); }
 });
+
+test("file refresh retains only a contiguous expanded range with current metadata", async () => {
+  const files = (high, low, summary) => Array.from({ length: high - low + 1 }, (_, i) => ({ id: String(high - i), summary }));
+  let head = 100, revision = 1;
+  const api = {
+    inbox: async () => ({ items: [], has_more: false }),
+    view: async id => ({
+      ...view(id), visibility_revision: revision, artifacts: [],
+      evidence: files(head, head - 49, `snapshot-${head}`), metadata_cursors: { evidence: String(head - 50) },
+    }),
+    timeline: async () => ({ items: [], has_more: false }),
+    files: async (_id, _kind, cursor) => ({
+      visibility_revision: revision, items: files(Number(cursor), Number(cursor) - 9, "older"), next_cursor: String(Number(cursor) - 10),
+    }),
+  };
+  const store = new WorkController(api);
+  store.select("work");
+  await store.refresh();
+  await store.olderFiles("evidence");
+  head = 103;
+  await store.refresh();
+  assert.deepEqual(store.state.view.evidence.map(f => f.id), files(103, 41).map(f => f.id));
+  assert.equal(store.state.view.evidence.find(file => file.id === "99").summary, "snapshot-103");
+  assert.equal(store.state.view.metadata_cursors.evidence, "40");
+  head = 200;
+  await store.refresh();
+  assert.deepEqual(store.state.view.evidence, files(200, 151, "snapshot-200"));
+  assert.equal(store.state.view.metadata_cursors.evidence, "150");
+  await store.olderFiles("evidence");
+  revision++;
+  await store.olderFiles("evidence");
+  assert.equal(store.state.view.visibility_revision, revision);
+  assert.equal(store.state.view.evidence.length, 50);
+});

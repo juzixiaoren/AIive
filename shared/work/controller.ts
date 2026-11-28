@@ -63,6 +63,7 @@ export class WorkController {
   private listeners = new Set<() => void>();
   private inboxGeneration = newGeneration();
   private detailGeneration = newGeneration();
+  private expandedFiles = new Set<WorkFileKind>();
   private disposed = false;
   private seenChanges = new Map<
     string,
@@ -110,6 +111,7 @@ export class WorkController {
     }
   }
   select(id: string): void {
+    this.expandedFiles.clear();
     this.detailGeneration = newGeneration();
     this.set({
       selected: id,
@@ -196,12 +198,15 @@ export class WorkController {
       const olderLoaded = sameVisibility && first !== undefined
         && this.state.timeline.some((row) => row.sequence === first)
         && this.state.timeline[0]?.sequence < first;
-      if (previous && sameVisibility) {
-        for (const kind of ["evidence", "artifacts"] as const) {
-          if (previous[kind].length > 50) {
-            view[kind] = [...new Map([...view[kind], ...previous[kind]].map((file) => [file.id, file])).values()];
-            view.metadata_cursors = { ...view.metadata_cursors, [kind]: previous.metadata_cursors?.[kind] };
-          }
+      for (const kind of this.expandedFiles) {
+        const lastFreshId = view[kind][view[kind].length - 1]?.id;
+        const overlap = sameVisibility && previous && view.metadata_cursors?.[kind] && lastFreshId
+          ? previous[kind].findIndex(file => file.id === lastFreshId) : -1;
+        if (previous && overlap >= 0) {
+          view[kind] = [...view[kind], ...previous[kind].slice(overlap + 1)];
+          view.metadata_cursors = { ...view.metadata_cursors, [kind]: previous.metadata_cursors?.[kind] };
+        } else {
+          this.expandedFiles.delete(kind);
         }
       }
       this.set({
@@ -282,6 +287,12 @@ export class WorkController {
     try {
       const page = await this.api.files(selected, kind, cursor);
       if (generation !== this.detailGeneration || snapshot !== generation.snapshot || this.disposed) return;
+      if (page.visibility_revision !== undefined && view.visibility_revision !== page.visibility_revision) {
+        this.set({ view: null, timeline: [], historyCursor: 0, historyMore: false });
+        await this.refreshDetail();
+        return;
+      }
+      this.expandedFiles.add(kind);
       this.set({ view: {
         ...view,
         [kind]: [...new Map([...view[kind], ...page.items].map((file) => [file.id, file])).values()],

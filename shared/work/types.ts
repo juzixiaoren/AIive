@@ -143,6 +143,7 @@ export interface WorkView {
 }
 export type WorkFileKind = "artifacts" | "evidence";
 export interface WorkFilePage {
+  visibility_revision?: number;
   items: FileMetadata[];
   next_cursor: string | null;
 }

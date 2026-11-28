@@ -837,7 +837,7 @@ class WorkReadModel:
     def metadata_page(
         self, task_id: str, kind: str, cursor: str | None = None, limit: int = METADATA_LIMIT,
     ) -> dict[str, Any]:
-        def read(attempt: WorkReadModel, _: int) -> dict[str, Any]:
+        def read(attempt: WorkReadModel, revision: int) -> dict[str, Any]:
             task = attempt._load_task(task_id)
             try:
                 owner, fields, rows = attempt._metadata_rows(task_id, kind, cursor)
@@ -846,7 +846,8 @@ class WorkReadModel:
                 attempt._require_visible(task, {})
                 raise
             attempt._require_visible(task, {owner: list(rows[:HISTORY_SCAN_LIMIT])})
-            return attempt._project_metadata(task_id, kind, owner, fields, rows, limit)
+            page = attempt._project_metadata(task_id, kind, owner, fields, rows, limit)
+            return {**page, "visibility_revision": revision}
         return self._stable_read(read)
 
     def _metadata_rows(

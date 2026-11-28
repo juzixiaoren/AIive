@@ -565,6 +565,7 @@ def test_provenance_query_budget(db_session, size):
             assert previous["items"][-1]["sequence"] < history["items"][0]["sequence"]
             for kind in ("evidence", "artifacts"):
                 page = measure(kind, lambda model: model.metadata_page("00000", kind, detail["metadata_cursors"][kind]), 30)
+                assert page["visibility_revision"] == detail["visibility_revision"]
                 assert len(page["items"]) == 50
                 assert {item["id"] for item in page["items"]}.isdisjoint(item["id"] for item in detail[kind])
     finally:
