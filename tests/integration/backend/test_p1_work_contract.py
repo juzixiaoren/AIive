@@ -119,6 +119,37 @@ def test_cors_exposes_download_integrity_headers():
     }
 
 
+def test_work_report_pages_preserve_text_and_reject_stale_or_hidden_sources(db):
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+
+    thread = _thread(db)
+    task = TaskRepository(db).create_task(thread_id=thread, goal="Write report", enqueue=False)
+    text = "第一段。🌱\n" * 2000
+    task.report = {"summary": text}
+    db.commit()
+    client = client_for(db)
+    path = f"/api/agent-tasks/{task.id}"
+    preview = client.get(f"{path}/work-view").json()["task"]["report"]
+    assert len(preview["summary"]) == 2000
+    result = preview["summary"]
+    cursor = preview["next_cursor"]
+    while cursor:
+        page = client.get(f"{path}/report", params={"cursor": cursor}).json()
+        assert 0 < len(page["content"]) <= 8000
+        result += page["content"]
+        cursor = page["next_cursor"]
+    assert result == text
+    task.report = {"summary": "Revised"}
+    db.commit()
+    assert client.get(f"{path}/report", params={"cursor": preview["next_cursor"]}).status_code == 400
+    assert client.get(f"{path}/work-view").json()["task"]["report"]["next_cursor"] is None
+    source = db.query(Event).filter(Event.thread_id == thread).first()
+    execute_phase_a_shield(db, mode="history_only", event_ids=[source.id], requested_by="owner")
+    db.commit()
+    assert client.get(f"{path}/report", params={"cursor": preview["next_cursor"]}).status_code == 404
+
+
 def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkeypatch):
     from uuid import uuid4
 

@@ -103,7 +103,7 @@ export interface WorkView {
     | "updated_at"
   > & {
     goal: string;
-    report: { summary: string; risks?: string[]; unresolved?: string[] } | null;
+    report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[] } | null;
     last_error: string | null;
   };
   bucket: Bucket;

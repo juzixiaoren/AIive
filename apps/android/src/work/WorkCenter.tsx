@@ -20,6 +20,7 @@ import type {
 } from "../../../../shared/work/controller";
 import { useWorkCenter } from "./useWorkCenter";
 import { ContinuationForm } from "../../../../shared/work/ContinuationForm";
+import { WorkReport } from "../../../../shared/work/WorkReport";
 import WorkFile from "./WorkFile";
 import PlanEditor from "./PlanEditor";
 import "./work.css";
@@ -319,12 +320,8 @@ function WorkDetail({
       <section>
         <h2>成果与证据</h2>
         {task.report && (
-          <article className="mobile-file">
-            <h3>工作报告</h3>
-            <p>{task.report.summary}</p>
-            {task.report.unresolved?.map((item) => <p key={item}>待处理 · {item}</p>)}
-            {task.report.risks?.map((item) => <p key={item}>风险 · {item}</p>)}
-          </article>
+          <WorkReport key={`${task.task_id}:${view.visibility_revision}:${task.report.next_cursor}`}
+            report={task.report} taskId={task.task_id} api={controller.api} className="mobile-file" />
         )}
         {!task.report && !view.artifacts.length && !view.evidence.length && (
           <p>暂时没有成果。</p>

@@ -19,6 +19,7 @@ import {
 import WorkFile from "./WorkFile";
 import WorkPlanEditor from "./WorkPlanEditor";
 import { ContinuationForm } from "../../../shared/work/ContinuationForm";
+import { WorkReport } from "../../../shared/work/WorkReport";
 
 function AttentionCard({
   item,
@@ -320,12 +321,8 @@ export default function WorkDetail({
       <section>
         <h2>成果与证据</h2>
         {task.report && (
-          <article className="work-report">
-            <h3>工作报告</h3>
-            <p>{task.report.summary}</p>
-            {task.report.unresolved?.map((item) => <p key={item}>待处理 · {item}</p>)}
-            {task.report.risks?.map((item) => <p key={item}>风险 · {item}</p>)}
-          </article>
+          <WorkReport key={`${task.task_id}:${view.visibility_revision}:${task.report.next_cursor}`}
+            report={task.report} taskId={task.task_id} api={controller.api} className="work-report" />
         )}
         {!task.report && !view.artifacts.length && !view.evidence.length && (
           <p>暂时没有成果。</p>

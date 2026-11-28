@@ -44,6 +44,7 @@ from aiive.task_runtime.read_repository import (
     TaskContentUnavailable,
     TaskReadRepository,
 )
+from aiive.task_runtime.report_pages import ReportPage, report_page
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, canonical_json
 
 class WorkBucket(StrEnum):
@@ -966,6 +967,16 @@ class WorkReadModel:
             ).decode()
         return {"items": items, "next_cursor": token, "has_more": more}
 
+    def report_page(self, task_id: str, cursor: str) -> ReportPage:
+        def read(attempt: WorkReadModel, _: int) -> ReportPage:
+            task = attempt._load_task(task_id)
+            attempt._require_visible(task, {})
+            summary = (task.report or {}).get("summary")
+            if not isinstance(summary, str):
+                raise TaskContentUnavailable("report_unavailable")
+            return report_page(task.id, summary, cursor=cursor, limit=8000)
+        return self._stable_read(read)
+
     def work_view(self, task: str | AgentTask) -> dict[str, Any]:
         task_id = task if isinstance(task, str) else task.id
         return self._stable_read(lambda attempt, revision: attempt._work_view(task_id, revision))
@@ -1040,11 +1051,13 @@ class WorkReadModel:
 
         continuation = WorkContinuation.from_state(task.task_state)
         source = visible_continuation_parent(TaskReadRepository(self.db), task, continuation) if continuation else None
+        preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=2000)
         task_info.update(
             {
                 "goal": task.goal[:2000],
                 "report": {
-                    "summary": report_summary[:2000] if isinstance(report_summary, str) else "执行结果已记录。",
+                    "summary": preview["content"],
+                    "next_cursor": preview["next_cursor"],
                     "risks": (task.report or {}).get("risks", []),
                     "unresolved": (task.report or {}).get("unresolved", []),
                 }

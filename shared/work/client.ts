@@ -19,6 +19,7 @@ export class WorkApiError extends Error {
   }
 }
 const errors: Record<string, string> = {
+  invalid_report_cursor: "报告已变化，请刷新工作详情。",
   goal_running: "当前步骤仍在执行。暂停后请等待操作结束再修改计划。",
   question_expired: "问题已过期，请刷新工作详情。",
   question_not_found: "问题已处理或不再可见，请刷新。",
@@ -63,6 +64,9 @@ export class WorkClient {
   }
   view(id: string): Promise<WorkView> {
     return this.json(`${this.path(id)}/work-view`);
+  }
+  reportPage(id: string, cursor: string): Promise<{ content: string; next_cursor: string | null }> {
+    return this.json(`${this.path(id)}/report?${new URLSearchParams({ cursor })}`);
   }
   timeline(id: string, after: number): Promise<Timeline> {
     return this.json(

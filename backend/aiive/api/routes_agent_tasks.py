@@ -145,6 +145,13 @@ def get_work_view(task_id: str, db: Session = Depends(get_db)) -> dict[str, Any]
         return WorkReadModel(db).work_view(task_id)
 
 
+@router.get("/{task_id}/report")
+def get_work_report(task_id: str, cursor: str = Query(min_length=1, max_length=100),
+                    db: Session = Depends(get_db)):
+    with work_read_errors():
+        return WorkReadModel(db).report_page(task_id, cursor)
+
+
 @router.post("/{task_id}/continuations")
 def continue_work(
     task_id: str, request: WorkContinuationRequest, db: Session = Depends(get_db),
