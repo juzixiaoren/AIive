@@ -6,12 +6,12 @@ All API/tool consumers use these domain methods, not Forget internals.
 from __future__ import annotations
 import logging
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime
 from itertools import batched
 from typing import Any, TypeVar, cast
-from sqlalchemy import Select, or_, select, tuple_
+from sqlalchemy import Select, func, or_, select, tuple_
 from sqlalchemy.orm import InstrumentedAttribute, Session, load_only
 from aiive.db.models import (
     AgentTask,
@@ -317,6 +317,47 @@ class TaskReadRepository:
             TaskEvidence.created_at.desc(), TaskEvidence.id.desc(),
         )
         return self._recent_visible("task_evidence", query, limit)
+
+    def report_evidence_windows(
+        self, task_id: str, recent: list[dict[str, Any]], draft: str,
+    ) -> Generator[list[dict[str, Any]]]:
+        """Expand visible report context from cited and recent evidence, in chronological order."""
+        ids = self.db.scalars(select(TaskEvidence.id).filter_by(task_id=task_id).order_by(
+            TaskEvidence.created_at, TaskEvidence.id,
+        )).all()
+        order = {identity: index for index, identity in enumerate(ids)}
+        recent_pages = {item["id"]: item for item in recent if item["id"] in order}
+        entries: dict[str, dict[str, Any]] = {}
+        older = [identity for identity in ids if identity not in recent_pages]
+        cited = [identity for identity in older if identity in draft]
+        cited_set = set(cited)
+        remaining = [identity for identity in older if identity not in cited_set]
+        # Each query returns only bounded summaries; the full document/inline payload
+        # stays in storage. Batch the sparse citations as well as the chronological tail.
+        window = 32
+        requested = [*recent_pages, *cited]
+        first_window = True
+        while True:
+            previous_count = len(entries)
+            for group in batched(requested, 256):
+                statement = select(TaskEvidence, func.substr(TaskEvidence.summary, 1, 1600)).options(
+                    load_only(TaskEvidence.id, TaskEvidence.task_id, TaskEvidence.action_id, TaskEvidence.kind),
+                ).where(TaskEvidence.task_id == task_id, TaskEvidence.id.in_(group))
+                rows = self.db.execute(statement).all()
+                visible = self.visible_children_many("task_evidence", [item for item, _ in rows])
+                for item, summary in rows:
+                    if item.id in visible:
+                        entries[item.id] = recent_pages.get(item.id) or {
+                            "id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": summary,
+                        }
+            if first_window or len(entries) != previous_count:
+                yield sorted(entries.values(), key=lambda item: order[item["id"]])
+            if not remaining:
+                break
+            first_window = False
+            requested = remaining[-window:]
+            del remaining[-window:]
+            window = min(256, window * 2)
 
     def evidence(self, task_id: str) -> list[TaskEvidence]:
         rows = (

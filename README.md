@@ -194,6 +194,7 @@ Web、Android 或 Electron 界面发出的自然语言指令都由后端 Agent �
 主对话的 `get_task_status` 直接返回结构化状态和报告。详情较大时用同一个工具按
 `details_page.next_cursor` 续读，也可传 `evidence_id` 读取当前任务的证据。
 创建后台任务时可省略 `budgets`，或传 `null` / `{}`，只启用显式设置的执行上限。
+长任务生成报告时，优先装入进度草稿中按 ID 引用的可见证据和近期观察。输入预算有余量时，再分批补读更早的证据摘要。
 任务触顶后从已持久化的进度生成 `partial` 报告，报告用量在 `report_usage` 单列。
 主对话可通过 `budget_exhausted` 和 `stop_reason` 判断报告是否因执行预算而提前收尾。
 

@@ -10,13 +10,28 @@ from sqlalchemy.orm import Session
 
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
-from aiive.db.models import AgentRun, AgentTask
+from aiive.db.models import AgentRun, AgentTask, TaskEvidence
 from aiive.prompts import get_prompt_registry
 from aiive.skills import SkillDefinition
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.evidence import FULL_OBSERVATION_TOOLS
+from aiive.task_runtime.evidence import EvidenceStore, FULL_OBSERVATION_TOOLS
 from aiive.task_runtime.tool_injection import build_tool_view, discovery_state
 from aiive.tools.registry import ToolRegistry
+
+
+def _evidence_entry(db: Session, item: TaskEvidence, capability: str, reporting: bool) -> dict[str, Any]:
+    page_tools = {"read_continuation_report", "read_task_artifact", "read_task_evidence"} if reporting else FULL_OBSERVATION_TOOLS
+    summary = item.summary if capability in page_tools and len(item.summary) <= 32000 else item.summary[:1600]
+    entry: dict[str, Any] = {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": summary}
+    if reporting and capability in {"fetch_web_page", "web_search"}:
+        try:
+            data, more = EvidenceStore.read(db, item, 0, 12_000)
+        except OSError:
+            entry["source_excerpt_unavailable"] = True
+        else:
+            entry["source_excerpt"] = data.decode("utf-8", errors="ignore")
+            entry["source_excerpt_truncated"] = more
+    return entry
 
 
 class TaskContextAssembler:
@@ -85,7 +100,7 @@ class TaskContextAssembler:
         checkpoint = TaskRepository(self.db).latest_checkpoint(task.id)
         actions = reader.actions(task.id)
         evidence = reader.recent_evidence(task.id, 20)
-        page_actions = {a.id for a in actions if a.capability_id in FULL_OBSERVATION_TOOLS}
+        capabilities_by_action = {a.id: a.capability_id for a in actions}
         artifacts = reader.artifacts(task.id)
         event_types = ["user_input_received", "watch_triggered", "watch_failed", "approval_denied",
                        "task_recovered", "action_invalidated"]
@@ -148,7 +163,7 @@ class TaskContextAssembler:
                 for item in reversed(actions)
             ],
             "evidence": [
-                {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary if item.action_id in page_actions and len(item.summary) <= 32000 else item.summary[:1600]}
+                _evidence_entry(self.db, item, capabilities_by_action.get(item.action_id or "", ""), reporting)
                 for item in reversed(evidence)
             ],
             "artifacts": [

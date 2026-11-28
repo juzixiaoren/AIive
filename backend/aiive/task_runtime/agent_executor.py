@@ -183,7 +183,6 @@ class TaskAgentExecutor:
         from langchain_core.runnables import RunnableConfig
         from aiive.forget.concurrency import forget_revision
         from aiive.prompts import get_prompt_registry
-        from aiive.task_runtime.evidence import EvidenceStore
         from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable, inherit_sources
 
         task_id = task.id
@@ -197,30 +196,14 @@ class TaskAgentExecutor:
         snapshot["task"]["state"].pop("progress_draft", None)
         snapshot["outcome"] = outcome
         snapshot["progress_draft"] = (task.task_state or {}).get("progress_draft", "")
-        actions = {item["id"]: item for item in snapshot["actions"]}
-        candidates = reader.evidence(task_id)
-        recent = {item["id"]: item for item in snapshot["evidence"]}
-        snapshot["evidence"] = []
-        for item in candidates:
-            entry: dict[str, Any] = {
-                "id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary[:1600],
-            }
-            action = actions.get(item.action_id)
-            if item.id in recent and action:
+        recent = snapshot["evidence"]
+        observed_actions = {item["action_id"] for item in recent}
+        for action in snapshot["actions"]:
+            if action["id"] in observed_actions:
                 action.pop("result_summary", None)
-                if action["capability_id"] in {"read_continuation_report", "read_task_artifact", "read_task_evidence"}:
-                    # Reuse the bounded page seen by the Worker, including its tail.
-                    entry["summary"] = recent[item.id]["summary"]
-                elif action["capability_id"] in {"fetch_web_page", "web_search"}:
-                    try:
-                        data, more = EvidenceStore.read(self.db, item, 0, 12_000)
-                    except OSError:
-                        entry["source_excerpt_unavailable"] = True
-                    else:
-                        entry["source_excerpt"] = data.decode("utf-8", errors="ignore")
-                        entry["source_excerpt_truncated"] = more
-            snapshot["evidence"].append(entry)
-
+        draft = snapshot["progress_draft"]
+        windows = reader.report_evidence_windows(task_id, recent, draft if isinstance(draft, str) else "")
+        snapshot["evidence"] = next(windows)
         prompts = get_prompt_registry()
         budget = ContextBudget.default()
         model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
@@ -228,6 +211,7 @@ class TaskAgentExecutor:
         parts: list[str] = []
         usage: dict[str, int] = {}
         incomplete = False
+        last_fit = None
         while True:
             while True:
                 prompt = prompts.render("task_runtime.task_report", task_context=json.dumps(snapshot, ensure_ascii=False, default=str))
@@ -238,7 +222,18 @@ class TaskAgentExecutor:
                     )]
                 size = self.counter.count_messages(self.profile.full_name, convert_to_openai_messages(messages), []).safe_tokens
                 if size <= budget.hard_input_limit:
-                    break
+                    expanded = next(windows, None)
+                    if expanded is None:
+                        last_fit = None
+                        break
+                    last_fit = snapshot["evidence"]
+                    snapshot["evidence"] = expanded
+                    continue
+                windows.close()
+                if last_fit is not None:
+                    # Keep the proven fit, including artifacts and draft citations.
+                    snapshot["evidence"], last_fit = last_fit, None
+                    continue
                 if not _compact_history(snapshot):
                     return "".join(parts), usage, True
             if not renew():
@@ -282,6 +277,9 @@ def _compact_history(snapshot: dict[str, Any]) -> bool:
             item for item in (items[:-minimum] if minimum else items)
             if key != "actions" or item["status"] in {"succeeded", "failed", "cancelled", "invalidated"}
         ]
+        if key == "evidence" and (draft := snapshot.get("progress_draft")) and isinstance(draft, str):
+            # Prefer cited findings over unrelated rows when recent history fills the report.
+            removable = [item for item in removable if item["id"] not in draft] or removable
         if removable:
             removed = {item["id"] for item in removable[:max(1, len(removable) // 2)]}
             snapshot[key] = [item for item in items if item["id"] not in removed]
