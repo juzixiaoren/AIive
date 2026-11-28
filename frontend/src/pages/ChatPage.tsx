@@ -1,3 +1,5 @@
+import { sendsMessage } from "../../../shared/chat/composer";
+import { randomId } from "../../../shared/randomId";
 import { AttachmentComposer, AttachmentCards, type Attachment } from "../../../shared/chat/attachments";
 import { getToken } from "../api/client";
 const attachmentFetch = (path: string, init?: RequestInit) => apiFetch(`api/${path}`, init);
@@ -42,7 +44,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
   const [messages, setMessages] = useState<Message[]>(stored.messages);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachmentBlocked, setAttachmentBlocked] = useState(false);
-  const attachmentRequestRef = useRef<{ key: string; id: string } | null>(null);
+  const pendingTurnRef = useRef<{ key: string; id: string } | null>(null);
   const [attachmentRecovery, setAttachmentRecovery] = useState(0);
   const [attachmentKey, setAttachmentKey] = useState(0);
   const attachmentChanged = useCallback((files: Attachment[], blocked: boolean) => { setAttachments(files); setAttachmentBlocked(blocked); }, []);
@@ -493,8 +495,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
       return;
     }
 
-    const draftKey = JSON.stringify([text, attachments.map(file => file.id).sort()]);
-    if (attachmentRequestRef.current?.key !== draftKey) attachmentRequestRef.current = { key: draftKey, id: crypto.randomUUID() };
+    const draftKey = JSON.stringify([threadId, text, attachments.map(file => file.id).sort()]);
+    if (pendingTurnRef.current?.key !== draftKey) pendingTurnRef.current = { key: draftKey, id: randomId() };
     inFlightRef.current = true;
     historyGenerationRef.current += 1;
     setError(null);
@@ -539,6 +541,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
         // onStarted：Turn 已持久化后立即记录真实线程 ID，供首次对话断流恢复。
         (event) => {
           started = true;
+          pendingTurnRef.current = null;
 
           activeStreamThreadIdRef.current = event.thread_id;
           activeTurnRecordIdRef.current = event.turn_record_id || undefined;
@@ -602,9 +605,10 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
         (msg) => { setError(msg); },
         ac.signal,
         attachments.map(file => file.id),
-        attachmentRequestRef.current.id,
+        pendingTurnRef.current.id,
       );
 
+      pendingTurnRef.current = null;
       setInput(""); setAttachmentKey(key => key + 1); setAttachments([]);
       if (result.cancelled) {
         // 服务端已完成取消收口：本轮用户消息不进入历史，本地同步移除并恢复服务器历史。
@@ -703,7 +707,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
     } catch (e: unknown) {
       if (e instanceof ApiError && e.draftRecoverable) {
         setInput(text); setAttachments([]); setAttachmentBlocked(true);
-        setAttachmentRecovery(value => value + 1); attachmentRequestRef.current = null;
+        setAttachmentRecovery(value => value + 1); pendingTurnRef.current = null;
       } else if (started) { setInput(""); setAttachmentKey(key => key + 1); setAttachments([]); }
       const errorCode = e instanceof ApiError ? e.code : "";
       const busyBeforeStart = !started && errorCode === "turn_in_progress";
@@ -800,7 +804,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
 
   /** 键盘事件处理：Enter 发送，Shift+Enter 换行 */
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (sendsMessage(e.nativeEvent)) {
       e.preventDefault();
       handleSend();
     }

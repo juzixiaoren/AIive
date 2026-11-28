@@ -1206,6 +1206,7 @@ V62.6.1 测试清理：根 `conftest.py::_cleanup_test_db` / `pytest_sessionfini
 - `runtime/turn_execution.py`：同事务附件关联，指纹包含附件 ID 集合，按视觉配置选择模型。
 - `runtime/context_assembler.py`：临时资料注入，原有全局打包与预算；快照仅附件元数据。
 - `forget/visibility_service.py`：attachment_context 来源依赖关闭原件与派生轮次；ThreadState 历史读过滤。
+- `shared/chat/composer.ts`、`shared/randomId.ts`：两端共用输入法回车判定和请求 UUID。重复发送相同文本会启动新轮次，未确认的草稿重试沿用同一轮次 ID。
 - `shared/chat/attachments.tsx`：两端共用选择、进度、失败重试、预览、完整性检查及卡片。
 - `apps/android/src/work/chatFiles.ts`：官方 Filesystem / Share 桥接。
 - `tests/unit/backend/test_chat_attachments.py`：格式、安全、真实 SSE 路由、上下文、预算、取消与 Forget。

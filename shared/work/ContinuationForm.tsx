@@ -1,3 +1,4 @@
+import { randomId } from "../randomId";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { WorkClient } from "./client";
 import { errorMessage, type WorkView } from "./types";
@@ -39,7 +40,7 @@ export function ContinuationForm({ view, api, onOpen }: {
     const artifactIds = chosen.filter(file => file.kind === "artifact").map(file => file.id).sort();
     const evidenceIds = chosen.filter(file => file.kind === "evidence").map(file => file.id).sort();
     const draft = JSON.stringify([text, artifactIds, evidenceIds]);
-    if (request.current?.draft !== draft) request.current = { draft, id: crypto.randomUUID() };
+    if (request.current?.draft !== draft) request.current = { draft, id: randomId() };
     pending.current = true;
     setBusy(true);
     setError("");

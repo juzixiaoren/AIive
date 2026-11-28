@@ -1,3 +1,4 @@
+import { randomId } from "../../../../shared/randomId";
 import {
   Filesystem,
   Directory,
@@ -52,7 +53,7 @@ export async function prepareNativeFile(
   const name = safeFilename(
     file.name || `${file.kind || "evidence"}-${file.id}`,
   );
-  const folder = `aiive-work/${crypto.randomUUID()}`;
+  const folder = `aiive-work/${randomId()}`;
   const path = `${folder}/${name}`;
   let shared = false,
     disposed = false;
@@ -111,7 +112,7 @@ export async function prepareNativeFile(
         (await fs.requestPermissions()).publicStorage !== "granted"
       )
         throw new Error("需要存储权限才能保存到 Documents。");
-      const destination = `AIive/${crypto.randomUUID()}`;
+      const destination = `AIive/${randomId()}`;
       const target = `${destination}/${name}`;
       try {
         await fs.mkdir({

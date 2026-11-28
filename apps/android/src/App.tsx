@@ -1,3 +1,5 @@
+import { sendsMessage } from "../../../shared/chat/composer";
+import { randomId } from "../../../shared/randomId";
 import { AttachmentComposer, AttachmentCards, type Attachment } from "../../../shared/chat/attachments";
 import { saveChatAttachment } from "./work/chatFiles";
 import ReminderInbox from "./ReminderInbox";
@@ -39,7 +41,7 @@ interface StoredChat {
 
 function messageId(): string {
   try {
-    return crypto.randomUUID();
+    return randomId();
   } catch {
     return `message-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
@@ -120,7 +122,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const [threadId, setThreadId] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachmentBlocked, setAttachmentBlocked] = useState(false);
-  const attachmentRequestRef = useRef<{ key: string; id: string } | null>(null);
+  const pendingTurnRef = useRef<{ key: string; id: string } | null>(null);
   const [attachmentRecovery, setAttachmentRecovery] = useState(0);
   const [attachmentKey, setAttachmentKey] = useState(0);
   const attachmentChanged = useCallback((files: Attachment[], blocked: boolean) => { setAttachments(files); setAttachmentBlocked(blocked); }, []);
@@ -310,15 +312,15 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const send = async () => {
     const content = input.trim() || (attachments.length ? "请阅读附件。" : "");
     if (attachmentBlocked) return;
-    if (!content || streaming || !configured || !conversationReady) return;
+    if (!content || streamingRef.current || !configured || !conversationReady) return;
     if (execState !== "idle") {
       // 忙状态下的消息不排队、不落库。
       setError(execState === "busy" ? "后台任务处理中，请稍候" : "Agent 正在回复，请稍候");
       return;
     }
 
-    const draftKey = JSON.stringify([content, attachments.map(file => file.id).sort()]);
-    if (attachmentRequestRef.current?.key !== draftKey) attachmentRequestRef.current = { key: draftKey, id: crypto.randomUUID() };
+    const draftKey = JSON.stringify([threadId, content, attachments.map(file => file.id).sort()]);
+    if (pendingTurnRef.current?.key !== draftKey) pendingTurnRef.current = { key: draftKey, id: randomId() };
     const userMessage: ChatMessage = { id: messageId(), role: "user", content, attachments };
     const replyId = messageId();
     const replyPlaceholder: ChatMessage = { id: replyId, role: "assistant", content: "" };
@@ -343,6 +345,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         {
           onStarted: (nextThreadId, turnRecordId) => {
             started = true;
+            pendingTurnRef.current = null;
 
             setThreadId(nextThreadId);
             activeTurnRecordIdRef.current = turnRecordId;
@@ -355,8 +358,9 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         },
         controller.signal,
         attachments.map(file => file.id),
-        attachmentRequestRef.current.id,
+        pendingTurnRef.current.id,
       );
+      pendingTurnRef.current = null;
       setInput(""); setAttachmentKey(key => key + 1); setAttachments([]);
       if (result.cancelled) {
         // 服务端已丢弃本轮用户消息：本地移除乐观气泡并恢复服务器历史。
@@ -375,7 +379,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     } catch (cause) {
       if (cause instanceof ChatApiError && cause.draftRecoverable) {
         setInput(content); setAttachments([]); setAttachmentBlocked(true);
-        setAttachmentRecovery(value => value + 1); attachmentRequestRef.current = null;
+        setAttachmentRecovery(value => value + 1); pendingTurnRef.current = null;
       } else if (started) { setInput(""); setAttachmentKey(key => key + 1); setAttachments([]); }
       const errorCode = cause instanceof ChatApiError ? cause.code : "";
       const busyBeforeStart = !started && errorCode === "turn_in_progress";
@@ -586,7 +590,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               disabled={!conversationReady || streaming || execState !== "idle" || !configured}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                if (sendsMessage(event.nativeEvent)) {
                   event.preventDefault();
                   void send();
                 }

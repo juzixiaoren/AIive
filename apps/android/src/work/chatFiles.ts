@@ -1,3 +1,4 @@
+import { randomId } from "../../../../shared/randomId";
 import { Filesystem, Directory } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
 import { Capacitor } from "@capacitor/core";
@@ -8,7 +9,7 @@ export async function saveChatAttachment(file: Attachment, blob: Blob, share: bo
   }
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let text = ""; for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const path = `AIive/${crypto.randomUUID()}/${file.filename.replace(/[^a-zA-Z0-9.\u4e00-\u9fff_-]/g, "_")}`;
+  const path = `AIive/${randomId()}/${file.filename.replace(/[^a-zA-Z0-9.\u4e00-\u9fff_-]/g, "_")}`;
   const directory = share ? Directory.Cache : Directory.Documents;
   try {
     if (!share) {

@@ -1,3 +1,4 @@
+import { randomId } from "../../../../shared/randomId";
 import { useState } from "react";
 import type { Goal } from "../../../../shared/work/types";
 import {
@@ -165,7 +166,7 @@ export default function PlanEditor({
             steps: [
               ...plan.steps,
               {
-                id: crypto.randomUUID(),
+                id: randomId(),
                 title: "",
                 kind: "autonomous",
                 depends_on: [],

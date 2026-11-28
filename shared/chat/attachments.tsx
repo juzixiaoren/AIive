@@ -1,3 +1,4 @@
+import { randomId } from "../randomId";
 import { recoverAttachmentDraft } from "./draft";
 import { useEffect, useRef, useState } from "react";
 export interface Attachment { id: string; filename: string; mime: string; size: number; sha256: string }
@@ -47,7 +48,7 @@ export function AttachmentComposer({ fetcher, uploadUrl, readCredential, disable
     if (!files) return;
     if (items.length + files.length > 5) { setError("每条消息最多 5 个附件"); return; }
     setError("");
-    const selected = Array.from(files).map(file => ({ key: crypto.randomUUID(), file, progress: 0, preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined }));
+    const selected = Array.from(files).map(file => ({ key: randomId(), file, progress: 0, preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined }));
     setItems(old => [...old, ...selected]);
     for (const item of selected) upload(item);
   }

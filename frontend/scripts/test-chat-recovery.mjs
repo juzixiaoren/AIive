@@ -112,3 +112,52 @@ test("socket recovery keeps the expanded range and rechecks forgotten messages",
   assert.doesNotMatch(document.body.textContent, /forgotten message/);
   assert.ok(loadOlder(), "the cursor into unopened history is preserved");
 });
+
+test("IME confirmation leaves the draft intact and a retry key expires after delivery", async t => {
+  const { render } = await setupChat(t);
+  const turns = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const path = new URL(input, window.location).pathname;
+    if (path === "/api/conversation/current") return Response.json({ thread_id: "thread" });
+    if (path === "/api/conversation/status") return Response.json({ state: "idle", thread_id: "thread" });
+    if (path === "/api/threads/thread/messages") return Response.json({ messages: [], has_more: false });
+    assert.equal(path, "/api/chat/stream");
+    turns.push(JSON.parse(init.body));
+    if (turns.length === 1) throw new Error("network lost before acknowledgement");
+    return new Response('event: done\ndata: {"thread_id":"thread","reply":"OK"}\n\n');
+  });
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const { webcrypto } = await import("node:crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true, value: { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) },
+  });
+  t.after(() => {
+    if (cryptoDescriptor) Object.defineProperty(globalThis, "crypto", cryptoDescriptor);
+    else delete globalThis.crypto;
+  });
+  await render();
+  const input = document.querySelector("textarea");
+  const type = () => act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(input, "继续");
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const enter = (options = {}) => act(async () => {
+    input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...options }));
+  });
+  await type();
+  await enter({ isComposing: true });
+  await enter({ keyCode: 229 });
+  await enter({ shiftKey: true });
+  assert.equal(input.value, "继续");
+  assert.equal(turns.length, 0);
+  await enter();
+  assert.equal(turns.length, 1);
+  await enter();
+  assert.equal(input.value, "");
+  await type();
+  await enter();
+  assert.deepEqual(turns.map(turn => turn.message), ["继续", "继续", "继续"]);
+  assert.match(turns[0].turn_id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  assert.equal(turns[0].turn_id, turns[1].turn_id);
+  assert.notEqual(turns[1].turn_id, turns[2].turn_id);
+});

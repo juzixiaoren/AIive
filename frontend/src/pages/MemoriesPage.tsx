@@ -1,3 +1,4 @@
+import { randomId } from "../../../shared/randomId";
 /**
  * 记忆管理页面：展示数据库中的可见记忆，并调用真实生命周期 API。
  */
@@ -61,7 +62,7 @@ export default function MemoriesPage() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": crypto.randomUUID(),
+          "Idempotency-Key": randomId(),
         },
         body: JSON.stringify({ content: content.trim(), memory_type: memoryType, pinned }),
       });
