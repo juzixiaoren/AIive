@@ -199,16 +199,19 @@ class TaskAgentExecutor:
         snapshot["progress_draft"] = (task.task_state or {}).get("progress_draft", "")
         actions = {item["id"]: item for item in snapshot["actions"]}
         candidates = reader.evidence(task_id)
-        detail_ids = {item["id"] for item in snapshot["evidence"]}
+        recent = {item["id"]: item for item in snapshot["evidence"]}
         snapshot["evidence"] = []
         for item in candidates:
             entry: dict[str, Any] = {
                 "id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary[:1600],
             }
             action = actions.get(item.action_id)
-            if item.id in detail_ids and action:
+            if item.id in recent and action:
                 action.pop("result_summary", None)
-                if action["capability_id"] in {"fetch_web_page", "web_search"}:
+                if action["capability_id"] in {"read_continuation_report", "read_task_artifact", "read_task_evidence"}:
+                    # Reuse the bounded page seen by the Worker, including its tail.
+                    entry["summary"] = recent[item.id]["summary"]
+                elif action["capability_id"] in {"fetch_web_page", "web_search"}:
                     try:
                         data, more = EvidenceStore.read(self.db, item, 0, 12_000)
                     except OSError:

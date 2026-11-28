@@ -151,7 +151,10 @@ def test_work_report_pages_preserve_text_and_reject_stale_or_hidden_sources(db):
 
 
 def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkeypatch):
+    from unittest.mock import Mock
     from uuid import uuid4
+
+    from langchain_core.messages import AIMessage
 
     from aiive.context.run_context import RunContext
     from aiive.control.scope import TaskScope
@@ -159,11 +162,11 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     from aiive.forget.durable_sources import persist_sources
     from aiive.forget.phase_a_shield import execute_phase_a_shield
     from aiive.storage.object_store import put_content_addressed
-    from aiive.task_runtime.agent_executor import AgentDecision
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
     from aiive.task_runtime.context_assembler import TaskContextAssembler
+    from aiive.task_runtime.function_decisions import proposal_function_name
     from aiive.task_runtime.repository import TaskRepository
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
     from aiive.tools.registry import get_tool_registry
     from aiive.tools.task_file_tools import ReadTaskArtifactTool, ReadTaskEvidenceTool
     from tests.support import isolate_object_store
@@ -176,7 +179,8 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
                     "initial_input": {"user_timezone": "Asia/Shanghai", "private_hint": "source only"}},
     )
     parent.status = "partial"
-    original = "Previous report 🌱\n" * 800
+    marker = "Appendix: release requires sign-off"
+    original = "Previous report 🌱\n" * 590 + marker
     parent.report = {"summary": original, "risks": ["Coverage gap"], "unresolved": ["Review appendix"]}
     source = Event(thread_id=thread_id, trace_id="source", event_type="user_message", payload={"content": "Risk data"})
     db.add(source)
@@ -249,18 +253,20 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     assert artifact_tool._run(db, ctx, artifacts[1].id)["error_type"] == "task_file_unavailable"
     assert "coverage" in evidence_tool._run(db, ctx, evidence.id)["content"]
 
-    class Revise:
-        def decide(self, task, _capabilities):
-            return AgentDecision(
-                proposal=ActionProposal(decision="finish", summary="Updated risks", report_status="succeeded"),
-                model="fixture", token_usage={}, input_snapshot={}, prompt_refs=[],
-            )
-
-        def generate_report(self, task, _outcome, **_kwargs):
-            assert assembler.snapshot(task, [], reporting=True)["continuation"]["report"] == original[:8000]
-            return "Revised risk section", {}, False
-
-    assert PersistentTaskRuntime(db, agent_executor=Revise()).run(child_id)["status"] == "succeeded"
+    model = Mock()
+    model.bind_tools.return_value.invoke.side_effect = [
+        AIMessage(content="", tool_calls=[{
+            "id": "read-source", "name": proposal_function_name("read_continuation_report"),
+            "args": {"arguments": {"cursor": snapshot["continuation"]["report_next_cursor"]}},
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "id": "finish", "name": "task_finish", "args": {"summary": "Updated risks", "report_status": "succeeded"},
+        }]),
+    ]
+    model.invoke.return_value = AIMessage(content="Revised risk section")
+    runtime = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=model))
+    assert runtime.run(child_id)["status"] == "succeeded"
+    assert marker in model.invoke.call_args.args[0][0].content
     view = client.get(f"/api/agent-tasks/{child_id}/work-view").json()
     assert view["task"]["report"]["summary"] == "Revised risk section"
 
