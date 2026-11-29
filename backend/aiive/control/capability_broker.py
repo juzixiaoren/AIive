@@ -27,7 +27,8 @@ from aiive.tool_discovery import DEFAULT_LIMIT
 from aiive.tool_discovery.service import get_discovery_service
 
 logger = logging.getLogger(__name__)
-SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair"})
+SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
+                                 "publish_task_pr", "get_task_pr_status"})
 SELFDEV_HEARTBEAT_SECONDS = 30
 
 @dataclass(frozen=True)
@@ -192,6 +193,8 @@ class CapabilityBroker:
         from aiive.tools.shell_policy import SHELL_CAPABILITIES, classify_shell_command, shell_path_violations
 
         lifecycle = task.task_type in SELFDEV_TASK_TYPES
+        if capability_id in {"publish_task_pr", "get_task_pr_status"} and not lifecycle:
+            return "selfdev_task_required"
         if capability_id in SHELL_CAPABILITIES:
             from aiive.supervisor.slot_manager import SlotManager
 

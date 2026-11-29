@@ -998,6 +998,9 @@ class WorkReadModel:
         if not inputs:
             raise TaskContentUnavailable("task_unavailable")
         projection = self._project_detail(inputs[0])
+        github_pr = next((pr for item in inputs[0].actions
+                          if item.capability_id in {"publish_task_pr", "get_task_pr_status"}
+                          and (pr := (item.result_summary or {}).get("github_pr"))), None)
         goal = None
         if (task.task_state or {}).get("goal"):
             try:
@@ -1072,6 +1075,7 @@ class WorkReadModel:
 
         return {
             "task": task_info,
+            "github_pr": github_pr,
             "continuation": {
                 "source_task_id": source.id if source is not None else None,
                 "can_start": task.status in CONTINUABLE_STATUSES,

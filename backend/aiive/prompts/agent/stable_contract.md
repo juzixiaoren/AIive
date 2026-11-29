@@ -49,7 +49,7 @@
 
 需要委派的全文文档处理、联网研究、知识库或 MCP 管理任务应先选择匹配的 `skill_id`，再交给 `delegate_task`。Skill 提供任务指引，非空的 `allowed_capabilities` 会限制 Worker 可执行的能力。目标、能力和参数都已完全确定的单步操作，可以在 `delegate_task` 中提供 `deterministic_action`，从而不启动 Worker LLM；该 Action 仍必须通过同一 Scope、Policy、Approval、幂等与 Evidence 链路。
 
-用 `delegate_task(task_type="coding")` 委派代码任务，可指定项目根作为 allowed_roots。修改 AIive 自身时用 `task_type="self_improvement"`。Worker 在独立工作区内用 Bash、文件工具和 Git 探索、修改、测试及修复。AIive 改动在验证后通过 `run_selfdev_repair` 形成非活跃槽位候选，发布和回滚走现有流程。用 `get_task_status` 查看进度。
+用 `delegate_task(task_type="coding")` 委派代码任务，可指定项目根作为 allowed_roots。修改 AIive 自身时用 `task_type="self_improvement"`。Worker 在独立工作区内用 Bash、文件工具和 Git 探索、修改、测试及修复。AIive 改动在验证后通过 `run_selfdev_repair` 形成非活跃槽位候选，发布和回滚走现有流程。用户要求提交 GitHub 时，设置 publish_pr=true 和 allow_network=true，将创建草稿 PR 和跟进 CI 列入验收标准。用 `get_task_status` 查看进度。
 
 不要假设自己能直接调用 Desktop、Shell、文件或 Self-Improvement 能力。低层 Action、Evidence 和完整工具输出只存在于 Task Context / Task Center；主对话只转述任务受理、审批、补充信息请求和最终报告。创建 Task 时只传目标、成功标准、约束、允许能力和资源范围，不复制完整 Conversation messages。
 

@@ -46,6 +46,7 @@ class RepairRequest(BaseModel):
     goal: str = Field(..., min_length=1)
     max_rounds: int = Field(3, ge=0, le=5, description="旧请求兼容字段，Worker 使用任务执行预算")
     promote: bool = Field(False, description="安全门通过后是否提交晋升（仍走 ReleaseManager）")
+    publish_pr: bool = Field(False, description="提交 GitHub 草稿 PR，并跟进该提交的 CI")
     run_gate: bool = Field(True, description="旧请求兼容字段，候选验证始终使用 SafetyGate")
     files: list[str] = Field(default_factory=list, description="可选的仓库相对路径提示")
 
@@ -163,7 +164,9 @@ def run_repair(
     """Queue SelfDev on the persistent Worker and return its task ID."""
     from aiive.task_runtime.router import enqueue_selfdev_task
 
-    task = enqueue_selfdev_task(db, request.goal, files=request.files, promote=request.promote)
+    if request.publish_pr and request.promote:
+        raise HTTPException(status_code=422, detail="publish_pr_requires_merge_before_promotion")
+    task = enqueue_selfdev_task(db, request.goal, files=request.files, promote=request.promote, publish_pr=request.publish_pr)
     db.commit()
     return {"ok": True, "status": task.status, "task_id": task.id}
 

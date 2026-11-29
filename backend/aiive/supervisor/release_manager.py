@@ -54,7 +54,8 @@ class ReleaseManager:
         # None 表示未启用 Supervisor（例如 docker compose 由容器编排负责重启）。
         self._client: SupervisorClient | None = client
 
-    def promote(self, run_gate: bool = True, *, task_id: str | None = None) -> dict[str, Any]:
+    def promote(self, run_gate: bool = True, *, task_id: str | None = None,
+                expected_run_id: str | None = None) -> dict[str, Any]:
         with _release_lock:
             previous = self._manager.get_active_slot()
             if previous not in {"A", "B"}:
@@ -67,6 +68,8 @@ class ReleaseManager:
                 return blocked
             candidate_root = self._manager.base_dir / current
             candidate_state = read_candidate_state(candidate_root)
+            if expected_run_id and candidate_state.get("run_id") != expected_run_id:
+                return {"ok": False, "error": "candidate_or_active_slot_changed"}
             fingerprint = candidate_state.get("fingerprint")
             pre_switch_health = self._check_slot(current)
             if not pre_switch_health["healthy"]:
@@ -202,6 +205,7 @@ class ReleaseManager:
                 expected = self._manager.active_app_root() / "backend" / "aiive" / "runtime" / "system_contract.py"
                 module = Path(actual.get("system_contract_module") or "")
                 if (actual.get("loaded_slot") != current or module.resolve() != expected.resolve()
+                        or (manifest.get("source_commit") and actual.get("loaded_source_commit") != manifest["source_commit"])
                         or actual.get("stable_contract_audit_ref") != manifest.get("stable_contract_audit_ref")
                         or actual.get("prompt_catalog_sha256") != manifest.get("prompt_catalog_sha256")):
                     return {"ok": True, "action": "awaiting_runtime_restart", "state": state}

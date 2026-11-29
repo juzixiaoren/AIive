@@ -10,6 +10,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from aiive.project_paths import worker_subprocess_env
+
 GIT_TIMEOUT_SECONDS = 30
 
 
@@ -17,6 +19,7 @@ def run_git(args: list[str], cwd: Path, *, check: bool) -> subprocess.CompletedP
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
+        env=worker_subprocess_env(),
         check=check,
         capture_output=True,
         text=True,

@@ -93,6 +93,7 @@ export interface Goal {
   blocked_reason: string;
 }
 export interface WorkView {
+  github_pr?: { repository: string; number: number; head: string; state: string; ci: string } | null;
   task: Pick<
     WorkSummary,
     | "task_id"

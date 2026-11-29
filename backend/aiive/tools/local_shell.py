@@ -97,7 +97,9 @@ def bash_version(path: str) -> str:
 
 
 def shell_env(overlay: dict[str, str | None] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    from aiive.project_paths import worker_subprocess_env
+
+    env = worker_subprocess_env()
     for name, value in (overlay or {}).items():
         if value is None:
             env.pop(name, None)

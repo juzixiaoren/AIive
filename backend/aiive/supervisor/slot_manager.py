@@ -326,6 +326,8 @@ def candidate_promotion_block(slot_root: Path | str, *, task_id: str | None = No
         return "candidate_not_promotable: " + str(state.get("reason") or "unknown")
     expected = str(state.get("fingerprint") or "")
     owner = manifest.get("workspace_task_id")
+    if owner and os.environ.get("AIIVE_GITHUB_PUBLISHER_URL"):
+        return "github_release_requires_merged_commit"
     if owner or state.get("workspace_hash"):
         if not task_id or owner != task_id or state.get("workspace_task_id") != task_id:
             return "candidate_belongs_to_another_task"

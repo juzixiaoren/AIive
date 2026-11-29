@@ -20,6 +20,7 @@ import WorkFile from "./WorkFile";
 import WorkPlanEditor from "./WorkPlanEditor";
 import { ContinuationForm } from "../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../shared/work/WorkReport";
+import { WorkPullRequest } from "../../../shared/work/WorkPullRequest";
 
 function AttentionCard({
   item,
@@ -158,6 +159,7 @@ export default function WorkDetail({
         <p role="status">部分执行记录未能完整读取，请刷新或检查工作状态。</p>
       )}
       {task.last_error && <p role="alert">{task.last_error}</p>}
+      <WorkPullRequest pr={view.github_pr} />
       {view.attention_items.length > 0 && (
         <section>
           <h2>待你处理</h2>

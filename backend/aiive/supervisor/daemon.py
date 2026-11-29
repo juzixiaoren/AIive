@@ -473,6 +473,7 @@ class Supervisor:
             # A Windows venv launcher can retain the Popen PID as the Python child's parent.
             process_matches = record.pid in {actual.get("pid"), actual.get("parent_pid")}
             if (process_matches and actual.get("loaded_slot") == record.slot
+                    and (not manifest.get("source_commit") or actual.get("loaded_source_commit") == manifest["source_commit"])
                     and Path(actual["system_contract_module"]).resolve() == expected_module.resolve()
                     and actual.get("stable_contract_audit_ref") == manifest["stable_contract_audit_ref"]
                     and actual.get("prompt_catalog_sha256") == manifest["prompt_catalog_sha256"]):

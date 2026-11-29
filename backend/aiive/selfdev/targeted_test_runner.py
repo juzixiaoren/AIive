@@ -17,12 +17,13 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-from aiive.project_paths import source_root
+from aiive.project_paths import source_root, worker_subprocess_env
 
 CODING_TEST = "tests/unit/backend/test_coding_workspace.py"
 WORKER_CONTRACT_TEST = "tests/integration/backend/test_agent_contract_recovery.py"
 SELFDEV_FLOW_TEST = "tests/integration/backend/test_selfdev_workspace_release.py"
 TEST_MAPPING = {
+    "backend/aiive/selfdev/git": ["tests/unit/backend/test_github_selfdev.py"],
     "backend/aiive/source_snapshot.py": [CODING_TEST, SELFDEV_FLOW_TEST],
     "backend/aiive/core/function_calling.py": [
         CODING_TEST, WORKER_CONTRACT_TEST, "tests/unit/backend/test_function_calling.py",
@@ -209,7 +210,7 @@ class TargetedTestRunner:
 
     def _command(self, name: str, argv: list[str], *, cwd: Path | None = None) -> dict[str, Any]:
         try:
-            proc = subprocess.run(argv, cwd=cwd or self._repo_root, capture_output=True, text=True,
+            proc = subprocess.run(argv, cwd=cwd or self._repo_root, env=worker_subprocess_env(), capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", timeout=240, check=False)
             return {"file": name, "result": "passed" if proc.returncode == 0 else "failed",
                     "stdout": (proc.stdout + proc.stderr) if argv[-1] == "--help"
@@ -265,7 +266,7 @@ class TargetedTestRunner:
             测试报告字典。
         """
         with tempfile.TemporaryDirectory(prefix="aiive-candidate-tests-") as state:
-            env = {**os.environ, "PYTHONPATH": str((self._repo_root / "backend").resolve()),
+            env = {**worker_subprocess_env(), "PYTHONPATH": str((self._repo_root / "backend").resolve()),
                    "PYTHONIOENCODING": "utf-8", "AIIVE_SOURCE_ROOT": str(self._repo_root.resolve()),
                    "AIIVE_DATA_DIR": str(Path(state) / "data"), "AIIVE_SLOTS_ROOT": str(Path(state) / "slots"),
                    "AIIVE_RUNTIME_DIR": str(Path(state) / "runtime"), "AIIVE_SLOT": "",

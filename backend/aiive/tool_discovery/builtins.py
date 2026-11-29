@@ -25,7 +25,8 @@ _GROUPS = (
      ("search_mcp", "install_mcp_sandbox", "plan_capability")),
     ("selfdev", "AIive 维护", "维护 AIive 自身的补丁与部署槽位",
      ("create_selfdev_plan", "apply_patch_to_inactive_slot", "promote_slot",
-      "get_promotion_status", "get_runtime_identity", "rollback_slot", "run_selfdev_repair")),
+      "get_promotion_status", "get_runtime_identity", "rollback_slot", "run_selfdev_repair",
+      "publish_task_pr", "get_task_pr_status")),
     ("runtime-state", "运行状态", "查询节奏和注意力，记录工作状态",
      ("query_rhythm", "query_attention", "update_working_state")),
 )

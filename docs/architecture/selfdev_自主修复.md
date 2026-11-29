@@ -274,3 +274,4 @@ LLM 使用脚本替身，测试运行器使用假报告，不访问网络、不�
   `runtime/selfdev/runs/`。清空 `slots/` 会同时丢掉基线、标记与候选代码；清空 `runtime/` 只丢 journal
   与锁，`slots/<X>/candidate_state.json` 里的不可晋升标记仍在，要等下一次修复结束（成功
   `mark_promotable`，或失败但回滚成功 `clear_candidate_state`）才会解除。
+GitHub 协作、已有槽位迁移及按提交部署见 [Worker GitHub 交付](selfdev-github.md)。

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from aiive.db.models import AgentTask
 
 from aiive.source_snapshot import excluded_source_path
+from aiive.project_paths import worker_subprocess_env
 
 from aiive.storage.data_paths import data_path, data_root
 from aiive.task_runtime.worktree import WorktreeIsolation, run_git
@@ -135,7 +136,7 @@ def read_metadata(workspace: Path) -> dict[str, Any]:
     return json.loads(metadata_path(workspace).read_text(encoding="utf-8"))
 
 
-def _checkout_workspace(workspace: Path) -> None:
+def checkout_source_files(workspace: Path) -> None:
     """Populate a Git worktree without materializing excluded tracked files."""
     run_git(["read-tree", "HEAD"], workspace, check=True)
     tracked = run_git(["ls-files", "-z"], workspace, check=True).stdout.split("\0")
@@ -143,7 +144,7 @@ def _checkout_workspace(workspace: Path) -> None:
     if paths:
         subprocess.run(
             ["git", "checkout-index", "--force", "-z", "--stdin"], cwd=workspace, check=True,
-            input=("\0".join(paths) + "\0").encode("utf-8"), capture_output=True, timeout=30,
+            input=("\0".join(paths) + "\0").encode("utf-8"), capture_output=True, timeout=30, env=worker_subprocess_env(),
         )
     copied = set(source_files(workspace, git=True))
     for name in set(paths) - copied:
@@ -162,8 +163,16 @@ def create_workspace(task_id: str, canonical: Path, *, selfdev: bool = False) ->
     except (ValueError, FileNotFoundError):
         isolation = None
     if isolation is not None:
-        isolation.create(task_id, checkout=False)
-        _checkout_workspace(workspace)
+        base_ref = "HEAD"
+        if selfdev:
+            from aiive.supervisor.slot_manager import SlotManager
+
+            manager = SlotManager()
+            revision = manager.read_manifest(manager.active_app_root().parent).get("source_commit")
+            if revision and run_git(["cat-file", "-e", f"{revision}^{{commit}}"], canonical, check=False).returncode == 0:
+                base_ref = revision
+        isolation.create(task_id, base_ref=base_ref, checkout=False)
+        checkout_source_files(workspace)
     else:
         if workspace.exists():
             # A missing receipt means no task actions were dispatched from this copy.
@@ -171,6 +180,9 @@ def create_workspace(task_id: str, canonical: Path, *, selfdev: bool = False) ->
         workspace.mkdir()
         copy_files(canonical, workspace, source_files(canonical))
     deployment = {}
+    source_commit = None
+    checkout_inventory = None
+    active_files: list[str] = []
     if selfdev:
         from aiive.supervisor.slot_manager import SlotManager, tree_fingerprint
 
@@ -180,6 +192,9 @@ def create_workspace(task_id: str, canonical: Path, *, selfdev: bool = False) ->
         active = manager.active_app_root()
         slot = manager.get_active_slot()
         manifest = manager.read_manifest(active.parent)
+        if isolation is not None:
+            source_commit = run_git(["rev-parse", "HEAD"], workspace, check=True).stdout.strip()
+            checkout_inventory = inventory(workspace, git=True)
         full_snapshot = manifest.get("source_snapshot") is True or manifest.get("bootstrap_snapshot") is True
         if (active / "backend" / "aiive").is_dir():
             active_files = source_files(active)
@@ -193,9 +208,30 @@ def create_workspace(task_id: str, canonical: Path, *, selfdev: bool = False) ->
         run_git(["-c", "user.name=AIive", "-c", "user.email=worker@aiive.local",
                   "commit", "-m", "Record task workspace baseline"], workspace, check=True)
     base_commit = run_git(["rev-parse", "HEAD"], workspace, check=True).stdout.strip() if isolation else None
-    metadata = {"git": isolation is not None, "base_commit": base_commit,
+    metadata: dict[str, Any] = {"git": isolation is not None, "base_commit": base_commit,
                 "source": str(canonical), "deployment": deployment,
                 "files": inventory(workspace, git=isolation is not None)}
+    if selfdev:
+        metadata["source_commit"] = source_commit
+        aligned = False
+        if source_commit and checkout_inventory is not None:
+            deployed_paths = source_files(workspace)
+            current = metadata["files"]
+            if set(deployed_paths) != set(current):
+                current = inventory(workspace, paths=deployed_paths)
+            drift = changes(workspace, {"files": checkout_inventory}, current)
+            complete = set(active_files) == set(deployed_paths)
+            aligned = complete and not drift
+            if complete and drift and os.environ.get("AIIVE_GITHUB_PUBLISHER_URL"):
+                from aiive.selfdev.git_candidate import build_patch
+
+                # Check Git's own normalization, including LF/CRLF on Windows.
+                try:
+                    patch, _ = build_patch(workspace, workspace, source_commit, drift)
+                    aligned = not patch
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        metadata["baseline_matches_source"] = aligned
     state_file = metadata_path(workspace)
     temp = state_file.with_suffix(".tmp")
     temp.write_text(json.dumps(metadata), encoding="utf-8")

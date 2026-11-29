@@ -369,6 +369,7 @@ AIive/
 ### 自进化
 - `create_selfdev_plan` — 生成自进化补丁计划
 - `apply_patch_to_inactive_slot` / `promote_slot` / `rollback_slot` — 槽位管理
+- `publish_task_pr` / `get_task_pr_status` — 把已验证的自修改提交到 GitHub 草稿 PR，跟进 CI 并在同一分支修复。[发布端配置、旧槽位迁移与按提交部署](docs/architecture/selfdev-github.md)
 
 ### 节奏/注意力
 - `query_rhythm` / `query_attention` — 节奏摘要与注意力状态

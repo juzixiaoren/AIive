@@ -1,0 +1,55 @@
+# 让 Worker 通过 GitHub 交付自修改
+
+启用后，你和 Worker 共同维护目标分支。Worker 的每个任务使用一个 `aiive/task-<任务 ID>` 分支和草稿 PR。合并后，从目标分支的完整提交 SHA 准备备用槽，再通过原有 Supervisor 发布。快速回滚仍然切回旧槽。
+
+## 一次性设置
+
+1. 创建 GitHub App，只安装到目标仓库。仓库权限选择 Contents 读写、Pull requests 读写和 Checks 只读。保存 App ID、installation ID 和 PEM 私钥。给目标分支开启 PR 和必需的 CI 检查，App 不加入绕过名单。
+2. 在独立系统用户或容器下安装可信的 AIive 发布端，执行 `python -m pip install ".[publisher]"`。环境需要 Git。给发布端只读挂载 AIive 的槽位目录，将私钥放在 Worker 用户无法读取的位置。发布端的程序目录也应由独立用户维护。
+3. 按下表设置**进程环境变量**，然后启动发布端。默认可用 `python -m uvicorn aiive.selfdev.github_publisher:app --host 127.0.0.1 --port 8417`。跨主机部署使用受访问控制的 HTTPS 地址。Worker 侧的发布端地址和共享密钥由运维设置。
+
+| 环境变量 | 设置位置 | 值 |
+| --- | --- | --- |
+| `AIIVE_GITHUB_REPOSITORY` | 发布端 | 目标仓库，例如 `juzixiaoren/AIive` |
+| `AIIVE_GITHUB_BASE_BRANCH` | 发布端、部署命令 | 默认 `main` |
+| `AIIVE_GITHUB_APP_ID`、`AIIVE_GITHUB_INSTALLATION_ID` | 发布端 | App 和安装 ID |
+| `AIIVE_GITHUB_APP_PRIVATE_KEY_FILE` | 发布端 | PEM 文件绝对路径 |
+| `AIIVE_SLOTS_ROOT` | 发布端、AIive 和部署命令 | 同一套槽位，可用不同挂载路径 |
+| `AIIVE_GITHUB_PUBLISHER_SECRET` | 发布端和 AIive | 同一个随机密钥，用于两端认证 |
+| `AIIVE_GITHUB_PUBLISHER_URL` | AIive API、Worker 和 Supervisor | 例如 `http://127.0.0.1:8417` |
+
+设置发布端地址会启用 GitHub 交付模式，任务的候选槽用作 PR 验证。直接晋升这类候选会返回 `github_release_requires_merged_commit`。未配置发布端的安装沿用原有槽位流程。用于自开发的源目录需要是目标仓库的 Git checkout。发布端只向配置的仓库创建任务分支，工作流文件变更由维护者提交。
+
+## 提交和跟进 PR
+
+在聊天中要求“修改 AIive、提交草稿 PR，并跟进 CI”。支持管理 API 的部署也可向 `POST /api/selfdev/repair` 提交：
+
+```json
+{"goal":"修复工作中心的报告分页，并增加回归测试","publish_pr":true}
+```
+
+该管理接口沿用 `X-AIive-Trusted-Core-Token`。Worker 通过本地验证后，调用 `publish_task_pr` 并使用对应的 `workspace_hash`。标准信任模式下这一步进入审批。工作中心展示 PR 链接、提交和最近查询到的 CI 状态。Worker 用 `get_task_pr_status` 获取检查名称、失败注释及链接，在原工作区修复后重新验证并带原 `expected_head` 更新分支。CI 仍在运行时可用时间监听恢复任务。GitHub 未提供失败注释的检查仍可从作业链接查看完整日志。
+
+本地验证通过后，工作中心的任务成果里会出现可预览或下载的 `changes-*.patch`，包括新增、删除和二进制变更。发布中断时，先查询任务 PR，再重试同一候选。相同树会复用已推送提交。分支变化、PR 关闭或候选已经被另一个任务替换时，会返回明确错误。一次发布支持最大 16 MiB 的 Git 二进制补丁。
+
+## 对齐已有槽位
+
+如果出现 `github_slot_baseline_diverged`，先确认旧槽位所基于的 Git 提交。在部署机器的 AIive 仓库导出差异：
+
+```sh
+python -m aiive.selfdev.git_release export-baseline <原提交的完整SHA> legacy-slot.patch
+```
+
+命令打印有差异的路径，在有差异时新建补丁文件。核对清单，在从该 SHA 创建的迁移分支上用 `git apply --index --binary legacy-slot.patch` 导入并检查暂存区，单独提交迁移 PR。基线未知时先人工核对历史版本。完成迁移部署后创建新的自开发任务，它会记录新的基线。无 Git 历史的安装可使用已克隆的仓库作为 `AIIVE_SOURCE_ROOT`，同时继续指向原槽位目录。
+
+## 部署合并后的代码
+
+在正常的部署账户、可信 checkout 下运行下列命令。该 checkout 的 `origin` 应指向发布端配置的同一仓库。Git 使用部署账户自己的只读仓库访问权限。
+
+```sh
+python -m aiive.selfdev.git_release stage <目标分支最新完整SHA> --promote
+```
+
+命令核对远端分支、导出指定提交的源码、对活动槽和新版本的差异运行定向检查与 Safety Gate，再将本次验证的候选交给发布流程。省略 `--promote` 可仅准备和验证备用槽。若目标分支已前进，会返回最新 SHA。部署动作可由维护者执行，也可由已有的受信任部署系统在目标分支 CI 通过后执行。未托管的安装仍需由其进程管理器重启。
+
+使用 `GET /api/selfdev/runtime` 查看实际加载的 `loaded_source_commit`。回滚后如果要长期撤回这次修改，在仓库中另外提交 revert。发布端不执行候选代码；测试和部署由 AIive 和部署账号承担。

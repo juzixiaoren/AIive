@@ -52,7 +52,7 @@ FULL_OBSERVATION_TOOLS = frozenset({
     "read_attachment", "list_thread_attachments", "record_attachment_progress",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence",
     "read_document", "read_knowledge_chunk",
-    "fetch_web_page", "get_runtime_identity",
+    "fetch_web_page", "get_runtime_identity", "get_task_pr_status",
 })
 
 
@@ -138,6 +138,10 @@ class EvidenceStore:
             "content_size": evidence.content_size,
         }
         shell_result = result.get("result", result.get("details", result))
+        if action.capability_id in {"publish_task_pr", "get_task_pr_status"} and isinstance(shell_result, dict):
+            if shell_result.get("ok") and shell_result.get("number"):
+                summary["github_pr"] = {key: shell_result[key] for key in ("repository", "number", "head", "state")}
+                summary["github_pr"]["ci"] = shell_result.get("ci", "pending")
         if action.capability_id in {"run_shell", "shell_session"} and isinstance(shell_result, dict) and shell_result.get("output_artifacts"):
             summary["output_artifacts"] = shell_result["output_artifacts"]
         if action.capability_id in {"promote_slot", "run_selfdev_repair"} and isinstance(shell_result, dict):
@@ -201,16 +205,29 @@ class EvidenceStore:
     ) -> list[TaskArtifact]:
         if not isinstance(result, dict):
             return []
-        inner = result.get("result") if isinstance(result.get("result"), dict) else result
-        raw_artifacts = inner.get("artifacts") if isinstance(inner, dict) else None
-        if not isinstance(raw_artifacts, list):
-            return []
+        payload = result.get("result")
+        inner = payload if isinstance(payload, dict) else result
+        declared = inner.get("artifacts")
+        raw_artifacts: list[Any] = list(declared) if isinstance(declared, list) else []
+        if action.capability_id == "run_selfdev_repair" and inner.get("ok") and inner.get("candidate_slot") in {"A", "B"}:
+            from aiive.project_paths import slots_root
+            from aiive.selfdev.git_candidate import read_frozen_patch
+
+            info = inner.get("github_candidate") or {}
+            if digest := info.get("patch_sha256"):
+                patch = read_frozen_patch(slots_root() / inner["candidate_slot"], digest)
+                if patch is not None:
+                    raw_artifacts.insert(0, {"name": f"changes-{digest[:10]}.patch", "frozen_patch": patch,
+                                      "mime_type": "text/x-diff", "artifact_type": "workspace_patch",
+                                      "summary": f"已验证的 Git 差异，涉及 {len(inner['changed_files'])} 个路径"})
         captured: list[TaskArtifact] = []
         for index, raw in enumerate(raw_artifacts[:32]):
             if not isinstance(raw, dict):
                 continue
             mime = str(raw.get("mime_type") or "application/octet-stream")
-            if isinstance(raw.get("content_base64"), str):
+            if isinstance(raw.get("frozen_patch"), bytes):
+                data = raw["frozen_patch"]
+            elif isinstance(raw.get("content_base64"), str):
                 try:
                     data = base64.b64decode(raw["content_base64"], validate=True)
                 except Exception:

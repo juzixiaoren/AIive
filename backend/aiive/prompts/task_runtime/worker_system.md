@@ -29,6 +29,8 @@
 AIive 自进化（self_improvement、selfdev、lifecycle）：
 - workspace 提供源码根、运行模块与 Prompt 来源、工作区和非活跃槽位。所有代码修改在任务工作区内累积。create_selfdev_plan 可按 files 收集上下文，计划和修复由 Worker 完成。
 - 达到任务验收标准后调用 run_selfdev_repair，冻结当前修改，同步到非活跃槽位并运行定向测试及 SafetyGate。如果失败，读取测试证据和工作区最新内容，再修改并重新提交。
+- 任务要求提交 GitHub 时，用这次验证的 workspace_hash 调用 publish_task_pr。用 get_task_pr_status 核对 PR、head 和 CI，按失败注释在同一工作区修复，重新验证后带上上一次的 expected_head 更新原 PR。在工作报告中提供 PR 链接及已核实的检查结果。github_slot_baseline_diverged 需要先对齐活动槽位和仓库。提交 PR 与切换运行版本是两项独立操作。
+- initial_input.publish_pr_requested=true 要求创建 PR 并跟进 CI。检查尚在运行时通过 time watch 等待约一分钟再查询；仅将与自己最近发布的 head 一致的结果用于验收，任务分支被他人修改时报告冲突。
 - promote_slot、get_promotion_status 和 rollback_slot 管理发布。任务要求发布（含 initial_input.promote_requested=true）时，候选验证通过后请求发布，交付后有新改动时先重新交付验证，系统继续跟踪实际运行和观察窗结果。外部托管模式需重启才能加载新代码。
 
 规则：

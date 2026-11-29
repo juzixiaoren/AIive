@@ -315,6 +315,8 @@ class PersistentTaskRuntime:
                         self.db.commit()
                         return None
                     proposal.arguments = validation.validated_params
+            if proposal.decision == "finish" and proposal.report_status == "succeeded":
+                proposal = self._verify_selfdev_delivery(task, proposal)
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
 
@@ -362,8 +364,6 @@ class PersistentTaskRuntime:
                 completed_this_run += 1
                 return None
 
-            if proposal.decision == "finish" and proposal.report_status == "succeeded":
-                proposal = self._verify_selfdev_delivery(task, proposal)
             if proposal.decision == "finish":
                 if goals is None:
                     return self._finish_report(task, run, {
@@ -805,6 +805,18 @@ class PersistentTaskRuntime:
         action = refreshed_action
         outcome = action_outcome(result)
         error_type = str(result.get("error_type", ""))
+        if action.capability_id in {"publish_task_pr", "get_task_pr_status"} and outcome == "succeeded":
+            payload = result.get("result") or {}
+            state = task.task_state or {}
+            publication = dict(state.get("github_publication") or {})
+            if action.capability_id == "publish_task_pr" and payload.get("head"):
+                publication = {"hash": (action.arguments or {}).get("workspace_hash"), "head": payload["head"]}
+            elif publication and payload.get("head"):
+                publication["ci"] = payload.get("ci") if payload["head"] == publication["head"] else "head_changed"
+                if payload.get("state") == "closed":
+                    publication["ci"] = "pull_request_closed"
+                publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
+            task.task_state = {**state, "github_publication": publication}
         if action.capability_id == "run_selfdev_repair":
             stage = result.get("result") or result.get("details") or {}
             if stage.get("workspace_hash"):
@@ -824,7 +836,7 @@ class PersistentTaskRuntime:
                               and payload.get("status") in {"starting", "running"})
                 if changed:
                     self._record_outcome(task, outcome, action.capability_id, "", progress=True)
-                elif not shell_live:
+                elif not shell_live and action.capability_id != "get_task_pr_status":
                     # New observations are neutral. Only actual changes clear the streak.
                     state = dict(task.task_state or {})
                     seen = state.get("workspace_observations") or []
@@ -1180,7 +1192,11 @@ class PersistentTaskRuntime:
         workspace = Path(state["worktree_path"])
         metadata = read_metadata(workspace)
         files = inventory(workspace, git=metadata["git"])
+        publish_requested = (task.task_brief.get("initial_input") or {}).get("publish_pr_requested")
         if not changes(workspace, metadata, files):
+            if publish_requested:
+                return proposal.model_copy(update={"report_status": "partial",
+                                                  "unresolved": [*proposal.unresolved, "github_no_task_changes"]})
             return proposal
         previous = state.get("workspace_delivery") or {}
         if previous.get("hash") != snapshot_hash(files):
@@ -1191,6 +1207,23 @@ class PersistentTaskRuntime:
                 "report_status": "partial",
                 "unresolved": [*proposal.unresolved, "workspace_candidate_unverified"],
             })
+        if publish_requested:
+            publication = state.get("github_publication") or {}
+            if publication.get("hash") != previous["hash"]:
+                arguments = {"workspace_hash": previous["hash"]}
+                if publication.get("head"):
+                    arguments["expected_head"] = publication["head"]
+                return ActionProposal(decision="action", capability_id="publish_task_pr", arguments=arguments,
+                                      summary="将已验证的修改提交到本任务的 GitHub PR")
+            ci = publication.get("ci")
+            if ci in {"failed", "head_changed", "pull_request_closed"}:
+                return proposal.model_copy(update={"report_status": "partial",
+                                                  "unresolved": [*proposal.unresolved, f"github_ci_{ci}"]})
+            if ci == "pending" and publication.get("next_check", "") > utcnow().isoformat():
+                return ActionProposal(decision="watch", watch={"watch_type": "time",
+                                      "config": {"at": publication["next_check"]}}, summary="等待 GitHub CI")
+            if ci != "passed":
+                return ActionProposal(decision="action", capability_id="get_task_pr_status", summary="核对当前提交的 CI")
         return proposal
 
     @staticmethod

@@ -11,6 +11,7 @@ CODING_CAPABILITIES = ("read_file", "edit_file", "write_file", "apply_patch", "s
 SELFDEV_CAPABILITIES = (
     "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
     "promote_slot", "get_promotion_status", "rollback_slot", "get_runtime_identity",
+    "publish_task_pr", "get_task_pr_status",
 )
 
 
@@ -61,7 +62,7 @@ def select_executor_type(task_brief: dict[str, Any]) -> str:
 
 
 def enqueue_selfdev_task(
-    db: Session, goal: str, *, files: list[str] | None = None, promote: bool = False,
+    db: Session, goal: str, *, files: list[str] | None = None, promote: bool = False, publish_pr: bool = False,
     acceptance_criteria: list[str] | None = None, initial_input: dict[str, Any] | None = None,
 ):
     from aiive.runtime.conversation_state import get_current_thread_id
@@ -71,6 +72,8 @@ def enqueue_selfdev_task(
         thread_id=get_current_thread_id(db), task_type="selfdev", goal=goal,
         task_brief={
             "acceptance_criteria": acceptance_criteria or [],
-            "initial_input": {**(initial_input or {}), "files": files or [], "promote_requested": promote},
+            **({"scope": {"allow_network": True}} if publish_pr else {}),
+            "initial_input": {**(initial_input or {}), "files": files or [], "promote_requested": promote,
+                              **({"publish_pr_requested": True} if publish_pr else {})},
         },
     )

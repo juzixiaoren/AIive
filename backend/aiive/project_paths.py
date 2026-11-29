@@ -30,6 +30,11 @@ def runtime_root() -> Path:
     return Path(os.environ.get("AIIVE_RUNTIME_DIR") or slots_root().parent / "runtime").expanduser().resolve()
 
 
+def worker_subprocess_env() -> dict[str, str]:
+    """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
+    return {key: value for key, value in os.environ.items() if key.upper() != "AIIVE_GITHUB_PUBLISHER_SECRET"}
+
+
 def runtime_identity() -> dict[str, Any]:
     from aiive.runtime.system_contract import stable_contract_audit
     from aiive.supervisor.slot_manager import SlotManager
@@ -73,6 +78,7 @@ def runtime_identity() -> dict[str, Any]:
         "package_version": package_version,
         "loaded_slot_version": slot_version,
         "loaded_slot_revision": slot_revision,
+        "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") if slot_version else None,
         "pid": os.getpid(),
         "parent_pid": os.getppid(),
         "python": sys.executable,
@@ -99,5 +105,6 @@ def slot_environment(app: Path, slot: str, *, slots: Path, runtime: Path) -> dic
         "AIIVE_SLOT": slot,
         "AIIVE_LOADED_SLOT_VERSION": str(manifest.get("version") or ""),
         "AIIVE_LOADED_SLOT_REVISION": str(manifest.get("workspace_hash") or ""),
+        "AIIVE_LOADED_SOURCE_COMMIT": str(manifest.get("source_commit") or ""),
         "PYTHONPATH": str((app / "backend").resolve()),
     }

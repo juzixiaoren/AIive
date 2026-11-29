@@ -15,6 +15,7 @@ from threading import Thread
 from uuid import UUID, uuid4
 
 from aiive.runtime.tool_output_store import tool_output_root
+from aiive.project_paths import worker_subprocess_env
 from aiive.storage.data_paths import data_path, data_root
 from aiive.tools.local_shell import run_bash
 
@@ -60,7 +61,7 @@ def start_session(task_id: str, command: str, cwd: str, timeout: float, env: dic
         process = subprocess.Popen(
             [sys.executable, "-m", "aiive.tools.shell_sessions", task_id, session_id],
             cwd=backend, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env={**os.environ, "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
+            env={**worker_subprocess_env(), "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )

@@ -11,7 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from aiive.context.run_context import RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.router import normalize_task_brief
+from aiive.task_runtime.router import SELFDEV_TASK_TYPES, normalize_task_brief
 from aiive.task_runtime.schemas import TaskBudget, ActionProposal
 from aiive.task_runtime.goal_plan import GoalPlan
 from aiive.tools.base import BaseTool
@@ -52,8 +52,11 @@ class DelegateTaskTool(BaseTool):
         goal_plan: dict[str, Any] | None = None,
         attachment_ids: list[str] | None = None,
         ctx: RunContext | None = None,
+        *, publish_pr: bool = False,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
+        if publish_pr and (not allow_network or goal_plan is not None or task_type not in SELFDEV_TASK_TYPES):
+            raise ValueError("publish_pr_requires_selfdev_task_with_network")
         if goal_plan is not None:
             if attachment_ids:
                 raise ValueError("goal_plan_attachment_authorization_not_supported")
@@ -109,6 +112,7 @@ class DelegateTaskTool(BaseTool):
                 "env": env or {},
             },
             "initial_input": {
+                **({"publish_pr_requested": True} if publish_pr else {}),
                 "attachment_ids": attachment_ids if attachment_ids is not None else [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
                 **({"skill_id": selected_skill.skill_id} if selected_skill else {}),
@@ -471,6 +475,7 @@ def build_main_agent_registry() -> ToolRegistry:
             },
             "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
             "allow_network": {"type": "bool", "default": False},
+            "publish_pr": {"type": "bool", "default": False, "description": "自开发任务提交草稿 PR 并验收 CI。需要 allow_network=true。"},
             "allow_secrets": {"type": "bool", "default": False},
             "isolation_mode": {
                 "type": "str", "enum": ["shared", "git_worktree"], "default": "shared",

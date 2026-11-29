@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -14,16 +16,21 @@ from aiive.tools.shell_sessions import task_has_live_sessions
 
 def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list[str] | None = None) -> dict[str, Any]:
     """Validate a frozen copy of the task's cumulative changes under the existing release lock."""
-    from aiive.eval.gate import evaluate_promotion_gate
-    from aiive.selfdev.targeted_test_runner import TargetedTestRunner
-
     if task_has_live_sessions(task_id):
         return {"ok": False, "error": "wait_for_workspace_shell_sessions"}
     metadata = read_metadata(workspace)
+    return stage_snapshot(workspace, task_id=task_id, run_id=run_id, metadata=metadata, files=files)
+
+
+def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict[str, Any],
+                   files: list[str] | None = None, source_commit: str | None = None) -> dict[str, Any]:
+    from aiive.eval.gate import evaluate_promotion_gate
+    from aiive.selfdev.targeted_test_runner import TargetedTestRunner
+
     before = inventory(workspace, git=metadata["git"])
     workspace_hash = snapshot_hash(before)
     changed = changes(workspace, metadata, before)
-    if not changed:
+    if not changed and not source_commit:
         return {"ok": False, "error": "workspace_has_no_changes"}
     guard = CandidateSlotGuard()
     manager = guard.manager
@@ -51,6 +58,14 @@ def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list
             copy_files(workspace, staged, list(before))
             if inventory(staged) != before:
                 return {"ok": False, "error": "workspace_changed_during_copy"}
+            github = None
+            if not source_commit and os.environ.get("AIIVE_GITHUB_PUBLISHER_URL"):
+                from aiive.selfdev.git_candidate import freeze_git_candidate
+
+                try:
+                    github = freeze_git_candidate(workspace, staged, candidate.root, metadata, changed)
+                except (OSError, subprocess.SubprocessError):
+                    github = {"error": "github_patch_creation_failed"}
             fingerprint = tree_fingerprint(staged)
             if fingerprint is None:
                 return {"ok": False, "error": "candidate_fingerprint_unavailable"}
@@ -87,8 +102,14 @@ def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list
         manifest = create_version_manifest(candidate.name)
         manifest["prompt_catalog_sha256"] = prompts.catalog_sha256
         manifest["stable_contract_audit_ref"] = prompts.render("agent.stable_contract").audit_ref
-        manifest.update(source_snapshot=True, workspace_task_id=task_id, workspace_action_id=run_id,
-                        workspace_hash=workspace_hash)
+        manifest.update(source_snapshot=True, workspace_hash=workspace_hash)
+        if source_commit:
+            manifest["source_commit"] = source_commit
+        else:
+            manifest.update(workspace_task_id=task_id, workspace_action_id=run_id)
+        if github is not None:
+            manifest["github_candidate"] = github
+            output["github_candidate"] = github
         from aiive.supervisor.control import write_json_atomic
 
         write_json_atomic(candidate.root / "version_manifest.json", manifest)

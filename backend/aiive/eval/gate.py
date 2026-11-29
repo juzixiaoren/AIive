@@ -144,7 +144,9 @@ class SafetyGate:
 
         with tempfile.TemporaryDirectory(prefix="eval_cand_") as tmp_dir:
             out_file = Path(tmp_dir) / "result.json"
-            env = dict(os.environ)
+            from aiive.project_paths import worker_subprocess_env
+
+            env = worker_subprocess_env()
             env["PYTHONPATH"] = str(backend) + os.pathsep + env.get("PYTHONPATH", "")
             env["AIIVE_MEMORY_VECTOR_ENABLED"] = "false"
             env["AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED"] = "false"

@@ -138,6 +138,47 @@ class RunSelfdevRepairTool(BaseTool):
         )
 
 
+def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    import os
+    import re
+
+    import httpx
+
+    task_id = ctx.task_id if ctx else None
+    url = os.environ.get("AIIVE_GITHUB_PUBLISHER_URL", "")
+    secret = os.environ.get("AIIVE_GITHUB_PUBLISHER_SECRET", "")
+    if not task_id or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", task_id):
+        return {"ok": False, "error": "selfdev_task_required"}
+    if not url or not secret:
+        return {"ok": False, "error": "github_publisher_not_configured"}
+    if payload is not None:
+        from aiive.task_runtime.workspace import verified_workspace_hash
+
+        if verified_workspace_hash(task_id) != payload["workspace_hash"]:
+            return {"ok": False, "error": "workspace_changed_since_validation"}
+    try:
+        response = httpx.request("POST" if payload else "GET", f"{url.rstrip('/')}/tasks/{task_id}/pr",
+                                 headers={"Authorization": f"Bearer {secret}"}, json=payload, timeout=180)
+        result = response.json()
+        if not response.is_success:
+            return {"ok": False, "error": result.get("detail", "publisher_request_failed")}
+        return result
+    except (httpx.HTTPError, ValueError):
+        return {"ok": False, "error": "github_publisher_unavailable", "recover_with": "get_task_pr_status"}
+
+
+class PublishTaskPrTool(BaseTool):
+    @override
+    def _run(self, workspace_hash: str, expected_head: str | None = None, ctx: Any = None):
+        return _github_task_request(ctx, {"workspace_hash": workspace_hash, "expected_head": expected_head})
+
+
+class TaskPrStatusTool(BaseTool):
+    @override
+    def _run(self, ctx: Any = None):
+        return _github_task_request(ctx)
+
+
 class RollbackSlotTool(BaseTool):
     @override
     def _run(self):

@@ -21,6 +21,7 @@ import type {
 import { useWorkCenter } from "./useWorkCenter";
 import { ContinuationForm } from "../../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../../shared/work/WorkReport";
+import { WorkPullRequest } from "../../../../shared/work/WorkPullRequest";
 import WorkFile from "./WorkFile";
 import PlanEditor from "./PlanEditor";
 import "./work.css";
@@ -159,6 +160,7 @@ function WorkDetail({
         <p className="mobile-hint">{deviceLabel(view.target_device)}</p>
         <small>更新于 {new Date(task.updated_at).toLocaleString()}</small>
         {task.last_error && <p role="alert">{task.last_error}</p>}
+        <WorkPullRequest pr={view.github_pr} />
         {view.data_warning && <p>部分记录未完整读取，请刷新检查。</p>}
       </section>
       {view.attention_items.length > 0 && (

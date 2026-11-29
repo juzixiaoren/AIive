@@ -119,6 +119,7 @@ from aiive.tools.builtin_selfdev import (
     ApplyPatchToInactiveSlotTool,
     CreateSelfdevPlanTool,
     PromoteSlotTool,
+    PublishTaskPrTool, TaskPrStatusTool,
     PromotionStatusTool, RuntimeIdentityTool,
     RollbackSlotTool,
     RunSelfdevRepairTool,
@@ -417,6 +418,11 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("get_runtime_identity", RuntimeIdentityTool, "查询运行版本、实际代码与 Prompt 路径、Prompt 审计指纹、活动槽位及重启状态。", {}, "low", False, False),
         ("get_promotion_status", PromotionStatusTool, "读取本任务晋升 Action 的实际启动、观察、成功或回滚结果。",
          {"action_id": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
+        ("publish_task_pr", PublishTaskPrTool, "将本任务已验证的代码提交到 GitHub 草稿 PR；重复发布更新同一个 PR。",
+         {"workspace_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "required": True},
+          "expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新 PR 时传上次发布的 head"}},
+         "high", True, False),
+        ("get_task_pr_status", TaskPrStatusTool, "读取本任务 GitHub PR、提交 SHA、CI 检查及失败注释。", {}, "low", False, False),
         ("rollback_slot", RollbackSlotTool, "回滚到上一个活跃槽位", {}, "high", True, False),
         ("run_selfdev_repair", RunSelfdevRepairTool,
          "同步当前工作区到非活跃槽位并运行定向测试及安全门。失败后在同一工作区修复并重新提交。promote=True 请求发布。",
@@ -462,8 +468,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "promote_slot": "non_repeatable_external",
         "rollback_slot": "non_repeatable_external",
         "run_selfdev_repair": "non_repeatable_external",
+        "publish_task_pr": "externally_reconcilable",
     }
-    network_capabilities = {"web_search", "fetch_web_page", "install_mcp_sandbox"}
+    network_capabilities = {"web_search", "fetch_web_page", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
     for cap_id, tool_type, desc, params, risk, writes_ext, can_del in tools:
         safety = _build_safety(
             cap_id, risk_level=risk,
@@ -473,6 +480,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             can_delete=can_del,
             effect_mode=external_effect_modes.get(cap_id, "db_transactional"),
         )
+        if cap_id in {"publish_task_pr", "get_task_pr_status"}:
+            safety = replace(safety, timeout_seconds=200)
         if cap_id == "shell_session":
             # The bounded wait fits inside the ordinary Action and resource leases.
             safety = replace(safety, timeout_seconds=MAX_WAIT_SECONDS + 10)
