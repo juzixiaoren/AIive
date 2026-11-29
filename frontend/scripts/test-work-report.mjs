@@ -8,6 +8,7 @@ import { createServer } from "vite";
 test("report reader retries the same page and appends its text exactly once", async t => {
   const dom = new JSDOM("");
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+  Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
   const vite = await createServer({
     configFile: false, optimizeDeps: { noDiscovery: true },
     esbuild: { jsx: "automatic" }, resolve: { dedupe: ["react", "react-dom"] },
