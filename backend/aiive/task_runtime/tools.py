@@ -11,7 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from aiive.context.run_context import RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.router import SELFDEV_TASK_TYPES, normalize_task_brief
+from aiive.task_runtime.router import SELFDEV_TASK_TYPES, device_task_type, normalize_task_brief
 from aiive.task_runtime.schemas import TaskBudget, ActionProposal
 from aiive.task_runtime.goal_plan import GoalPlan
 from aiive.tools.base import BaseTool
@@ -119,6 +119,7 @@ class DelegateTaskTool(BaseTool):
                 **({"deterministic_action": deterministic_action} if deterministic_action else {}),
             },
         }
+        effective_task_type = device_task_type(effective_task_type, target_node_id)
         brief = normalize_task_brief(effective_task_type, raw_brief)
         db = SessionLocal()
         try:
@@ -416,7 +417,13 @@ class SearchWorkerCapabilitiesTool(BaseTool):
                     })
                     db.commit()
                 return result
-            return {"namespaces": [
+            from aiive.desktop.connection_manager import desktop_connection_manager
+            from aiive.desktop.node_service import desktop_node_service
+
+            devices = [{"node_id": node.id, "name": node.name, "platform": node.platform,
+                        "online": node.status == "online" and desktop_connection_manager.is_connected(node.id)}
+                       for node in desktop_node_service.list_nodes(db)]
+            return {"desktop_devices": devices, "namespaces": [
                 group.summary(key) for key, group in sorted(registry.discovery_index().groups.items())
             ]}
 
@@ -437,7 +444,7 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "search_worker_capabilities",
-        "查看当前 Worker 工具命名空间，按关键词搜索可用能力，或按 capability_id 查看完整参数。"
+        "空参数列出已登记电脑的名称、节点 ID、在线状态和工具命名空间。按关键词搜索能力或按 capability_id 查看完整参数。"
         + "包含内置工具、在线桌面与已启用的 MCP。结果可用于 delegate_task，实际执行受任务范围约束。",
         {
             "query": {"type": "str", "description": "工具关键词、用途或命名空间名称"},
@@ -452,7 +459,7 @@ def build_main_agent_registry() -> ToolRegistry:
         {
             "goal": {"type": "str", "required": True, "minLength": 1},
             "task_type": {"type": "str", "default": "general",
-                          "description": "一般编程用 coding，修改 AIive 自身用 self_improvement。两者自动创建独立工作区。"},
+                          "description": "在用户电脑目录开发、查找或交付文件用 desktop_project，并传 allowed_roots。服务器编程用 coding，自修改用 self_improvement。"},
             "skill_id": {
                 "type": "str",
                 "description": "可选 Skill ID；先用 list_skills 查询。",

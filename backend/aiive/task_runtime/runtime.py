@@ -170,6 +170,8 @@ class PersistentTaskRuntime:
             stalled = self._stop_if_stalled(task, run)
             if stalled:
                 return stalled
+            if task.task_type == "desktop_project" and self._wait_for_desktop(task, run):
+                return {"status": task.status, "task_id": task.id}
             ready = self.repo.ready_action(task.id)
             budget_issue = self._budget_issue(task, budget, before_model=ready is None)
             if budget_issue:
@@ -1139,6 +1141,24 @@ class PersistentTaskRuntime:
         if cls._deadline_exceeded(budget):
             return "deadline_exceeded"
         return None
+
+    def _wait_for_desktop(self, task: AgentTask, run: AgentRun) -> bool:
+        from aiive.db.models import DesktopNode
+        from aiive.desktop.connection_manager import desktop_connection_manager
+
+        node_id = task.target_node_id
+        if node_id and desktop_connection_manager.is_connected(node_id):
+            return False
+        # Serialize the blocked transition with the hello transaction that wakes this node's tasks.
+        self.db.query(DesktopNode.id).filter_by(id=node_id).with_for_update().first()
+        if node_id and desktop_connection_manager.is_connected(node_id):
+            return False
+        self.repo.transition_task(task, TaskStatus.BLOCKED_NODE.value, event_type="task_blocked_node",
+                                  event_payload={"node_id": node_id})
+        self.repo.finish_run(run, summary={"waiting_for_node": node_id})
+        self.repo.checkpoint(task.id, reason="waiting_for_node")
+        self.db.commit()
+        return True
 
     def _ensure_isolation(self, task: AgentTask, run: AgentRun) -> None:
         """显式请求时一次性创建 worktree，并把写入 scope 收紧到该 workspace。"""

@@ -68,6 +68,8 @@ class WatcherService:
 
     @staticmethod
     def _local_path(task: AgentTask, value: str) -> Path:
+        if task.task_type == "desktop_project":
+            raise ValueError("desktop_file_watch_requires_desktop_observation")
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("watch_path_requires_absolute_backend_path")
@@ -167,7 +169,8 @@ class WatcherService:
         ).count()
         routing = [AgentTask.target_node_id == node_id]
         if bound_threads:
-            routing.append(AgentTask.thread_id.in_(bound_threads))
+            from sqlalchemy import and_
+            routing.append(and_(AgentTask.target_node_id.is_(None), AgentTask.thread_id.in_(bound_threads)))
         if online_count == 1:
             routing.append(AgentTask.target_node_id.is_(None))
         tasks = self.db.query(AgentTask).filter(

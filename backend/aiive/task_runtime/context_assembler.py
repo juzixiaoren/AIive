@@ -108,6 +108,9 @@ class TaskContextAssembler:
             event_types.extend(("tool_search", "tool_describe"))
         events = reader.signals(task.id, event_types)
         workspace = None
+        if task.task_type == "desktop_project":
+            workspace = {"location": "desktop", "node_id": task.target_node_id,
+                         "allowed_roots": (task.task_brief.get("scope") or {}).get("allowed_roots", [])}
         if (task.task_state or {}).get("worktree_path"):
             from aiive.project_paths import runtime_identity
             from aiive.supervisor.slot_manager import SlotManager

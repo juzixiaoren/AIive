@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fork } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { stableStringify } from "./journal.mjs";
 
@@ -46,6 +47,45 @@ async function host(directory) {
     await new Promise(resolve => { child.once("exit", resolve); child.kill(); });
   } };
 }
+
+test("desktop project edits, searches and delivers a Go source file", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiive-project-"));
+  const node = await host(directory);
+  const project = path.join(directory, "用户项目");
+  async function run(capability_id, params) {
+    const id = crypto.randomUUID();
+    node.send({ type: "operation.request", data: {
+      request_id: id, action_id: id, run_id: "run", task_id: "project", idempotency_key: id,
+      arguments_hash: crypto.createHash("sha256").update(stableStringify(params)).digest("hex"),
+      fencing_token: id, capability_id, params, preconditions: {},
+      scope: { capability_policy: "unified", allowed_roots: [project] },
+    } });
+    const receipt = await node.wait("operation.result", value => value.action_id === id);
+    assert.equal(receipt.status, "committed", receipt.error);
+    return receipt.result;
+  }
+  try {
+    const file = path.join(project, "main.go");
+    await run("desktop_fs_mkdir", { path: project });
+    await run("desktop_fs_write_text", { path: file, content: 'package main\nfunc main(){println("hello")}\n' });
+    await run("desktop_fs_edit_text", { path: file, old_text: "hello", new_text: "$& world" });
+    if (!spawnSync("gofmt", ["-h"]).error) {
+      const formatted = await run("desktop_exec", { cwd: project, command: "gofmt -w main.go" });
+      assert.equal(formatted.exit_code, 0, formatted.stderr);
+    }
+    const found = await run("desktop_fs_search", { path: project, query: "MAIN.GO" });
+    assert.deepEqual(found.matches, [await fs.realpath(file)]);
+    const references = await run("desktop_fs_search", { path: project, query: "println", mode: "content" });
+    assert.equal(references.matches.length, 1);
+    assert.match(references.matches[0].preview, /println/);
+    const delivery = await run("desktop_fs_deliver", { path: found.matches[0] });
+    assert.deepEqual(Buffer.from(delivery.artifacts[0].content_base64, "base64"), await fs.readFile(file));
+    assert.match(await fs.readFile(file, "utf8"), /\$& world/);
+  } finally {
+    await node.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("real Node host stops a running process and preserves UNKNOWN across restart", { timeout: 30000 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiive-cancel-host-"));

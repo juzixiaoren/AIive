@@ -6,7 +6,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 SELFDEV_TASK_TYPES = frozenset({"self_improvement", "selfdev", "lifecycle"})
-CODING_TASK_TYPES = SELFDEV_TASK_TYPES | {"coding", "code"}
+DESKTOP_TASK = "desktop_project"
+CODING_TASK_TYPES = SELFDEV_TASK_TYPES | {"coding", "code", DESKTOP_TASK}
 CODING_CAPABILITIES = ("read_file", "edit_file", "write_file", "apply_patch", "shell_session")
 SELFDEV_CAPABILITIES = (
     "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
@@ -15,9 +16,15 @@ SELFDEV_CAPABILITIES = (
 )
 
 
+def device_task_type(task_type: str, node_id: str | None) -> str:
+    return DESKTOP_TASK if node_id and task_type in {"code", "coding"} else task_type
+
+
 def with_selfdev_scope(task_type: str, brief: dict[str, Any]) -> dict[str, Any]:
     if task_type not in CODING_TASK_TYPES:
         return brief
+    if task_type == DESKTOP_TASK:
+        return {**brief, "scope": {**(brief.get("scope") or {}), "isolation_mode": "shared"}}
     from aiive.project_paths import source_root
 
     root = source_root()

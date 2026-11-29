@@ -3,7 +3,7 @@ import path from "node:path";
 
 const PATH_FIELDS = new Set(["path", "source", "destination", "cwd", "file_path", "target_file"]);
 const READ_ONLY_CAPABILITIES = new Set([
-  "desktop_system_info", "desktop_fs_stat", "desktop_fs_list",
+  "desktop_system_info", "desktop_fs_stat", "desktop_fs_list", "desktop_fs_search",
   "desktop_fs_read_text", "desktop_fs_read_binary",
 ]);
 
@@ -50,9 +50,17 @@ export async function assertResolvedPathScope(request, fs) {
     try { resolved = normalized(await fs.realpath(lexical)); }
     catch (error) {
       if (error?.code !== "ENOENT") throw error;
-      const parent = path.dirname(lexical);
-      try { resolved = normalized(path.join(await fs.realpath(parent), path.basename(lexical))); }
-      catch { resolved = lexical; }
+      let ancestor = path.dirname(lexical);
+      while (true) {
+        try {
+          resolved = normalized(path.join(await fs.realpath(ancestor), path.relative(ancestor, lexical)));
+          break;
+        } catch (parentError) {
+          const parent = path.dirname(ancestor);
+          if (parentError.code !== "ENOENT" || parent === ancestor) throw parentError;
+          ancestor = parent;
+        }
+      }
     }
     if (roots.length === 0 || !roots.some((root) => within(resolved, root))) {
       throw new Error(`scope_resolved_path_denied:${name}`);

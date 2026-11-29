@@ -55,6 +55,17 @@ _HASH = {"type": "string"}
 
 # Node 只声明“支持哪些能力及参数 schema”；安全属性由服务器决定。
 DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
+    "desktop_fs_search": DesktopCapabilityDefinition(
+        description="递归查找文件名，或用 mode=content 按字面量搜索各语言 UTF-8 文本，返回文件、行号和片段。注意 skipped、unreadable 和 truncated。",
+        input_schema=_object({"path": _PATH, "query": {"type": "string", "minLength": 1},
+                              "mode": {"type": "string", "enum": ["name", "content"], "default": "name"},
+                              "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 80}}, ("path", "query")),
+    ),
+    "desktop_fs_deliver": DesktopCapabilityDefinition(
+        description="将目标电脑指定的单个文件交付到当前任务的工作中心，可供用户下载，最大 1 MiB。",
+        input_schema=_object({"path": _PATH}, ("path",)), writes_external_world=True,
+        requires_confirmation=True, risk_level="high",
+    ),
     "desktop_system_info": DesktopCapabilityDefinition(
         description="读取目标电脑的系统信息。", input_schema=_object(), resource_kind="system",
     ),

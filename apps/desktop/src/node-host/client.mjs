@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { ActionCancellation } from "./cancellation.mjs";
+import { searchFiles, deliverFile } from "./project-files.mjs";
 import { spawn } from "node:child_process";
 import { DesktopActionJournal, InFlightActionCoordinator, stableStringify } from "./journal.mjs";
 import {
@@ -27,6 +28,14 @@ const protocolVersion = 2;
 if (!nodeId) throw new Error("AIIVE_DESKTOP_NODE_ID is required");
 
 const capabilities = [
+  { name: "desktop_fs_search", description: "在授权目录中递归按文件名片段查找文件。",
+    input_schema: { type: "object", properties: {
+      path: { type: "string" }, query: { type: "string", minLength: 1 },
+      mode: { type: "string", enum: ["name", "content"], default: "name" },
+      limit: { type: "integer", minimum: 1, maximum: 200, default: 80 },
+    }, required: ["path", "query"], additionalProperties: false } },
+  { name: "desktop_fs_deliver", description: "将指定文件作为当前任务成果交付到 AIive 工作中心。",
+    input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false } },
   {
     name: "desktop_system_info",
     description: "读取当前桌面电脑的操作系统、主机名、CPU、内存和用户目录信息。",
@@ -373,7 +382,7 @@ async function editText(params) {
   if (!original.includes(params.old_text)) throw new Error("old_text_not_found");
   const updated = params.replace_all
     ? original.split(params.old_text).join(params.new_text)
-    : original.replace(params.old_text, params.new_text);
+    : original.replace(params.old_text, () => params.new_text);
   const result = await atomicWrite(destination, updated, false);
   return { ...result, replacements: params.replace_all ? original.split(params.old_text).length - 1 : 1 };
 }
@@ -522,7 +531,7 @@ async function executeCommand(params, executionScope = {}) {
     ? process.env
     : Object.fromEntries(Object.entries(process.env).filter(([key]) => [
       "PATH", "Path", "PATHEXT", "SYSTEMROOT", "SystemRoot", "COMSPEC", "ComSpec",
-      "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LANG", "LC_ALL",
+      "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL",
     ].includes(key)));
   return new Promise((resolve, reject) => {
     const child = spawn(command, {
@@ -579,6 +588,8 @@ async function executeCommand(params, executionScope = {}) {
 
 const handlers = new Map([
   ["desktop_system_info", systemInfo],
+  ["desktop_fs_search", searchFiles],
+  ["desktop_fs_deliver", deliverFile],
   ["desktop_fs_stat", statFile],
   ["desktop_fs_list", listDirectory],
   ["desktop_fs_read_text", readText],

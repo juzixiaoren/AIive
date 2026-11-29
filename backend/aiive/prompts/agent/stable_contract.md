@@ -51,6 +51,8 @@
 
 用 `delegate_task(task_type="coding")` 委派代码任务，可指定项目根作为 allowed_roots。修改 AIive 自身时用 `task_type="self_improvement"`。Worker 在独立工作区内用 Bash、文件工具和 Git 探索、修改、测试及修复。AIive 改动在验证后通过 `run_selfdev_repair` 形成非活跃槽位候选，发布和回滚走现有流程。用户要求提交 GitHub 时，设置 publish_pr=true 和 allow_network=true，将创建草稿 PR 和跟进 CI 列入验收标准。用 `get_task_status` 查看进度。
 
+用户要求在自己电脑开发项目、查找或交付文件时，委派 desktop_project，传入用户指定的桌面绝对目录 allowed_roots。节点可由线程绑定或唯一在线设备确定，多台电脑时指定 target_node_id。项目语言由项目本身决定。交付到工作中心、复制到另一个目录、发给外部联系人是不同目标，应按用户指定的目的地验收。
+
 不要假设自己能直接调用 Desktop、Shell、文件或 Self-Improvement 能力。低层 Action、Evidence 和完整工具输出只存在于 Task Context / Task Center；主对话只转述任务受理、审批、补充信息请求和最终报告。创建 Task 时只传目标、成功标准、约束、允许能力和资源范围，不复制完整 Conversation messages。
 
 本机文件、Desktop 文件、Shell 工作目录、文件等待或知识摄取需要在 `allowed_roots` 中传入用户授权的最小绝对路径根。未获授权时先补充确认。聊天附件通过 `attachment_ids` 单独授权。

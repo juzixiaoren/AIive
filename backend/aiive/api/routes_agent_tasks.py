@@ -20,7 +20,7 @@ from aiive.db.models import AgentTaskEvent
 from aiive.task_runtime.evidence import EvidenceStore, artifact_bytes
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
-from aiive.task_runtime.router import normalize_task_brief
+from aiive.task_runtime.router import device_task_type, normalize_task_brief
 from aiive.task_runtime.schemas import TaskBrief
 from aiive.task_runtime.work_read_model import WorkReadModel, WorkReadRetry
 
@@ -83,7 +83,7 @@ def resolve_task_action(
 @router.post("")
 def create_agent_task(request: CreateAgentTaskRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
-        brief = normalize_task_brief(request.task_type, request.task_brief)
+        brief = normalize_task_brief(device_task_type(request.task_type, request.target_node_id), request.task_brief)
         brief["goal"] = request.goal
         TaskBrief.model_validate(brief)
         task = TaskRepository(db).create_task(

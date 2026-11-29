@@ -66,7 +66,14 @@ class CapabilityBroker:
         发现只回答"系统里有什么"，不代表获得执行授权；实际调用仍由
         registry_for 的授权视图与 TaskPolicyEngine 判定。
         """
-        return build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
+        registry = build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
+        if task.task_type == "desktop_project":
+            from aiive.task_runtime.router import CODING_CAPABILITIES, SELFDEV_CAPABILITIES
+
+            server_files = {*CODING_CAPABILITIES, *SELFDEV_CAPABILITIES, "run_shell", "safe_delete",
+                            "read_text_file", "ingest_document"}
+            return registry.scoped({entry["capability_id"] for entry in registry.catalog()} - server_files)
+        return registry
 
     def search_capabilities(
         self, task: AgentTask, query: str, *, namespace_ids: list[str] | None = None,

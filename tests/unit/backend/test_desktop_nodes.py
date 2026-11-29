@@ -89,6 +89,62 @@ def test_register_heartbeat_and_explicit_binding(db_session) -> None:
     assert desktop_node_service.resolve_online_node(db_session, thread.id) is None
 
 
+def test_desktop_project_pins_device_and_waits_without_server_checkout(db_session):
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.watchers import WatcherService
+    from aiive.control.capability_broker import CapabilityBroker
+
+    thread = Thread()
+    db_session.add(thread)
+    db_session.flush()
+    node = desktop_node_service.register_online(db_session, _hello(str(uuid.uuid4())))
+    desktop_node_service.bind_thread(db_session, thread.id, node.id)
+    desktop_node_service.mark_offline(db_session, node.id)
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=thread.id, goal="Build the Go project", task_type="coding",
+                            target_node_id=node.id, task_brief={"scope": {"allowed_roots": [r"D:\Projects\demo"]}},
+                            enqueue=False)
+    assert task.task_type == "desktop_project"
+    assert task.task_brief["scope"]["isolation_mode"] == "shared"
+    assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is None
+    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "blocked_node"
+    assert "worktree_path" not in task.task_state
+    other = desktop_node_service.register_online(db_session, _hello(str(uuid.uuid4())))
+    desktop_node_service.bind_thread(db_session, thread.id, other.id)
+    assert WatcherService(db_session).wake_node_tasks(other.id) == 0
+    assert WatcherService(db_session).wake_node_tasks(node.id) == 1
+
+
+def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch):
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.db.models import TaskArtifact, TaskEvidence
+    from aiive.desktop.schemas import DesktopCapability
+    from aiive.task_runtime.evidence import ArtifactStore
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+
+    thread = Thread()
+    db_session.add(thread)
+    db_session.flush()
+    hello = _hello(str(uuid.uuid4()))
+    hello.capabilities.append(DesktopCapability(name="desktop_fs_deliver", description="Deliver file"))
+    desktop_node_service.register_online(db_session, hello)
+    monkeypatch.setattr(desktop_connection_manager, "is_connected", lambda node_id: node_id == hello.node_id)
+    monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", lambda **kwargs: {
+        "ok": True, "result": {"name": "报告.bin", "bytes": 3, "artifacts": [
+            {"artifact_type": "desktop_file", "name": "报告.bin", "content_base64": "AEH/"}]}})
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    task = TaskRepository(db_session).create_task(thread_id=thread.id, task_type="desktop_project",
+        goal="交付指定文件", enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
+        "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
+                          "arguments": {"path": r"D:\报表\报告.bin"}}}})
+    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "succeeded"
+    artifact = db_session.query(TaskArtifact).filter_by(task_id=task.id, artifact_type="desktop_file").one()
+    assert ArtifactStore.read(db_session, artifact, 0, 10) == (bytes([0, 65, 255]), False)
+    assert "content_base64" not in db_session.query(TaskEvidence).filter_by(task_id=task.id).one().summary
+
+
 def test_single_online_node_is_implicitly_available(db_session) -> None:
     node_id = str(uuid.uuid4())
     thread = Thread()

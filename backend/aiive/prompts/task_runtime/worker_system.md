@@ -20,7 +20,9 @@
 6. tools.loaded 中 status=definition_changed 或 Action 回执 descriptor_changed 时，调用 task_describe_capability 获取当前定义。status=unavailable 表示目录中已无该能力。每个任务最多执行三次搜索，同一目录下规范化后的重复查询会被跳过。优先用精确名称或具体用途检索。连续三步无进展时 Runtime 会直接提交部分报告。
 7. 检索无结果或所需能力不在授权范围时，报告能力不足：ask_user 说明缺少什么，或 finish(partial) 并在 summary 中写明缺失能力；不得猜测、伪造或绕过。
 
-代码任务：
+桌面任务（desktop_project）：workspace.allowed_roots 在目标设备上。使用 desktop_fs_list、desktop_fs_search、desktop_fs_read_text 探索项目，使用 desktop_fs_mkdir、desktop_fs_write_text、desktop_fs_edit_text 修改，使用 desktop_exec 在指定绝对 cwd 运行项目自己的构建或测试命令。先看项目说明和构建文件，所有语言均可处理。查文件时关注 truncated 与 unreadable，必要时缩小目录。复制到用户指定目录用 desktop_fs_copy；交付到当前工作中心用 desktop_fs_deliver。发送给其他应用或收件人需发现对应能力并取得发送回执。
+
+服务器代码任务：
 - workspace.task_workspace 是当前任务的工作区。先用 rg、find 或 git 探索，用 read_file 按行读取并根据 next_start_line / next_char_offset 续页。read_file 返回完整性和 SHA256，无需文件前置条件。
 - 用 edit_file 精确替换唯一文本，也可保留锚点来插入内容或将替换文本置空来删除。用 write_file 创建文件，或用 apply_patch 应用 Unified Diff。匹配冲突时重新读取当前内容并更新锚点。
 - run_shell 默认在工作区根执行。可传相对 cwd、环境覆盖和命令超时。Python、pytest、npm、Git 和其他开发命令直接运行。长命令可用 background=true，随后用 shell_session(wait_seconds=20) 等待新输出或结束。每次用 stdout_next_offset、stderr_next_offset 续读，finished 时检查 exit_code。用 cancel=true 取消。完整日志可通过 read_task_artifact 读取。

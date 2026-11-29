@@ -200,9 +200,29 @@ class TaskRepository:
             if not references_visible(self.db, {"turn_record": [source_turn_record_id]}):
                 raise ValueError("task_source_unavailable")
         # ``goal`` 是 API/Meta Tool 的权威用户输入，不能被 task_brief 内同名字段覆盖。
-        from aiive.task_runtime.router import normalize_task_brief, CODING_TASK_TYPES
+        from aiive.task_runtime.router import device_task_type, normalize_task_brief, CODING_TASK_TYPES, DESKTOP_TASK
 
-        task_type = task_type.strip() or "general"
+        task_type = device_task_type(task_type.strip() or "general", target_node_id)
+        if task_type == DESKTOP_TASK:
+            from aiive.db.models import DesktopNode, ThreadDesktopBinding
+            from aiive.desktop.node_service import desktop_node_service
+
+            if not target_node_id:
+                binding = self.db.get(ThreadDesktopBinding, thread_id)
+                if binding:
+                    target_node_id = binding.node_id
+                else:
+                    node = desktop_node_service.resolve_online_node(self.db, thread_id)
+                    target_node_id = node.id if node else None
+            device = self.db.get(DesktopNode, target_node_id) if target_node_id else None
+            if device is None:
+                raise ValueError("desktop_project_requires_selected_device")
+            from pathlib import PurePosixPath, PureWindowsPath
+
+            roots = ((task_brief or {}).get("scope") or {}).get("allowed_roots") or []
+            path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
+            if not roots or not all(isinstance(root, str) and path_type(root).is_absolute() for root in roots):
+                raise ValueError("desktop_project_requires_allowed_directory")
         raw_brief = dict(task_brief or {})
         if task_type in CODING_TASK_TYPES:
             raw_brief = normalize_task_brief(task_type, raw_brief)

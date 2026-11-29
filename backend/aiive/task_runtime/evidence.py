@@ -86,6 +86,9 @@ class EvidenceStore:
         if not references_visible(db, grouped):
             raise ValueError("forget_source_blocked")
         result = result if isinstance(result, dict) else {"value": result}
+        artifact_result = result
+        if action.capability_id == "desktop_fs_deliver" and isinstance(result.get("result"), dict):
+            result = {**result, "result": {k: v for k, v in result["result"].items() if k != "artifacts"}}
         if action.capability_id in {"run_shell", "shell_session"}:
             result = self._capture_shell_logs(db, task_id, action, result)
         data = _json_bytes(result)
@@ -152,7 +155,7 @@ class EvidenceStore:
                 elif promotion.get("ok") and promotion.get("release_status") in {"monitoring", "restart_required"}:
                     summary["deployment_confirmation_required"] = True
         action.result_summary = summary
-        self._capture_declared_artifacts(db, task_id, action, result)
+        self._capture_declared_artifacts(db, task_id, action, artifact_result if action.capability_id == "desktop_fs_deliver" else result)
         db.flush()
         return evidence
 
