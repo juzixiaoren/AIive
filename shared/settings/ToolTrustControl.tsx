@@ -37,6 +37,25 @@ interface Settings {
   tools: ToolEntry[];
 }
 
+function validIdentity(identity: ToolIdentity | null): boolean {
+  return !!identity && [identity.capability_id, identity.definition_source, identity.descriptor_hash,
+    identity.executor_node_id, identity.mcp_executor_identity].every(value => typeof value === "string");
+}
+
+async function readSettings(response: Response): Promise<Settings> {
+  const data: Settings | null = await response.json();
+  if (!data || typeof data.mode !== "string" || !Object.prototype.hasOwnProperty.call(modes, data.mode)
+    || !Array.isArray(data.approval_exempt_capabilities) || !data.approval_exempt_capabilities.every(validIdentity)
+    || !Array.isArray(data.tools) || !data.tools.every(tool => tool && validIdentity(tool.identity)
+      && [tool.name, tool.description, tool.risk_level, tool.namespace_id, tool.namespace_name]
+        .every(value => typeof value === "string")
+      && typeof tool.standard_requires_approval === "boolean"
+      && (tool.standard_approval_condition == null || typeof tool.standard_approval_condition === "string"))) {
+    throw new Error("工具信任设置响应无效");
+  }
+  return data;
+}
+
 interface Draft {
   mode: Mode;
   selected: Map<string, ToolIdentity>;
@@ -63,7 +82,7 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
     try {
       const response = await apiFetch(endpoint, { cache: "no-store" });
       if (!response.ok) throw new Error();
-      const next: Settings = await response.json();
+      const next = await readSettings(response);
       if (id !== requestId.current) return;
       setUnavailable(false);
       setSettings(next);
@@ -75,6 +94,7 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
       }
     } catch {
       if (id !== requestId.current) return;
+      setSettings(undefined);
       setUnavailable(true);
       if (editing) setError("读取工具信任设置失败，请重试。");
     }
@@ -123,11 +143,14 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
         return;
       }
       if (!response.ok) throw new Error();
-      setSettings(await response.json());
+      setSettings(await readSettings(response));
       setUnavailable(false);
       dialog.current?.close();
     } catch {
-      setError("保存工具信任设置失败，请重试。");
+      setUnavailable(true);
+      setSettings(undefined);
+      setDraft(undefined);
+      setError("未能确认保存结果，请重新加载工具信任设置。");
     } finally {
       setSaving(false);
     }

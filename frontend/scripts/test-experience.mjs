@@ -171,3 +171,35 @@ test("work URLs restore selections through login, reload and browser history", a
   assert.equal(window.location.pathname + window.location.search, "/aiive/work?task=from-chat");
   assert.equal(requested.at(-1), "from-chat");
 });
+
+
+test("an invalid trust catalog stays local to the settings dialog and can be reloaded", async t => {
+  const { vite, root } = await setup(t);
+  const { ToolTrustControl } = await vite.ssrLoadModule("/../shared/settings/ToolTrustControl.tsx");
+  const valid = { mode: "standard", tools: [], approval_exempt_capabilities: [] };
+  const replies = [{}, { ...valid, tools: [null] }, valid, { mode: "full_trust" }, valid];
+  const methods = [];
+  const apiFetch = async (_path, init) => {
+    methods.push(init.method || "GET");
+    return Response.json(replies.shift());
+  };
+  await act(async () => root.render(createElement(ToolTrustControl, { apiFetch })));
+  const trigger = document.querySelector(".tool-trust-trigger");
+  const dialog = document.querySelector("dialog");
+  dialog.showModal = () => dialog.setAttribute("open", "");
+  assert.equal(trigger.title, "无法同步工具信任模式");
+  await act(async () => trigger.click());
+  const reload = () => [...dialog.querySelectorAll("button")].find(button => button.textContent === "重新加载");
+  assert.match(dialog.querySelector('[role="alert"]').textContent, /读取工具信任设置失败/);
+  assert.equal(dialog.querySelector("form"), null);
+  await act(async () => reload().click());
+  assert.match(trigger.textContent, /标准模式/);
+  await act(async () => dialog.querySelector("form").dispatchEvent(
+    new window.Event("submit", { cancelable: true, bubbles: true }),
+  ));
+  assert.match(dialog.querySelector('[role="alert"]').textContent, /未能确认保存结果/);
+  assert.equal(dialog.querySelector("form"), null);
+  await act(async () => reload().click());
+  assert.ok(dialog.querySelector("form"));
+  assert.deepEqual(methods, ["GET", "GET", "GET", "PUT", "GET"]);
+});
