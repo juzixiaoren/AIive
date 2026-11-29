@@ -114,7 +114,7 @@ def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict
 
         write_json_atomic(candidate.root / "version_manifest.json", manifest)
         guard.mark_promotable(candidate.name, run_id=run_id, fingerprint=fingerprint, gate_ok=True,
-                              workspace_task_id=task_id, workspace_hash=workspace_hash)
+                              workspace_task_id=task_id, workspace_hash=workspace_hash, source_commit=source_commit)
         return {**output, "ok": True, "status": "tests_passed", "fingerprint": fingerprint}
     finally:
         lock.release(handle)

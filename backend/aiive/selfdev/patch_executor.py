@@ -86,7 +86,7 @@ class PatchExecutor:
             from aiive.supervisor.control import write_json_atomic
 
             manifest = {key: value for key, value in active_slot.manifest.items()
-                        if not key.startswith("workspace_")}
+                        if not key.startswith("workspace_") and key not in {"source_commit", "github_candidate"}}
             write_json_atomic(dst_manifest, {**manifest, "slot": inactive_name})
 
         # 第二步：每次 apply 前从活跃槽位重新同步基线，避免上一次 apply 的

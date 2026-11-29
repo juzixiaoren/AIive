@@ -433,6 +433,7 @@ class CandidateSlotGuard:
         gate_ok: bool,
         workspace_task_id: str = "",
         workspace_hash: str = "",
+        source_commit: str | None = None,
     ) -> dict[str, Any]:
         """记录候选已通过测试/闸门，并绑定其代码指纹。"""
         slot = self._slot(slot_name)
@@ -448,6 +449,8 @@ class CandidateSlotGuard:
         }
         if workspace_task_id:
             payload.update(workspace_task_id=workspace_task_id, workspace_hash=workspace_hash)
+        if source_commit:
+            payload["source_commit"] = source_commit
         write_candidate_state(slot.root, payload)
         return {"ok": True, **payload}
 

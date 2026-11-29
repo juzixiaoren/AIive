@@ -32,7 +32,8 @@ def runtime_root() -> Path:
 
 def worker_subprocess_env() -> dict[str, str]:
     """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
-    return {key: value for key, value in os.environ.items() if key.upper() != "AIIVE_GITHUB_PUBLISHER_SECRET"}
+    return {key: value for key, value in os.environ.items()
+            if key.upper() not in {"AIIVE_GITHUB_PUBLISHER_SECRET", "AIIVE_GITHUB_PUBLISHER_URL"}}
 
 
 def runtime_identity() -> dict[str, Any]:

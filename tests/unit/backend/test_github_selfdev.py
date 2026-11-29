@@ -177,6 +177,10 @@ def test_release_uses_exact_fetched_commit_and_preserves_running_slot(repo, tmp_
     assert (slot / "app/existing.txt").read_text() == "merged from PR\n" and not (slot / "app/.env").exists()
     assert manager.read_manifest(slot)["source_commit"] == sha
     assert candidate_promotion_block(slot) is None
+    # A legacy repair may copy a version manifest but cannot reuse the mainline validation receipt.
+    from aiive.selfdev.repair_guard import CandidateSlotGuard
+    CandidateSlotGuard(manager).mark_promotable("B", run_id="legacy", fingerprint=result["fingerprint"], gate_ok=True)
+    assert candidate_promotion_block(slot) == "github_release_requires_merged_commit"
 
 
 def test_publisher_http_pr_and_ci_receipts(monkeypatch):
@@ -249,3 +253,63 @@ def test_finish_waits_for_ci_of_the_published_workspace(repo):
     assert verify() == finish
     (workspace / "existing.txt").write_text("newer")
     assert verify().capability_id == "run_selfdev_repair"
+
+
+def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, monkeypatch):
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.db.models import TaskArtifact, Thread
+    from aiive.eval import gate
+    from aiive.project_paths import worker_subprocess_env
+    from aiive.selfdev.targeted_test_runner import TargetedTestRunner
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.work_read_model import WorkReadModel
+    from tests.unit.backend.test_coding_workspace import ScriptedCodingModel, _call
+
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(repo))
+    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_URL", "http://publisher")
+    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "fixture")
+    assert not {"AIIVE_GITHUB_PUBLISHER_URL", "AIIVE_GITHUB_PUBLISHER_SECRET"} & worker_subprocess_env().keys()
+    prompts = Path("backend/aiive/prompts")
+    shutil.copytree(prompts, repo / prompts, ignore=shutil.ignore_patterns("__pycache__"))
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "prompt registry")
+    monkeypatch.setattr(TargetedTestRunner, "run_for_changed_files", lambda self, files: {"ok": True})
+    from types import SimpleNamespace
+    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda root: SimpleNamespace(ok=True, to_summary=lambda: {"ok": True}))
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    thread = Thread(title="CI repair")
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(
+        thread_id=thread.id, task_type="self_improvement", goal="Submit a tested PR.",
+        task_brief={"scope": {"allow_network": True}, "initial_input": {"publish_pr_requested": True}},
+        budgets={"max_actions_per_run": 16, "max_model_calls": 20}, enqueue=False)
+    task_id = task.id
+    trees = []
+    def request(method, url, **kwargs):
+        assert url == f"http://publisher/tasks/{task_id}/pr"
+        result = {"ok": True, "state": "open", "number": 7, "repository": "owner/project"}
+        if method == "POST":
+            payload = kwargs["json"]
+            _, tree, _ = candidate(task_id, payload["workspace_hash"])
+            assert payload["expected_head"] == (trees[-1] if trees else None)
+            trees.append(tree)
+        else:
+            result["ci"] = "failed" if len(trees) == 1 else "passed"
+        return httpx.Response(200, json={**result, "head": trees[-1]})
+
+    monkeypatch.setattr(httpx, "request", request)
+    finish = ("task_finish", {"summary": "Review validated changes."})
+    steps = [_call("edit_file", path="existing.txt", old_text="original", new_text="candidate"),
+             finish, finish, finish,
+             _call("edit_file", path="existing.txt", old_text="candidate", new_text="fixed"),
+             finish, finish, finish, finish]
+    runtime = PersistentTaskRuntime(db_session, agent_executor=TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps)))
+    result = runtime.run(task_id)
+    assert result["status"] == "succeeded", result
+    assert len(set(trees)) == 2
+    assert db_session.query(TaskArtifact).filter_by(task_id=task_id, artifact_type="workspace_patch").count() == 2
+    assert WorkReadModel(db_session).work_view(task_id)["github_pr"] == {
+        "repository": "owner/project", "head": trees[-1], "state": "open", "number": 7, "ci": "passed"}
