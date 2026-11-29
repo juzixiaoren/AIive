@@ -1,8 +1,20 @@
+import { createHash, webcrypto } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { createServer } from "vite";
+
+function useLanCrypto(t) {
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true, value: { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) },
+  });
+  t.after(() => {
+    if (cryptoDescriptor) Object.defineProperty(globalThis, "crypto", cryptoDescriptor);
+    else delete globalThis.crypto;
+  });
+}
 
 async function setupChat(t) {
   const dom = new JSDOM("", { url: "https://aiive.example/" });
@@ -126,15 +138,7 @@ test("IME confirmation leaves the draft intact and a retry key expires after del
     if (turns.length === 1) throw new Error("network lost before acknowledgement");
     return new Response('event: done\ndata: {"thread_id":"thread","reply":"OK"}\n\n');
   });
-  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
-  const { webcrypto } = await import("node:crypto");
-  Object.defineProperty(globalThis, "crypto", {
-    configurable: true, value: { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) },
-  });
-  t.after(() => {
-    if (cryptoDescriptor) Object.defineProperty(globalThis, "crypto", cryptoDescriptor);
-    else delete globalThis.crypto;
-  });
+  useLanCrypto(t);
   await render();
   const input = document.querySelector("textarea");
   const type = () => act(async () => {
@@ -160,4 +164,72 @@ test("IME confirmation leaves the draft intact and a retry key expires after del
   assert.match(turns[0].turn_id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   assert.equal(turns[0].turn_id, turns[1].turn_id);
   assert.notEqual(turns[1].turn_id, turns[2].turn_id);
+});
+
+test("pasting a screenshot uses the upload queue and sends only the completed attachment", async t => {
+  const { render } = await setupChat(t);
+  useLanCrypto(t);
+  let downloads = 0;
+  let sent;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const path = new URL(input, window.location).pathname;
+    if (path === "/api/conversation/current") return Response.json({ thread_id: "thread" });
+    if (path === "/api/conversation/status") return Response.json({ state: "idle", thread_id: "thread" });
+    if (path === "/api/threads/thread/messages") return Response.json({ messages: [], has_more: false });
+    if (path === "/api/attachments/upload-id/content") return new Response(++downloads === 1 ? "PNG fixture" : "png fixture");
+    assert.equal(path, "/api/chat/stream");
+    sent = JSON.parse(init.body);
+    return new Response('event: done\ndata: {"thread_id":"thread","reply":"OK"}\n\n');
+  });
+  const requests = [];
+  class Upload {
+    upload = {};
+    headers = {};
+    open(method, url) { this.method = method; this.url = url; }
+    setRequestHeader(key, value) { this.headers[key] = value; }
+    send(file) { this.file = file; requests.push(this); }
+    abort() {}
+  }
+  const originalXHR = globalThis.XMLHttpRequest;
+  globalThis.XMLHttpRequest = Upload;
+  t.after(() => {
+    if (originalXHR) globalThis.XMLHttpRequest = originalXHR;
+    else delete globalThis.XMLHttpRequest;
+  });
+  await render();
+  const input = document.querySelector("textarea");
+  const send = () => [...document.querySelectorAll("button")].find(button => button.textContent === "发送");
+  const paste = async (files, text = "") => {
+    const event = new window.Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { files, items: [], getData: () => text } });
+    await act(async () => input.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+  const image = new File(["png fixture"], "image", { type: "image/png" });
+  assert.equal(await paste([], "普通文本"), false);
+  assert.equal(await paste(Array(6).fill(image)), true);
+  assert.equal(requests.length, 0);
+  assert.match(document.querySelector('[role="alert"]').textContent, /最多 5 个/);
+  assert.equal(await paste([image]), true);
+  assert.equal(requests.length, 1);
+  const upload = requests[0];
+  assert.equal(upload.method, "POST");
+  assert.equal(new URL(upload.url).pathname, "/api/attachments");
+  assert.equal(upload.file.name, "image.png");
+  assert.equal(send().disabled, true);
+  assert.equal(sent, undefined);
+  upload.status = 200;
+  upload.responseText = JSON.stringify({ id: "upload-id", filename: "image.png", mime: "image/png", size: 11, sha256: createHash("sha256").update("png fixture").digest("hex") });
+  await act(async () => upload.onload());
+  assert.equal(send().disabled, false);
+  await act(async () => send().click());
+  assert.deepEqual(sent.attachment_ids, ["upload-id"]);
+  assert.equal(sent.message, "请阅读附件。");
+  const preview = () => [...document.querySelectorAll("button")].find(button => button.textContent === "查看图片");
+  await act(async () => preview().click());
+  assert.match(document.querySelector('[role="alert"]').textContent, /完整性校验失败/);
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  await act(async () => preview().click());
+  assert.ok(document.querySelector('[role="dialog"] img'));
+  assert.equal(document.querySelector('[role="alert"]'), null);
 });

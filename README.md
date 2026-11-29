@@ -459,7 +459,7 @@ Web 与 Android 在切换工作详情时保留列表中已加载的分页结果�
 
 Web、Desktop 和 Android 使用同一 `/api/attachments` 与聊天 `attachment_ids` 契约。
 支持 PDF、DOCX、TXT、Markdown、HTML、JSON、CSV/TSV，以及 PNG/JPEG/WebP。
-文件通过文件选择器上传，图片可预览；单文件默认 20 MiB、单条消息最多 5 个。
+可用文件选择器上传，也可在消息框中直接粘贴截图或文件。上传后可预览图片，点击发送才会交给 Agent。单文件默认 20 MiB，单条消息最多 5 个。
 上传失败保留输入并可重试，附件卡片随用户消息恢复；原件下载需登录并校验 SHA256。
 Android 使用官方 Capacitor Filesystem/Share 保存与分享，Desktop 复用 Web。
 

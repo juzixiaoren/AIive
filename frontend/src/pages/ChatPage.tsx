@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
 import { randomId } from "../../../shared/randomId";
 import { AttachmentComposer, AttachmentCards, type Attachment } from "../../../shared/chat/attachments";
@@ -860,7 +861,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
                   : "bg-surface text-content rounded-bl-md border border-divider"
             }`}>
               {/* 流式加载中时显示“正在分析”跳动省略号（即时反馈） */}
-              <AttachmentCards attachments={msg.attachments} fetcher={attachmentFetch} />
+              <AttachmentCards hashBytes={sha256} attachments={msg.attachments} fetcher={attachmentFetch} />
               {msg.role === "agent" && msg.content === "" && loading ? (
                 <span className="inline-flex items-center gap-1 text-faint text-xs">
                   <span className="w-1.5 h-1.5 rounded-full bg-primary animate-thinking" style={{ animationDelay: "0ms" }} />
@@ -1130,7 +1131,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
           </div>
         )}
 
-        <AttachmentComposer key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL("api/attachments", window.location.href).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+        <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL("api/attachments", window.location.href).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
         {/* 输入区域 */}
         <div className="flex gap-2 items-end">
           <textarea

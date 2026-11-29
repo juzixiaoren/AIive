@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
 import { randomId } from "../../../shared/randomId";
 import { AttachmentComposer, AttachmentCards, type Attachment } from "../../../shared/chat/attachments";
@@ -508,7 +509,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               )}
               <div className={`message-stack ${message.role}`}>
                 <div className={`message-bubble ${message.role}`}>
-                  <AttachmentCards attachments={message.attachments} fetcher={attachmentFetch} nativeSave={saveChatAttachment} />
+                  <AttachmentCards hashBytes={sha256} attachments={message.attachments} fetcher={attachmentFetch} nativeSave={saveChatAttachment} />
                   {message.role === "assistant" && !message.content && streaming ? (
                     <span className="typing" aria-label="正在回复">
                       <i /><i /><i />
@@ -581,7 +582,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
                 : remoteRunning ? "Agent 正在其他设备回复…" : "Agent 正在回复…"}
             </div>
           )}
-            <AttachmentComposer key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+            <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
           <div className={`composer ${streaming ? "is-streaming" : ""}`}>
             <textarea
               ref={textareaRef}
