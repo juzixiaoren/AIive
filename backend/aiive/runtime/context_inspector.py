@@ -125,7 +125,7 @@ def get_runtime_identity_placeholder() -> ContextSection:
 def get_active_policies_placeholder() -> ContextSection:
     """Active Policies 的渲染模板（真实结构）+ 实时值占位。"""
     body = (
-        "【渲染模板（真实，来自 runtime/system_contract.py:build_stable_contract）】\n"
+        "【渲染模板（真实，来自 runtime/system_contract.py:build_runtime_settings）】\n"
         "## Active Policies (user-defined rules — instructions, not memory)\n"
         "- {policy_content}\n\n"
         "【实时值占位 —— 需 DB：MemoryReadModel.resolve_policies()】\n"

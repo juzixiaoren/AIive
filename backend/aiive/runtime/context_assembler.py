@@ -275,6 +275,7 @@ class ContextAssembler:
             group = turns.setdefault(tid, HistoryTurn(tid, []))
             group.events.append(event)
             group.protected |= bool(event.get("protected"))
+        runtime_settings = agent_ctx.get("runtime_settings_text", "")
         candidates = ContextCandidates(
             history=list(turns.values()),
             retrieval=list(agent_ctx.get("retrieval_hits") or []),
@@ -287,6 +288,8 @@ class ContextAssembler:
             experience=experience,
             fixed={"stable_contract": agent_ctx["stable_contract_text"], "current_message": message},
         )
+        if runtime_settings:
+            candidates.fixed["runtime_settings"] = runtime_settings
         epoch_cp_text = self._load_epoch_checkpoint(db, thread_id)
         bridge_text = self._load_sealing_bridge(db, thread_id)
         rendered: dict[str, Any] = {}
@@ -321,7 +324,7 @@ class ContextAssembler:
 
         def render() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             core_text = render_core_memory(candidates.core)
-            system_content = assemble_system_content(agent_ctx["stable_contract_text"], candidates.core, None)
+            system_content = agent_ctx["stable_contract_text"]
             history_msgs = self._dicts_to_prompt_messages([
                 event for turn in candidates.history for event in turn.events
             ], zone)
@@ -352,7 +355,8 @@ class ContextAssembler:
                 memory_state=memory_state,
             )
             prompt_messages = self._compose_prompt_messages(
-                system_content=system_content, epoch_checkpoint_text=epoch_cp_text,
+                system_content=system_content, runtime_settings_text=runtime_settings,
+                core_memory_text=core_text, epoch_checkpoint_text=epoch_cp_text,
                 segment_summary_text=seg_text, history_messages=history_msgs,
                 attention_text=attention_text, working_state_text=working_text,
                 sealing_bridge_text=bridge_text, history_summary_text=history_text,
@@ -387,7 +391,8 @@ class ContextAssembler:
             self._budget.model_context_window, requested_output, estimate=estimate,
         )
         report_args = dict(
-            stable_contract_text=agent_ctx["stable_contract_text"], core_memory_text=rendered["core"],
+            stable_contract_text=agent_ctx["stable_contract_text"], runtime_settings_text=runtime_settings,
+            core_memory_text=rendered["core"],
             attention_text=attention_text, working_state_text=rendered["working"],
             epoch_checkpoint_text=epoch_cp_text, segment_summary_text=rendered["summaries"],
             sealing_bridge_text=bridge_text, recall_text=rendered["retrieved"], graph_text=rendered["graph"],
@@ -459,6 +464,8 @@ class ContextAssembler:
         questions_text: str = "",
         current_role: str = "user",
         current_message: str = "",
+        runtime_settings_text: str = "",
+        core_memory_text: str = "",
     ) -> list[dict[str, Any]]:
         """按缓存友好的稳定性层级组装最终消息。
 
@@ -468,7 +475,7 @@ class ContextAssembler:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_content},
         ]
-        for content in (epoch_checkpoint_text, segment_summary_text):
+        for content in (runtime_settings_text, core_memory_text, epoch_checkpoint_text, segment_summary_text):
             if content:
                 messages.append({"role": "system", "content": content})
 
@@ -501,8 +508,9 @@ class ContextAssembler:
         identity = read_model.resolve_identity()
         policies = read_model.resolve_policies()
 
-        from aiive.runtime.system_contract import build_stable_contract
-        stable_contract = build_stable_contract(identity.to_dict(), policies)
+        from aiive.runtime.system_contract import build_runtime_settings, build_stable_contract
+        stable_contract = build_stable_contract()
+        runtime_settings = build_runtime_settings(identity.to_dict(), policies)
         core_loaded = True
         try:
             with db.begin_nested():
@@ -524,7 +532,9 @@ class ContextAssembler:
         # 图谱只补关系与时间变化，不替代召回，也不额外调用 LLM 判断是否需要扩展。
         graph_expansion = self._expand_relations(db, message, scope, pack)
 
-        system_content = assemble_system_content(stable_contract, core_blocks, pack)
+        system_content = assemble_system_content(
+            "\n\n".join(filter(None, (stable_contract, runtime_settings))), core_blocks, pack,
+        )
 
         recall_messages: list[dict[str, Any]] = []
         if pack and pack.items:
@@ -554,6 +564,7 @@ class ContextAssembler:
             "recall_messages": recall_messages,
             "history_summary_text": history_summary_text,
             "stable_contract_text": stable_contract,
+            "runtime_settings_text": runtime_settings,
             "core_memory_text": core_memory_text,
             "recall_text": recall_text,
         }
@@ -1160,6 +1171,7 @@ class ContextAssembler:
         history_msgs: list[dict[str, Any]] | None = None,
         tools_schema: list[dict[str, Any]] | None = None,
         memory_state_text: str = "",
+        runtime_settings_text: str = "",
     ) -> list[PartitionReport]:
         """生成各分区 token 统计报告（含 total 汇总）。"""
         removed = removed or {}
@@ -1176,6 +1188,7 @@ class ContextAssembler:
         history = history_msgs or []
         reports = [
             _report("stable_contract", [{"role": "system", "content": stable_contract_text}]),
+            _report("runtime_settings", [{"role": "system", "content": runtime_settings_text}]),
             _report("core_memory", [{"role": "system", "content": core_memory_text}]),
             _report("attention", [{"role": "system", "content": attention_text}]),
             _report("working_state", [{"role": "system", "content": working_state_text}]),
@@ -1216,6 +1229,7 @@ class ContextAssembler:
         user_message: str = "",
         _source: str = "user",
         memory_state_text: str = "",
+        runtime_settings_text: str = "",
     ) -> ContextSnapshotData:
         """构建送入 LLM 的输入分区强类型快照。"""
         items: list[ContextSnapshotItem] = []
@@ -1239,6 +1253,7 @@ class ContextAssembler:
 
         # 实际请求顺序：稳定前缀 → 稳定摘要 → 原始历史 → 本轮动态上下文。
         _add("stable_prefix", "stable_prefix", "system", "trusted", stable_contract_text)
+        _add("runtime_settings", "runtime_settings", "system", "trusted", runtime_settings_text)
         _add("core_memory", "core_memory", "system", "trusted", core_memory_text)
         _add("epoch_checkpoint", "epoch_checkpoint", "system", "trusted", epoch_checkpoint_text)
         _add("segment_summary", "segment_summary", "system", "trusted", segment_summary_text)

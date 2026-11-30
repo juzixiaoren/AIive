@@ -72,6 +72,7 @@ type DetailState =
 /** 上下文类型的中文标签和样式映射 */
 const KIND_META: Record<string, { label: string; bg: string; text: string; border: string }> = {
   stable_prefix:      { label: "系统前缀",  bg: "bg-accent-soft", text: "text-accent-text", border: "border-accent-border" },
+  runtime_settings:   { label: "身份与策略", bg: "bg-accent-soft", text: "text-accent-text", border: "border-accent-border" },
   core_memory:        { label: "核心记忆",  bg: "bg-accent-soft/70", text: "text-accent-text", border: "border-accent-border/60" },
   working_state:      { label: "工作状态",  bg: "bg-accent-soft/50", text: "text-accent-text", border: "border-accent-border/50" },
   epoch_checkpoint:   { label: "纪元检查点", bg: "bg-surface-muted", text: "text-code", border: "border-divider" },

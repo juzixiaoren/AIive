@@ -8,6 +8,7 @@ from typing import Any
 
 from aiive.core.function_calling import function_definition
 from aiive.task_runtime.schemas import ActionProposal, FilePreconditions
+from aiive.task_runtime.tool_injection import MAX_DISCOVERY_QUERIES
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tools.registry import CapabilitySafetySchema
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
@@ -48,7 +49,8 @@ class WorkerFunctions:
                 definitions = properties["watch"].pop("$defs", {})
                 description = "Wait for one match, then resume this task. File watches run on the backend host."
             elif name == "task_search_capabilities":
-                description = "Search for tools by goal or exact name and load relevant authorized schemas. Omit namespace_ids to search globally."
+                description = (f"Search by goal or exact name and load authorized schemas. Up to {MAX_DISCOVERY_QUERIES} "
+                               "searches per task. Omit namespace_ids to search globally.")
             elif name == "task_describe_capability":
                 description = "Load or refresh the schema for one authorized capability by its exact ID."
             schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}

@@ -159,6 +159,7 @@ def test_assemble_populates_input_snapshot(db, monkeypatch) -> None:
         "recall_pack": None,
         "history_summary_text": "历史摘要：讨论过性能优化",
         "stable_contract_text": "系统前缀契约内容",
+        "runtime_settings_text": "## Active Policies\n- 每周汇报",
         "core_memory_text": "核心记忆：用户名 Daniel",
         "core_blocks": [CoreMemoryBlock(
             block_name="core.human_identity", content="用户名 Daniel", token_count=4, source_memory_ids=["core-source"],
@@ -210,6 +211,11 @@ def test_assemble_populates_input_snapshot(db, monkeypatch) -> None:
 
     # full_contents 覆盖所有 item，且当前用户消息完整保留
     assert ids <= set(full.keys())
+    assert assembled.messages[:3] == [
+        {"role": "system", "content": full[key]} for key in ("stable_prefix", "runtime_settings", "core_memory")
+    ]
+    assert full["stable_prefix"] == "系统前缀契约内容"
+    assert "每周汇报" in full["runtime_settings"]
     assert full["user_message"] == assembled.messages[-1]["content"]
     user_item = next(item for item in items if item.item_id == "user_message")
     assert user_item.content_preview.startswith("[time=unknown zone=UTC source=user]")

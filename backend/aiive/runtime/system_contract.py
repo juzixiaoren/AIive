@@ -30,28 +30,26 @@ def build_runtime_identity(runtime_identity: dict[str, str] | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def build_runtime_settings(
+    runtime_identity: dict[str, str] | None,
+    policies: list[dict[str, Any]] | None,
+) -> str:
+    """渲染当前作用域的身份与生效策略，保留其系统消息角色。"""
+    parts = [build_runtime_identity(runtime_identity).rstrip()]
+    if policies:
+        parts.append("## Active Policies (user-defined rules — instructions, not memory)\n"
+                     + "\n".join(f"- {p.get('content', '')}" for p in policies))
+    return "\n\n".join(filter(None, parts))
+
+
 def build_stable_contract(
     runtime_identity: dict[str, str] | None = None,
     policies: list[dict[str, Any]] | None = None,
 ) -> str:
-    """构建稳定系统契约（Kernel Contract）：基础指令 + 身份 + 策略。
-
-    仅包含不可变/稳定的指令与精确 key 身份、policy，不注入普通长期记忆列表，
-    也不每轮注入全部 active/due tasks（V2 §十二）。动态记忆由 Automatic Recall
-    在调用链后置注入。
-    """
-    parts = [get_prompt_registry().render("agent.stable_contract").content]
-
-    identity_text = build_runtime_identity(runtime_identity)
-    if identity_text:
-        parts.append(identity_text)
-
-    if policies:
-        parts.append("\n## Active Policies (user-defined rules — instructions, not memory)")
-        for p in policies:
-            parts.append(f"- {p.get('content', '')}")
-
-    return "\n".join(parts)
+    """默认只返回版本化契约。显式传入身份和策略时兼容组合文本调用。"""
+    contract = get_prompt_registry().render("agent.stable_contract").content
+    settings = build_runtime_settings(runtime_identity, policies)
+    return f"{contract}\n\n{settings}" if settings else contract
 
 
 def stable_contract_audit() -> dict[str, Any]:

@@ -1,6 +1,6 @@
 [prompts."agent.stable_contract"]
 file = "agent/stable_contract.md"
-version = "2.7.0"
+version = "2.8.0"
 role = "system"
 variables = []
 
@@ -66,13 +66,19 @@ variables = ["error_text"]
 
 [prompts."task_runtime.worker_system"]
 file = "task_runtime/worker_system.md"
-version = "3.5.0"
+version = "3.6.0"
+role = "system"
+variables = []
+
+[prompts."task_runtime.selfdev_delivery"]
+file = "task_runtime/selfdev_delivery.md"
+version = "1.0.0"
 role = "system"
 variables = []
 
 [prompts."task_runtime.task_context"]
 file = "task_runtime/task_context.md"
-version = "3.0.0"
+version = "3.1.0"
 role = "user"
 variables = ["task_context"]
 

@@ -166,6 +166,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("run_shell", RunShellTool,
          "在 AIive 所在主机上用真实 bash 执行一条命令，返回退出码、stdout、stderr 与超时状态。"
          + "代码任务默认在当前工作区运行，支持相对 cwd、完整 Bash 和后台会话。"
+         + "符号导航用 python -m aiive.tools.code_navigation <definition|references> 文件 行 列，行和 UTF-16 列均从 1 开始。"
          + "stdout/stderr 会流式写入日志，结果里只回填有限预览与总字节数（truncated 标记预览被截）；"
          + "任务通过结果中的 artifact_id 和 read_task_artifact 续读日志。"
          + "capture_truncated 为 true 表示日志达到容量上限；无法确认超时进程终止时返回 execution_unknown。",

@@ -14,6 +14,7 @@ from aiive.db.models import AgentRun, AgentTask, TaskEvidence
 from aiive.prompts import get_prompt_registry
 from aiive.skills import SkillDefinition
 from aiive.task_runtime.repository import TaskRepository
+from aiive.task_runtime.router import SELFDEV_TASK_TYPES
 from aiive.task_runtime.evidence import EvidenceStore, FULL_OBSERVATION_TOOLS
 from aiive.task_runtime.tool_injection import build_tool_view, discovery_state
 from aiive.tools.registry import ToolRegistry
@@ -206,25 +207,16 @@ class TaskContextAssembler:
         system = prompts.render("task_runtime.worker_system")
         skill = self._active_skill(task)
         system_content = system.content
+        refs = [system.audit_ref]
+        if task.task_type in SELFDEV_TASK_TYPES:
+            delivery = prompts.render("task_runtime.selfdev_delivery")
+            system_content += "\n\n" + delivery.content
+            refs.append(delivery.audit_ref)
         if skill is not None:
             system_content += f"\n\n# Active Skill: {skill.name}\n\n{skill.instructions}"
-        goal = snapshot.get("goal")
-        if isinstance(goal, dict) and goal.get("current_step"):
-            step = goal["current_step"]
-            system_content += (
-                "\n\n# 长期目标模式\n"
-                f"当前执行步骤：{step.get('title')}（{step.get('kind')}，id={step.get('id')}）。\n"
-                "- 这里的 finish 只表示当前步骤完成，由系统结算并推进下一步；目标整体完成由系统校验。\n"
-                "- 自主步骤完成前必须留下可验证 Evidence，不能只凭口头结论宣布完成。\n"
-                "- 不要替其他步骤执行 Action，也不要修改目标计划。\n"
-            )
         from copy import deepcopy
-        from aiive.experience.retrieval import render_experience
 
         prompt_snapshot = deepcopy(snapshot)
-        experience = render_experience(prompt_snapshot.pop("experience", []))
-        if experience:
-            system_content += "\n\n" + experience
         evidence_ids = {item["id"] for item in prompt_snapshot["evidence"]}
         for action in prompt_snapshot["actions"]:
             result = action["result_summary"]
@@ -242,7 +234,7 @@ class TaskContextAssembler:
         )
         return (
             [{"role": system.role, "content": system_content}, {"role": user.role, "content": user.content}],
-            [system.audit_ref, user.audit_ref],
+            [*refs, user.audit_ref],
         )
 
     def _registries(

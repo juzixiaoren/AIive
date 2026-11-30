@@ -359,7 +359,9 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
     db.commit()
     messages, snapshot, _ = TaskContextAssembler(db).messages(task, [])
     assert snapshot["experience"][0]["version"] == 1
-    assert "Check PDF coverage" in messages[0]["content"]
+    assert "Check PDF coverage" not in messages[0]["content"]
+    assert json.loads(messages[1]["content"])["experience"] == snapshot["experience"]
+    assert snapshot["experience"][0]["title"] == "Check PDF coverage"
     db.commit()
     assert api.post(f"{prefix}/disable").json()["status"] == "disabled"
     assert not TaskContextAssembler(db).snapshot(task, [])["experience"]
@@ -372,7 +374,7 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
             return self
 
         def invoke(self, messages, **kwargs):
-            assert "Check PDF coverage" in messages[0].content
+            assert json.loads(messages[1].content)["experience"][0]["title"] == "Check PDF coverage"
             return AIMessage(content="", tool_calls=[
                 {"name": "task_finish", "args": {"summary": "PDF summary complete"}, "id": "finish-call"},
             ])
@@ -434,7 +436,7 @@ def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch)
     messages, snapshot, _ = assembler.messages(task, [])
     assert snapshot["experience"][0]["id"] == "appendix"
     assert len(snapshot["experience"]) == 2
-    assert "appendix" in messages[0]["content"]
+    assert json.loads(messages[1]["content"])["experience"][0]["id"] == "appendix"
     assert _compact_history(snapshot)
     assert [item["id"] for item in snapshot["experience"]] == ["appendix"]
 

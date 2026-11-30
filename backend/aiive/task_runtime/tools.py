@@ -8,7 +8,7 @@ from typing import override, Any
 
 from fastapi.encoders import jsonable_encoder
 
-from aiive.context.run_context import RunContext
+from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.router import SELFDEV_TASK_TYPES, device_task_type, normalize_task_brief
@@ -494,7 +494,7 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "dict",
                 "description": "可选；目标已完全确定时直接给出 capability_id/arguments/preconditions/effects，仍经过 Broker 与审批",
             },
-            "target_node_id": {"type": "str"},
+            "target_node_id": {"type": "str", "description": "目标电脑的节点 ID。省略时使用线程绑定或唯一在线设备。"},
             "budgets": {"type": "dict", "schema": TaskBudget.model_json_schema()},
             "goal_plan": {
                 "schema": GoalPlan.model_json_schema(),
@@ -557,7 +557,7 @@ def build_main_agent_registry() -> ToolRegistry:
     assert search is not None
     registry.register(QuickWebSearchTool(ToolDefinition(
         safety=replace(search.safety, timeout_seconds=QUICK_WEB_SEARCH_TIMEOUT_SECONDS),
-        description="即时搜索公开网页，最多返回 3 条带来源链接的外部证据。",
+        description=f"即时搜索公开网页，每轮最多请求 {MAX_WEB_SEARCH_CALLS_PER_TURN} 次，每次最多返回 3 条带来源链接的外部证据。",
         parameters={"query": {"type": "str", "minLength": 1, "pattern": r"\S", "required": True}},
     )))
     for name in (

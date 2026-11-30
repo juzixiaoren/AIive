@@ -1,6 +1,8 @@
 """工具注册、发现与分层注入契约测试（离线，无外部 API）。"""
 from __future__ import annotations
 
+import json
+
 from aiive.tools.base import BaseTool, DatabaseTool
 
 import pytest
@@ -211,6 +213,19 @@ def test_small_catalog_injects_full_schemas(db_session) -> None:
     functions = WorkerFunctions(snapshot["tools"])
     assert set(functions.capabilities.values()) == available_ids
     assert all(function["function"]["parameters"]["type"] == "object" for function in functions.definitions())
+
+
+@pytest.mark.parametrize("task_type", ["general", "selfdev", "self_improvement", "lifecycle"])
+def test_worker_system_selects_delivery_rules_and_keeps_step_in_context(db_session, task_type):
+    task = _task(db_session, {"allowed_capabilities": ["echo"]})
+    task.task_type = task_type
+    task.task_state = {"goal": {"current_step_id": "s1", "steps": [{"id": "s1", "title": "核对五月交付物"}]}}
+    messages, snapshot, refs = TaskContextAssembler(db_session).messages(task, [])
+    assert json.loads(messages[1]["content"])["goal"]["current_step"] == snapshot["goal"]["current_step"]
+    assert "核对五月交付物" not in messages[0]["content"]
+    selfdev = task_type != "general"
+    assert ("run_selfdev_repair" in messages[0]["content"]) == selfdev
+    assert any(ref.startswith("task_runtime.selfdev_delivery@") for ref in refs) == selfdev
 
 
 def test_runtime_discovery_creates_no_action_and_injects_results(db_session) -> None:

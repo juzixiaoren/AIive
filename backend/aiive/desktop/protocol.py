@@ -151,7 +151,10 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         effect_mode="non_repeatable_external",
     ),
     "desktop_exec": DesktopCapabilityDefinition(
-        description="在目标电脑指定工作目录运行 Shell 命令。",
+        description=(
+            '在目标电脑指定工作目录运行 Shell 命令。Windows cmd 查符号引用示例：python "%AIIVE_CODE_NAVIGATOR%" '
+            'references src/main.go 12 5。查定义用 definition。行和 UTF-16 列均从 1 开始。'
+        ),
         input_schema=_object({
             "command": {"type": "string", "minLength": 1}, "cwd": _PATH,
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
