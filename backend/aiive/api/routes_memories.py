@@ -73,7 +73,7 @@ def _create_memory_response(
 
 
 @router.get("/memories")
-def list_memories(db: Session = Depends(get_db)):
+def list_memories(db: Session = Depends(get_db), q: str = "", state: str = "", pinned_only: bool = False):
     """获取所有记忆列表
 
     Args:
@@ -86,7 +86,7 @@ def list_memories(db: Session = Depends(get_db)):
 
     store = MemoryStore(db)
     policy = MemoryPolicyEngine()
-    records = store.list_all()
+    records = store.list_all(search=q, state=state, pinned_only=pinned_only)
     # Phase 6A fail-closed：过滤被 forget 屏蔽的记忆（lifecycle=forgotten 已是子集，
     # 此处再排除被 active Shield / Tombstone 覆盖的记忆）
     blocked = ForgetVisibilityService.blocked_target_ids(

@@ -242,11 +242,30 @@ class MemoryStore:
             .all()
         ))
 
-    def list_all(self, limit: int = 100) -> Sequence[MemoryRecord]:
-        """Visible inspection page, including legitimate historical states."""
+    def list_all(self, limit: int = 100, *, search: str = "", state: str = "", pinned_only: bool = False) -> Sequence[MemoryRecord]:
+        """Filter the inspection view before taking its most recently updated visible records."""
+        from aiive.memory.memory_policy import MemoryPolicyEngine, MemoryReadChannel
+        from aiive.memory.memory_types import Sensitivity
         from aiive.memory.read_access import visible_memory_page
-        return visible_memory_page(self._db, self._db.query(MemoryRecord).order_by(
-            MemoryRecord.updated_at.desc()), limit)
+
+        query = self._db.query(MemoryRecord).filter(MemoryRecord.lifecycle_state != "forgotten")
+        if state:
+            query = query.filter(MemoryRecord.lifecycle_state == state)
+        if pinned_only:
+            query = query.filter(MemoryRecord.pinned.is_(True))
+        if term := search.strip():
+            policy = MemoryPolicyEngine()
+            readable = [s.value for s in Sensitivity if policy.decide_read(s, MemoryReadChannel.API).allowed]
+            # Match exactly the API-visible text, including its placeholder for redacted records.
+            display_text = case(
+                (func.coalesce(MemoryRecord.sensitivity, Sensitivity.NORMAL.value).in_(readable), MemoryRecord.content),
+                else_=policy.REDACTED_CONTENT,
+            )
+            query = query.filter(or_(
+                display_text.icontains(term, autoescape=True),
+                MemoryRecord.memory_type.icontains(term, autoescape=True),
+            ))
+        return visible_memory_page(self._db, query.order_by(MemoryRecord.updated_at.desc()), limit)
 
     # ------------------------------------------------------------------
     # Phase 4: 维护 dirty-set lane 查询与 Batch 选择
