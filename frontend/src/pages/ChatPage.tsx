@@ -1,3 +1,4 @@
+import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
 import { randomId } from "../../../shared/randomId";
@@ -473,7 +474,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
       const response = await apiFetch(`api/notifications/${encodeURIComponent(reminderId)}/reminder`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, delay_minutes: delayMin ?? 5 }),
+        body: JSON.stringify({ action, delay_minutes: delayMin }),
       });
       if (!response.ok) throw new Error("提醒状态已经变化，请在通知中心刷新后查看。");
       setMessages(previous => previous.map(message => ({
@@ -915,7 +916,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
                           <span className="text-sm font-medium text-warning-text">{card.summary || card.title}</span>
                         </div>
                         {/* 操作区 */}
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             disabled={loading}
                             onClick={() => handleReminderAction("confirm", card.reminder_id || "")}
@@ -926,32 +927,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
                             </svg>
                             确认
                           </button>
-                          {/* 分隔 */}
-                          <span className="text-subtle text-xs mx-0.5">|</span>
-                          {/* 延时输入 */}
-                          <div className="flex items-center gap-1.5 bg-surface/70 rounded-lg px-2.5 py-1.5 border border-warning-border">
-                            <input
-                              type="number"
-                              min={1} max={120} defaultValue={5}
-                              id={`snooze-${msg.id}-${j}`}
-                              className="w-12 text-xs px-1.5 py-0.5 rounded border-0 bg-transparent text-title focus:outline-none text-center font-mono"
-                            />
-                            <span className="text-xs text-faint font-medium">分钟后</span>
-                          </div>
-                          <button
-                            disabled={loading}
-                            onClick={() => {
-                              const el = document.getElementById(`snooze-${msg.id}-${j}`) as HTMLInputElement;
-                              const mins = Math.max(1, Math.min(120, Number(el?.value) || 5));
-                              handleReminderAction("snooze", card.reminder_id || "", mins);
-                            }}
-                            className="flex items-center gap-1 text-xs px-3.5 py-1.5 rounded-lg bg-muted text-on-primary font-medium hover:bg-code active:scale-95 disabled:opacity-40 transition-all shadow-sm"
-                          >
-                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                            </svg>
-                            延时
-                          </button>
+                          <SnoozeControl disabled={loading || !card.reminder_id}
+                            onSnooze={minutes => handleReminderAction("snooze", card.reminder_id || "", minutes)} />
                         </div>
                       </div>
                     )}

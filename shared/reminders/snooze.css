@@ -1,0 +1,24 @@
+.reminder-snooze {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+
+.reminder-snooze input[type="number"],
+.reminder-snooze select {
+  width: auto;
+  max-width: 7rem;
+  margin: 0;
+  padding: .35rem .5rem;
+  color: inherit;
+  background-color: var(--color-surface, var(--surface));
+  border: 1px solid var(--color-divider, var(--border));
+  border-radius: .4rem;
+}
+
+.reminder-snooze button {
+  padding: .35rem .5rem;
+  border-radius: .4rem;
+  border: 1px solid var(--color-divider, var(--border));
+}

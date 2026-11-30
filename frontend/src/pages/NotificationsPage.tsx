@@ -1,3 +1,4 @@
+import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
 /**
  * 通知页面
  * - 展示系统通知列表（提醒类通知为主）
@@ -100,14 +101,14 @@ export default function NotificationsPage() {
     }
   };
 
-  const handleReminder = async (n: Notif, action: "confirm" | "snooze") => {
+  const handleReminder = async (n: Notif, action: "confirm" | "snooze", delayMinutes?: number) => {
     setBusyId(n.id);
     setActionError(null);
     try {
       const response = await apiFetch(`api/notifications/${encodeURIComponent(n.id)}/reminder`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, delay_minutes: 5 }),
+        body: JSON.stringify({ action, delay_minutes: delayMinutes }),
       });
       if (response.status === 404 || response.status === 409) {
         setActionError("提醒状态已变化，请查看最新列表。");
@@ -165,12 +166,12 @@ export default function NotificationsPage() {
             {/* 通知内容 */}
             <div className="text-xs text-muted mt-1">{n.message}</div>
             {/* 创建时间和删除按钮 */}
-            <div className="flex items-center justify-between mt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
               <div className="text-[10px] text-faint font-mono">{new Date(n.scheduled_at || n.created_at).toLocaleString()}</div>
               {n.event_type === "reminder_created" && (n.status === "alerting" || n.status === "failed") && (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {n.status === "alerting" && <button disabled={busyId !== null} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>}
-                  <button disabled={busyId !== null} onClick={() => void handleReminder(n, "snooze")}>5 分钟后提醒</button>
+                  <SnoozeControl disabled={busyId !== null} onSnooze={minutes => handleReminder(n, "snooze", minutes)} />
                 </div>
               )}
               <button

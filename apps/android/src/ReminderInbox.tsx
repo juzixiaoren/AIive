@@ -1,3 +1,4 @@
+import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "./api/auth";
 import { subscribeThreadEvents } from "./api/chat";
@@ -55,7 +56,7 @@ export default function ReminderInbox() {
     };
   }, []);
 
-  async function update(reminder: Reminder, action: "confirm" | "snooze" | "cancel") {
+  async function update(reminder: Reminder, action: "confirm" | "snooze" | "cancel", delayMinutes?: number) {
     setBusy(reminder.id);
     setActionError("");
     try {
@@ -64,7 +65,7 @@ export default function ReminderInbox() {
         ? { method: "DELETE" }
         : {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action, delay_minutes: 5 }),
+            body: JSON.stringify({ action, delay_minutes: delayMinutes }),
           });
       if (response.status === 404 || response.status === 409) {
         setActionError("提醒状态已变化，请查看最新列表。");
@@ -106,7 +107,7 @@ export default function ReminderInbox() {
       <div className="mobile-actions">
         {(reminder.status === "alerting" || reminder.status === "failed") && <>
           {reminder.status === "alerting" && <button disabled={Boolean(busy)} onClick={() => void update(reminder, "confirm")}>确认完成</button>}
-          <button disabled={Boolean(busy)} onClick={() => void update(reminder, "snooze")}>5 分钟后提醒</button>
+          <SnoozeControl disabled={Boolean(busy)} onSnooze={minutes => update(reminder, "snooze", minutes)} />
         </>}
         <button disabled={Boolean(busy)} onClick={() => void update(reminder, "cancel")}>{reminder.status === "failed" ? "移除" : "取消提醒"}</button>
       </div>
