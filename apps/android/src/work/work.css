@@ -80,7 +80,8 @@
   gap: 8px;
   margin: 18px 0;
 }
-.mobile-buckets [aria-selected="true"] {
+.mobile-buckets [aria-selected="true"],
+.mobile-buckets [aria-pressed="true"] {
   color: var(--accent);
   border-color: var(--accent);
 }

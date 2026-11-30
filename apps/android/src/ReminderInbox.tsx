@@ -14,6 +14,7 @@ export default function ReminderInbox() {
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [loading, setLoading] = useState(true);
 
   const [category, setCategory] = useState<"pending" | "failed">("pending");
@@ -56,6 +57,7 @@ export default function ReminderInbox() {
 
   async function update(reminder: Reminder, action: "confirm" | "snooze" | "cancel") {
     setBusy(reminder.id);
+    setActionError("");
     try {
       const path = `notifications/${encodeURIComponent(reminder.id)}`;
       const response = await apiFetch(action === "cancel" ? path : `${path}/reminder`, action === "cancel"
@@ -64,10 +66,14 @@ export default function ReminderInbox() {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ action, delay_minutes: 5 }),
           });
-      if (!response.ok) throw new Error("提醒状态已变化，请刷新后查看。");
+      if (response.status === 404 || response.status === 409) {
+        setActionError("提醒状态已变化，请查看最新列表。");
+      } else if (!response.ok) {
+        throw new Error(`提醒操作失败 HTTP ${response.status}`);
+      }
       await refresh();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "提醒操作失败。");
+      setActionError(failure instanceof Error ? failure.message : "提醒操作失败。");
     } finally {
       setBusy("");
     }
@@ -78,17 +84,19 @@ export default function ReminderInbox() {
       <h1>提醒</h1>
       <button disabled={loading} onClick={() => void refresh()}>刷新</button>
     </header>
-    <div className="mobile-actions">
+    <div className="mobile-buckets" role="group" aria-label="提醒分类">
       {(["pending", "failed"] as const).map(cat => <button key={cat} aria-pressed={category === cat}
         onClick={() => {
           if (activeCategory.current === cat) return;
           activeCategory.current = cat;
           setCategory(cat);
           setReminders([]);
+          setActionError("");
           setError("");
           void refresh();
         }}>{cat === "failed" ? "投递失败" : "待处理"}</button>)}
     </div>
+    {actionError && <p role="alert">{actionError}</p>}
     {error && <p role="alert">{error}</p>}
     {loading && !reminders.length && <p>正在加载提醒…</p>}
     {!loading && !error && !reminders.length && <p>{category === "failed" ? "没有投递失败的提醒。" : "没有待处理的提醒。"}</p>}
