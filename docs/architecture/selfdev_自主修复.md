@@ -82,7 +82,9 @@ Worker 可用 `read_text_file` 或只读 Shell 读取已授权的项目根。
 
 ### 代码导航
 
-需要区分同名函数时，Worker 可以从项目根调用语义导航。例如 `python -m aiive.tools.code_navigation references src/main.go 12 5 go -- gopls`，将 `references` 换成 `definition` 可跳转到定义。Windows 桌面端在 `desktop_exec` 中使用 `python "%AIIVE_CODE_NAVIGATOR%"` 作为命令前缀。需要目标设备上可用的 Python 3.10+ 和项目相应的 stdio 语言服务。参数依次为操作、文件、行、UTF-16 列、语言 ID 和启动命令。行列从 1 开始，每次最多返回 200 个位置。
+在项目根运行 `python -m aiive.tools.code_navigation references src/main.go 12 5` 可查引用，将 `references` 换成 `definition` 可查定义。Windows 桌面端在 `desktop_exec` 中使用 `python "%AIIVE_CODE_NAVIGATOR%"` 作为命令前缀。需要目标设备上有 Python 3.10+。行号和 UTF-16 列号从 1 开始，每次最多返回 200 个位置。
+
+`discover 文件` 会显示推断的语言、已安装服务的路径和来源，单独探测不会启动服务。自动识别覆盖 Python、JS/TS（含 JSX/TSX）、Go、Rust、Java 和 C/C++。从文件向上到当前项目根，优先查找最近的项目工具（Python 虚拟环境、npm 的 `node_modules/.bin`），再检查当前 Python 虚拟环境和系统 PATH。使用常规工具以外的服务时，在行列之后追加语言 ID 和启动命令，例如 `go -- gopls`。遇到 `unknown_language` 或 `server_not_found` 时，可用此方式指定任意已安装的 stdio 服务，也可继续按文本查找。
 
 ### ProjectReader 的读取边界
 
