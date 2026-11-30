@@ -110,8 +110,33 @@ class TestTargetedTestRunner:
         result = runner.run_for_changed_files(["shared/work/types.ts", "apps/android/src/App.tsx"])
         assert builds == ["frontend", "apps/android"] and result["status"] == "failed"
         builds.clear()
+        monkeypatch.delenv("ANDROID_HOME", raising=False)
+        monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
         result = runner.run_for_changed_files(["apps/android/android/app/build.gradle"])
-        assert not builds and not result["ok"]
+        assert not builds and not result["ok"] and result["missing_capabilities"] == ["android_sdk"]
+
+    def test_native_validation_builds_candidate_sources_in_temporary_project(self, tmp_path, monkeypatch):
+        native = tmp_path / "apps/android/android"
+        native.mkdir(parents=True)
+        (native / "settings.gradle").write_text("candidate")
+        monkeypatch.setenv("ANDROID_HOME", str(tmp_path))
+        monkeypatch.setattr(shutil, "which", lambda name: name)
+
+        def sync(runner, directory, scripts, *, install):
+            assert scripts == ["sync"] and install and runner._repo_root != tmp_path
+            (runner._repo_root / directory / "android/settings.gradle").write_text("generated")
+            return [{"file": directory, "result": "passed"}]
+
+        def gradle(name, argv, *, cwd, timeout):
+            assert cwd != native and (cwd / "settings.gradle").read_text() == "candidate"
+            assert {":app:assembleDebug", ":app:testDebugUnitTest"} <= set(argv)
+            return {"file": name, "result": "failed"}
+
+        runner = TargetedTestRunner(tmp_path)
+        monkeypatch.setattr(TargetedTestRunner, "_npm_checks", sync)
+        monkeypatch.setattr(runner, "_command", gradle)
+        report = runner.run_for_changed_files(["apps/android/package-lock.json"])
+        assert report["status"] == "failed" and (native / "settings.gradle").read_text() == "candidate"
 
     def test_docker_validation_failure_is_distinct_from_missing_buildx(self, tmp_path, monkeypatch):
         runner = TargetedTestRunner(tmp_path)

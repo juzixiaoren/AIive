@@ -161,7 +161,7 @@ Worker 可用 `read_text_file` 或只读 Shell 读取已授权的项目根。
 
 ## 7. 安全门与受控晋升
 
-候选槽验证会对 Android Web 客户端变更运行 `apps/android` 的 `npm run build`（TypeScript 检查和 Vite 构建）。修改 `shared/` 时，浏览器端和 Android Web 客户端都会参与验证。Android 原生工程需要单独的 Gradle 验证。
+Android Web 源码变更会运行 TypeScript 检查和 Vite 构建，修改 `shared/` 会同时验证浏览器端和 Android Web 客户端。修改原生工程、Android npm 依赖或 Capacitor 配置时，验证器会在临时副本同步 Capacitor，使用候选版本的 Gradle 源文件生成 Debug APK 并运行 JVM 单元测试。验证机需要 Node 22+、JDK 21 和 Android SDK（设置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`）。缺少 SDK 时报告会标记为 `deferred`，候选不能晋升。
 
 - 测试通过后，`run_gate=True`（默认）调用 `evaluate_promotion_gate(slot_root)`：
   内核契约 + Replay Eval + 候选子进程评测，任一失败/异常一律阻断；

@@ -139,8 +139,12 @@ class TargetedTestRunner:
             checks.extend(self._npm_checks("frontend", [*(matching or scripts), "build"], install=True))
         if desktop:
             checks.extend(self._npm_checks("apps/desktop", ["test:node-host"]))
-        if any(path.startswith(("apps/android/", "shared/")) and not path.startswith("apps/android/android/")
-               for path in paths):
+        native = any(path.startswith("apps/android/android/") or path in {
+            "apps/android/package.json", "apps/android/package-lock.json", "apps/android/capacitor.config.ts",
+        } for path in paths)
+        if native:
+            checks.extend(self._android_native_checks())
+        elif any(path.startswith(("apps/android/", "shared/")) for path in paths):
             checks.extend(self._npm_checks("apps/android", ["build"], install=True))
         if shell_scripts:
             from aiive.tools.local_shell import resolve_bash
@@ -175,6 +179,36 @@ class TargetedTestRunner:
             artifact_dir.mkdir(parents=True, exist_ok=True)
             (artifact_dir / "test_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report
+
+    def _android_native_checks(self) -> list[dict[str, Any]]:
+        from aiive.task_runtime.workspace import copy_files, source_files
+
+        sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        if not sdk or not Path(sdk).is_dir():
+            return [{"file": "apps/android/android", "result": "deferred", "capability": "android_sdk",
+                     "reason": "Set ANDROID_HOME to the installed Android SDK"}]
+        java_home = os.environ.get("JAVA_HOME")
+        javac = "javac.exe" if os.name == "nt" else "javac"
+        if not ((java_home and (Path(java_home) / "bin" / javac).is_file()) or shutil.which(javac)):
+            return [{"file": "apps/android/android", "result": "deferred", "capability": "jdk",
+                     "reason": "Android compilation requires a JDK (Java 21 or newer)"}]
+        # cap sync writes generated native projects. Keep them outside the candidate fingerprint.
+        with tempfile.TemporaryDirectory(prefix="aiive-android-") as temporary:
+            root = Path(temporary)
+            for directory in ("apps/android", "shared"):
+                source = self._repo_root / directory
+                copy_files(source, root / directory, source_files(source))
+            mobile = root / "apps/android"
+            prepared = TargetedTestRunner(root)._npm_checks("apps/android", ["sync"], install=True)
+            if any(item["result"] != "passed" for item in prepared):
+                return prepared
+            # Sync may regenerate tracked Gradle inputs. Compile the candidate's own versions.
+            native = self._repo_root / "apps/android/android"
+            copy_files(native, mobile / "android", source_files(native))
+            wrapper = [str(mobile / "android/gradlew.bat")] if os.name == "nt" else ["sh", "gradlew"]
+            return [*prepared, self._command("Android debug APK and unit tests", [
+                *wrapper, "--no-daemon", ":app:assembleDebug", ":app:testDebugUnitTest",
+            ], cwd=mobile / "android", timeout=900)]
 
     def _docker_checks(self, compose: list[str], dockerfiles: list[str]) -> list[dict[str, Any]]:
         if not compose and not dockerfiles:
@@ -211,10 +245,10 @@ class TargetedTestRunner:
                     ]) for path in dockerfiles)
         return results
 
-    def _command(self, name: str, argv: list[str], *, cwd: Path | None = None) -> dict[str, Any]:
+    def _command(self, name: str, argv: list[str], *, cwd: Path | None = None, timeout: int = 240) -> dict[str, Any]:
         try:
             proc = subprocess.run(argv, cwd=cwd or self._repo_root, env=worker_subprocess_env(), capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=240, check=False)
+                                  encoding="utf-8", errors="replace", timeout=timeout, check=False)
             return {"file": name, "result": "passed" if proc.returncode == 0 else "failed",
                     "stdout": (proc.stdout + proc.stderr) if argv[-1] == "--help"
                     else (proc.stdout + proc.stderr)[-5000:]}
