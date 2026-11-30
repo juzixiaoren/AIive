@@ -1,9 +1,11 @@
 """Bounded path, symbol and content discovery in a project workspace."""
 from __future__ import annotations
 
+import codecs
 import logging
 import os
 import re
+import stat
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -21,11 +23,6 @@ MAX_SCAN_BYTES = 1_000_000
 MAX_MATCHES = 200
 MAX_MATCHES_IN_PROMPT = 30
 MAX_CONTEXT_FILES = 8
-
-TEXT_SUFFIXES: frozenset[str] = frozenset({
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".toml", ".yaml", ".yml",
-    ".md", ".txt", ".css", ".html", ".sql", ".ini", ".cfg", ".sh",
-})
 
 # 关键词提取时忽略的通用词，避免把 "the/file/test" 当成检索目标。
 _STOPWORDS: frozenset[str] = frozenset({
@@ -117,7 +114,7 @@ class ProjectReader:
         if not raw:
             raise ValueError("empty path")
         relative = PurePosixPath(raw)
-        if relative.is_absolute() or ".." in relative.parts:
+        if relative.is_absolute() or ".." in relative.parts or self._is_denied(relative):
             raise ValueError(f"invalid repo path: {value}")
         resolved = (self._root / relative).resolve()
         if not resolved.is_relative_to(self._root):
@@ -137,7 +134,7 @@ class ProjectReader:
         return excluded_source_path(relative)
 
     def _iter_files(self) -> Iterator[tuple[str, Path]]:
-        """遍历仓库内可读的文本文件，跳过禁止目录与超大文件。"""
+        """遍历可检索的普通文件，包含未知扩展名和无扩展名的文件。"""
         scanned = 0
         for dirpath, dirnames, filenames in os.walk(self._root):
             dirnames[:] = sorted(
@@ -157,10 +154,9 @@ class ProjectReader:
                     self._resolve(relative.as_posix())
                 except (ValueError, OSError, RuntimeError):
                     continue
-                if path.suffix.lower() not in TEXT_SUFFIXES:
-                    continue
                 try:
-                    if path.stat().st_size > MAX_SCAN_BYTES:
+                    info = path.stat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SCAN_BYTES:
                         continue
                 except OSError:
                     continue
@@ -173,35 +169,42 @@ class ProjectReader:
         """读取单个仓库文件（有界）；越界、被拒绝或不存在时返回 None。"""
         try:
             path = self._resolve(relative_path)
-        except ValueError:
+        except (ValueError, OSError, RuntimeError):
             return None
         normalized = PurePosixPath(str(relative_path).replace("\\", "/"))
-        if self._is_denied(normalized) or not path.is_file():
+        if byte_offset < 0 or not path.is_file():
             return None
         try:
             size = path.stat().st_size
             with path.open("rb") as stream:
                 stream.seek(byte_offset)
-                data = stream.read(self._max_file_bytes + 1)
+                # Four bytes fit one complete UTF-8 character even at the smallest page size.
+                data = stream.read(max(4, self._max_file_bytes) + 1)
         except OSError:
             logger.debug("读取仓库文件失败：%s", relative_path, exc_info=True)
             return None
-        truncated = len(data) > self._max_file_bytes
-        if truncated:
-            data = data[: self._max_file_bytes]
-            # Keep the next page on a UTF-8 codepoint boundary.
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError as error:
-                if error.end == len(data) and error.start > 0 and error.reason == "unexpected end of data":
-                    data = data[:error.start]
+        if b"\0" in data:
+            return None
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        page = data[:self._max_file_bytes]
+        try:
+            consumed = len(page)
+            content = decoder.decode(page, final=consumed == len(data))
+            # A tiny page may contain just the beginning of its first character.
+            while not content and consumed < len(data):
+                consumed += 1
+                content = decoder.decode(data[consumed-1:consumed], final=consumed == len(data))
+            consumed -= len(decoder.getstate()[0])
+        except UnicodeDecodeError:
+            return None
+        truncated = consumed < len(data)
         return ContextFile(
             path=normalized.as_posix(),
-            content=data.decode("utf-8", errors="replace"),
+            content=content,
             truncated=truncated,
             bytes=size,
             reason="read",
-            next_byte_offset=byte_offset + len(data) if truncated else None,
+            next_byte_offset=byte_offset + consumed if truncated else None,
         )
 
     def search_paths(self, query: str, *, limit: int | None = None) -> list[str]:
@@ -210,7 +213,7 @@ class ProjectReader:
             return []
         try:
             exact = self._resolve(normalized)
-        except ValueError:
+        except (ValueError, OSError, RuntimeError):
             exact = None
         if exact is not None and exact.is_file() and not self._is_denied(PurePosixPath(normalized)):
             return [normalized]
@@ -235,8 +238,12 @@ class ProjectReader:
         results: list[dict[str, Any]] = []
         for relative, path in self._iter_files():
             try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+                with path.open("rb") as stream:
+                    data = stream.read(MAX_SCAN_BYTES + 1)
+                if len(data) > MAX_SCAN_BYTES or b"\0" in data:
+                    continue
+                text = data.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
                 continue
             for line_number, line in enumerate(text.splitlines(), start=1):
                 if any(pattern.search(line) for pattern in patterns):
@@ -265,9 +272,9 @@ class ProjectReader:
             ordered.append(key)
 
         for match in re.findall(
-            r"[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|toml|md|ya?ml)", goal
+            r"(?:[\w.-]+[/\\])+[\w.-]+|[\w-]+(?:\.[\w-]+)+", goal, flags=re.ASCII
         ):
-            push(match)
+            push(match.rstrip(".").replace("\\", "/"))
         for match in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", goal):
             push(match)
         if not ordered:
@@ -302,7 +309,8 @@ class ProjectReader:
     ) -> ProjectContext:
         """根据目标收集相关代码、命中行与相关测试。"""
         keywords = self._keywords(goal)
-        path_matches = [path for word in keywords if "." in word for path in self.search_paths(word, limit=5)]
+        path_matches = [path for word in keywords if "." in word or "/" in word
+                        for path in self.search_paths(word, limit=5)]
         explicit = [item for item in (explicit_files or []) if item]
         matches = self.search(keywords, limit=self._max_matches) if keywords else []
 

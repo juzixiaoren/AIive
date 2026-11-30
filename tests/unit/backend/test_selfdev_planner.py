@@ -220,3 +220,36 @@ def test_project_reader_discovers_runtime_hidden_paths_and_pages(tmp_path):
         pages.append(page.content)
         offset = page.next_byte_offset
     assert "".join(pages) == source
+
+
+def test_planning_discovers_source_without_language_allowlist(tmp_path):
+    from aiive.selfdev.project_reader import ProjectReader
+
+    root = tmp_path / "app"
+    root.mkdir()
+    names = ["MainActivity.java", "build.gradle", "Dockerfile", "demo.tsx"]
+    for name in names:
+        (root / name).write_text("shared_marker", encoding="utf-8")
+    (root / "archive.bin").write_bytes(b"shared_marker\0")
+    (root / "invalid.dat").write_bytes(b"shared_marker\xff")
+    (root / ".env").write_text("shared_marker", encoding="utf-8")
+    reader = ProjectReader(tmp_path, max_files=1)
+    assert {hit["path"] for hit in reader.search_symbols("shared_marker")} == {
+        f"app/{name}" for name in names
+    }
+    for name in names:
+        path = f"app/{name}"
+        context = reader.collect_context(f"修改{path}，保留 shared_marker")
+        assert [item.path for item in context.files] == [path]
+    assert reader.read("app/archive.bin") is None
+    assert reader.read("app/invalid.dat") is None
+
+
+def test_small_pages_return_complete_utf8_characters(tmp_path):
+    from aiive.selfdev.project_reader import ProjectReader
+
+    (tmp_path / "sample").write_bytes("你😀a".encode())
+    reader = ProjectReader(tmp_path, max_file_bytes=1)
+    for offset, content, cursor in [(0, "你", 3), (3, "😀", 7), (7, "a", None)]:
+        page = reader.read("sample", byte_offset=offset)
+        assert (page.content, page.next_byte_offset) == (content, cursor)

@@ -72,7 +72,7 @@ Worker 可先读取活跃代码，再自行提交候选补丁，或调用 `run_s
 Worker 可用 `read_text_file` 或只读 Shell 读取已授权的项目根。
 自动规划复用 `ProjectReader`，从活跃代码树收集有界上下文：
 
-- `search(keywords)`：大小写不敏感子串检索，返回 `path:line:text`；
+- `search(keywords)` 按行检索 UTF-8 源文件，返回 `path:line:text`。检索按内容识别文本，可覆盖 Java、Gradle、PowerShell 和无扩展名的构建文件。目标中写出仓库相对路径（例如 `backend/Dockerfile`）即可优先读取该文件。
 - `read(relative_path)`：单文件读取，默认上限 40KB；
 - `collect_context(goal, explicit_files=...)`：提取目标中的文件路径/标识符 → 检索 → 取命中最多
   的若干文件 → 附带同名测试文件（`tests/**/test_<stem>.py`）；
