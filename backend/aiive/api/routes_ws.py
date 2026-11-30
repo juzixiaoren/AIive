@@ -4,7 +4,7 @@ WebSocket 路由：前端通过 WS 连接接收后端主动推送的事件。
 import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from aiive.api.routes_notifications import count_pending_notifications
+from aiive.runtime.notification_inbox import count_pending_notifications
 from aiive.auth.guard import authenticate_websocket
 from aiive.api.ws_manager import GLOBAL_THREAD_ID, ws_manager
 from aiive.db.base import SessionLocal

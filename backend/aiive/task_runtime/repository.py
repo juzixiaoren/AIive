@@ -89,7 +89,7 @@ def _broadcast_task_events_after_commit(
             logger.exception("commit 后广播工作变更失败")
     if notification:
         try:
-            from aiive.api.routes_notifications import count_pending_notifications
+            from aiive.runtime.notification_inbox import count_pending_notifications
             with Session(bind=session.get_bind()) as fresh:
                 ws_manager.broadcast_notification_sync(count_pending_notifications(fresh))
         except Exception:

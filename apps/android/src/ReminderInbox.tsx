@@ -19,7 +19,7 @@ export default function ReminderInbox() {
   async function refresh() {
     setLoading(true);
     try {
-      const response = await apiFetch("notifications?category=pending");
+      const response = await apiFetch("notifications?category=pending&event_type=reminder_created");
       if (!response.ok) throw new Error("无法加载提醒。");
       const entries: Reminder[] = await response.json();
       setReminders(entries.filter(item => item.event_type === "reminder_created"));

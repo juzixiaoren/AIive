@@ -257,7 +257,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "description": "thread(默认，仅当前线程) / all(跨线程清除)",
              "enum": ["thread", "all"],
          }}, "low", True, False),
-        ("show_notifications", ShowNotificationsTool, "显示已触发的通知", {}, "low", False, False),
+        ("show_notifications", ShowNotificationsTool, "查看收件箱最近 20 条未移除的通知和提醒，包含待提醒与已处理记录。", {}, "low", False, False),
         # 记忆管理 —— 写入
         ("remember_or_update", RememberOrUpdateTool,
          "保存本轮用户提供的长期信息。按 MemoryKeyRegistry 处理同键记录：相同内容可强化；"

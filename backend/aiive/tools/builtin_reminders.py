@@ -423,14 +423,9 @@ class ShowNotificationsTool(DatabaseTool):
         返回:
             最近 20 条通知的列表，每项包含 id、event_type、title、message、status、created_at
         """
-        from aiive.db.models import Event
-        notifs = (
-            db.query(Event)
-            .filter(Event.event_type.in_(["notification_created", "reminder_created"]))
-            .order_by(Event.created_at.desc())
-            .limit(20)
-            .all()
-        )
+        from aiive.runtime.notification_inbox import recent_notifications
+
+        notifs = recent_notifications(db, limit=20)
         result = []
         for e in notifs:
             try:

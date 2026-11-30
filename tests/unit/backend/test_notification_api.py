@@ -363,3 +363,26 @@ def test_reminder_actions_read_current_locked_payload(db_session, action, update
     assert db_session.query(Task).count() == 0
     db_session.refresh(event)
     assert event.payload == payload
+
+
+def test_inbox_filters_before_applying_each_consumers_limit(db_session):
+    from aiive.api.routes_notifications import count_pending_notifications
+    from aiive.tools.builtin_reminders import ShowNotificationsTool
+
+    start = datetime.now(timezone.utc)
+    reminder = Event(event_type="reminder_created", thread_id="thread-1", trace_id="old",
+                     created_at=start, payload={"status": "pending"})
+    db_session.add(reminder)
+    for i in range(75):
+        db_session.add(Event(event_type="notification_created", thread_id="thread-1", trace_id=str(i),
+                             created_at=start + timedelta(seconds=i + 1),
+                             payload={"title": str(i), "status": "alerting", "dismissed": i >= 51}))
+    db_session.flush()
+
+    assert count_pending_notifications(db_session) == 52
+    assert [item["id"] for item in list_notifications("pending", db_session, "reminder_created")] == [reminder.id]
+    inbox = list_notifications("pending", db_session)
+    assert len(inbox) == 50
+    agent = tool_method(ShowNotificationsTool)(db_session)
+    assert [item["title"] for item in agent] == [str(i) for i in range(50, 30, -1)]
+    assert [item["id"] for item in agent] == [item["id"] for item in inbox[:20]]

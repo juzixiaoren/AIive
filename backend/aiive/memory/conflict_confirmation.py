@@ -486,7 +486,7 @@ class MemoryConflictService:
         db.add(event)
         db.flush()
         try:
-            from aiive.api.routes_notifications import count_pending_notifications
+            from aiive.runtime.notification_inbox import count_pending_notifications
             from aiive.api.ws_manager import ws_manager
 
             ws_manager.broadcast_notification_sync(count_pending_notifications(db))
