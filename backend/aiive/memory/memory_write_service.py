@@ -24,7 +24,7 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from aiive.context.run_context import RunContext
+from aiive.context.run_context import RUN_CTX_API, RunContext
 from aiive.db.models import (
     MemoryEvidence,
     MemoryIngestionRun,
@@ -694,12 +694,15 @@ class MemoryWriteService:
             )
 
         if op == "wake":
-            ok = self._lifecycle.wake(record.id, trace_id=trace, thread_id=tid)
+            ok = self._lifecycle.wake(
+                record.id, trace_id=trace, thread_id=tid,
+                reason="woken_by_user" if run_context.source == RUN_CTX_API else "woken_by_maintenance",
+            )
             return WriteResult(
                 outcome=WriteOutcome.WRITTEN if ok else WriteOutcome.FAILED,
                 operation="wake",
                 memory_id=record.id,
-                reason="" if ok else "无法唤醒：记忆当前不是 sleeping 状态",
+                reason="" if ok else "只有仍然有效、可见的休眠记忆才能唤醒",
             )
 
         return WriteResult(

@@ -93,6 +93,8 @@ class MemoryMutationExecutor:
         rows: list[MemoryRecord] = (
             self._db.query(MemoryRecord)
             .filter(MemoryRecord.id.in_(ordered))
+            .order_by(MemoryRecord.id)
+            .populate_existing()  # 取锁前加载的记录可能已由并发事务更新。
             .with_for_update()
             .all()
         )

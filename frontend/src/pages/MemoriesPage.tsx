@@ -9,6 +9,7 @@ type MemoryItem = {
   id: string;
   memory_type: string;
   lifecycle_state: string;
+  validity_state: string;
   content: string;
   confidence: number;
   pinned: boolean;
@@ -16,7 +17,8 @@ type MemoryItem = {
   updated_at: string;
 };
 
-type MemoryAction = "sleep" | "archive" | "forget";
+const ACTION_LABELS = { sleep: "休眠", wake: "唤醒", archive: "归档", forget: "遗忘" };
+type MemoryAction = keyof typeof ACTION_LABELS;
 
 const STATE_LABELS: Record<string, string> = {
   active: "活跃",
@@ -39,6 +41,7 @@ export default function MemoriesPage() {
   const [saving, setSaving] = useState(false);
   const [actingId, setActingId] = useState("");
   const [error, setError] = useState("");
+  const [actionStatus, setActionStatus] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -68,6 +71,7 @@ export default function MemoriesPage() {
   const createMemory = async (event: FormEvent) => {
     event.preventDefault();
     if (!content.trim()) return;
+    setActionStatus("");
     setSaving(true);
     setError("");
     try {
@@ -103,9 +107,10 @@ export default function MemoriesPage() {
   };
 
   const runAction = async (memory: MemoryItem, action: MemoryAction) => {
-    const actionLabel = action === "sleep" ? "休眠" : action === "archive" ? "归档" : "遗忘";
-    if (!window.confirm(`确认${actionLabel}这条记忆？`)) return;
+    const actionLabel = ACTION_LABELS[action];
+    if (action !== "wake" && !window.confirm(`确认${actionLabel}这条记忆？`)) return;
     setActingId(memory.id);
+    setActionStatus("");
     setError("");
     try {
       const response = await apiFetch(`api/memories/${memory.id}/${action}`, {
@@ -115,11 +120,13 @@ export default function MemoriesPage() {
       });
       const result = await response.json() as { ok?: boolean; reason?: string; detail?: unknown };
       if (!response.ok || !result.ok) {
+        if (response.ok) setRevision(value => value + 1);
         const detail = typeof result.detail === "string"
           ? result.detail
           : result.detail !== undefined ? JSON.stringify(result.detail) : "";
         throw new Error(detail || result.reason || `HTTP ${response.status}`);
       }
+      setActionStatus(action === "wake" ? "记忆已唤醒，可在「活跃」中查看。" : `记忆已${actionLabel}。`);
       setRevision(value => value + 1);
     } catch (err) {
       setError(`${actionLabel}记忆失败: ${err instanceof Error ? err.message : "未知错误"}`);
@@ -175,14 +182,15 @@ export default function MemoriesPage() {
         </label>
       </div>
 
-      {error && <div className="bg-danger-soft border border-danger-border text-danger-text rounded-lg px-3 py-2 text-sm">{error}</div>}
+      {actionStatus && <p role="status" className="text-sm text-muted">{actionStatus}</p>}
+      {error && <div role="alert" className="bg-danger-soft border border-danger-border text-danger-text rounded-lg px-3 py-2 text-sm">{error}</div>}
       {loadError && <p role="alert" className="text-sm text-danger-text">{loadError} <button className="underline" onClick={() => setRevision(value => value + 1)}>重试</button></p>}
       {loading && <div className="text-center text-faint py-10">正在加载记忆…</div>}
       {!loading && !loadError && memories.length === 0 && <div className="text-center text-faint py-10">没有匹配的可见记忆</div>}
 
       <div className="space-y-3">
         {memories.map(memory => (
-          <article key={memory.id} className="bg-surface border border-divider rounded-xl p-4 shadow-sm">
+          <article key={memory.id} aria-busy={actingId === memory.id} className="bg-surface border border-divider rounded-xl p-4 shadow-sm">
             <div className="flex flex-wrap items-center gap-2 mb-2">
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary-soft text-primary-hover border border-primary-border">{memory.memory_type}</span>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface-muted text-code border border-divider">{STATE_LABELS[memory.lifecycle_state] || memory.lifecycle_state}</span>
@@ -191,9 +199,10 @@ export default function MemoriesPage() {
             </div>
             <p className="text-sm text-content whitespace-pre-wrap break-words">{memory.content}</p>
             <div className="flex flex-wrap items-center gap-2 mt-3">
-              {memory.lifecycle_state === "active" && <button disabled={actingId === memory.id} onClick={() => runAction(memory, "sleep")} className="text-xs px-3 py-1.5 rounded-lg border border-divider text-muted hover:text-title disabled:opacity-40">休眠</button>}
-              {memory.lifecycle_state !== "archived" && <button disabled={actingId === memory.id} onClick={() => runAction(memory, "archive")} className="text-xs px-3 py-1.5 rounded-lg border border-warning-border text-warning-text hover:bg-warning-soft disabled:opacity-40">归档</button>}
-              <button disabled={actingId === memory.id} onClick={() => runAction(memory, "forget")} className="text-xs px-3 py-1.5 rounded-lg border border-danger-border text-danger-text hover:bg-danger-soft disabled:opacity-40">遗忘</button>
+              {memory.lifecycle_state === "active" && <button disabled={Boolean(actingId)} onClick={() => runAction(memory, "sleep")} className="text-xs px-3 py-1.5 rounded-lg border border-divider text-muted hover:text-title disabled:opacity-40">休眠</button>}
+              {memory.lifecycle_state === "sleeping" && memory.validity_state === "valid" && <button disabled={Boolean(actingId)} onClick={() => runAction(memory, "wake")} className="text-xs px-3 py-1.5 rounded-lg border border-primary-border text-primary-hover hover:bg-primary-soft disabled:opacity-40">唤醒</button>}
+              {memory.lifecycle_state !== "archived" && <button disabled={Boolean(actingId)} onClick={() => runAction(memory, "archive")} className="text-xs px-3 py-1.5 rounded-lg border border-warning-border text-warning-text hover:bg-warning-soft disabled:opacity-40">归档</button>}
+              <button disabled={Boolean(actingId)} onClick={() => runAction(memory, "forget")} className="text-xs px-3 py-1.5 rounded-lg border border-danger-border text-danger-text hover:bg-danger-soft disabled:opacity-40">遗忘</button>
               <span className="ml-auto text-[11px] text-faint">置信度 {(memory.confidence * 100).toFixed(0)}%</span>
             </div>
           </article>

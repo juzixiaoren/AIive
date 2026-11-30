@@ -5,15 +5,16 @@ API路由模块：记忆管理
 - 提供记忆扫描和投影维护接口
 """
 import uuid as _uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from aiive.context.run_context import (
-    RunContext,
     RUN_CTX_API,
     RUN_CTX_MANUAL_MEMORY_API,
+    RunContext,
 )
 from aiive.db.base import get_db
 from aiive.memory.memory_maintenance import MemoryMaintenance
@@ -23,6 +24,7 @@ from aiive.memory.memory_types import MemoryProposal, TrustLevel, WriteOutcome
 from aiive.memory.memory_write_service import MemoryWriteService, WriteResult
 from aiive.memory.projection import MemoryProjection
 from aiive.memory.proposal_normalizer import ProposalNormalizer
+from aiive.runtime.thread_bootstrap import SYSTEM_THREAD_ID
 
 router = APIRouter(prefix="/api")
 
@@ -98,6 +100,7 @@ def list_memories(db: Session = Depends(get_db), q: str = "", state: str = "", p
             "id": r.id,
             "memory_type": r.memory_type,
             "lifecycle_state": r.lifecycle_state,
+            "validity_state": r.validity_state,
             "content": policy.render_content(r.content, r.sensitivity, MemoryReadChannel.API),
             "sensitivity": r.sensitivity or "normal",
             "source_event_id": r.source_event_id,
@@ -443,52 +446,35 @@ def forget_memory(memory_id: str, request: ForgetRequest, db: Session = Depends(
     return {"ok": result.written, "memory_id": result.memory_id, "reason": result.reason}
 
 
-@router.post("/memories/{memory_id}/sleep")
-def sleep_memory(memory_id: str, db: Session = Depends(get_db)):
-    """将指定记忆置为休眠状态
-
-    Args:
-        memory_id: 记忆ID
-        db: 数据库会话
-
-    Returns:
-        休眠操作结果
-    """
-    writer = MemoryWriteService(db)
+def _apply_lifecycle_action(memory_id: str, operation: str, db: Session):
     proposal = MemoryProposal(
         source_event_ids=[memory_id],
         memory_type="",
         canonical_key="",
-        proposed_operation="sleep",
+        proposed_operation=operation,
     )
-    ctx = RunContext(thread_id="api", trace_id=memory_id, source=RUN_CTX_API)
-    result = writer.execute_maintenance(proposal, ctx)
+    ctx = RunContext(thread_id=SYSTEM_THREAD_ID, trace_id=memory_id, source=RUN_CTX_API)
+    result = MemoryWriteService(db).execute_maintenance(proposal, ctx)
     db.commit()
     return {"ok": result.written, "memory_id": result.memory_id, "reason": result.reason}
+
+
+@router.post("/memories/{memory_id}/sleep")
+def sleep_memory(memory_id: str, db: Session = Depends(get_db)):
+    """将活跃记忆置为休眠状态。"""
+    return _apply_lifecycle_action(memory_id, "sleep", db)
+
+
+@router.post("/memories/{memory_id}/wake")
+def wake_memory(memory_id: str, db: Annotated[Session, Depends(get_db)]):
+    """唤醒有效且可见的休眠记忆。"""
+    return _apply_lifecycle_action(memory_id, "wake", db)
 
 
 @router.post("/memories/{memory_id}/archive")
 def archive_memory(memory_id: str, db: Session = Depends(get_db)):
-    """将指定记忆归档
-
-    Args:
-        memory_id: 记忆ID
-        db: 数据库会话
-
-    Returns:
-        归档操作结果
-    """
-    writer = MemoryWriteService(db)
-    proposal = MemoryProposal(
-        source_event_ids=[memory_id],
-        memory_type="",
-        canonical_key="",
-        proposed_operation="archive",
-    )
-    ctx = RunContext(thread_id="api", trace_id=memory_id, source=RUN_CTX_API)
-    result = writer.execute_maintenance(proposal, ctx)
-    db.commit()
-    return {"ok": result.written, "memory_id": result.memory_id, "reason": result.reason}
+    """将指定记忆归档。"""
+    return _apply_lifecycle_action(memory_id, "archive", db)
 
 
 @router.post("/maintenance/memory-scan")

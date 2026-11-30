@@ -233,7 +233,10 @@ class MemoryLifecycleService:
     # AccessTracker 触发的 wake（J.4）
     # ------------------------------------------------------------------
 
-    def wake(self, memory_id: str, trace_id: str = "", thread_id: str = "") -> bool:
+    def wake(
+        self, memory_id: str, trace_id: str = "", thread_id: str = "", *,
+        reason: str = "woken_by_access",
+    ) -> bool:
         """将 sleeping 记忆唤醒为 active。返回是否实际发生唤醒。
 
         wake 是生命周期动作：bump `record_version`、更新 `updated_at`、
@@ -256,7 +259,7 @@ class MemoryLifecycleService:
         record.updated_at = now
         record.observed_at = now
         self._executor.write_lineage(
-            record.id, record.id, LineageOperation.WAKE.value, "woken_by_access"
+            record.id, record.id, LineageOperation.WAKE.value, reason
         )
         self._executor.log_event(trace_id, "memory.wake", record.id, thread_id=thread_id)
         self._executor.enqueue_projection(record, "memory.wake")
