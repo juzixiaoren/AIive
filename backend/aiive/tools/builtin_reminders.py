@@ -153,8 +153,8 @@ class ConfirmReminderTool(DatabaseTool):
             包含 ok、reminder_id、content、status 的字典
         """
         from aiive.db.models import Event
-        event = db.query(Event).filter(Event.id == reminder_id).with_for_update().one_or_none()
-        if not event:
+        event = db.query(Event).filter_by(id=reminder_id).populate_existing().with_for_update().one_or_none()
+        if event is None or (event.payload or {}).get("dismissed"):
             return {"ok": False, "error": "Reminder not found"}
         if ctx and ctx.thread_id != event.thread_id:
             return {"ok": False, "error": "Reminder not found"}
@@ -192,8 +192,8 @@ class SnoozeReminderTool(DatabaseTool):
             包含 snoozed_reminder_id、new_reminder_id、content、delay_minutes 的字典
         """
         from aiive.db.models import Event, Task
-        event = db.query(Event).filter(Event.id == reminder_id).with_for_update().one_or_none()
-        if not event:
+        event = db.query(Event).filter_by(id=reminder_id).populate_existing().with_for_update().one_or_none()
+        if event is None or (event.payload or {}).get("dismissed"):
             return {"ok": False, "error": "Reminder not found"}
         ctx = require_ctx(ctx, "snooze_reminder")
         if event.thread_id != ctx.thread_id:
@@ -359,7 +359,7 @@ class CancelReminderTool(DatabaseTool):
             return {"ok": False, "error_type": "reminder_unavailable"}
         result = TaskManager(db).cancel(task_id)
         if task.status == "completed":
-            event = db.query(Event).filter_by(thread_id=thread_id, event_type="reminder_created", trace_id=task_id).with_for_update().first()
+            event = db.query(Event).filter_by(thread_id=thread_id, event_type="reminder_created", trace_id=task_id).populate_existing().with_for_update().first()
             if event and (event.payload or {}).get("status") == "alerting":
                 event.payload = {**event.payload, "status": "cancelled", "dismissed": True}
                 return {"ok": True, "task_id": task_id, "status": "dismissed", "needs_notification_broadcast": True}

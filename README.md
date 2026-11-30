@@ -330,7 +330,7 @@ AIive/
 
 ### 提醒/任务
 - `schedule_reminder` — 创建定时提醒
-- `remind_alert` / `confirm_reminder` / `snooze_reminder` — 提醒生命周期
+- `remind_alert` / `confirm_reminder` / `snooze_reminder` — 激活、确认和延期提醒。已移除的提醒无法再次确认或延期，重复延期返回原有的后续提醒。
 - `list_tasks` / `cancel_task` — 任务管理
 - `show_notifications` / `dismiss_notifications` — 通知管理
 

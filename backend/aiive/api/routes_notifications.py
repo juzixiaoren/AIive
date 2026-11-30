@@ -223,7 +223,9 @@ def delete_notification(notification_id: str, db: Session = Depends(get_db)):
         cancellation = TaskManager(db).cancel(str(task_id))
         task_cancelled = bool(cancellation.get("task_cancelled"))
 
-    # Re-read after cancellation: it may have updated this reminder event.
+    # Preserve cancellation writes and merge dismissal into the latest locked payload.
+    db.flush()
+    db.refresh(event, with_for_update=True)
     event.payload = {**(event.payload or {}), "dismissed": True}
 
     from aiive.task_runtime.repository import queue_notification_refresh

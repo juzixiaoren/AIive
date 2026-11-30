@@ -340,3 +340,26 @@ def test_hide_terminal_reminder_only_changes_selected_notification(db_session, s
     assert task.status == status and job.status == "pending"
     assert events[0].payload == {"task_id": task.id, "status": "alerting", "dismissed": True}
     assert events[1].payload == {"task_id": task.id, "status": "alerting"}
+
+@pytest.mark.parametrize("action", ["confirm", "snooze"])
+@pytest.mark.parametrize("updated", [{"dismissed": True}, {"status": "snoozed", "snoozed_to": "replacement"}])
+def test_reminder_actions_read_current_locked_payload(db_session, action, updated):
+    from aiive.tools.builtin_reminders import ConfirmReminderTool, SnoozeReminderTool
+
+    event = Event(event_type="reminder_created", thread_id="thread-1", trace_id="stale",
+                  payload={"status": "alerting", "content": "meeting"})
+    db_session.add(event)
+    db_session.flush()
+    # Simulate a newer stored row while the API still holds its preflight ORM object.
+    payload = {**event.payload, **updated}
+    db_session.query(Event).filter_by(id=event.id).update({Event.payload: payload}, synchronize_session=False)
+    ctx = RunContext(thread_id=event.thread_id, trace_id="action")
+    tool = ConfirmReminderTool if action == "confirm" else SnoozeReminderTool
+    result = tool_method(tool)(db_session, ctx=ctx, reminder_id=event.id)
+    if action == "snooze" and "snoozed_to" in updated:
+        assert result["already_applied"] and result["new_reminder_id"] == "replacement"
+    else:
+        assert not result["ok"]
+    assert db_session.query(Task).count() == 0
+    db_session.refresh(event)
+    assert event.payload == payload
