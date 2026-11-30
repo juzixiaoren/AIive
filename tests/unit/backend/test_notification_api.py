@@ -386,3 +386,21 @@ def test_inbox_filters_before_applying_each_consumers_limit(db_session):
     agent = tool_method(ShowNotificationsTool)(db_session)
     assert [item["title"] for item in agent] == [str(i) for i in range(50, 30, -1)]
     assert [item["id"] for item in agent] == [item["id"] for item in inbox[:20]]
+
+
+def test_failed_reminder_reschedule_requires_visible_source(db_session):
+    from aiive.tools.builtin_reminders import SnoozeReminderTool
+
+    task = Task(task_type="reminder", status="failed", thread_id="thread-1",
+                title="missing source", source_event_id="purged-source")
+    db_session.add(task)
+    db_session.flush()
+    event = Event(event_type="reminder_created", thread_id="thread-1", trace_id=task.id,
+                  payload={"task_id": task.id, "status": "failed"})
+    db_session.add(event)
+    db_session.flush()
+    ctx = RunContext(thread_id="thread-1", trace_id="retry")
+    result = tool_method(SnoozeReminderTool)(db_session, ctx, event.id)
+    assert not result["ok"]
+    assert event.payload["status"] == "failed"
+    assert db_session.query(Task).count() == 1

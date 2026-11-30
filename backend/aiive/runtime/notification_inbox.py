@@ -43,6 +43,8 @@ def _visible_notifications(db: Session, category: str = "all", event_type: str |
         query = query.filter(Event.event_type == event_type)
     if category == "pending":
         query = query.filter(_status_criterion(PENDING_STATUSES))
+    elif category == "failed":
+        query = query.filter(Event.event_type == "reminder_created", _status_criterion(["failed"]))
     elif category == "done":
         query = query.filter(_status_criterion(DONE_STATUSES))
     return query

@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "./api/auth";
 import { subscribeThreadEvents } from "./api/chat";
 
 type Reminder = {
   id: string;
   title: string;
-  status: "pending" | "alerting";
+  status: "pending" | "alerting" | "failed";
   event_type: string;
   scheduled_at?: string | null;
 };
@@ -16,18 +16,27 @@ export default function ReminderInbox() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
+  const [category, setCategory] = useState<"pending" | "failed">("pending");
+  const activeCategory = useRef(category);
+  const generation = useRef(0);
+
   async function refresh() {
+    const id = ++generation.current;
+    const cat = activeCategory.current;
     setLoading(true);
     try {
-      const response = await apiFetch("notifications?category=pending&event_type=reminder_created");
+      const response = await apiFetch(`notifications?category=${cat}&event_type=reminder_created`);
       if (!response.ok) throw new Error("无法加载提醒。");
       const entries: Reminder[] = await response.json();
-      setReminders(entries.filter(item => item.event_type === "reminder_created"));
+      if (id !== generation.current) return;
+      setReminders(entries.filter(item => item.event_type === "reminder_created" && (
+        cat === "failed" ? item.status === "failed" : item.status === "pending" || item.status === "alerting"
+      )));
       setError("");
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "无法加载提醒。");
+      if (id === generation.current) setError(failure instanceof Error ? failure.message : "无法加载提醒。");
     } finally {
-      setLoading(false);
+      if (id === generation.current) setLoading(false);
     }
   }
 
@@ -39,6 +48,7 @@ export default function ReminderInbox() {
       if (event.type === "notification") update();
     });
     return () => {
+      generation.current++;
       unsubscribe();
       window.removeEventListener("aiive:resume", update);
     };
@@ -68,18 +78,29 @@ export default function ReminderInbox() {
       <h1>提醒</h1>
       <button disabled={loading} onClick={() => void refresh()}>刷新</button>
     </header>
+    <div className="mobile-actions">
+      {(["pending", "failed"] as const).map(cat => <button key={cat} aria-pressed={category === cat}
+        onClick={() => {
+          if (activeCategory.current === cat) return;
+          activeCategory.current = cat;
+          setCategory(cat);
+          setReminders([]);
+          setError("");
+          void refresh();
+        }}>{cat === "failed" ? "投递失败" : "待处理"}</button>)}
+    </div>
     {error && <p role="alert">{error}</p>}
     {loading && !reminders.length && <p>正在加载提醒…</p>}
-    {!loading && !error && !reminders.length && <p>没有待处理的提醒。</p>}
+    {!loading && !error && !reminders.length && <p>{category === "failed" ? "没有投递失败的提醒。" : "没有待处理的提醒。"}</p>}
     {reminders.map(reminder => <article className="mobile-attention" key={reminder.id}>
       <h2>{reminder.title}</h2>
-      <p>{reminder.status === "alerting" ? "已到期" : "待提醒"}{reminder.scheduled_at && ` · ${new Date(reminder.scheduled_at).toLocaleString()}`}</p>
+      <p>{{ alerting: "已到期", pending: "待提醒", failed: "投递失败" }[reminder.status]}{reminder.scheduled_at && ` · ${new Date(reminder.scheduled_at).toLocaleString()}`}</p>
       <div className="mobile-actions">
-        {reminder.status === "alerting" && <>
-          <button disabled={Boolean(busy)} onClick={() => void update(reminder, "confirm")}>确认完成</button>
+        {(reminder.status === "alerting" || reminder.status === "failed") && <>
+          {reminder.status === "alerting" && <button disabled={Boolean(busy)} onClick={() => void update(reminder, "confirm")}>确认完成</button>}
           <button disabled={Boolean(busy)} onClick={() => void update(reminder, "snooze")}>5 分钟后提醒</button>
         </>}
-        <button disabled={Boolean(busy)} onClick={() => void update(reminder, "cancel")}>取消提醒</button>
+        <button disabled={Boolean(busy)} onClick={() => void update(reminder, "cancel")}>{reminder.status === "failed" ? "移除" : "取消提醒"}</button>
       </div>
     </article>)}
   </main>;

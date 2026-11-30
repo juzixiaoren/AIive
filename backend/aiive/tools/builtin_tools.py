@@ -232,7 +232,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"reminder_id": {"type": "str", "minLength": 1}}, "low", True, False),
         ("confirm_reminder", ConfirmReminderTool, "确认提醒已完成",
          {"reminder_id": {"type": "str", "minLength": 1}}, "low", True, False),
-        ("snooze_reminder", SnoozeReminderTool, "延迟提醒 N 分钟，创建新的延时任务",
+        ("snooze_reminder", SnoozeReminderTool, "将已到期或投递失败的提醒重新安排在 N 分钟后，reminder_id 取自 list_reminders",
          {
              "reminder_id": {"type": "str", "minLength": 1},
              "delay_minutes": {"type": "int", "description": "默认 5", "minimum": 1, "maximum": 525600},

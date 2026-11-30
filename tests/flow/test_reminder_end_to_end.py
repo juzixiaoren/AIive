@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
+import pytest
+
 from aiive.db.models import Event, OutboxJob, Task, Thread, TurnRecord
 from aiive.runtime.task_manager import TaskManager
 from aiive.worker.handler_registry import HandlerRegistry
@@ -153,7 +155,8 @@ def test_legacy_durable_task_gets_one_notification(db_session, monkeypatch):
     assert event.payload["status"] == "alerting"
 
 
-def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch, legacy):
     """生产注册可发现提醒 Handler；重试耗尽后 Task 与 Job 原子失败。"""
     import aiive.worker.outbox_worker as worker_module
 
@@ -165,6 +168,8 @@ def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch):
     monkeypatch.setattr(worker_module, "SessionLocal", lambda: db_session)
     task = _create_due_reminder(db_session)
     task_id = task.id
+    if legacy:
+        db_session.query(Event).filter_by(event_type="reminder_created", trace_id=task_id).delete()
     enqueue_due_tasks(db_session)
     db_session.commit()
     job = db_session.query(OutboxJob).filter(OutboxJob.job_type == "reminder_delivery").one()
@@ -187,3 +192,38 @@ def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch):
     assert db_session.get(OutboxJob, job_id).status == "deadletter"
     assert db_session.query(Event).filter(Event.event_type == "reminder_delivery_failed").count() == 1
     assert db_session.query(Event).filter(Event.event_type == "notification_created").count() == 0
+
+    from aiive.api.routes_notifications import count_pending_notifications, list_notifications
+    from aiive.context.run_context import RunContext
+    from aiive.tools.builtin_reminders import ListRemindersTool
+    from tests.tool_helpers import tool_method
+
+    assert count_pending_notifications(db_session) == 0
+    assert list_notifications("pending", db_session) == []
+    failed, = list_notifications("failed", db_session, "reminder_created")
+    assert failed["status"] == "failed" and failed["reminder_task_id"] == task_id
+    ctx = RunContext(thread_id=task.thread_id, trace_id="lookup")
+    rows = tool_method(ListRemindersTool)(db_session, ctx, status="failed")
+    assert rows["items"][0]["notification_status"] == "failed"
+
+    from aiive.api.routes_notifications import ReminderActionRequest, handle_reminder_action
+    from aiive.worker import outbox_handlers as handlers
+
+    request = ReminderActionRequest(action="snooze", delay_minutes=5)
+    first = handle_reminder_action(failed["id"], request, db_session)
+    again = handle_reminder_action(failed["id"], request, db_session)
+    assert first["new_reminder_id"] == again["new_reminder_id"] and again["already_applied"]
+    assert db_session.query(Task).count() == 2
+    assert list_notifications("failed", db_session) == []
+    pending, = list_notifications("pending", db_session)
+    assert pending["id"] == first["new_reminder_id"]
+    replacement = db_session.get(Task, pending["reminder_task_id"])
+    assert replacement.thread_id == task.thread_id and replacement.source_event_id == failed["id"]
+    replacement.next_check_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.flush()
+    enqueue_due_tasks(db_session)
+    next_job = db_session.query(OutboxJob).filter_by(trace_id=replacement.id).one()
+    monkeypatch.setattr(handlers, "SessionLocal", lambda: db_session)
+    assert handle_reminder_delivery(_claim(db_session, next_job)).outcome == HandlerOutcome.COMPLETED
+    assert db_session.get(Event, pending["id"]).payload["status"] == "alerting"
+    assert job.status == "deadletter" and task.status == "failed"

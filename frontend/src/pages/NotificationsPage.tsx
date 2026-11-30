@@ -24,6 +24,7 @@ interface Notif {
 /** 通知状态中文标签映射 */
 const STATUS_LABELS: Record<string, string> = {
   pending: "待提醒",
+  failed: "投递失败",
   alerting: "提醒中",
   confirmed: "已确认",
   snoozed: "已延时",
@@ -31,6 +32,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 /** 通知状态对应颜色样式 */
 const STATUS_COLORS: Record<string, string> = {
+  failed: "bg-danger-soft text-danger-text",
   pending: "bg-warning-soft text-warning-text",
   alerting: "bg-danger-soft text-danger-text",
   confirmed: "bg-success-soft text-success-text",
@@ -44,7 +46,7 @@ const STATUS_COLORS: Record<string, string> = {
 export default function NotificationsPage() {
   const [notifs, setNotifs] = useState<Notif[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [category, setCategory] = useState<"pending" | "done">("pending");
+  const [category, setCategory] = useState<"pending" | "done" | "failed">("pending");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -74,7 +76,7 @@ export default function NotificationsPage() {
 
   useNotificationListener(() => void refresh());
 
-  const switchCategory = (cat: "pending" | "done") => {
+  const switchCategory = (cat: "pending" | "done" | "failed") => {
     if (activeCategory.current === cat) return;
     activeCategory.current = cat;
     setCategory(cat);
@@ -126,26 +128,13 @@ export default function NotificationsPage() {
         <h2 className="text-lg font-semibold text-content">通知</h2>
         {/* 分类切换 */}
         <div className="flex gap-1 bg-surface-muted rounded-lg p-0.5">
-          <button
-            onClick={() => switchCategory("pending")}
-            className={`px-3 py-1 text-xs rounded-md transition-all ${
-              category === "pending"
-                ? "bg-surface text-content shadow-sm font-medium"
-                : "text-muted hover:text-title"
-            }`}
-          >
-            未执行
-          </button>
-          <button
-            onClick={() => switchCategory("done")}
-            className={`px-3 py-1 text-xs rounded-md transition-all ${
-              category === "done"
-                ? "bg-surface text-content shadow-sm font-medium"
-                : "text-muted hover:text-title"
-            }`}
-          >
-            已执行
-          </button>
+          {(["pending", "failed", "done"] as const).map(cat => (
+            <button key={cat} aria-pressed={category === cat} onClick={() => switchCategory(cat)}
+              className={`px-3 py-1 text-xs rounded-md transition-all ${category === cat
+                ? "bg-surface text-content shadow-sm font-medium" : "text-muted hover:text-title"}`}>
+              {{ pending: "未执行", failed: "投递失败", done: "已执行" }[cat]}
+            </button>
+          ))}
         </div>
       </div>
       {actionError && <p role="alert" className="text-danger-text text-sm">{actionError}</p>}
@@ -178,9 +167,9 @@ export default function NotificationsPage() {
             {/* 创建时间和删除按钮 */}
             <div className="flex items-center justify-between mt-2">
               <div className="text-[10px] text-faint font-mono">{new Date(n.scheduled_at || n.created_at).toLocaleString()}</div>
-              {n.event_type === "reminder_created" && n.status === "alerting" && (
+              {n.event_type === "reminder_created" && (n.status === "alerting" || n.status === "failed") && (
                 <div className="flex gap-2">
-                  <button disabled={busyId !== null} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>
+                  {n.status === "alerting" && <button disabled={busyId !== null} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>}
                   <button disabled={busyId !== null} onClick={() => void handleReminder(n, "snooze")}>5 分钟后提醒</button>
                 </div>
               )}

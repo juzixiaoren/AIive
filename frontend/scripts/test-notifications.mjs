@@ -51,4 +51,13 @@ test("inbox refresh follows the current category after a reminder action and sup
   await reply(7, []);
   assert.match(document.body.textContent, /暂无通知/);
   assert.doesNotMatch(document.body.textContent, /HTTP 503/);
+  await click("投递失败");
+  assert.equal(requests[8].url, "api/notifications?category=failed");
+  await reply(8, [{ ...item, status: "failed" }]);
+  assert.equal(button("确认完成"), undefined);
+  await click("5 分钟后提醒");
+  assert.deepEqual(JSON.parse(requests[9].options.body), { action: "snooze", delay_minutes: 5 });
+  await reply(9, { ok: true });
+  await reply(10, []);
+  assert.match(document.body.textContent, /暂无通知/);
 });

@@ -192,6 +192,10 @@ class SnoozeReminderTool(DatabaseTool):
             包含 snoozed_reminder_id、new_reminder_id、content、delay_minutes 的字典
         """
         from aiive.db.models import Event, Task
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+        from aiive.runtime.reminder_outbox import reminder_sources_visible
+
+        acquire_forget_shared_lock(db)
         event = db.query(Event).filter_by(id=reminder_id).populate_existing().with_for_update().one_or_none()
         if event is None or (event.payload or {}).get("dismissed"):
             return {"ok": False, "error": "Reminder not found"}
@@ -202,7 +206,7 @@ class SnoozeReminderTool(DatabaseTool):
             return {"ok": False, "error": f"Not a reminder event (type={event.event_type})"}
 
         payload = dict(event.payload or {})
-        content = payload.get("content", "提醒")
+        content = payload.get("content") or payload.get("title") or "提醒"
         current_status = str(payload.get("status", ""))
         if current_status == "snoozed":
             return {
@@ -213,7 +217,16 @@ class SnoozeReminderTool(DatabaseTool):
                 "delay_minutes": payload.get("snooze_delay_minutes", delay_minutes),
                 "already_applied": True,
             }
-        if current_status != "alerting":
+        source_event_id = None
+        if current_status == "failed":
+            task_id = payload.get("reminder_task_id") or payload.get("task_id") or event.trace_id
+            original = db.get(Task, task_id)
+            if (original is None or original.task_type != "reminder" or original.status != "failed"
+                    or (original.thread_id or "system") != ctx.thread_id
+                    or not reminder_sources_visible(db, original, event)):
+                return {"ok": False, "error": "Reminder unavailable"}
+            source_event_id = original.source_event_id or event.id
+        elif current_status != "alerting":
             return {"ok": False, "error": f"Reminder status does not allow snooze (status={current_status})"}
 
         # 将当前事件标记为已延期
@@ -227,6 +240,7 @@ class SnoozeReminderTool(DatabaseTool):
             id=str(_uuid.uuid4()),
             task_type="reminder",
             title=content[:255],
+            source_event_id=source_event_id,
             status="pending",
             description=f"延时{delay_minutes}分钟 (原提醒: {reminder_id[:8]})",
             next_check_at=next_check,

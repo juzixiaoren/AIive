@@ -23,6 +23,7 @@ from aiive.db.models import (
     Task,
     Thread,
 )
+from aiive.runtime.reminder_outbox import mark_reminder_delivery_failed
 from aiive.worker.job_types import ENABLED_OUTBOX_JOB_TYPES
 from aiive.worker.handler_registry import HandlerRegistry
 from aiive.worker.outbox_dto import (
@@ -606,9 +607,8 @@ class OutboxWorker:
             if job.job_type == "reminder_delivery":
                 task_id = str((job.payload or {}).get("task_id", ""))
                 task = db.query(Task).filter(Task.id == task_id).with_for_update().first()
-                if task is not None and task.status == "dispatching":
-                    task.status = "failed"
-                    task.last_checked_at = datetime.now(timezone.utc)
+                if task is not None and task.task_type == "reminder" and task.status == "dispatching":
+                    mark_reminder_delivery_failed(db, task, job, datetime.now(timezone.utc))
                     audit_thread_id = task.thread_id or "system"
                     if db.get(Thread, audit_thread_id) is None:
                         audit_thread_id = "system"

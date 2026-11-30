@@ -274,3 +274,41 @@ def test_experience_schema_round_trip(monkeypatch, tmp_path):
         assert table_names <= set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
+
+
+def test_failed_reminder_backfill_is_scoped_and_preserves_payload(monkeypatch, tmp_path):
+    from sqlalchemy.orm import Session
+    from aiive.db.models import Event, Task, Thread
+
+    url = f"sqlite:///{tmp_path / 'reminder_migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "6d9e20b18c4a")
+    engine = create_engine(url)
+    try:
+        with Session(engine) as db:
+            db.add_all([Thread(id="a"), Thread(id="b")])
+            db.add(Task(id="old", task_type="reminder", status="failed", thread_id="a", title="old"))
+            db.flush()
+            samples = [
+                ("current", "a", "reminder_created", {"task_id": "old", "content": "hi"}),
+                ("legacy", "a", "reminder_created", {}),
+                ("dismissed", "a", "reminder_created", {"dismissed": True}),
+                ("confirmed", "a", "reminder_created", {"status": "confirmed"}),
+                ("other-thread", "b", "reminder_created", {}),
+                ("other-kind", "a", "notification_created", {}),
+                ("other-task", "a", "reminder_created", {"task_id": "unrelated"}),
+            ]
+            for key, thread, kind, extra in samples:
+                db.add(Event(id=key, thread_id=thread, trace_id="old", event_type=kind,
+                             payload={"status": "pending", **extra}))
+            db.commit()
+        command.upgrade(config, "c94b1d6ea753")
+        with Session(engine) as db:
+            for key, _, _, extra in samples:
+                expected = {"status": "pending", **extra}
+                if key in ("legacy", "current"):
+                    expected["status"] = "failed"
+                assert db.get(Event, key).payload == expected
+    finally:
+        engine.dispose()

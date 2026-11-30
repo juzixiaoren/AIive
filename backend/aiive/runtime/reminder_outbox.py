@@ -12,9 +12,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from aiive.db.models import OutboxJob, Task
+from aiive.db.models import Event, OutboxJob, Task, Thread
 
 REMINDER_DELIVERY_JOB_TYPE = "reminder_delivery"
 REMINDER_SCHEMA_VERSION = 1
@@ -73,6 +74,48 @@ def build_reminder_delivery_job(task: Task) -> OutboxJob:
     )
 
 
+def reminder_sources_visible(db: Session, task: Task, event: Event | None = None) -> bool:
+    from aiive.forget.source_policy import SourceReferences, blocked_sources_reason
+
+    thread_id = task.thread_id or "system"
+    sources = SourceReferences(thread_ids={thread_id}, thread_times={thread_id: task.created_at})
+    if task.source_event_id:
+        sources.events[task.source_event_id] = None
+    if event is not None:
+        sources.events[event.id] = event.created_at
+    return not blocked_sources_reason(db, sources)
+
+
+def mark_reminder_delivery_failed(db: Session, task: Task, job: OutboxJob, now: datetime) -> None:
+    """Publish the failure in the caller's transaction while it holds the task lock."""
+    from aiive.task_runtime.repository import queue_notification_refresh
+
+    task.status = "failed"
+    task.last_checked_at = now
+    thread_id = task.thread_id or "system"
+    linked_task_id = func.coalesce(
+        Event.payload["reminder_task_id"].as_string(), Event.payload["task_id"].as_string(), Event.trace_id,
+    )
+    events = db.query(Event).filter(
+        Event.event_type == "reminder_created", Event.thread_id == thread_id, linked_task_id == task.id,
+    ).order_by(Event.id).populate_existing().with_for_update().all()
+    if not events and db.get(Thread, thread_id) is not None and reminder_sources_visible(db, task):
+        # Older /tasks reminders may have no inbox row until the first delivery attempt.
+        event = Event(event_type="reminder_created", thread_id=thread_id, trace_id=task.id,
+                      payload={"task_id": task.id, "content": task.title,
+                               "scheduled_at": (job.payload or {}).get("scheduled_at")})
+        db.add(event)
+        events.append(event)
+    changed = False
+    for event in events:
+        payload = event.payload or {}
+        if not payload.get("dismissed") and payload.get("status", "pending") == "pending":
+            event.payload = {**payload, "status": "failed"}
+            changed = True
+    if changed:
+        queue_notification_refresh(db)
+
+
 def claim_reminder_delivery(db: Session, task: Task, now: datetime) -> str:
     """认领一个提醒投递，返回 enqueued / already_dispatching / converged。
 
@@ -90,8 +133,11 @@ def claim_reminder_delivery(db: Session, task: Task, now: datetime) -> str:
             task.status = "dispatching"
             task.last_checked_at = now
             return "already_dispatching"
-        task.status = _TERMINAL_TASK_STATUS.get(existing.status, "failed")
-        task.last_checked_at = now
+        if existing.status in _TERMINAL_TASK_STATUS:
+            task.status = _TERMINAL_TASK_STATUS[existing.status]
+            task.last_checked_at = now
+        else:
+            mark_reminder_delivery_failed(db, task, existing, now)
         return "converged"
 
     db.add(build_reminder_delivery_job(task))

@@ -332,7 +332,7 @@ AIive/
 - `schedule_reminder` — 创建定时提醒
 - `remind_alert` / `confirm_reminder` / `snooze_reminder` — 激活、确认和延期提醒。已移除的提醒无法再次确认或延期，重复延期返回原有的后续提醒。
 - `list_tasks` / `cancel_task` — 任务管理
-- `show_notifications` / `dismiss_notifications` — Agent 可查看最近 20 条未移除的通知，或清除通知。Android 提醒页单独查询最近 50 条待处理提醒。
+- `show_notifications` / `dismiss_notifications` — Agent 可查看最近 20 条未移除的通知，或清除通知。Web 通知页和 Android 提醒页都可以查看“投递失败”。选择“5 分钟后提醒”会创建一次后续提醒，原投递任务保留失败记录。
 
 ### 记忆管理（写入）
 - `remember_or_update` — 记住或更新长期记忆
