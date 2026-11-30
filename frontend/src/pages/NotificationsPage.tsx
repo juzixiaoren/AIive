@@ -1,7 +1,7 @@
 /**
  * 通知页面
  * - 展示系统通知列表（提醒类通知为主）
- * - 支持删除通知（从数据库完整移除）
+ * - 支持移除通知并取消仍在等待的关联提醒
  * - 通知状态包括：待提醒、提醒中、已确认、已延时
  */
 
@@ -46,63 +46,53 @@ export default function NotificationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [category, setCategory] = useState<"pending" | "done">("pending");
   const [loadError, setLoadError] = useState<string | null>(null);
-  /** 刷新请求序号：只采纳最新一次请求的响应，防止快速切换分类时慢响应乱序覆盖 */
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const activeCategory = useRef(category);
   const refreshSeqRef = useRef(0);
 
-  /** 刷新通知列表 */
-  const refresh = (cat?: "pending" | "done") => {
-    const c = cat ?? category;
+  const refresh = async () => {
     const seq = ++refreshSeqRef.current;
-    apiFetch(`api/notifications?category=${c}`)
-      .then(async (r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
-      .then((data: Notif[]) => {
-        if (seq !== refreshSeqRef.current) return;
-        setNotifs(data);
-        setLoadError(null);
-      })
-      .catch((e) => {
-        if (seq !== refreshSeqRef.current) return;
-        setNotifs([]);
-        setLoadError(e instanceof Error ? e.message : "加载失败");
-      });
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const response = await apiFetch(`api/notifications?category=${activeCategory.current}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data: Notif[] = await response.json();
+      if (seq === refreshSeqRef.current) setNotifs(data);
+    } catch (error) {
+      if (seq === refreshSeqRef.current) setLoadError(error instanceof Error ? error.message : "加载失败");
+    } finally {
+      if (seq === refreshSeqRef.current) setLoading(false);
+    }
   };
 
-  // 组件挂载时加载通知列表
   useEffect(() => {
-    refresh();
+    void refresh();
+    return () => { refreshSeqRef.current++; };
   }, []);
 
-  // 后端推送通知变更时即时刷新收件箱（单次 GET，非周期轮询）
-  useNotificationListener(() => refresh());
+  useNotificationListener(() => void refresh());
 
-  /** 切换分类 */
   const switchCategory = (cat: "pending" | "done") => {
+    if (activeCategory.current === cat) return;
+    activeCategory.current = cat;
     setCategory(cat);
-    refresh(cat);
+    setNotifs([]);
+    setActionError(null);
+    void refresh();
   };
 
-  /** 删除通知：调后端 DELETE 接口从数据库完整移除 */
   const handleDelete = async (n: Notif) => {
     setBusyId(n.id);
+    setActionError(null);
     try {
       const res = await apiFetch(`api/notifications/${n.id}`, { method: "DELETE" });
-      if (res.status === 404) {
-        // 已被其他入口删除：直接从列表移除
-        setNotifs((prev) => prev.filter((item) => item.id !== n.id));
-        return;
-      }
-      const data = await res.json();
-      if (data.ok) {
-        setNotifs((prev) => prev.filter((item) => item.id !== n.id));
-        setLoadError(null);
-      } else {
-        setLoadError("删除失败，请重试");
-      }
-    } catch {
-      setLoadError("删除失败：网络错误");
+      if (!res.ok && res.status !== 404) throw new Error(`移除失败 HTTP ${res.status}`);
+      setNotifs(prev => prev.filter(item => item.id !== n.id));
+      await refresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "移除失败");
     } finally {
       setBusyId(null);
     }
@@ -110,16 +100,21 @@ export default function NotificationsPage() {
 
   const handleReminder = async (n: Notif, action: "confirm" | "snooze") => {
     setBusyId(n.id);
+    setActionError(null);
     try {
       const response = await apiFetch(`api/notifications/${encodeURIComponent(n.id)}/reminder`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, delay_minutes: 5 }),
       });
-      if (!response.ok) throw new Error("提醒状态已变化，请刷新后查看。");
-      refresh();
+      if (response.status === 404 || response.status === 409) {
+        setActionError("提醒状态已变化，请查看最新列表。");
+      } else if (!response.ok) {
+        throw new Error(`提醒操作失败 HTTP ${response.status}`);
+      }
+      await refresh();
     } catch (error) {
-      setLoadError(error instanceof Error ? error.message : "提醒操作失败");
+      setActionError(error instanceof Error ? error.message : "提醒操作失败");
     } finally {
       setBusyId(null);
     }
@@ -153,12 +148,14 @@ export default function NotificationsPage() {
           </button>
         </div>
       </div>
+      {actionError && <p role="alert" className="text-danger-text text-sm">{actionError}</p>}
       {loadError && (
         <div className="text-center text-danger-text text-xs py-2 mb-2 bg-danger-soft rounded-lg">
-          {loadError}
+          {loadError} <button className="underline" onClick={() => void refresh()}>重试</button>
         </div>
       )}
-      {notifs.length === 0 && !loadError && (
+      {loading && !notifs.length && <p role="status" className="text-center text-faint py-12">正在加载通知…</p>}
+      {!loading && notifs.length === 0 && !loadError && (
         <div className="text-center text-faint text-sm py-12">暂无通知</div>
       )}
       <div className="flex flex-col gap-2">
@@ -183,16 +180,16 @@ export default function NotificationsPage() {
               <div className="text-[10px] text-faint font-mono">{new Date(n.scheduled_at || n.created_at).toLocaleString()}</div>
               {n.event_type === "reminder_created" && n.status === "alerting" && (
                 <div className="flex gap-2">
-                  <button disabled={busyId === n.id} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>
-                  <button disabled={busyId === n.id} onClick={() => void handleReminder(n, "snooze")}>5 分钟后提醒</button>
+                  <button disabled={busyId !== null} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>
+                  <button disabled={busyId !== null} onClick={() => void handleReminder(n, "snooze")}>5 分钟后提醒</button>
                 </div>
               )}
               <button
-                disabled={busyId === n.id}
+                disabled={busyId !== null}
                 onClick={() => handleDelete(n)}
                 className="text-xs px-2.5 py-1 rounded bg-danger text-on-primary disabled:opacity-50 hover:bg-danger-hover transition-colors"
               >
-                {busyId === n.id ? "…" : "删除"}
+                {busyId === n.id ? "…" : n.event_type === "reminder_created" && n.status === "pending" ? "取消提醒" : "移除"}
               </button>
             </div>
           </div>
