@@ -280,7 +280,7 @@ function AuthenticatedApp({ username }: { username: string }) {
               {tab === "events" && <EventTimeline traceId={traceId} />}
               {tab === "context" && <ContextInspector traceId={traceId} />}
               {tab === "retrieval" && <RetrievalInspector traceId={traceId} />}
-              {tab === "notifs" && <NotificationsPage />}
+              {tab === "notifs" && <NotificationsPage onOpenWork={openWork} />}
               {tab === "developer" && <DeveloperPage selectedTraceId={traceId} />}
             </div>
           )}

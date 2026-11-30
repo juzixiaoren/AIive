@@ -18,6 +18,7 @@ interface Notif {
   event_type: string;
   status: string;
   thread_id: string;
+  agent_task_id?: string | null;
   created_at: string;
   scheduled_at?: string | null;
 }
@@ -44,7 +45,7 @@ const STATUS_COLORS: Record<string, string> = {
 /**
  * 通知页面组件
  */
-export default function NotificationsPage() {
+export default function NotificationsPage({ onOpenWork }: { onOpenWork: (taskId: string) => void }) {
   const [notifs, setNotifs] = useState<Notif[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [category, setCategory] = useState<"pending" | "done" | "failed">("pending");
@@ -156,7 +157,7 @@ export default function NotificationsPage() {
               <div className="text-sm font-medium text-content">{n.title}</div>
               {n.status && (
                 <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${STATUS_COLORS[n.status] || "bg-surface-muted text-muted"}`}>
-                  {STATUS_LABELS[n.status] || n.status}
+                  {n.status === "pending" && n.event_type !== "reminder_created" ? "待处理" : STATUS_LABELS[n.status] || n.status}
                 </span>
               )}
               {n.event_type === "reminder_created" && (
@@ -164,10 +165,15 @@ export default function NotificationsPage() {
               )}
             </div>
             {/* 通知内容 */}
-            <div className="text-xs text-muted mt-1">{n.message}</div>
+            {n.message && n.message !== n.title && <div className="text-xs text-muted mt-1">{n.message}</div>}
             {/* 创建时间和删除按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
               <div className="text-[10px] text-faint font-mono">{new Date(n.scheduled_at || n.created_at).toLocaleString()}</div>
+              {n.agent_task_id && (
+                <button className="text-xs text-primary underline" onClick={() => n.agent_task_id && onOpenWork(n.agent_task_id)}>
+                  打开任务
+                </button>
+              )}
               {n.event_type === "reminder_created" && (n.status === "alerting" || n.status === "failed") && (
                 <div className="flex flex-wrap items-center gap-2">
                   {n.status === "alerting" && <button disabled={busyId !== null} onClick={() => void handleReminder(n, "confirm")}>确认完成</button>}
