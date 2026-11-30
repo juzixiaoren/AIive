@@ -368,7 +368,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"document_id": "str"}, "low", True, False),
         ("search_knowledge", SearchKnowledgeTool, "搜索已导入的文档",
          {"query": "str", "limit": {"type": "int", "description": "默认 5", "minimum": 1, "maximum": 100}}, "low", False, False),
-        ("read_knowledge_chunk", ReadKnowledgeChunkTool, "按搜索命中的 chunk_id 分页读取持久化正文。",
+        ("read_knowledge_chunk", ReadKnowledgeChunkTool, "按 chunk_id 读正文和页码、行号。next_offset 续读当前块；previous_chunk_id / next_chunk_id 从 offset=0 读取同文档相邻块。",
          {"chunk_id": {"type": "str", "minLength": 1, "required": True},
           "offset": {"type": "int", "minimum": 0}, "max_chars": {"type": "int", "minimum": 1, "maximum": 8000}}, "low", False, False),
         # 联网研究

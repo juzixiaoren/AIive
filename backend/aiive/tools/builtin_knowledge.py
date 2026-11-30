@@ -110,17 +110,32 @@ class ReadKnowledgeChunkTool(DatabaseTool):
         from aiive.knowledge.access import document_sources, sources_payload
         from aiive.knowledge.document_status import ACTIVE_STATUSES
 
-        row = db.query(Chunk, Document).join(Document, Document.id == Chunk.document_id).filter(
+        from sqlalchemy import select
+        from sqlalchemy.orm import aliased
+
+        neighbor = aliased(Chunk)
+        same_document = select(neighbor.id).where(neighbor.document_id == Chunk.document_id).correlate(Chunk)
+        previous_id = same_document.where(neighbor.chunk_index < Chunk.chunk_index).order_by(
+            neighbor.chunk_index.desc(),
+        ).limit(1).scalar_subquery()
+        next_id = same_document.where(neighbor.chunk_index > Chunk.chunk_index).order_by(
+            neighbor.chunk_index.asc(),
+        ).limit(1).scalar_subquery()
+        row = db.query(Chunk, Document, previous_id, next_id).join(Document, Document.id == Chunk.document_id).filter(
             Chunk.id == chunk_id, Document.status.in_(ACTIVE_STATUSES),
         ).first()
         if row is None:
             raise ValueError("knowledge_chunk_unavailable")
-        chunk, document = row
+        chunk, document, previous_chunk, next_chunk = row
         sources = document_sources(db, document.id)
         if not references_visible(db, sources):
             raise ValueError("knowledge_chunk_unavailable")
         end = min(len(chunk.content), offset + max_chars)
         return {"ok": True, "chunk_id": chunk.id, "document_id": document.id,
                 "chunk_index": chunk.chunk_index, "heading_path": chunk.heading_path,
+                "source_path": document.source_path, "document_title": document.title,
+                "line_start": chunk.line_start, "line_end": chunk.line_end,
+                "page_start": chunk.page_start, "page_end": chunk.page_end,
+                "previous_chunk_id": previous_chunk, "next_chunk_id": next_chunk,
                 "text": chunk.content[offset:end], "offset": offset,
                 "next_offset": end if end < len(chunk.content) else None, **sources_payload(sources)}

@@ -45,7 +45,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "version": "1.0.0",
         "default_task_type": "document",
         "capabilities": (
-            "read_document", "ingest_document", "search_knowledge", "reindex_document",
+            "read_document", "ingest_document", "search_knowledge", "read_knowledge_chunk", "reindex_document",
             "list_thread_attachments", "read_attachment", "record_attachment_progress",
         ),
         "supported_formats": (
@@ -62,7 +62,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "description": "搜索公开网页、抓取正文并把外部内容作为不可信证据分析。",
         "version": "1.0.0",
         "default_task_type": "web_research",
-        "capabilities": ("web_search", "fetch_web_page", "search_knowledge"),
+        "capabilities": ("web_search", "fetch_web_page", "search_knowledge", "read_knowledge_chunk"),
         "requires_network": True,
         "supported_formats": ("html", "text", "json"),
         "security_notes": (

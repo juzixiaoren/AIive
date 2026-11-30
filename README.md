@@ -354,6 +354,7 @@ Web 记忆页可按内容、类型、生命周期状态和固定标记查找历�
 ### 知识库
 - `ingest_document` — 导入文档到知识库
 - `search_knowledge` — 搜索已导入文档
+- `read_knowledge_chunk` — 从命中处向前或向后读同一文档，返回正文、章节、行号以及可用的页码
 - `reindex_document` — 从内容寻址原文重建索引
 
 ### 联网研究

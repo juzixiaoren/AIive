@@ -423,16 +423,23 @@ def search_chunks(db: Session, query: str, limit: int = 5) -> list[dict[str, Any
     depth = min(limit * 4, 100)
     lexical_hits = _lexical_chunk_hits(db, normalized, depth)
     vector_hits = _vector_chunk_hits(db, query.strip(), depth)
-    fused = _fuse_chunk_hits(lexical_hits, vector_hits, limit)
+    ranked = _fuse_chunk_hits(lexical_hits, vector_hits)
+    visible = []
     visible_sources = {}
-    for hit in fused:
+    blocked_documents = set()
+    for hit in ranked:
         document_id = str(hit["document_id"])
-        if document_id in visible_sources:
+        if document_id in blocked_documents:
             continue
-        sources = document_sources(db, document_id)
-        if references_visible(db, sources):
+        if document_id not in visible_sources:
+            sources = document_sources(db, document_id)
+            if not references_visible(db, sources):
+                blocked_documents.add(document_id)
+                continue
             visible_sources[document_id] = sources_payload(sources)
-    visible = [hit for hit in fused if str(hit["document_id"]) in visible_sources]
+        visible.append(hit)
+        if len(visible) == limit:
+            break
     return [{**hit, **visible_sources[str(hit["document_id"])]} for hit in _expand_neighbor_hits(db, visible)]
 
 
@@ -579,7 +586,6 @@ def _expand_neighbor_hits(
 def _fuse_chunk_hits(
     lexical_hits: list[dict[str, Any]],
     vector_hits: list[dict[str, Any]],
-    limit: int,
 ) -> list[dict[str, Any]]:
     """RRF 融合两路命中并按 chunk_id 去重；词法命中保留 matched_terms。"""
     scores: dict[str, float] = {}
@@ -598,7 +604,7 @@ def _fuse_chunk_hits(
         merged.values(),
         key=lambda hit: scores[str(hit["chunk_id"])],
         reverse=True,
-    )[:limit]
+    )
     for hit in ranked:
         hit["hybrid_score"] = round(scores[str(hit["chunk_id"])], 6)
     return ranked

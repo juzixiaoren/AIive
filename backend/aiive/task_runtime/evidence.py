@@ -51,7 +51,7 @@ FULL_OBSERVATION_TOOLS = frozenset({
     "read_file", "shell_session", "run_selfdev_repair",
     "read_attachment", "list_thread_attachments", "record_attachment_progress",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence",
-    "read_document", "read_knowledge_chunk",
+    "read_document", "search_knowledge", "read_knowledge_chunk",
     "fetch_web_page", "get_runtime_identity", "get_task_pr_status",
 })
 
