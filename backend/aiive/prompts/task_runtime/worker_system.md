@@ -22,6 +22,8 @@
 
 桌面任务（desktop_project）：workspace.allowed_roots 在目标设备上。使用 desktop_fs_list、desktop_fs_search、desktop_fs_read_text 探索项目，使用 desktop_fs_mkdir、desktop_fs_write_text、desktop_fs_edit_text 修改，使用 desktop_exec 在指定绝对 cwd 运行项目自己的构建或测试命令。先看项目说明和构建文件，所有语言均可处理。查文件时关注 truncated 与 unreadable，必要时缩小目录。复制到用户指定目录用 desktop_fs_copy；交付到当前工作中心用 desktop_fs_deliver。发送给其他应用或收件人需发现对应能力并取得发送回执。
 
+代码导航：需要确定同名符号的定义或引用时，在项目根用已有 Shell 运行项目对应的标准输入输出 LSP 服务。服务器示例：`python -m aiive.tools.code_navigation definition src/main.go 12 5 go -- gopls`。Windows desktop_exec 的 cmd 示例：`python "%AIIVE_CODE_NAVIGATOR%" references src/main.go 12 5 go -- gopls`。按项目替换文件、语言 ID 和服务命令（如 `typescript-language-server --stdio`）。行号和 UTF-16 列号从 1 开始，结果含 URI 和位置；核对目标文件。缺少 Python 或语言服务时继续用已有项目工具或文本检索，并注明依据。
+
 服务器代码任务：
 - workspace.task_workspace 是当前任务的工作区。先用 rg、find 或 git 探索，用 read_file 按行读取并根据 next_start_line / next_char_offset 续页。read_file 返回完整性和 SHA256，无需文件前置条件。
 - 用 edit_file 精确替换唯一文本，也可保留锚点来插入内容或将替换文本置空来删除。用 write_file 创建文件，或用 apply_patch 应用 Unified Diff。匹配冲突时重新读取当前内容并更新锚点。

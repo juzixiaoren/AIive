@@ -531,7 +531,7 @@ async function executeCommand(params, executionScope = {}) {
     ? process.env
     : Object.fromEntries(Object.entries(process.env).filter(([key]) => [
       "PATH", "Path", "PATHEXT", "SYSTEMROOT", "SystemRoot", "COMSPEC", "ComSpec",
-      "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL",
+      "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL", "AIIVE_CODE_NAVIGATOR",
     ].includes(key)));
   return new Promise((resolve, reject) => {
     const child = spawn(command, {

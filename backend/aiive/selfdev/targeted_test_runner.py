@@ -23,6 +23,7 @@ CODING_TEST = "tests/unit/backend/test_coding_workspace.py"
 WORKER_CONTRACT_TEST = "tests/integration/backend/test_agent_contract_recovery.py"
 SELFDEV_FLOW_TEST = "tests/integration/backend/test_selfdev_workspace_release.py"
 TEST_MAPPING = {
+    "backend/aiive/tools/code_navigation.py": ["tests/unit/backend/test_code_navigation.py"],
     "backend/aiive/selfdev/git": ["tests/unit/backend/test_github_selfdev.py"],
     "backend/aiive/source_snapshot.py": [CODING_TEST, SELFDEV_FLOW_TEST],
     "backend/aiive/core/function_calling.py": [

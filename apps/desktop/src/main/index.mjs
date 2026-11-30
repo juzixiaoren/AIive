@@ -91,6 +91,9 @@ function startNodeHost() {
       AIIVE_DESKTOP_NODE_NAME: process.env.AIIVE_DESKTOP_NODE_NAME || app.getName(),
       AIIVE_DESKTOP_BACKEND_URL: backendUrl,
       AIIVE_DESKTOP_APP_VERSION: app.getVersion(),
+      AIIVE_CODE_NAVIGATOR: app.isPackaged
+        ? path.join(process.resourcesPath, "code_navigation.py")
+        : path.resolve(desktopRoot, "../../backend/aiive/tools/code_navigation.py"),
       AIIVE_AUTH_ACCESS_TOKEN: authToken,
       AIIVE_AUTH_ENABLED: process.env.AIIVE_AUTH_ENABLED || "",
     },

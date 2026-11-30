@@ -12,6 +12,7 @@ module.exports = {
     asar: { unpack: "src/node-host/**" },
     icon: platformIcon,
     extraResource: [
+      path.join(projectRoot, "backend/aiive/tools/code_navigation.py"),
       path.join(projectRoot, "assets/branding/aiive-app-icon.png"),
     ],
   },

@@ -80,7 +80,11 @@ Worker 可用 `read_text_file` 或只读 Shell 读取已授权的项目根。
 
 它**不提供写能力**。所有修改仍然只能走 `PatchExecutor`。
 
-### 安全边界
+### 代码导航
+
+需要区分同名函数时，Worker 可以从项目根调用语义导航。例如 `python -m aiive.tools.code_navigation references src/main.go 12 5 go -- gopls`，将 `references` 换成 `definition` 可跳转到定义。Windows 桌面端在 `desktop_exec` 中使用 `python "%AIIVE_CODE_NAVIGATOR%"` 作为命令前缀。需要目标设备上可用的 Python 3.10+ 和项目相应的 stdio 语言服务。参数依次为操作、文件、行、UTF-16 列、语言 ID 和启动命令。行列从 1 开始，每次最多返回 200 个位置。
+
+### ProjectReader 的读取边界
 
 - 拒绝绝对路径、`..` 穿越、符号链接逃逸（`Path.resolve()` + `is_relative_to`）；
 - 拒绝 `.env`（保留 `.env.example`）、后缀 `.pem/.key/.p12/.pfx/.sqlite/.sqlite3/.db/.log`、
