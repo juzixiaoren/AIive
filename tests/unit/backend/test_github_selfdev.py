@@ -223,6 +223,35 @@ def test_publisher_http_pr_and_ci_receipts(monkeypatch):
         publisher.github_request("abc", request)
 
 
+@pytest.mark.parametrize(("last_id", "conclusion", "ci"), [
+    (101, "success", "passed"), (101, "failure", "failed"),
+    (101, None, "pending"), (100, "success", "pending"),
+])
+def test_publisher_includes_checks_beyond_first_page(monkeypatch, last_id, conclusion, ci):
+    from aiive.selfdev import github_publisher as publisher
+
+    def check(identifier, outcome):
+        return {"id": identifier, "name": str(identifier), "conclusion": outcome,
+                "status": "completed" if outcome else "in_progress", "output": {"annotations_count": 0}}
+
+    def github(req):
+        if req.url.path.endswith("/pulls"):
+            return httpx.Response(200, json=[{"number": 7, "state": "open", "head": {"sha": "a" * 40}}])
+        page = int(req.url.params["page"])
+        rows = [check(i, "success") for i in range(1, 101)] if page == 1 else [check(last_id, conclusion)]
+        return httpx.Response(200, json={"total_count": 101, "check_runs": rows})
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    result = publisher.github_request("abc")
+    assert result["ci"] == ci
+    assert result["checks_total"] == 101 and len(result["checks"]) == 100 and result["checks_truncated"]
+    if conclusion != "success":
+        assert result["checks"][0]["name"] == "101"
+
+
 def test_finish_waits_for_ci_of_the_published_workspace(repo):
     from datetime import timedelta
     from aiive.db.models import AgentTask

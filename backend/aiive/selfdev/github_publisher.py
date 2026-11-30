@@ -176,21 +176,38 @@ def github_request(task: str, request: PublishRequest | None = None) -> dict[str
         if not pr:
             raise HTTPException(404, "task_pull_request_not_found")
         result = receipt(repo, pr)
-        response = api.get(f"commits/{result['head']}/check-runs", params={"per_page": 100})
-        response.raise_for_status()
-        checks = response.json()
+        runs: dict[int, dict[str, Any]] = {}
+        page = 1
+        total = 0
+        while True:
+            response = api.get(f"commits/{result['head']}/check-runs", params={"per_page": 100, "page": page})
+            response.raise_for_status()
+            checks = response.json()
+            total = max(total, checks["total_count"])
+            batch = checks["check_runs"]
+            runs.update((row["id"], row) for row in batch)
+            if len(batch) < 100 or page * 100 >= total:
+                break
+            page += 1
+
+        def priority(row: dict[str, Any]) -> int:
+            if row["status"] != "completed":
+                return 1
+            return 2 if row["conclusion"] in {"success", "neutral", "skipped"} else 0
+
+        ordered = sorted(runs.values(), key=priority)
         result["checks"] = [{"name": row["name"], "status": row["status"], "conclusion": row["conclusion"],
                              "url": row.get("html_url")}
-                            for row in checks["check_runs"]]
-        result["checks_truncated"] = checks["total_count"] > len(result["checks"])
-        rows = result["checks"]
-        if any(row["status"] == "completed" and row["conclusion"] not in {"success", "neutral", "skipped"} for row in rows):
+                            for row in ordered[:100]]
+        result["checks_total"] = total
+        result["checks_truncated"] = total > len(result["checks"])
+        if ordered and priority(ordered[0]) == 0:
             result["ci"] = "failed"
-        elif rows and not result["checks_truncated"] and all(row["status"] == "completed" for row in rows):
+        elif ordered and len(runs) == total and priority(ordered[0]) == 2:
             result["ci"] = "passed"
         else:
             result["ci"] = "pending"
-        for row in checks["check_runs"]:
+        for row in ordered:
             if row["conclusion"] in {"failure", "timed_out"} and row["output"]["annotations_count"]:
                 annotations = api.get(f"check-runs/{int(row['id'])}/annotations", params={"per_page": 10})
                 annotations.raise_for_status()
