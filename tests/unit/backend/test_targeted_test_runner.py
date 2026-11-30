@@ -94,6 +94,25 @@ class TestTargetedTestRunner:
         assert result["status"] == "deferred" and result["failed"] == 0 and result["deferred"] == 2
         assert result["missing_capabilities"] == ["docker_cli"]
 
+    def test_mobile_web_and_shared_changes_validate_their_consumers(self, tmp_path, monkeypatch):
+        runner = TargetedTestRunner(tmp_path)
+        builds = []
+
+        def npm_checks(directory, scripts, *, install):
+            assert install and "build" in scripts
+            builds.append(directory)
+            return [{"file": directory, "result": "failed" if directory == "apps/android" else "passed"}]
+
+        monkeypatch.setattr(runner, "_npm_checks", npm_checks)
+        result = runner.run_for_changed_files(["apps/android/src/App.tsx"])
+        assert builds == ["apps/android"] and result["status"] == "failed"
+        builds.clear()
+        result = runner.run_for_changed_files(["shared/work/types.ts", "apps/android/src/App.tsx"])
+        assert builds == ["frontend", "apps/android"] and result["status"] == "failed"
+        builds.clear()
+        result = runner.run_for_changed_files(["apps/android/android/app/build.gradle"])
+        assert not builds and not result["ok"]
+
     def test_docker_validation_failure_is_distinct_from_missing_buildx(self, tmp_path, monkeypatch):
         runner = TargetedTestRunner(tmp_path)
         monkeypatch.setattr(shutil, "which", lambda name: "docker")

@@ -139,6 +139,9 @@ class TargetedTestRunner:
             checks.extend(self._npm_checks("frontend", [*(matching or scripts), "build"], install=True))
         if desktop:
             checks.extend(self._npm_checks("apps/desktop", ["test:node-host"]))
+        if any(path.startswith(("apps/android/", "shared/")) and not path.startswith("apps/android/android/")
+               for path in paths):
+            checks.extend(self._npm_checks("apps/android", ["build"], install=True))
         if shell_scripts:
             from aiive.tools.local_shell import resolve_bash
 

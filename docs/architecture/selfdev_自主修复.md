@@ -161,6 +161,8 @@ Worker 可用 `read_text_file` 或只读 Shell 读取已授权的项目根。
 
 ## 7. 安全门与受控晋升
 
+候选槽验证会对 Android Web 客户端变更运行 `apps/android` 的 `npm run build`（TypeScript 检查和 Vite 构建）。修改 `shared/` 时，浏览器端和 Android Web 客户端都会参与验证。Android 原生工程需要单独的 Gradle 验证。
+
 - 测试通过后，`run_gate=True`（默认）调用 `evaluate_promotion_gate(slot_root)`：
   内核契约 + Replay Eval + 候选子进程评测，任一失败/异常一律阻断；
 - `promote=True` 时才调用 `ReleaseManager.promote()`。该入口**自己会再跑一次安全门**
