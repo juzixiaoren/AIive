@@ -311,6 +311,8 @@ class ListRemindersTool(DatabaseTool):
     def _run(self, db: Session, ctx: RunContext | None, status: str = "", cursor: str = "", limit: int = 25):
         from aiive.db.models import Event, Task
 
+        from aiive.runtime.reminder_outbox import reminder_event_task_id
+
         thread_id = require_ctx(ctx, "list_reminders").thread_id
         query = db.query(Task).filter_by(thread_id=thread_id, task_type="reminder")
         if status:
@@ -322,11 +324,12 @@ class ListRemindersTool(DatabaseTool):
             query = query.filter(tuple_(Task.created_at, Task.id) < (datetime.fromisoformat(instant), task_id))
         rows = query.order_by(Task.created_at.desc(), Task.id.desc()).limit(limit + 1).all()
         page = rows[:limit]
-        events = db.query(Event).filter(
-            Event.event_type == "reminder_created", Event.trace_id.in_([task.id for task in page]),
+        linked_id = reminder_event_task_id()
+        events = db.query(linked_id, Event).filter(
+            Event.event_type == "reminder_created", linked_id.in_([task.id for task in page]),
             Event.thread_id == thread_id,
-        ).order_by(Event.created_at.asc()).all()
-        by_task = {event.trace_id: event for event in events}
+        ).order_by(Event.created_at.asc(), Event.id.asc()).all()
+        by_task = {task_id: event for task_id, event in events}
         return {
             "items": [
                 {"task_id": task.id, "title": task.title, "status": task.status,

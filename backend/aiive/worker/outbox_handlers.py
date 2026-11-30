@@ -41,6 +41,8 @@ from aiive.memory.memory_extractor import UnifiedMemoryExtractor
 from aiive.memory.memory_types import MemoryProposal
 from aiive.memory.memory_write_service import MemoryBatchWriteError, MemoryWriteService
 from aiive.prompts import get_prompt_registry
+from aiive.runtime.reminder_outbox import delivery_inbox_event, reminder_event_task_id
+from aiive.runtime.thread_bootstrap import SYSTEM_THREAD_ID
 from aiive.retrieval.index_rebuild import handle_retrieval_index_rebuild
 from aiive.worker.outbox_payload_contract import is_redacted_payload
 from aiive.worker.job_source_guard import guard_job_sources_visible
@@ -514,14 +516,16 @@ def handle_reminder_delivery(claimed: ClaimedJob) -> HandlerResult:
             return HandlerResult(HandlerOutcome.COMPLETED, f"reminder_{task.status}")
         if task.task_type != "reminder" or task.status != "dispatching":
             return HandlerResult(HandlerOutcome.NON_RETRYABLE, terminal_reason="invalid_reminder_task_status")
-        reminder = db.query(Event).filter_by(
-            event_type="reminder_created", trace_id=task_id,
-        ).order_by(Event.created_at.desc()).populate_existing().with_for_update().first()
+        inbox = db.query(Event).filter(
+            Event.event_type == "reminder_created", Event.thread_id == (task.thread_id or SYSTEM_THREAD_ID),
+            reminder_event_task_id() == task_id,
+        ).order_by(Event.created_at.desc(), Event.id.desc()).populate_existing().with_for_update()
+        # The normal path uses the indexed trace. Older events may link only through their payload.
+        reminder = inbox.filter(Event.trace_id == task_id).first()
         if reminder is None:
-            # Some older tasks were created through /tasks without an inbox event.
-            reminder = Event(event_type="reminder_created", trace_id=task_id, thread_id=task.thread_id,
-                             payload={"task_id": task_id, "title": task.title, "content": task.title,
-                                      "scheduled_at": fresh.payload.get("scheduled_at")})
+            reminder = inbox.first()
+        if reminder is None:
+            reminder = delivery_inbox_event(task, fresh.payload.get("scheduled_at"))
             db.add(reminder)
         payload = dict(reminder.payload or {})
         status = payload.get("status", "pending")

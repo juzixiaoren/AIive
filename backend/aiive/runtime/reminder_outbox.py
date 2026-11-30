@@ -16,6 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from aiive.db.models import Event, OutboxJob, Task, Thread
+from aiive.runtime.thread_bootstrap import SYSTEM_THREAD_ID
 
 REMINDER_DELIVERY_JOB_TYPE = "reminder_delivery"
 REMINDER_SCHEMA_VERSION = 1
@@ -64,7 +65,7 @@ def build_reminder_delivery_job(task: Task) -> OutboxJob:
             "operation_id": operation_id,
             "task_id": task.id,
             "task_type": task.task_type,
-            "thread_id": task.thread_id or "system",
+            "thread_id": task.thread_id or SYSTEM_THREAD_ID,
             "title": task.title,
             "content": task.title,
             "scheduled_at": task.next_check_at.isoformat() if task.next_check_at else None,
@@ -74,10 +75,22 @@ def build_reminder_delivery_job(task: Task) -> OutboxJob:
     )
 
 
+def reminder_event_task_id():
+    """Resolve current and legacy reminder links using the same precedence."""
+    return func.coalesce(
+        Event.payload["reminder_task_id"].as_string(), Event.payload["task_id"].as_string(), Event.trace_id,
+    )
+
+
+def delivery_inbox_event(task: Task, scheduled_at: object) -> Event:
+    return Event(event_type="reminder_created", thread_id=task.thread_id or SYSTEM_THREAD_ID, trace_id=task.id,
+                 payload={"task_id": task.id, "title": task.title, "content": task.title, "scheduled_at": scheduled_at})
+
+
 def reminder_sources_visible(db: Session, task: Task, event: Event | None = None) -> bool:
     from aiive.forget.source_policy import SourceReferences, blocked_sources_reason
 
-    thread_id = task.thread_id or "system"
+    thread_id = task.thread_id or SYSTEM_THREAD_ID
     sources = SourceReferences(thread_ids={thread_id}, thread_times={thread_id: task.created_at})
     if task.source_event_id:
         sources.events[task.source_event_id] = None
@@ -92,18 +105,13 @@ def mark_reminder_delivery_failed(db: Session, task: Task, job: OutboxJob, now: 
 
     task.status = "failed"
     task.last_checked_at = now
-    thread_id = task.thread_id or "system"
-    linked_task_id = func.coalesce(
-        Event.payload["reminder_task_id"].as_string(), Event.payload["task_id"].as_string(), Event.trace_id,
-    )
+    thread_id = task.thread_id or SYSTEM_THREAD_ID
     events = db.query(Event).filter(
-        Event.event_type == "reminder_created", Event.thread_id == thread_id, linked_task_id == task.id,
+        Event.event_type == "reminder_created", Event.thread_id == thread_id, reminder_event_task_id() == task.id,
     ).order_by(Event.id).populate_existing().with_for_update().all()
     if not events and db.get(Thread, thread_id) is not None and reminder_sources_visible(db, task):
         # Older /tasks reminders may have no inbox row until the first delivery attempt.
-        event = Event(event_type="reminder_created", thread_id=thread_id, trace_id=task.id,
-                      payload={"task_id": task.id, "content": task.title,
-                               "scheduled_at": (job.payload or {}).get("scheduled_at")})
+        event = delivery_inbox_event(task, (job.payload or {}).get("scheduled_at"))
         db.add(event)
         events.append(event)
     changed = False

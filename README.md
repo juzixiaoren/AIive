@@ -329,7 +329,7 @@ AIive/
 - `echo` — 回显输入消息
 
 ### 提醒/任务
-- `schedule_reminder` — 创建定时提醒
+- `schedule_reminder` — 在当前会话创建定时提醒。通过 `POST /api/tasks` 创建的独立提醒投递到系统线程，也可在通知页查看。
 - `remind_alert` / `confirm_reminder` / `snooze_reminder` — 激活、确认和延期提醒。已移除的提醒无法再次确认或延期，重复延期返回原有的后续提醒。
 - `list_tasks` / `cancel_task` — 任务管理
 - `show_notifications` / `dismiss_notifications` — Agent 可查看最近 20 条未移除的通知，或清除通知。Web 通知页和 Android 提醒页都可以查看“投递失败”。选择“5 分钟后提醒”会创建一次后续提醒，原投递任务保留失败记录。

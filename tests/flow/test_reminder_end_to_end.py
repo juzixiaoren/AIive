@@ -155,8 +155,8 @@ def test_legacy_durable_task_gets_one_notification(db_session, monkeypatch):
     assert event.payload["status"] == "alerting"
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch, legacy):
+@pytest.mark.parametrize("inbox", ["current", "missing", "legacy_link"])
+def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch, inbox):
     """生产注册可发现提醒 Handler；重试耗尽后 Task 与 Job 原子失败。"""
     import aiive.worker.outbox_worker as worker_module
 
@@ -168,8 +168,12 @@ def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch, legac
     monkeypatch.setattr(worker_module, "SessionLocal", lambda: db_session)
     task = _create_due_reminder(db_session)
     task_id = task.id
-    if legacy:
-        db_session.query(Event).filter_by(event_type="reminder_created", trace_id=task_id).delete()
+    old_event = db_session.query(Event).filter_by(event_type="reminder_created", trace_id=task_id).one()
+    if inbox == "missing":
+        db_session.delete(old_event)
+    elif inbox == "legacy_link":
+        old_event.trace_id = "older-trace"
+    db_session.flush()
     enqueue_due_tasks(db_session)
     db_session.commit()
     job = db_session.query(OutboxJob).filter(OutboxJob.job_type == "reminder_delivery").one()
@@ -227,3 +231,28 @@ def test_registry_and_deadletter_mark_task_failed(db_session, monkeypatch, legac
     assert handle_reminder_delivery(_claim(db_session, next_job)).outcome == HandlerOutcome.COMPLETED
     assert db_session.get(Event, pending["id"]).payload["status"] == "alerting"
     assert job.status == "deadletter" and task.status == "failed"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_api_reminder_without_chat_delivers_to_system_inbox(db_session, monkeypatch, legacy):
+    from aiive.api.routes_tasks import CreateTaskRequest, create_task
+    from aiive.runtime.thread_bootstrap import SYSTEM_THREAD_ID
+    from aiive.worker import outbox_handlers as handlers
+
+    db_session.merge(Thread(id=SYSTEM_THREAD_ID, title="system"))
+    task_id = create_task(CreateTaskRequest(task_type="reminder", title="system reminder"), db_session)["id"]
+    task = db_session.get(Task, task_id)
+    if legacy:
+        task.thread_id = None
+        db_session.flush()
+    else:
+        assert task.thread_id == SYSTEM_THREAD_ID
+    enqueue_due_tasks(db_session)
+    job = db_session.query(OutboxJob).filter_by(trace_id=task_id).one()
+    claimed = _claim(db_session, job)
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    monkeypatch.setattr(handlers, "SessionLocal", lambda: db_session)
+    assert handle_reminder_delivery(claimed).outcome == HandlerOutcome.COMPLETED
+    assert handle_reminder_delivery(claimed).outcome == HandlerOutcome.COMPLETED
+    event = db_session.query(Event).filter_by(trace_id=task_id, event_type="reminder_created").one()
+    assert event.thread_id == SYSTEM_THREAD_ID and event.payload["status"] == "alerting"

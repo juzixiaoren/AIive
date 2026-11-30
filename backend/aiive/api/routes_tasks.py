@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from aiive.db.base import get_db
 from aiive.runtime.task_manager import TaskManager
+from aiive.runtime.thread_bootstrap import SYSTEM_THREAD_ID
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
@@ -55,6 +56,7 @@ def create_task(request: CreateTaskRequest, db: Session = Depends(get_db)):
             condition=request.condition,
             next_check_at=datetime.now(timezone.utc),
         )
+        task.thread_id = SYSTEM_THREAD_ID
         db.commit()
         return {"id": task.id, "title": task.title, "status": task.status, "task_type": task.task_type}
     except Exception:
