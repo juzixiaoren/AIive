@@ -389,18 +389,20 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "expected_content_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "description": "续读时传入上一页的 content_hash。"},
          }, "low", False, False),
         # MCP 集成
-        ("search_mcp", SearchMcpTool, "按关键词搜索官方 MCP Registry 和内置目录；检查 installable、固定版本和启动参数。",
-         {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
+        ("search_mcp", SearchMcpTool, "搜索官方 Registry、npm、GitHub 与内置 MCP。可明确提供 npm_package（name@固定版本）。检查各来源统计、installable 和权限。",
+         {"goal": {"type": "str", "maxLength": 200}, "npm_package": {"type": "str", "maxLength": 200}}, "low", False, False),
         ("install_mcp_sandbox", InstallMcpSandboxTool, "安装发现的固定版本；用 manage_mcp_capability 验证并启用，再发现其工具。",
          {
              "candidate_name": {"type": "str", "minLength": 1, "required": True},
              "version": {"type": "str", "minLength": 1, "required": True},
+             "candidate_descriptor_hash": {"type": "str", "description": "动态候选必填，使用 search_mcp 返回的 descriptor_hash"},
+             "registry_version": {"type": "str", "description": "官方 Registry 服务器版本，使用 search_mcp 的 registry_version"},
              "launch_args": {"type": "list", "description": "例如 filesystem MCP 的允许根目录"},
              "env_keys": {"type": "list", "description": "仅透传 catalog 声明或用户明确授权的环境变量名"},
          }, "high", True, False),
         ("manage_mcp_capability", ManageMcpCapabilityTool, "按 capability_id 验证、启用或停用已安装的 MCP。",
          {"capability_id": {"type": "str", "required": True}, "action": {"type": "str", "enum": ["verify", "enable", "disable"], "required": True}}, "high", True, False),
-        ("plan_capability", PlanCapabilityTool, "搜索官方 Registry 和内置 MCP 目录，生成风险与安装计划。",
+        ("plan_capability", PlanCapabilityTool, "搜索 MCP 候选并生成风险与安装计划。",
          {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
         # 自进化
         ("create_selfdev_plan", CreateSelfdevPlanTool, "收集当前工作区的规划上下文，Worker 负责制定计划。",
@@ -487,6 +489,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         )
         if cap_id in {"publish_task_pr", "get_task_pr_status"}:
             safety = replace(safety, timeout_seconds=200)
+        if cap_id in {"search_mcp", "plan_capability"}:
+            safety = replace(safety, timeout_seconds=120)
+        if cap_id == "install_mcp_sandbox":
+            from aiive.mcp.installer import NPM_INSTALL_TIMEOUT_SECONDS
+
+            safety = replace(safety, timeout_seconds=NPM_INSTALL_TIMEOUT_SECONDS + 60)
         if cap_id == "shell_session":
             # The bounded wait fits inside the ordinary Action and resource leases.
             safety = replace(safety, timeout_seconds=MAX_WAIT_SECONDS + 10)

@@ -45,7 +45,8 @@ def worker_resident_ids(task_type: str, *, has_workspace: bool = False) -> tuple
         return ("desktop_fs_list", "desktop_fs_search", "desktop_fs_read_text", "desktop_fs_write_text",
                 "desktop_fs_edit_text", "desktop_fs_deliver", *[key for key in WORKER_RESIDENT_CAPABILITIES if key != "run_shell"])
     if task_type in SELFDEV_TASK_TYPES:
-        return (*CODING_CAPABILITIES, *SELFDEV_CAPABILITIES, *WORKER_RESIDENT_CAPABILITIES)
+        return (*(key for key in CODING_CAPABILITIES if key != "shell_session"), *SELFDEV_CAPABILITIES,
+                *(key for key in WORKER_RESIDENT_CAPABILITIES if key != "desktop_exec"))
     if has_workspace or task_type in CODING_TASK_TYPES:
         return (*CODING_CAPABILITIES, *WORKER_RESIDENT_CAPABILITIES)
     return WORKER_RESIDENT_CAPABILITIES

@@ -86,9 +86,10 @@ class CapabilityPlanner:
         query = " ".join(keywords)
         candidates = search_mcp_candidates(query)
         if self.include_registry:
-            from aiive.mcp.official_registry import search
-            remote, _ = search(query)
-            candidates = [item for item in remote if item.installable] + candidates
+            from aiive.mcp.discovery import discover
+
+            remote, _ = discover(query)
+            candidates = [item for item in remote if item.installable]
         return [
             {
                 "name": c.name, "source": c.source, "version": c.version,

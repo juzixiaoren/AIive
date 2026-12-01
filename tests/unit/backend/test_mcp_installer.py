@@ -1,33 +1,32 @@
-"""测试 MCP 安装器——沙箱安装记账、版本管理和冒烟状态机。
-
-installer 现在执行真实 npm 安装（白名单校验 + npm install + bin 入口解析）。
-本文件 monkeypatch 掉 npm 执行环节（installer._run_npm_install）与包名白名单
-（discovery.allowed_npm_packages），只验证 DB 记账、哈希变更→needs_review、
-冒烟状态机等语义；真实 npm/node 链路由
-backend/scripts/smoke/smoke_mcp_real.py 手动集成脚本覆盖。
-"""
+"""Test MCP install bookkeeping and smoke transitions with a fake npm runner."""
 import pytest
 
 from aiive.api.routes_mcp_install import SmokeRequest, smoke_capability
 from aiive.db.models import Capability, CapabilityVersion, MCPInstallRecord
-from aiive.mcp import discovery as discovery_mod
+from aiive.mcp.discovery import MCPServerCandidate
 from aiive.mcp import installer as installer_mod
 from aiive.mcp.installer import install_sandbox, run_smoke
 from aiive.mcp.runtime_client import MCPToolResult
 
-# 各用例使用的测试包名（monkeypatch 进白名单）
-_TEST_PACKAGES = {
-    "test-server", "test2", "test3", "same", "changed", "test", "srv", "srv2",
-}
+@pytest.fixture
+def resolved_npm(monkeypatch, tmp_path):
+    def resolve(name, version, *_):
+        package = "test" if name in {"smoke-test", "fail-test", "retry-test", "active-one"} else name
+        return MCPServerCandidate(name, "official_reference", version, "", "stdio", f"npm:{package}"), ""
+
+    monkeypatch.setattr(installer_mod, "resolve_candidate", resolve)
+    monkeypatch.setattr(installer_mod.community, "npm_candidate",
+                        lambda name, version: resolve(name, version)[0])
+    monkeypatch.setattr(installer_mod, "SANDBOX_ROOT", tmp_path / "mcp_sandbox")
 
 
 @pytest.fixture
-def fake_npm(monkeypatch, tmp_path):
-    """替换真实 npm 执行：返回伪造入口 js；并放行测试包名白名单。"""
+def fake_npm(monkeypatch, tmp_path, resolved_npm):
+    """替换真实 npm 执行：返回伪造入口 js。"""
     entry = tmp_path / "index.js"
     entry.write_text("// fake mcp server entry", encoding="utf-8")
 
-    def _fake_npm_install(package_name, version, sandbox_dir):
+    def _fake_npm_install(package_name, version, sandbox_dir, *_):
         return {
             "ok": True,
             "entry_js": str(entry),
@@ -36,10 +35,6 @@ def fake_npm(monkeypatch, tmp_path):
         }
 
     monkeypatch.setattr(installer_mod, "_run_npm_install", _fake_npm_install)
-    monkeypatch.setattr(
-        discovery_mod, "allowed_npm_packages",
-        lambda: _TEST_PACKAGES | {"real-catalog-placeholder"},
-    )
     return entry
 
 
@@ -129,10 +124,10 @@ class TestMCPInstaller:
         cap = db_session.query(Capability).filter(Capability.capability_id == "mcp:changed").first()
         assert cap.state == "needs_review"
 
-    def test_rejects_package_not_in_whitelist(self, db_session, monkeypatch):
-        """非白名单包必须被拒绝，且不触发 npm 执行。"""
+    def test_rejects_unknown_candidate_identity(self, db_session, monkeypatch):
+        """无法验证身份的候选必须被拒绝，且不触发 npm 执行。"""
         def _must_not_run(*args, **kwargs):
-            raise AssertionError("非白名单包不应触发 npm install")
+            raise AssertionError("未知候选不应触发 npm install")
 
         monkeypatch.setattr(installer_mod, "_run_npm_install", _must_not_run)
         result = install_sandbox(
@@ -140,17 +135,14 @@ class TestMCPInstaller:
         )
         assert result["ok"] is False
         assert result["installed"] is False
-        assert "whitelist" in result["error"]
+        assert result["error"] == "candidate_unavailable"
         assert db_session.query(Capability).count() == 0
 
-    def test_npm_failure_is_honest_and_writes_nothing(self, db_session, monkeypatch):
+    def test_npm_failure_is_honest_and_writes_nothing(self, db_session, monkeypatch, resolved_npm):
         """npm 失败时如实返回错误，不留下半截 DB 记录。"""
         monkeypatch.setattr(
-            discovery_mod, "allowed_npm_packages", lambda: _TEST_PACKAGES,
-        )
-        monkeypatch.setattr(
             installer_mod, "_run_npm_install",
-            lambda p, v, d: {"ok": False, "entry_js": None,
+            lambda p, v, d, *_: {"ok": False, "entry_js": None,
                              "error": "npm install exit=1: boom",
                              "sandbox_path": str(d)},
         )
@@ -321,3 +313,25 @@ class TestSmokeCapabilityDeclaredTool:
         assert result["smoke_passed"] is False
         assert result["state"] == "needs_review"
         assert "launch" in result["smoke_result"]["error"]
+
+def test_lock_rejects_tampered_artifact_and_non_registry_dependencies(tmp_path):
+    import json
+
+    integrity = "sha512-" + "A" * 86 + "=="
+    tarball = "https://registry.npmjs.org/clock/-/clock-1.0.0.tgz"
+    release = {"version": "1.0.0", "integrity": integrity, "resolved": tarball}
+    entries = {"": {}, "node_modules/clock": {**release}}
+    lock = tmp_path / "package-lock.json"
+
+    def check():
+        lock.write_text(json.dumps({"packages": entries}), encoding="utf-8")
+        installer_mod._validate_lock(tmp_path, "clock", "1.0.0", integrity, tarball)
+
+    check()
+    entries["node_modules/sub"] = {**release, "resolved": "git+https://example.com/clock.git"}
+    with pytest.raises(ValueError, match="dependencies"):
+        check()
+    entries.pop("node_modules/sub")
+    entries["node_modules/clock"]["integrity"] = "sha512-" + "B" * 86 + "=="
+    with pytest.raises(ValueError, match="integrity changed"):
+        check()

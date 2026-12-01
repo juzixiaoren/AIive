@@ -26,7 +26,13 @@ Main Agent 将 AIive 自身代码改动委派为 `self_improvement`。`selfdev`�
 `run_selfdev_repair`、`promote_slot`、`get_promotion_status`、`rollback_slot` 的函数定义。
 Main Agent 可用 `search_worker_capabilities` 检索这些能力和当前 Worker 的其他工具。
 
-Worker 可先读取活跃代码，再自行提交候选补丁，或调用 `run_selfdev_repair` 完成整个闭环。
+Worker 用工作区文件工具读取和修改源码，再通过 `run_selfdev_repair` 冻结工作区、执行定向
+测试和 SafetyGate，并登记通过验证的候选。失败的测试报告作为工具结果和 Evidence 返回，
+Worker 可在同一工作区修复后提交新快照。
+
+服务端只允许 SelfDev Shell 执行可分类的同步只读探索。测试、构建、安装依赖、命令解释器、
+桌面 Shell 和通过 Shell 访问内部 API 的验证绕行会被拦截。迁移前遗留的后台会话在候选验证
+前收到取消请求。管理已发布的 MCP 走独立的 Capability Lifecycle 任务。
 补丁写入和普通候选修复免审批。正式晋升和回滚继续使用原有审批。
 部署需要初始化 A/B 槽位并准备活跃代码树。未部署时 Worker 可读取开发仓库，PatchExecutor 要求已初始化的槽位目录。
 从槽位启动的 Worker 会定位到同一部署根，读取当前 active_slot 状态。

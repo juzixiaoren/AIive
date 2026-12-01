@@ -4,11 +4,12 @@ API路由模块：MCP（Model-Context-Protocol）能力发现
 - 提供能力列表查询接口
 """
 import logging
+from dataclasses import asdict
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from aiive.mcp.discovery import search_mcp_candidates
+from aiive.mcp.discovery import discover, search_mcp_candidates
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
@@ -16,7 +17,9 @@ router = APIRouter(prefix="/api")
 
 class MCPSearchRequest(BaseModel):
     """MCP搜索请求体"""
-    goal: str = Field(..., min_length=1)
+    goal: str = Field("", max_length=200)
+    npm_package: str = Field("", max_length=200)
+    include_statistics: bool = False
 
 
 @router.post("/mcp/search")
@@ -29,32 +32,9 @@ def search_mcp(request: MCPSearchRequest):
     Returns:
         匹配的 MCP 候选工具列表，包含名称、版本、描述等
     """
-    try:
-        from aiive.mcp.official_registry import search
-        remote, _ = search(request.goal)
-        candidates = remote + search_mcp_candidates(request.goal)
-        return [
-            {
-                "name": c.name,
-                "source": c.source,
-                "version": c.version,
-                "description": c.description,
-                "transport": c.transport,
-                "package_ref": c.package_ref,
-                "declared_tools": c.declared_tools,
-                "risk_notes": c.risk_notes,
-                "definition_trust_level": c.definition_trust_level,
-                "descriptor_hash": c.descriptor_hash,
-                "required_env": c.required_env,
-                "homepage": c.homepage,
-                "installable": c.installable,
-                "match_score": c.match_score,
-            }
-            for c in candidates
-        ]
-    except Exception:
-        logger.exception("MCP候选搜索失败: goal=%s", request.goal)
-        raise
+    candidates, sources = discover(request.goal, npm_package=request.npm_package)
+    rows = [asdict(candidate) for candidate in candidates]
+    return {"candidates": rows, "sources": sources} if request.include_statistics else rows
 
 
 @router.get("/capabilities")

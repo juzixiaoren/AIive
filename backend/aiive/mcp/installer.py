@@ -18,18 +18,22 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from aiive.db.models import Capability, CapabilityVersion, MCPInstallRecord
+from aiive.mcp import community
+from aiive.mcp.discovery import resolve_candidate
 
 logger = logging.getLogger(__name__)
 
 # npm install 超时（秒）
 NPM_INSTALL_TIMEOUT_SECONDS = 300
-_EXACT_SEMVER_RE = re.compile(
+EXACT_SEMVER = re.compile(
     r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
     + r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -62,6 +66,10 @@ def sanitize_dir_name(name: str) -> str:
     return cleaned or "unnamed"
 
 
+def sandbox_install_prefix(name: str) -> str:
+    return f"mcp-{_hash(name)}--install-"
+
+
 def _npm_package_from_ref(package_ref: str) -> str | None:
     """从 package_ref（npm:xxx）解析出 npm 包名；非 npm 引用返回 None。"""
     if not package_ref.startswith("npm:"):
@@ -69,111 +77,96 @@ def _npm_package_from_ref(package_ref: str) -> str | None:
     return package_ref[len("npm:"):].strip() or None
 
 
-def _resolve_bin_entry(sandbox_dir: Path, package_name: str) -> Path | None:
-    """读取已安装包 package.json 的 bin 字段，解析 stdio server 的 js 入口。
-
-    bin 可能是字符串或 {命令名: 相对路径} 字典；取第一个可用条目。
-    没有 bin 时回退到 main 字段。
-
-    返回:
-        入口 js 的绝对路径；解析失败返回 None
-    """
+def _resolve_bin_entry(sandbox_dir: Path, package_name: str, version: str, bin_name: str) -> Path | None:
     pkg_dir = sandbox_dir / "node_modules" / Path(*package_name.split("/"))
-    pkg_json_path = pkg_dir / "package.json"
-    if not pkg_json_path.is_file():
-        logger.warning("MCP 安装后未找到 package.json: %s", pkg_json_path)
-        return None
     try:
-        pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        logger.warning("MCP package.json 解析失败: %s", pkg_json_path, exc_info=True)
+        meta = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
+        if meta.get("name") != package_name or meta.get("version") != version:
+            return None
+        bins = meta.get("bin")
+        relative = bins.get(bin_name) if isinstance(bins, dict) else bins
+        if not isinstance(relative, str):
+            return None
+        entry = (pkg_dir / relative).resolve()
+        if (entry.is_relative_to(pkg_dir.resolve()) and entry.is_relative_to(sandbox_dir.resolve())
+                and entry.is_file() and not entry.suffix == ".node"):
+            return entry
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
+    return None
 
-    bin_field = pkg_meta.get("bin")
-    entry_rel: str | None = None
-    if isinstance(bin_field, str):
-        entry_rel = bin_field
-    elif isinstance(bin_field, dict) and bin_field:
-        entry_rel = str(next(iter(bin_field.values())))
-    if not entry_rel:
-        main_field = pkg_meta.get("main")
-        entry_rel = str(main_field) if main_field else None
-    if not entry_rel:
-        return None
 
-    entry_path = (pkg_dir / entry_rel).resolve()
-    # 入口必须落在沙箱目录内（防止 package.json 恶意跳转）
-    try:
-        entry_path.relative_to(sandbox_dir.resolve())
-    except ValueError:
-        logger.warning("MCP bin 入口越出沙箱目录，拒绝: %s", entry_path)
-        return None
-    if not entry_path.is_file():
-        logger.warning("MCP bin 入口文件不存在: %s", entry_path)
-        return None
-    return entry_path
+def _validate_lock(sandbox_dir: Path, package: str, version: str, integrity: str, tarball: str) -> None:
+    lock = json.loads((sandbox_dir / "package-lock.json").read_text(encoding="utf-8"))
+    entries = lock["packages"]
+    root = entries.get(f"node_modules/{package}", {})
+    if root.get("version") != version or root.get("integrity") != integrity or root.get("resolved") != tarball:
+        raise ValueError("npm lock identity, tarball or integrity changed")
+    for key, item in entries.items():
+        if not key:
+            continue
+        if (not key.startswith("node_modules/") or item.get("link")
+                or not community.registry_tarball(str(item.get("resolved") or ""))
+                or not community.strong_integrity(str(item.get("integrity") or ""))):
+            raise ValueError("npm dependencies must resolve to public registry tarballs with SHA-512 integrity")
 
 
 def _run_npm_install(
-    package_name: str, version: str, sandbox_dir: Path
+    package_name: str, version: str, sandbox_dir: Path, integrity: str, tarball: str, bin_name: str,
 ) -> dict[str, Any]:
-    """执行真实 npm 安装并解析 bin 入口。
-
-    返回:
-        {"ok": bool, "entry_js": str | None, "error": str | None,
-         "sandbox_path": str}
-    """
-    npm_path = shutil.which("npm")
+    """Resolve and freeze dependencies, then install the validated lock without lifecycle hooks."""
+    npm_path = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm_path:
-        return {"ok": False, "entry_js": None, "error": "npm not found in PATH",
-                "sandbox_path": str(sandbox_dir)}
+        return {"ok": False, "error": "npm not found in PATH"}
+    argv = [npm_path]
+    if os.name == "nt":
+        cli = Path(npm_path).parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        node = shutil.which("node")
+        if not node or not cli.is_file():
+            return {"ok": False, "error": "npm-cli.js and node are required for Windows MCP installation"}
+        argv = [node, str(cli)]
 
     sandbox_dir.mkdir(parents=True, exist_ok=True)
-    pkg_spec = package_name if version in ("", "latest") else f"{package_name}@{version}"
-    cmd = [
-        npm_path, "install", pkg_spec,
-        "--prefix", str(sandbox_dir),
-        "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error",
-    ]
     install_env = {
         key: value for key, value in os.environ.items()
         if key.upper() in {
-            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
-            "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
+            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TMP", "TEMP", "TMPDIR",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
         }
     }
-    logger.info("MCP npm install: %s", " ".join(cmd))
+    user_config = sandbox_dir / "user.npmrc"
+    global_config = sandbox_dir / "global.npmrc"
+    user_config.touch()
+    global_config.touch()
+    for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
+        install_env[name] = str(sandbox_dir)
+    # Prevent npm from invoking Git during dependency resolution, including on npm releases
+    # predating the allow-git configuration.
+    flags = [
+        "--prefix", str(sandbox_dir), f"--registry={community.NPM}",
+        "--userconfig", str(user_config), "--globalconfig", str(global_config),
+        "--cache", str(sandbox_dir / ".npm-cache"), "--git", str(sandbox_dir / "git-disabled"),
+        "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error",
+        "--fetch-retries=1", "--fetch-timeout=20000",
+    ]
+    deadline = time.monotonic() + NPM_INSTALL_TIMEOUT_SECONDS
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=NPM_INSTALL_TIMEOUT_SECONDS,
-            cwd=str(sandbox_dir),
-            env=install_env,
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "entry_js": None,
-                "error": f"npm install timed out after {NPM_INSTALL_TIMEOUT_SECONDS}s",
-                "sandbox_path": str(sandbox_dir)}
-    except OSError as e:
-        return {"ok": False, "entry_js": None, "error": f"npm launch failed: {e}",
-                "sandbox_path": str(sandbox_dir)}
+        for action in (["install", f"{package_name}@{version}", "--package-lock-only", "--save-exact"], ["ci"]):
+            proc = subprocess.run(
+                [*argv, *action, *flags], capture_output=True, encoding="utf-8", errors="replace",
+                timeout=max(0.1, deadline - time.monotonic()), cwd=str(sandbox_dir), env=install_env,
+            )
+            if proc.returncode:
+                return {"ok": False, "error": f"npm {action[0]} exit={proc.returncode}: {(proc.stderr or '')[-800:]}"}
+            if action[0] == "install":
+                _validate_lock(sandbox_dir, package_name, version, integrity, tarball)
+    except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"ok": False, "error": f"npm installation failed: {exc}"}
 
-    if proc.returncode != 0:
-        stderr_tail = (proc.stderr or "")[-800:]
-        return {"ok": False, "entry_js": None,
-                "error": f"npm install exit={proc.returncode}: {stderr_tail}",
-                "sandbox_path": str(sandbox_dir)}
-
-    entry = _resolve_bin_entry(sandbox_dir, package_name)
+    entry = _resolve_bin_entry(sandbox_dir, package_name, version, bin_name)
     if entry is None:
-        return {"ok": False, "entry_js": None,
-                "error": f"installed but no runnable bin entry found for {package_name}",
-                "sandbox_path": str(sandbox_dir)}
-    return {"ok": True, "entry_js": str(entry), "error": None,
-            "sandbox_path": str(sandbox_dir)}
+        return {"ok": False, "error": f"installed but no runnable bin entry found for {package_name}"}
+    return {"ok": True, "entry_js": str(entry), "error": None, "sandbox_path": str(sandbox_dir)}
 
 
 def install_to_dir(
@@ -201,51 +194,64 @@ def install_to_dir(
     if transport != "stdio":
         return {"ok": False, "installed": False,
                 "error": f"unsupported transport: {transport} (only stdio)"}
-    if not _EXACT_SEMVER_RE.fullmatch(version):
+    if len(candidate_name) > 124 or not EXACT_SEMVER.fullmatch(version):
         return {
             "ok": False,
             "installed": False,
             "error": "MCP version must be an exact semantic version",
         }
 
-    package_name = _npm_package_from_ref(package_ref)
-    if not package_name:
-        return {"ok": False, "installed": False,
-                "error": f"unsupported package_ref (only npm:): {package_ref}"}
+    candidate, error = resolve_candidate(candidate_name, version, str(definition.get("registry_version") or ""))
+    if (not candidate or not candidate.installable or package_ref != candidate.package_ref
+            or version != candidate.version or transport != candidate.transport):
+        return {"ok": False, "installed": False, "error": error or (
+            candidate.install_reason if candidate and candidate.install_reason else "candidate_identity_changed"
+        )}
+    expected = definition.get("candidate_descriptor_hash")
+    if expected and expected != candidate.descriptor_hash:
+        return {"ok": False, "installed": False, "error": "candidate_descriptor_changed"}
+    if set(env_keys or ()) - set(candidate.required_env):
+        return {"ok": False, "installed": False, "error": "undeclared_mcp_environment"}
+    args = candidate.launch_args if launch_args is None else launch_args
+    if candidate.source != "official_reference" and args != candidate.launch_args:
+        return {"ok": False, "installed": False, "error": "candidate_launch_arguments_changed"}
 
-    # 白名单校验：只允许安装 discovery 目录中列出的包
-    from aiive.mcp.discovery import allowed_npm_packages
-    if candidate_name.startswith("registry:"):
-        from aiive.mcp.official_registry import resolve_checked
-        candidate, error = resolve_checked(candidate_name)
-        if error:
-            return {"ok": False, "installed": False, "error_type": "mcp_registry_lookup_failed", "error": error}
-        if (not candidate or not candidate.installable or candidate.package_ref != package_ref
-                or candidate.version != version or set(env_keys or ()) - set(candidate.required_env)
-                or definition.get("registry_descriptor_hash", candidate.descriptor_hash) != candidate.descriptor_hash):
-            return {"ok": False, "installed": False, "error": "registry identity or package version changed"}
-        if launch_args is None:
-            launch_args = candidate.launch_args
-    elif package_name not in allowed_npm_packages():
-        return {"ok": False, "installed": False,
-                "error": f"package not in MCP catalog whitelist: {package_name}"}
+    integrity = candidate.integrity
+    package_name = _npm_package_from_ref(package_ref) or ""
+    if candidate.source == "bundled":
+        from aiive.mcp.builtin import bundled_weather_launch
 
-    npm_result = _run_npm_install(package_name, version, target_dir)
-    if not npm_result["ok"]:
-        logger.warning("MCP 沙箱安装失败: %s error=%s", candidate_name, npm_result["error"])
-        return {"ok": False, "installed": False, "error": npm_result["error"]}
+        launch_config = bundled_weather_launch()
+        npm_result = {"entry_js": None, "sandbox_path": ""}
+    else:
+        try:
+            release = community.npm_candidate(package_name, version)
+            if not release.installable:
+                return {"ok": False, "installed": False, "error": release.install_reason}
+            if candidate.artifact_url and (candidate.integrity, candidate.artifact_url) != (release.integrity, release.artifact_url):
+                raise ValueError("npm_tarball_identity_changed")
+            if candidate.source == "official_registry" and integrity:
+                community.verify_registry_digest(release.artifact_url, integrity)
+            integrity = release.integrity
+        except community._ERRORS as exc:
+            return {"ok": False, "installed": False, "error": f"npm_artifact_lookup_failed:{exc}"}
 
-    # 启动信息：运行时客户端只用它拼装 `node <entry_js> <args...>`
-    launch_config: dict[str, Any] = {
-        "runner": "node",
-        "entry_js": npm_result["entry_js"],
-        "args": [str(a) for a in (launch_args or [])],
-        "env_keys": [str(k) for k in (env_keys or [])],
-        "sandbox_path": npm_result["sandbox_path"],
-        "package": package_name,
-    }
+        npm_result = _run_npm_install(package_name, version, target_dir, integrity, release.artifact_url, release.bin_name)
+        if not npm_result["ok"]:
+            return {"ok": False, "installed": False, "error": npm_result["error"]}
+        launch_config = {
+            "runner": "node",
+            "entry_js": npm_result["entry_js"],
+            "args": list(args),
+            "env_keys": list(env_keys or []),
+            "sandbox_path": npm_result["sandbox_path"],
+            "package": package_name,
+        }
     merged = dict(definition)
-    merged["launch"] = launch_config
+    merged.update(source=candidate.source, integrity=integrity, commit=candidate.commit,
+                  uses_network=candidate.uses_network, launch=launch_config)
+    if candidate.source == "bundled":
+        merged["risk_verdict"] = "low"
     # 包身份、固定版本和声明工具参与描述符指纹；升级或重装后不得沿用旧审批。
     merged["package_ref"] = package_ref
     merged["version"] = version
@@ -287,7 +293,7 @@ def install_sandbox(
     """将 MCP 候选服务器真实安装到沙箱环境并记账。
 
     流程：
-    1. 包名白名单校验（只接受 discovery 目录中列出的 npm 包）
+    1. 重新解析候选来源和已发布的包身份及完整性
     2. 真实执行 npm install 到仓库根 .data/mcp_sandbox/{sanitized_name}/
     3. 解析 bin 入口，把启动信息写入 Capability.definition["launch"]
     4. 创建/更新 Capability、MCPInstallRecord、CapabilityVersion 记录
@@ -309,11 +315,13 @@ def install_sandbox(
         安装结果字典；成功时包含 capability_id、state、entry_js 等，
         失败时如实返回 {"ok": False, "installed": False, "error": ...}
     """
-    sandbox_dir = target_dir or (SANDBOX_ROOT / sanitize_dir_name(candidate_name))
-    if candidate_name.startswith("registry:") and target_dir is None:
-        sandbox_dir = SANDBOX_ROOT / ("registry-" + _hash(candidate_name)) / version
-        if not _EXACT_SEMVER_RE.fullmatch(version):
-            return {"ok": False, "installed": False, "error": "exact version required"}
+    if len(candidate_name) > 124 or not EXACT_SEMVER.fullmatch(version):
+        return {"ok": False, "installed": False, "error": "MCP version must be an exact semantic version"}
+    if target_dir is None and not package_ref.startswith("builtin:"):
+        SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+        sandbox_dir = Path(tempfile.mkdtemp(prefix=sandbox_install_prefix(candidate_name), dir=SANDBOX_ROOT))
+    else:
+        sandbox_dir = target_dir or SANDBOX_ROOT
     staged = install_to_dir(
         candidate_name=candidate_name,
         package_ref=package_ref,
@@ -326,7 +334,9 @@ def install_sandbox(
         env_keys=env_keys,
     )
     if not staged.get("ok"):
-        return {"ok": False, "installed": False, "error": staged.get("error")}
+        if target_dir is None and sandbox_dir != SANDBOX_ROOT:
+            shutil.rmtree(sandbox_dir, ignore_errors=True)
+        return staged
 
     definition = dict(staged["definition"])
     capability_id = f"mcp:{candidate_name}"
@@ -337,6 +347,7 @@ def install_sandbox(
     existing = (
         db.query(Capability)
         .filter(Capability.capability_id == capability_id)
+        .with_for_update()
         .first()
     )
 

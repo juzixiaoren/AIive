@@ -78,6 +78,9 @@ class ToolTrustPolicy(BaseModel):
         db.execute(statement.on_conflict_do_update(index_elements=[ToolTrustSetting.id], set_=values))
 
     def approval_reason(self, tool: BaseTool, arguments: dict[str, Any]) -> str | None:
+        if (tool.safety.capability_id == "install_mcp_sandbox"
+                and str(arguments.get("candidate_name", "")).startswith(("npm:", "registry:", "github:"))):
+            return "mcp_third_party_install_requires_approval"
         if self.mode == "full_trust" or (
             self.mode == "partial_trust" and ToolIdentity.from_tool(tool) in self.approval_exempt_capabilities
         ):

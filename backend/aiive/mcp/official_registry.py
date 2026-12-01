@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
-from aiive.mcp.discovery import MCPServerCandidate
+from aiive.mcp.discovery import DiscoveryResult, MCPServerCandidate
 
 BASE = "https://registry.modelcontextprotocol.io/v0.1/servers"
 SERVER = re.compile(r"[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+")
@@ -72,36 +72,68 @@ def candidate(row: dict[str, Any]) -> MCPServerCandidate | None:
         else:
             return MCPServerCandidate(name="registry:" + name, source="official_registry", version=version,
                 description=str(server.get("description", ""))[:500], transport="stdio", package_ref="npm:" + ident,
-                descriptor_hash=sha256(json.dumps(pkg, sort_keys=True).encode()).hexdigest(),
+                descriptor_hash=sha256(json.dumps([name, server.get("version"), pkg], sort_keys=True).encode()).hexdigest(),
+                registry_version=str(server.get("version") or ""),
+                integrity=str(pkg.get("fileSha256") or ""),
                 required_env=[e["name"] for e in pkg.get("environmentVariables") or []],
                 homepage=str(server.get("websiteUrl") or ""), launch_args=args)
         reason = "requires unsupported parameter substitution"
     remote = (server.get("remotes") or [{}])[0]
     return MCPServerCandidate(name="registry:" + name, source="official_registry", version=server.get("version", ""),
         description=str(server.get("description", ""))[:500], transport=remote.get("type", "unsupported"),
-        package_ref="", installable=False, risk_notes=reason)
+        package_ref="", installable=False, install_reason=reason, risk_notes=reason)
+
+
+def search_report(query: str) -> DiscoveryResult:
+    result = DiscoveryResult()
+    params = {"search": query[:200], "version": "latest", "limit": "25"}
+    seen: set[str] = set()
+    try:
+        for _ in range(3):
+            page = _read(BASE, params)
+            rows = page["servers"]
+            result.pages += 1
+            result.scanned += len(rows)
+            for row in rows:
+                try:
+                    item = candidate(row)
+                except (ValueError, KeyError, AttributeError, TypeError):
+                    continue
+                if item and item.name not in seen:
+                    result.candidates.append(item)
+                    seen.add(item.name)
+            cursor = (page.get("metadata") or {}).get("nextCursor")
+            result.truncated = bool(cursor)
+            if not cursor:
+                break
+            if cursor == params.get("cursor"):
+                raise ValueError("registry_repeated_cursor")
+            params = {**params, "cursor": str(cursor)}
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        result.error = type(exc).__name__
+    result.candidates.sort(key=lambda item: not item.installable)
+    return result
 
 
 def search(query: str) -> tuple[list[MCPServerCandidate], str]:
-    try:
-        rows = _read(BASE, {"search": query[:200], "version": "latest", "limit": "50"})["servers"]
-        candidates = [item for row in rows if (item := candidate(row)) is not None]
-        return sorted(candidates, key=lambda item: not item.installable), ""
-    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
-        return [], type(exc).__name__
+    result = search_report(query)
+    return result.candidates, result.error
 
 
 def resolve(name: str) -> MCPServerCandidate | None:
     return resolve_checked(name)[0]
 
 
-def resolve_checked(name: str) -> tuple[MCPServerCandidate | None, str]:
+def resolve_checked(name: str, version: str = "", registry_version: str = "") -> tuple[MCPServerCandidate | None, str]:
     server = name.removeprefix("registry:")
     if not SERVER.fullmatch(server):
         return None, "invalid_registry_name"
     try:
-        item = candidate(_read(f"{BASE}/{quote(server, safe='')}/versions/latest"))
-        return (item, "") if item and item.name == name else (None, "candidate_unavailable")
+        endpoint = f"{BASE}/{quote(server, safe='')}/versions/"
+        item = candidate(_read(endpoint + quote(registry_version or "latest", safe="")))
+        if not registry_version and item and version and item.version != version:
+            item = candidate(_read(endpoint + quote(version, safe="")))
+        return (item, "") if item and item.name == name and (not version or item.version == version) else (None, "candidate_unavailable")
     except httpx.HTTPStatusError as exc:
         return None, f"registry_http_{exc.response.status_code}"
     except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:

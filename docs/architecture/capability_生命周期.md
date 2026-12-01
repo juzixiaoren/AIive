@@ -22,9 +22,28 @@ install_sandbox → state=sandbox → run_smoke(通过) → state=active → 注
 
 ### Worker 如何引入目录之外的能力
 
-`search_mcp` 搜索官方 MCP Registry 并补充内置候选，返回来源、精确版本、启动参数及安装条件。
-对于 Registry 候选，安装器按服务身份重新读取发布信息，核对 npm 包和版本，再安装到独立目录。
-当前支持 npm + stdio，其他传输和启动配置在搜索结果中给出限制。Registry 查询需要任务网络授权。
+`search_mcp` 并行查询官方 MCP Registry、npm Registry、GitHub 项目和内置目录。可以传入
+`npm_package=name@版本` 查询指定的 npm 发布。候选包含来源、发布身份、固定版本、
+完整性摘要、启动参数、环境变量、声明的工具及不可安装原因。官方 Registry 使用游标，
+npm 使用偏移量，每个来源都有页数预算。检查 `sources` 中的 `status`、`scanned`、
+`installable` 和 `truncated`，区分请求失败、部分成功、无命中和仅有不支持的候选。
+HTTP 客户端可传 `include_statistics=true` 读取同样的统计。
+
+第三方安装需要审批，使用搜索结果中的候选名、固定版本和 `candidate_descriptor_hash`。
+官方 Registry 候选另传搜索结果中的 `registry_version`。安装时重新解析来源，
+验证 npm 发布身份、tarball URL 和 SHA-512，并核对 Registry 声明的 SHA-256（如果有）。
+npm 在独立目录中生成锁文件并检查依赖的来源和完整性，随后用 `npm ci --ignore-scripts`
+安装。启动程序取自包内可唯一确定的 `bin`。GitHub 候选固定到 commit，要求根目录
+`package.json` 对应公开发布的 npm 包，且发布者的 `repository` 和 `gitHead` 与已验证
+的仓库和 commit 一致。源码构建、子目录包、任意启动命令及远程 MCP 传输会显示为不可安装。
+
+第三方运行使用独立工作目录和按授权透传的环境变量。目录隔离和任务 Scope 是应用层控制，
+MCP 进程仍以服务账户运行。第三方网络行为在缺少可靠的离线保证时按需要网络授权登记。
+发现和安装也需要任务网络授权。未知的环境需求不等同于无 Key。
+
+天气任务优先尝试经确认的无 Key 外部候选。随 AIive 发布的 `aiive-weather` 通过同一
+生命周期登记，在固定的第一方 stdio 服务中从 Open-Meteo 读取城市天气，连接失败时可使用 wttr.in。调用只需
+`allow_network=true`，可使用 `allow_secrets=false` 和 `env_keys=[]`。
 
 安装完成后，Worker 用 `manage_mcp_capability` 依次执行 `verify` 和 `enable`。验证使用真实
 `tools/list` 取得工具定义。需要审批的 Action 进入现有等待流程。启用后，主 Agent 可通过

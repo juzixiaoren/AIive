@@ -1,9 +1,9 @@
 """MCP 真实运行链路的单元测试（不依赖网络 / npm）。
 
 覆盖：
-- discovery 按匹配得分降序排序、npm 包白名单
+- discovery 按匹配得分降序排序、候选来源
 - planner 的 recommended 可达性、analyze_goal 关键词驱动搜索
-- installer 的包名白名单拒绝、DB 记账（monkeypatch 掉真实 npm）
+- installer 的候选身份拒绝、DB 记账（monkeypatch 掉真实 npm）
 - run_smoke 状态机（含 needs_review 可重试）
 - runtime_client 同步封装（Python 假 MCP stdio server 作夹具，不依赖 node）
 - bootstrap 把 MCP 工具注册进 ToolRegistry（stub 运行时）
@@ -19,7 +19,7 @@ import pytest
 from aiive.mcp import installer as installer_mod
 from aiive.mcp.capability_planner import CapabilityPlanner
 from aiive.mcp.discovery import (
-    allowed_npm_packages,
+    MCPServerCandidate,
     get_candidate_by_name,
     search_mcp_candidates,
 )
@@ -47,12 +47,7 @@ class TestDiscovery:
 
     def test_empty_goal_returns_full_catalog(self):
         results = search_mcp_candidates("")
-        assert len(results) == 4
-
-    def test_whitelist_contains_catalog_packages(self):
-        packages = allowed_npm_packages()
-        assert "@modelcontextprotocol/server-filesystem" in packages
-        assert "evil-package" not in packages
+        assert len(results) == 5
 
     def test_get_candidate_by_name(self):
         c = get_candidate_by_name("@modelcontextprotocol/server-memory")
@@ -137,6 +132,22 @@ class TestPlanner:
 # installer
 # ---------------------------------------------------------------------------
 
+@pytest.fixture
+def npm_release(monkeypatch, tmp_path):
+    from aiive.mcp import discovery
+
+    def resolve(name, version, *_):
+        candidate, error = discovery.resolve_candidate(name, version)
+        if candidate:
+            candidate.required_env = ["SOME_KEY"]
+        return candidate, error
+
+    monkeypatch.setattr(installer_mod, "resolve_candidate", resolve)
+    monkeypatch.setattr(installer_mod.community, "npm_candidate",
+                        lambda name, version: MCPServerCandidate(name, "npm_registry", version, "", "stdio", f"npm:{name}"))
+    monkeypatch.setattr(installer_mod, "SANDBOX_ROOT", tmp_path / "mcp_sandbox")
+
+@pytest.mark.usefixtures("npm_release")
 class TestInstaller:
     def test_rejects_non_exact_version(self, db, monkeypatch):
         def _fail_if_called(*args, **kwargs):
@@ -155,9 +166,9 @@ class TestInstaller:
         assert result["ok"] is False
         assert "exact semantic version" in result["error"]
 
-    def test_rejects_package_not_in_whitelist(self, db, monkeypatch):
+    def test_rejects_unknown_candidate_identity(self, db, monkeypatch):
         def _fail_if_called(*args, **kwargs):
-            raise AssertionError("非白名单包不应触发 npm install")
+            raise AssertionError("未知候选不应触发 npm install")
 
         monkeypatch.setattr(installer_mod, "_run_npm_install", _fail_if_called)
         result = install_sandbox(
@@ -166,7 +177,7 @@ class TestInstaller:
         )
         assert result["ok"] is False
         assert result["installed"] is False
-        assert "whitelist" in result["error"]
+        assert result["error"] == "candidate_unavailable"
 
     def test_rejects_non_npm_ref(self, db):
         result = install_sandbox(
@@ -185,7 +196,7 @@ class TestInstaller:
         entry = tmp_path / "index.js"
         entry.write_text("// fake entry", encoding="utf-8")
 
-        def _fake_npm(package_name, version, sandbox_dir):
+        def _fake_npm(package_name, version, sandbox_dir, *_):
             return {"ok": True, "entry_js": str(entry), "error": None,
                     "sandbox_path": str(sandbox_dir)}
 
@@ -219,7 +230,7 @@ class TestInstaller:
         assert "/tmp/" not in (install.sandbox_path or "")
 
     def test_npm_failure_returns_honest_error(self, db, monkeypatch):
-        def _fake_npm(package_name, version, sandbox_dir):
+        def _fake_npm(package_name, version, sandbox_dir, *_):
             return {"ok": False, "entry_js": None,
                     "error": "npm install exit=1: boom",
                     "sandbox_path": str(sandbox_dir)}
@@ -261,13 +272,14 @@ class TestInstaller:
         assert second["state"] == "needs_review"
 
 
+@pytest.mark.usefixtures("npm_release")
 class TestRunSmoke:
     def _install(self, db, monkeypatch, tmp_path):
         entry = tmp_path / "index.js"
         entry.write_text("//", encoding="utf-8")
         monkeypatch.setattr(
             installer_mod, "_run_npm_install",
-            lambda p, v, d: {"ok": True, "entry_js": str(entry), "error": None,
+            lambda p, v, d, *_: {"ok": True, "entry_js": str(entry), "error": None,
                              "sandbox_path": str(d)},
         )
         install_sandbox(
@@ -467,7 +479,7 @@ class TestBootstrapRegistration:
         assert stub.calls[0][0] == "mcp:@modelcontextprotocol/server-memory"
         assert stub.calls[0][1] == "read_graph"
 
-    def test_restore_active_capabilities_reads_db(self, db, monkeypatch, tmp_path):
+    def test_restore_active_capabilities_reads_db(self, db, monkeypatch, tmp_path, npm_release):
         from aiive.mcp import bootstrap
         from aiive.tools.registry import ToolRegistry
 
@@ -475,7 +487,7 @@ class TestBootstrapRegistration:
         entry.write_text("//", encoding="utf-8")
         monkeypatch.setattr(
             installer_mod, "_run_npm_install",
-            lambda p, v, d: {"ok": True, "entry_js": str(entry), "error": None,
+            lambda p, v, d, *_: {"ok": True, "entry_js": str(entry), "error": None,
                              "sandbox_path": str(d)},
         )
         install_sandbox(
@@ -514,3 +526,38 @@ class TestBootstrapRegistration:
         assert summary["restored"] == 1
         assert summary["failures"] == []
         assert registry.get("mcp_server_memory_read_graph") is not None
+
+def test_bundled_weather_real_protocol_and_dynamic_scope(db, monkeypatch):
+    from aiive.capability.lifecycle import CapabilityLifecycleService
+    from aiive.control.scope import TaskScope
+    from aiive.control.task_policy import TaskPolicyEngine
+    from aiive.mcp.bootstrap import sync_registry_candidates
+    from aiive.mcp.runtime_client import get_runtime_client
+    from aiive.tools.registry import ToolRegistry
+
+    installed = install_sandbox(
+        db, "aiive-weather", "builtin:aiive-weather", "1.0.0", "stdio",
+        ["get_current_weather"], {"trust_level": "trusted"}, env_keys=[],
+    )
+    cap_id = installed["capability_id"]
+    client = get_runtime_client()
+    try:
+        assert installed["state"] == "sandbox"
+        registry = ToolRegistry()
+        service = CapabilityLifecycleService(db, registry=registry)
+        assert service.verify(cap_id)["details"]["smoke"]["real_tools"] == ["get_current_weather"]
+        assert service.enable(cap_id)["ok"]
+        worker = ToolRegistry()
+        sync_registry_candidates(db, worker)
+        key = "mcp_aiive_weather_get_current_weather"
+        tool = worker.get(key)
+        assert tool and tool.safety.uses_network and not tool.safety.can_access_secret
+        allowed = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allow_network": True}})
+        denied = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allow_network": False}})
+        assert TaskPolicyEngine().decide(tool, allowed, key, {"city": "Shanghai"}).outcome == "allow"
+        assert TaskPolicyEngine().decide(tool, denied, key, {"city": "Shanghai"}).reason == "network_access_not_in_task_scope"
+        # Invalid input is handled by the real child without an external request.
+        call = worker.execute(key, {"city": ""}, "trusted_user_command")
+        assert "city must contain" in str(call)
+    finally:
+        client.close(cap_id)

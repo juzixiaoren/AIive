@@ -639,6 +639,9 @@ class CapabilityLifecycleService:
                     details={"already_at_version": resolved},
                 )
 
+            if not installer_mod.EXACT_SEMVER.fullmatch(resolved):
+                return _result(capability_id=cap.capability_id, action="upgrade", ok=False,
+                               state=cap.state, error="exact_version_required", error_type="invalid_request")
             package_ref = str(old_definition.get("package_ref", ""))
             if not package_ref:
                 return _result(
@@ -655,7 +658,7 @@ class CapabilityLifecycleService:
                 key: value
                 for key, value in old_definition.items()
                 if key not in {"launch", "tools", "lifecycle", "package_ref",
-                               "version", "transport", "declared_tools"}
+                               "version", "transport", "declared_tools", "candidate_descriptor_hash", "registry_version"}
             }
             staging_dir = (
                 self.sandbox_root
@@ -1269,7 +1272,7 @@ class CapabilityLifecycleService:
         raw_paths: set[str] = set()
         definition = copy.deepcopy(cap.definition or {})
         launch = definition.get("launch")
-        if isinstance(launch, dict) and isinstance(launch.get("sandbox_path"), str):
+        if isinstance(launch, dict) and isinstance(launch.get("sandbox_path"), str) and launch["sandbox_path"]:
             raw_paths.add(str(launch["sandbox_path"]))
         for record in self._installs(cap):
             if record.sandbox_path:
@@ -1279,7 +1282,7 @@ class CapabilityLifecycleService:
                 raw_paths.add(str(version.sandbox_path))
             snapshot: dict[str, Any] = version.definition_snapshot or {}
             snap_launch = snapshot.get("launch")
-            if isinstance(snap_launch, dict) and isinstance(snap_launch.get("sandbox_path"), str):
+            if isinstance(snap_launch, dict) and isinstance(snap_launch.get("sandbox_path"), str) and snap_launch["sandbox_path"]:
                 raw_paths.add(str(snap_launch["sandbox_path"]))
 
         owned: list[Path] = []
@@ -1297,7 +1300,14 @@ class CapabilityLifecycleService:
                 )
                 continue
             name = path.name
-            if name != base and not name.startswith(f"{base}{_VERSION_DIR_SEPARATOR}"):
+            if name != base and not name.startswith((
+                f"{base}{_VERSION_DIR_SEPARATOR}", f"{base}--install-", installer_mod.sandbox_install_prefix(cap.name),
+            )):
+                from aiive.mcp.installer import _hash
+
+                if cap.name.startswith("registry:") and path.parent == root / ("registry-" + _hash(cap.name)):
+                    owned.append(path)
+                    continue
                 logger.warning(
                     "[TRACE:capability] FOREIGN_PATH_SKIPPED capability=%s path=%s",
                     cap.capability_id, raw,

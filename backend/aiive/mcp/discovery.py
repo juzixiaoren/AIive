@@ -42,6 +42,31 @@ class MCPServerCandidate:
     installable: bool = True
     launch_args: list[str] = field(default_factory=list)
     match_score: int = 0
+    integrity: str = ""
+    artifact_url: str = ""
+    commit: str = ""
+    install_reason: str = ""
+    uses_network: bool = True
+    bin_name: str = ""
+    registry_version: str = ""
+
+
+@dataclass
+class DiscoveryResult:
+    candidates: list[MCPServerCandidate] = field(default_factory=list)
+    scanned: int = 0
+    pages: int = 0
+    truncated: bool = False
+    error: str = ""
+
+    def statistics(self) -> dict[str, Any]:
+        installable = sum(c.installable for c in self.candidates)
+        status = ("partial" if self.error and self.pages else "failed" if self.error
+                  else "ok" if installable else "unsupported" if self.candidates else "no_matches")
+        return {"status": status, "pages": self.pages, "scanned": self.scanned,
+                "matches": len(self.candidates), "installable": installable,
+                "unsupported": len(self.candidates) - installable, "truncated": self.truncated,
+                "error": self.error}
 
 
 def _compute_hash(candidate: dict[str, Any]) -> str:
@@ -131,7 +156,9 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
     goal_lower = goal.lower()
     results: list[MCPServerCandidate] = []
 
-    for entry in _BUILTIN_CATALOG:
+    from aiive.mcp.builtin import WEATHER_CANDIDATE
+
+    for entry in _BUILTIN_CATALOG + [WEATHER_CANDIDATE]:
         name_lower = entry["name"].lower()
         desc_lower = entry["description"].lower()
         tools_text = " ".join(entry["declared_tools"]).lower()
@@ -156,8 +183,8 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
             # 根据来源确定信任等级
             candidate_data["definition_trust_level"] = (
                 "semi_trusted"
-                if entry["source"] in {"official_reference", "official_registry"}
-                else "untrusted"
+                if entry["source"] == "official_reference"
+                else "trusted"
             )
             descriptor_hash = _compute_hash(candidate_data)
 
@@ -176,6 +203,7 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
                 homepage=str(entry.get("homepage", "")),
                 installable=bool(entry.get("installable", True)),
                 match_score=score,
+                uses_network=bool(entry.get("uses_network", False)),
             ))
 
     # 按得分降序，得分相同保持目录顺序（sorted 稳定）
@@ -183,25 +211,55 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
     return results
 
 
-def get_candidate_by_name(name: str) -> MCPServerCandidate | None:
-    """按精确名称从目录中取出候选（不存在返回 None）。"""
+def resolve_candidate(name: str, version: str = "", registry_version: str = "") -> tuple[MCPServerCandidate | None, str]:
+    """Resolve a canonical candidate identity from its source at install time."""
+    from aiive.mcp import community, official_registry
+
     if name.startswith("registry:"):
-        from aiive.mcp.official_registry import resolve
-        return resolve(name)
+        return official_registry.resolve_checked(name, version, registry_version)
+    if name.startswith(("npm:", "github:")):
+        return community.resolve(name, version)
     for candidate in search_mcp_candidates(""):
         if candidate.name == name:
-            return candidate
-    return None
+            # Reference servers can be upgraded to another exact published version.
+            if version and version != candidate.version and candidate.source == "official_reference":
+                candidate.version = version
+            return candidate, ""
+    return None, "candidate_unavailable"
 
 
-def allowed_npm_packages() -> set[str]:
-    """返回允许通过 npm 安装的包名白名单（来自内置目录）。
+def get_candidate_by_name(name: str) -> MCPServerCandidate | None:
+    return resolve_candidate(name)[0]
 
-    installer 只接受该白名单内的包名，防止任意包安装。
-    """
-    packages: set[str] = set()
-    for entry in _BUILTIN_CATALOG:
-        ref = str(entry.get("package_ref", ""))
-        if ref.startswith("npm:"):
-            packages.add(ref[len("npm:"):])
-    return packages
+
+def discover(goal: str, *, npm_package: str = "") -> tuple[list[MCPServerCandidate], dict[str, Any]]:
+    """Bound each external source independently, keeping partial results visible."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aiive.mcp import community, official_registry
+
+    query = goal
+    if any(word in goal for word in ("天气", "气温", "预报")):
+        query = "weather"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {
+            "official_registry": pool.submit(official_registry.search_report, query),
+            "npm_registry": pool.submit(community.search_npm, query, npm_package),
+            "github": pool.submit(community.search_github, query),
+        }
+        reports = {source: job.result() for source, job in jobs.items()}
+    builtin = search_mcp_candidates(query)
+    reports["builtin"] = DiscoveryResult(builtin, scanned=len(_BUILTIN_CATALOG) + 1, pages=1)
+    from itertools import zip_longest
+
+    def rank(candidate: MCPServerCandidate) -> tuple[bool, bool, bool]:
+        description = candidate.description.casefold()
+        no_key = any(phrase in description for phrase in (
+            "no api key", "no auth", "without api key", "zero api key", "keyless", "无需密钥",
+        ))
+        return (not candidate.installable, candidate.source != "user_npm",
+                bool(candidate.required_env) or not no_key)
+
+    ranked = [sorted(report.candidates, key=rank) for report in reports.values()]
+    candidates = [candidate for row in zip_longest(*ranked) for candidate in row if candidate is not None]
+    return candidates, {key: report.statistics() for key, report in reports.items()}

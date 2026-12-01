@@ -1275,3 +1275,44 @@ def test_explicit_git_worktree_isolation_rewrites_task_scope(db_session, tmp_pat
     assert recreated.resolve() == Path(workspace).resolve()
     assert (recreated / "README.md").exists()
     isolation.remove(task.id)
+
+@pytest.mark.parametrize("commands", [
+    ("cat ../first-secret", "cat ../other-secret"),
+    ("cat missing-file", "cat  missing-file"),
+])
+def test_shell_failure_fingerprint_stops_across_runs(db_session, tmp_path, commands):
+    from aiive.tools.local_shell import resolve_bash
+
+    if "missing-file" in commands[0] and not resolve_bash():
+        pytest.skip("Bash is required for the process failure regression")
+    task = _task(
+        db_session, _thread(db_session),
+        task_brief={"scope": {"allowed_roots": [str(tmp_path)], "allowed_capabilities": ["run_shell"]}},
+        budgets={"max_actions_per_run": 1, "max_runs": 10},
+    )
+    proposals = [
+        ActionProposal(decision="action", capability_id="run_shell", arguments={"cwd": str(tmp_path), "command": cmd})
+        for cmd in commands
+    ]
+    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(*proposals))
+    assert runtime.run(task.id)["status"] == "queued"
+    db_session.expire_all()
+    result = runtime.run(task.id)
+    assert result["status"] == "partial"
+    assert result["report"]["stop_reason"] == "repeated_action_failure"
+    history = task.task_state["action_failures"]
+    assert [(row["code"], row["attempts"]) for row in history] == [
+        ("shell_path_outside_task_scope" if "secret" in commands[0] else "shell_exit_nonzero", 2),
+    ]
+
+
+def test_failure_history_survives_unrelated_outcomes(db_session):
+    task = _task(db_session, _thread(db_session))
+    record = PersistentTaskRuntime._record_outcome
+    record(task, "policy_denied", "run_shell", "shell_path_outside_task_scope:../first", arguments={})
+    record(task, "capability_unavailable", "unknown_tool", "unknown_capability", arguments={})
+    record(task, "succeeded", "read_file", "", progress=True)
+    db_session.commit()
+    db_session.expire_all()
+    record(task, "policy_denied", "run_shell", "shell_path_outside_task_scope:../other", arguments={})
+    assert [item["attempts"] for item in task.task_state["action_failures"]] == [1, 2]

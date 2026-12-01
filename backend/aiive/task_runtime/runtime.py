@@ -49,6 +49,7 @@ from aiive.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 NO_PROGRESS_LIMIT = 3
+ACTION_FAILURE_HISTORY_LIMIT = 32
 CODING_NO_PROGRESS_LIMIT = 8
 
 
@@ -99,7 +100,7 @@ class PersistentTaskRuntime:
                 initial_budget_issue = self._budget_issue(
                     candidate, budget, before_model=self.repo.ready_action(candidate.id) is None,
                 )
-        report_only = bool(candidate and ((candidate.task_state or {}).get("action_failure") or {}).get("attempts", 0) >= 2) or pending_report is not None or initial_budget_issue is not None or already_stalled
+        report_only = bool(candidate and self._repeated_failure(candidate)) or pending_report is not None or initial_budget_issue is not None or already_stalled
         task, run = self.repo.start_run(
             task_id, trigger="report" if report_only else trigger, count_toward_budget=not report_only,
         )
@@ -452,11 +453,13 @@ class PersistentTaskRuntime:
                     else "invalid_tool_arguments" if prepared.decision.reason == "invalid_tool_arguments"
                     else "policy_denied"
                 )
-                self._record_outcome(task, outcome, proposal.capability_id, block_reason, arguments=proposal.arguments)
+                self._record_outcome(task, outcome, proposal.capability_id, block_reason, arguments=proposal.arguments,
+                                     error_code=prepared.decision.error_code)
                 self.repo.transition_action(
                     action, ActionStatus.FAILED.value,
                     error=block_reason,
-                    payload={"reason": block_reason, "outcome": outcome, "error_type": outcome},
+                    payload={"reason": block_reason, "outcome": outcome, "error_type": outcome,
+                             "error_code": prepared.decision.error_code or block_reason.partition(":")[0]},
                 )
                 self.db.commit()
                 completed_this_run += 1
@@ -512,41 +515,64 @@ class PersistentTaskRuntime:
         return CODING_NO_PROGRESS_LIMIT if coding else NO_PROGRESS_LIMIT
 
     @staticmethod
+    def _repeated_failure(task: AgentTask) -> dict[str, Any] | None:
+        state = task.task_state or {}
+        history = state.get("action_failures") or [state.get("action_failure") or {}]
+        return next((row for row in reversed(history) if row.get("attempts", 0) >= 2), None)
+
+    @staticmethod
     def _record_outcome(
-        task: AgentTask, outcome: str, subject: str, reason: str, *, progress: bool = False, arguments: dict[str, Any] | None = None,
+        task: AgentTask, outcome: str, subject: str, reason: str, *, progress: bool = False,
+        arguments: dict[str, Any] | None = None, error_code: str = "", result: dict[str, Any] | None = None,
     ) -> None:
         state = dict(task.task_state or {})
         recent = state.get("no_progress") or []
         if progress:
             state.pop("workspace_observations", None)
-            state.pop("action_failure", None)
-        elif arguments is not None and outcome in {
-            "policy_denied", "invalid_tool_arguments", "precondition_failed", "capability_unavailable",
-        }:
-            import posixpath
+        deterministic = {"policy_denied", "invalid_tool_arguments", "precondition_failed", "capability_unavailable"}
+        if arguments is not None and (outcome in deterministic or outcome == "execution_failed"):
+            import re
+
             from aiive.control.scope import PATH_ARGUMENTS, URL_ARGUMENTS
 
-            resources = {k: v for k, v in arguments.items() if k in PATH_ARGUMENTS | URL_ARGUMENTS}
-            if outcome == "invalid_tool_arguments":
-                resources = arguments
-            elif reason in {"network_access_not_in_task_scope", "secret_access_not_in_task_scope",
-                            "unknown_capability", "capability_disabled"}:
-                resources = {}
-            root_cause = reason
-            if reason.startswith("shell_path_outside_task_scope:"):
-                paths = reason.split(":", 1)[1].split(",")
-                root_cause = "shell_path_outside_task_scope:" + ",".join(sorted(
-                    posixpath.normpath(p.replace("\\", "/")) for p in paths
-                ))
-            identity = json.dumps([subject, outcome, root_cause, resources], sort_keys=True, default=str)
-            fingerprint = hashlib.sha256(identity.encode()).hexdigest()
-            previous = state.get("action_failure") or {}
-            state["action_failure"] = {
-                "fingerprint": fingerprint, "capability": subject, "outcome": outcome, "reason": reason[:600],
-                "attempts": previous.get("attempts", 0) + 1 if previous.get("fingerprint") == fingerprint else 1,
-            }
-        elif arguments is not None:
-            state.pop("action_failure", None)
+            code = error_code or reason.partition(":")[0]
+            identity: Any = {k: v for k, v in arguments.items() if k in PATH_ARGUMENTS | URL_ARGUMENTS}
+            if code in {"shell_path_outside_task_scope", "network_access_not_in_task_scope",
+                        "secret_access_not_in_task_scope", "unknown_capability", "capability_disabled"}:
+                identity = {}
+            elif outcome == "invalid_tool_arguments":
+                identity = arguments
+            elif outcome == "execution_failed":
+                result = result or {}
+                payload = result.get("details") or result.get("result") or {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                stderr = str(payload.get("stderr") or reason)[:2000].casefold()
+                detail = re.sub(r"\s+", " ", stderr).strip()
+                detail = re.sub(r"\bline \d+\b", "line #", detail)
+                command_arguments = dict(arguments)
+                if subject == "run_shell":
+                    from aiive.tools.shell_policy import shell_command_identity
+
+                    command_arguments["command"] = shell_command_identity(str(arguments.get("command") or ""))
+                identity = [command_arguments, payload.get("exit_code"), detail, payload.get("workspace_hash")]
+                code = error_code or str(result.get("error_type") or "execution_failed")
+                # A failed candidate can be corrected in place. Track the snapshot, not just the repair tool call.
+                if subject == "run_selfdev_repair" and not payload.get("workspace_hash"):
+                    identity = None
+                if code in {"resource_busy", "timeout", "execution_unknown"}:
+                    identity = None
+            if identity is not None:
+                raw = json.dumps([subject, outcome, code, identity], sort_keys=True, default=str)
+                fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+                history = list(state.get("action_failures") or [])
+                previous = next((row for row in history if row.get("fingerprint") == fingerprint), {})
+                state["action_failures"] = [
+                    *(row for row in history if row.get("fingerprint") != fingerprint),
+                    {"fingerprint": fingerprint, "capability": subject, "outcome": outcome, "code": code,
+                     "reason": reason[:600], "attempts": int(previous.get("attempts", 0)) + 1},
+                ][-ACTION_FAILURE_HISTORY_LIMIT:]
+                state.pop("action_failure", None)
         state["no_progress"] = [] if progress else [
             *recent[-(PersistentTaskRuntime._progress_limit(task) - 1):], f"{outcome}:{subject}:{reason}"[:600],
         ]
@@ -559,8 +585,8 @@ class PersistentTaskRuntime:
 
     def _stop_if_stalled(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
         recent = (task.task_state or {}).get("no_progress") or []
-        failure = (task.task_state or {}).get("action_failure") or {}
-        if failure.get("attempts", 0) >= 2:
+        failure = self._repeated_failure(task)
+        if failure:
             detail = f"{failure['outcome']}:{failure['capability']}:{failure['reason']}"
             return self._complete(task, run, status="partial", stop_reason="repeated_action_failure",
                                   summary=f"同一操作遇到相同阻碍两次：{detail}", unresolved=[detail],
@@ -943,7 +969,10 @@ class PersistentTaskRuntime:
                 "invalid_tool_arguments": "invalid_tool_arguments", "precondition_failed": "precondition_failed",
                 "descriptor_changed": "definition_changed",
             }.get(error_type, "execution_failed")
-            self._record_outcome(task, category, action.capability_id, str(result.get("error", error_type)), arguments=action.arguments)
+            self._record_outcome(
+                task, category, action.capability_id, str(result.get("error", error_type)),
+                arguments=action.arguments, error_code=str(result.get("error_code") or ""), result=result,
+            )
             evidence = self.evidence.capture_result(
                 self.db, task_id=task.id, run_id=run.id, action=action, result=result,
                 kind="tool_error",

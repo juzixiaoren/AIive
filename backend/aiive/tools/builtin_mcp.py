@@ -62,25 +62,15 @@ class PlanCapabilityTool(DatabaseTool):
 
 class SearchMcpTool(BaseTool):
     @override
-    def _run(self, goal: str = ""):
-        """根据目标搜索匹配的 MCP 候选服务器。
+    def _run(self, goal: str = "", npm_package: str = ""):
+        from dataclasses import asdict
 
-        参数:
-            goal: 用户目标描述文本
+        from aiive.mcp.discovery import discover
 
-        返回:
-            MCP 候选服务器信息列表，每项包含 name、source、version、description 等
-        """
-        from aiive.mcp.discovery import search_mcp_candidates
-        from aiive.mcp.official_registry import search
-        remote, error = search(goal)
-        candidates = remote + search_mcp_candidates(goal)
-        return {"catalog": "official_registry_and_builtin", "registry_error": error, "has_match": bool(candidates), "candidates": [
-            {"name": c.name, "source": c.source, "version": c.version, "description": c.description,
-             "descriptor_hash": c.descriptor_hash, "transport": c.transport, "package_ref": c.package_ref, "installable": c.installable,
-             "launch_args": c.launch_args, "risk_notes": c.risk_notes, "declared_tools": c.declared_tools, "required_env": c.required_env}
-            for c in candidates
-        ]}
+        candidates, sources = discover(goal, npm_package=npm_package)
+        return {"catalog": "dynamic_mcp", "sources": sources,
+                "registry_error": sources["official_registry"]["error"], "has_match": bool(candidates),
+                "candidates": [asdict(candidate) for candidate in candidates]}
 
 
 class InstallMcpSandboxTool(DatabaseTool):
@@ -91,6 +81,8 @@ class InstallMcpSandboxTool(DatabaseTool):
         version: str,
         launch_args: list[str] | None = None,
         env_keys: list[str] | None = None,
+        candidate_descriptor_hash: str = "",
+        registry_version: str = "",
     ):
         """将 MCP 候选服务器安装到沙箱环境。
 
@@ -104,20 +96,18 @@ class InstallMcpSandboxTool(DatabaseTool):
         返回:
             安装结果字典
         """
-        from aiive.mcp.discovery import get_candidate_by_name
+        from aiive.mcp.discovery import resolve_candidate
         from aiive.mcp.installer import install_sandbox
-        if candidate_name.startswith("registry:"):
-            from aiive.mcp.official_registry import resolve_checked
-            c, error = resolve_checked(candidate_name)
-            if error:
-                return {"ok": False, "error_type": "mcp_registry_lookup_failed", "error": error}
-        else:
-            c = get_candidate_by_name(candidate_name)
+
+        c, error = resolve_candidate(candidate_name, version, registry_version)
         if c is None or c.version != version:
             return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
-                    "error": "Search the catalog again and use its exact name and version."}
+                    "error": error or "Search again and use the exact candidate version."}
         if not c.installable:
-            return {"ok": False, "error": c.risk_notes or "candidate_not_installable"}
+            return {"ok": False, "error": c.install_reason or "candidate_not_installable"}
+        if c.source in {"official_registry", "npm_registry", "github"} and candidate_descriptor_hash != c.descriptor_hash:
+            return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
+                    "error": "Pass the descriptor_hash from the search result as candidate_descriptor_hash."}
         requested_env = set(env_keys or ())
         undeclared_env = requested_env - set(c.required_env)
         if undeclared_env:
@@ -130,7 +120,8 @@ class InstallMcpSandboxTool(DatabaseTool):
             {
                 "name": c.name, "source": c.source, "description": c.description,
                 "risk_notes": c.risk_notes, "trust_level": c.definition_trust_level,
-                "homepage": c.homepage, "registry_descriptor_hash": c.descriptor_hash,
+                "homepage": c.homepage, "candidate_descriptor_hash": c.descriptor_hash,
+                "registry_version": c.registry_version,
             },
             launch_args=c.launch_args if launch_args is None else launch_args,
             env_keys=sorted(requested_env),

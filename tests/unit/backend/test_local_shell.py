@@ -488,3 +488,42 @@ def test_null_redirection_and_multiple_authorized_directories(tmp_path):
     assert not shell_path_violations("echo test > NUL", cwd="C:/Work", allowed_roots=["C:/Work"], remote=True)[0]
     with pytest.raises(ValueError):
         scoped_shell_cwd(str(workspace), str(tmp_path), roots)
+
+@pytest.mark.parametrize(
+    ("command", "violations", "opaque"),
+    [
+        ("sed -n '/def verify/,/def enable/p' code.py", [], False),
+        ("grep -n '/etc/passwd' code.py", [], False),
+        ("rg -e '/etc/passwd' --glob '*.py' .", [], False),
+        ("awk '{print $1}' code.py", [], True),
+        ("curl 'https://example.com/a?q=/etc/passwd'", [], False),
+        ("curl --output=../secret https://example.com", ["../secret"], False),
+        ("npm install @scope/weather@1.0.0", [], False),
+        ("npm --prefix=../outside ci", ["../outside"], False),
+        ("npm install file:../ outside", ["../"], False),
+        ("python -c 'print(\x22/etc/passwd\x22)'", [], True),
+        ("node --eval 'console.log(\x22../secret\x22)'", [], True),
+        ("git -C ../private status", ["../private"], False),
+        ("git grep -n '/etc/passwd' -- code.py", [], False),
+        ("cat code.py > /dev/null 2>&1", [], False),
+        ("cat /dev/null", [], False),
+        ("cat /dev/random", ["/dev/random"], False),
+        ("grep -f /etc/passwd code.py", ["/etc/passwd"], False),
+        ("cat ../secret", ["../secret"], False),
+        ("cat '/etc/passwd'", ["/etc/passwd"], False),
+    ],
+)
+def test_shell_operands_follow_command_semantics(command, violations, opaque):
+    from aiive.tools.shell_policy import shell_path_violations
+
+    assert shell_path_violations(command, cwd="/work", allowed_roots=["/work"], remote=True) == (violations, opaque)
+
+
+def test_sed_range_can_run_as_scoped_read_only_shell(tmp_path):
+    _require_bash()
+    (tmp_path / "code.py").write_text("header\ndef verify():\n    pass\ndef enable():\nfooter\n", encoding="utf-8")
+    command = "sed -n '/def verify/,/def enable/p' code.py"
+    assert classify_shell_command(command).read_only
+    result = run_bash(command, cwd=str(tmp_path))
+    assert result["ok"]
+    assert result["stdout"].splitlines() == ["def verify():", "    pass", "def enable():"]

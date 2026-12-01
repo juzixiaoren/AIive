@@ -146,7 +146,11 @@ class CapabilityBroker:
             if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
                 return PreparedCapability(registration, ActionPolicyDecision("block", "secret_access_not_in_task_scope"))
         workspace = self.workspace_context(task)
-        from aiive.task_runtime.router import CODING_CAPABILITIES
+        from aiive.task_runtime.router import CODING_CAPABILITIES, SELFDEV_TASK_TYPES
+
+        selfdev = task.task_type in SELFDEV_TASK_TYPES
+        if selfdev and capability_id in {"install_mcp_sandbox", "manage_mcp_capability", "desktop_exec"}:
+            return PreparedCapability(registration, ActionPolicyDecision("block", "selfdev_requires_dedicated_lifecycle"))
 
         if capability_id in CODING_CAPABILITIES and not workspace["task_workspace"]:
             return PreparedCapability(registration, ActionPolicyDecision("block", "task_workspace_required"))
@@ -176,7 +180,7 @@ class CapabilityBroker:
             decision=self.policy.decide(
                 registration, scope, capability_id, workspace_arguments if workspace_arguments is not None else arguments,
                 trust=trust or ToolTrustPolicy.load(self.db), workspace_root=workspace_root,
-                canonical_source_root=workspace["canonical_source_root"],
+                canonical_source_root=workspace["canonical_source_root"], selfdev=selfdev,
             ),
             workspace_arguments=workspace_arguments,
         )
@@ -386,9 +390,14 @@ class CapabilityBroker:
         if prepared.decision.outcome == "block" or (
             prepared.decision.outcome == "approval" and not self.has_approval(action)
         ):
-            return {"ok": False, "error": prepared.decision.reason, "error_type": "policy_denied"}
+            return {"ok": False, "error": prepared.decision.reason, "error_type": "policy_denied",
+                    "error_code": prepared.decision.error_code}
         workspace = self.workspace_context(task)
         arguments = action.arguments or {}
+        from aiive.task_runtime.router import SELFDEV_TASK_TYPES
+
+        if task.task_type in SELFDEV_TASK_TYPES and action.capability_id == "run_shell":
+            workspace["workspace_env"] = {}
         resource_arguments = prepared.workspace_arguments if prepared.workspace_arguments is not None else arguments
         issues = self.validate_preconditions(action)
         if issues:

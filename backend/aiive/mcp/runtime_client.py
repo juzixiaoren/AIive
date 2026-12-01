@@ -87,6 +87,7 @@ class MCPLaunchSpec:
     args: tuple[str, ...] = ()
     env_keys: tuple[str, ...] = ()
     optional_env_keys: tuple[str, ...] = ()
+    cwd: str | None = None
 
 
 def build_launch_spec(launch_config: dict[str, Any]) -> MCPLaunchSpec:
@@ -112,8 +113,14 @@ def build_launch_spec(launch_config: dict[str, Any]) -> MCPLaunchSpec:
         str(k) for k in launch_config.get("optional_env_keys", []) or []
     )
     if runner == "python_builtin":
-        entry_py = Path(str(launch_config.get("entry_py", ""))).resolve()
         expected = Path(__file__).with_name("builtin_server.py").resolve()
+        if launch_config.get("builtin_id") == "aiive-weather":
+            if args != ("weather",) or env_keys or optional_env_keys:
+                raise ValueError("invalid bundled weather launch configuration")
+            entry_py = expected
+            optional_env_keys = ("NO_PROXY",)
+        else:
+            entry_py = Path(str(launch_config.get("entry_py", ""))).resolve()
         if entry_py != expected or not entry_py.is_file():
             raise ValueError("bundled MCP entry_py is not the trusted builtin server")
         return MCPLaunchSpec(
@@ -130,12 +137,17 @@ def build_launch_spec(launch_config: dict[str, Any]) -> MCPLaunchSpec:
     entry_path = Path(entry_js)
     if not entry_path.is_file():
         raise ValueError(f"MCP entry_js not found: {entry_js}")
+    sandbox = launch_config.get("sandbox_path")
+    cwd = str(Path(sandbox).resolve()) if sandbox else None
+    if cwd and not entry_path.resolve().is_relative_to(cwd):
+        raise ValueError("MCP executable is outside its installation directory")
     node_path = shutil.which("node")
     if not node_path:
         raise ValueError("node executable not found in PATH")
     return MCPLaunchSpec(
         command=node_path,
         args=(str(entry_path),) + args,
+        cwd=cwd,
         env_keys=env_keys,
         optional_env_keys=optional_env_keys,
     )
@@ -239,6 +251,7 @@ class _SessionWorker:
                 command=self._spec.command,
                 args=list(self._spec.args),
                 env=self._build_env(),
+                cwd=self._spec.cwd,
             )
             async with stdio_client(params) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:

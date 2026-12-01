@@ -19,6 +19,7 @@ from aiive.tools.shell_policy import (
 class ActionPolicyDecision:
     outcome: str  # allow | approval | block
     reason: str
+    error_code: str = ""
 
 
 class TaskPolicyEngine:
@@ -32,6 +33,7 @@ class TaskPolicyEngine:
         trust: ToolTrustPolicy | None = None,
         workspace_root: str | None = None,
         canonical_source_root: str = "",
+        selfdev: bool = False,
     ) -> ActionPolicyDecision:
         if registration is None:
             return ActionPolicyDecision("block", "unknown_capability")
@@ -63,8 +65,10 @@ class TaskPolicyEngine:
             )
             if violations:
                 detail = ",".join(violations[:3])
-                return ActionPolicyDecision("block", f"shell_path_outside_task_scope:{detail}")
-            if dynamic and not verdict.reason.startswith("dynamic") and (trust or ToolTrustPolicy()).mode != "full_trust":
+                return ActionPolicyDecision("block", f"shell_path_outside_task_scope:{detail}", "shell_path_outside_task_scope")
+            if selfdev and (remote or dynamic or not verdict.read_only or arguments.get("background") or arguments.get("env")):
+                return ActionPolicyDecision("block", "selfdev_shell_requires_read_only_command")
+            if dynamic and (trust or ToolTrustPolicy()).mode != "full_trust":
                 return ActionPolicyDecision("approval", "shell_dynamic_path_requires_approval")
         if reason := (trust or ToolTrustPolicy()).approval_reason(registration, arguments):
             return ActionPolicyDecision("approval", reason)

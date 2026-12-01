@@ -1,115 +1,95 @@
-"""手动集成冒烟脚本：真实 npm 安装 + 真实 MCP stdio 链路（不进测试套件）。
-
-前置条件：
-- 已安装 node/npm（PATH 可见）
-- 数据库可用（走项目配置的 DATABASE_URL；也可用环境变量指到 SQLite）
-
-用法（从 backend 目录）：
-    D:/miniconda/envs/aiive/python.exe scripts/smoke/smoke_mcp_real.py
-
-流程：
-1. discovery 搜索 @modelcontextprotocol/server-memory（无需 API key）
-2. installer.install_sandbox 真实 npm install 到 .data/mcp_sandbox/
-3. runtime_client 启动 stdio 子进程 → initialize → tools/list
-4. tools/call read_graph（无副作用）
-5. installer.run_smoke 推进状态机 → bootstrap 注册进 ToolRegistry
-6. 经 registry.execute 走一遍 Agent 同款调用路径
-"""
+"""Run MCP discovery, verification, enablement and a real call in an isolated smoke database."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
-import sys
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-
-# 默认用独立 SQLite，避免污染开发库；要用真实库可先 set SMOKE_USE_PROJECT_DB=1
-if not os.environ.get("SMOKE_USE_PROJECT_DB"):
-    os.environ.setdefault("DATABASE_URL", "sqlite:///./.smoke_mcp_real.db")
-
-TARGET = "@modelcontextprotocol/server-memory"
+import tempfile
+from pathlib import Path
 
 
-def main() -> int:
+def run(args: argparse.Namespace) -> None:
+    from aiive.api.routes_mcp_install import InstallRequest, install_to_sandbox
+    from aiive.capability.lifecycle import CapabilityLifecycleService
+    from aiive.control.scope import TaskScope
+    from aiive.control.task_policy import TaskPolicyEngine
     from aiive.db.base import SessionLocal, engine
     from aiive.db.models import Base
-    from aiive.mcp.bootstrap import activate_capability_tools
-    from aiive.mcp.discovery import get_candidate_by_name
-    from aiive.mcp.installer import install_sandbox, run_smoke
-    from aiive.mcp.runtime_client import build_launch_spec, get_runtime_client
+    from aiive.mcp.bootstrap import mcp_tool_capability_id, restore_active_capabilities, sync_registry_candidates
+    from aiive.mcp.discovery import resolve_candidate
+    from aiive.mcp.runtime_client import get_runtime_client
     from aiive.tools.registry import ToolRegistry
 
+    def show(step, result):
+        print(step, json.dumps(result, ensure_ascii=False), flush=True)
+
     Base.metadata.create_all(engine)
-    db = SessionLocal()
-
-    print(f"[1/6] discovery: {TARGET}")
-    candidate = get_candidate_by_name(TARGET)
-    assert candidate is not None, "catalog missing target"
-    print(f"      trust={candidate.definition_trust_level} declared={candidate.declared_tools}")
-
-    print("[2/6] real npm install ...")
-    result = install_sandbox(
-        db, candidate.name, candidate.package_ref, candidate.version, candidate.transport,
-        candidate.declared_tools,
-        {"name": candidate.name, "description": candidate.description,
-         "trust_level": candidate.definition_trust_level},
-        env_keys=candidate.required_env,
-    )
-    db.commit()
-    print(f"      {json.dumps(result, ensure_ascii=False)[:400]}")
-    if not result.get("ok"):
-        print("INSTALL FAILED")
-        return 1
-
-    from aiive.db.models import Capability
-    cap = db.query(Capability).filter(
-        Capability.capability_id == f"mcp:{candidate.name}"
-    ).one()
-
-    print("[3/6] spawn stdio server + tools/list ...")
     client = get_runtime_client()
-    client.configure(cap.capability_id, build_launch_spec(cap.definition["launch"]))
-    tools = client.list_tools(cap.capability_id, timeout=60)
-    names = [t["name"] for t in tools]
-    print(f"      real tools ({len(names)}): {names}")
-
-    print("[4/6] tools/call read_graph ...")
-    call = client.call_tool(cap.capability_id, "read_graph", {}, timeout=60)
-    print(f"      ok={call.ok} untrusted={call.untrusted} result={str(call.result)[:200]} error={call.error}")
-
-    print("[5/6] run_smoke -> state machine ...")
-    definition = dict(cap.definition)
-    definition["tools"] = tools
-    definition["risk_verdict"] = "medium"
-    cap.definition = definition
-    smoke = run_smoke(db, cap.capability_id, {
-        "ok": bool(names) and call.ok,
-        "mode": "tools_call",
-        "real_tools": names,
-        "error": call.error,
-    })
-    db.commit()
-    print(f"      state={smoke.get('state')} smoke_passed={smoke.get('smoke_passed')}")
-
-    print("[6/6] register into ToolRegistry + execute ...")
-    registry = ToolRegistry()
-    activation = activate_capability_tools(registry, cap)
-    print(f"      registered: {activation.get('registered')}")
-    outcome = registry.execute(
-        "mcp_server_memory_read_graph", {}, "trusted_user_command",
-    )
-    print(f"      registry.execute ok={outcome.get('ok')} result={str(outcome.get('result'))[:200]}")
-
+    with SessionLocal() as db:
+        candidate, error = resolve_candidate(args.candidate, args.version)
+        assert candidate and candidate.installable, error or (candidate and candidate.install_reason)
+        show("candidate", {"name": candidate.name, "version": candidate.version,
+                           "integrity": candidate.integrity, "commit": candidate.commit})
+        outcome = install_to_sandbox(candidate.name, InstallRequest(
+            package_ref=candidate.package_ref, version=candidate.version, env_keys=[],
+            candidate_descriptor_hash=candidate.descriptor_hash, registry_version=candidate.registry_version,
+        ), db)
+        show("install", outcome)
+        assert outcome["ok"], outcome
+        cap_id = outcome["capability_id"]
+        registry = ToolRegistry()
+        service = CapabilityLifecycleService(db, registry=registry)
+        verified = service.verify(cap_id)
+        show("verify", verified)
+        assert verified["ok"], verified
+        enabled = service.enable(cap_id)
+        show("enable", enabled)
+        assert enabled["ok"], enabled
+        db.commit()
+        worker = ToolRegistry()
+        sync_registry_candidates(db, worker)
+        client.close(cap_id)
+        fresh = ToolRegistry()
+        restored = restore_active_capabilities(fresh)
+        show("restore", restored)
+        assert cap_id in restored["capabilities"], restored
+        key = mcp_tool_capability_id(candidate.name, args.tool)
+        registration = worker.get(key)
+        assert registration and fresh.get(key) and registry.get(key)
+        scope = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allow_network": True, "allow_secrets": False}})
+        arguments = json.loads(args.arguments)
+        show("scope", {"uses_network": registration.safety.uses_network,
+                       "can_access_secret": registration.safety.can_access_secret})
+        assert TaskPolicyEngine().decide(registration, scope, key, arguments).outcome == "allow"
+        called = fresh.execute(key, arguments, "trusted_user_command")
+        show("call", called)
+        assert called["ok"], called
+        if candidate.name == "aiive-weather":
+            assert "temperature_2m" in str(called["result"]), called
     client.close()
-    db.close()
-    passed = (
-        result.get("ok") and bool(names) and call.ok
-        and smoke.get("smoke_passed") and activation.get("ok")
-        and outcome.get("ok")
-    )
-    print("SMOKE PASS" if passed else "SMOKE FAIL")
-    return 0 if passed else 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", default="aiive-weather")
+    parser.add_argument("--version", default="1.0.0")
+    parser.add_argument("--tool", default="get_current_weather")
+    parser.add_argument("--arguments", default='{"city":"Shanghai"}')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="aiive-mcp-smoke-") as directory:
+        os.environ["AIIVE_DATA_DIR"] = directory
+        os.environ["DATABASE_URL"] = f"sqlite:///{Path(directory, 'smoke.db').as_posix()}"
+        os.environ["AIIVE_MEMORY_VECTOR_ENABLED"] = "false"
+        from aiive.db.base import engine
+
+        try:
+            run(args)
+        finally:
+            from aiive.mcp.runtime_client import get_runtime_client
+
+            get_runtime_client().close()
+            engine.dispose()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

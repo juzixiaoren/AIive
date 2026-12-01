@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from aiive.db.base import get_db
 from aiive.db.models import Capability, MCPInstallRecord
-from aiive.mcp.discovery import search_mcp_candidates
+from aiive.mcp.discovery import resolve_candidate
 from aiive.mcp.installer import install_sandbox, run_smoke
 from aiive.mcp.runtime_client import build_launch_spec, get_runtime_client
 
@@ -34,6 +34,8 @@ class InstallRequest(BaseModel):
     package_ref: str = Field(...)
     version: str = ""
     transport: str = "stdio"
+    candidate_descriptor_hash: str = ""
+    registry_version: str = ""
     launch_args: list[str] = Field(default_factory=list)
     env_keys: list[str] = Field(default_factory=list)
 
@@ -64,23 +66,16 @@ def install_to_sandbox(
     Returns:
         安装结果（含真实 sandbox_path 与 bin 入口）
     """
-    if candidate_name.startswith("registry:"):
-        from aiive.mcp.official_registry import resolve
-        remote = resolve(candidate_name)
-        candidates = [remote] if remote and remote.installable else []
-    else:
-        candidates = search_mcp_candidates(candidate_name)
-    matched = [c for c in candidates if candidate_name.lower() in c.name.lower()]
-    if not matched:
-        return {"ok": False, "error": f"No MCP candidate found for: {candidate_name}"}
-
-    candidate = matched[0]
-    if request.package_ref != candidate.package_ref:
-        raise HTTPException(status_code=400, detail="package_ref must match the catalog candidate")
+    candidate, error = resolve_candidate(candidate_name, request.version, request.registry_version)
+    if not candidate or not candidate.installable:
+        return {"ok": False, "error": error or (candidate.install_reason if candidate else "candidate_unavailable")}
+    if request.package_ref != candidate.package_ref or request.transport != candidate.transport:
+        raise HTTPException(status_code=400, detail="package_ref and transport must match the candidate")
+    if candidate.source in {"official_registry", "npm_registry", "github"}:
+        if request.version != candidate.version or request.candidate_descriptor_hash != candidate.descriptor_hash:
+            raise HTTPException(status_code=400, detail="confirm the exact candidate version and descriptor hash")
     requested_version = request.version or candidate.version
-    if requested_version != candidate.version:
-        raise HTTPException(status_code=400, detail="version must match the pinned catalog version")
-    requested_env = set(request.env_keys or ([] if candidate_name.startswith("registry:") else candidate.required_env))
+    requested_env = set(request.env_keys)
     undeclared_env = requested_env - set(candidate.required_env)
     if undeclared_env:
         raise HTTPException(
@@ -100,6 +95,8 @@ def install_to_sandbox(
             "description": candidate.description,
             "risk_notes": candidate.risk_notes,
             "trust_level": candidate.definition_trust_level,
+            "candidate_descriptor_hash": candidate.descriptor_hash,
+            "registry_version": candidate.registry_version,
         },
         launch_args=request.launch_args or candidate.launch_args,
         env_keys=sorted(requested_env),

@@ -30,7 +30,7 @@ from aiive.db.models import (
     MCPInstallRecord,
     Thread,
 )
-from aiive.mcp import discovery as discovery_mod
+from aiive.mcp.discovery import MCPServerCandidate
 from aiive.mcp import installer as installer_mod
 from aiive.mcp import runtime_client as runtime_client_mod
 from aiive.mcp.bootstrap import mcp_tool_capability_id
@@ -98,11 +98,15 @@ def env(db_session, monkeypatch, tmp_path):
     root = tmp_path / "mcp_sandbox"
     root.mkdir()
     monkeypatch.setattr(installer_mod, "SANDBOX_ROOT", root)
-    monkeypatch.setattr(
-        discovery_mod, "allowed_npm_packages", lambda: {_SERVER, _OTHER},
-    )
+    def resolve(name, version, *_):
+        return MCPServerCandidate(name, "official_reference", version, "", "stdio", f"npm:{name}",
+                                  required_env=["TEST_MCP_TOKEN"]), ""
 
-    def _fake_npm(package_name: str, version: str, sandbox_dir: Path):
+    monkeypatch.setattr(installer_mod, "resolve_candidate", resolve)
+    monkeypatch.setattr(installer_mod.community, "npm_candidate",
+                        lambda name, version: resolve(name, version)[0])
+
+    def _fake_npm(package_name: str, version: str, sandbox_dir: Path, *_):
         directory = Path(sandbox_dir)
         directory.mkdir(parents=True, exist_ok=True)
         entry = directory / "index.js"

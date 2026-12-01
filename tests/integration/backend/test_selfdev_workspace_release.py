@@ -93,7 +93,6 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
                     "scope": {"allow_network": not deps.is_dir()}},
         budgets={"max_actions_per_run": 24}, enqueue=False,
     )
-    build = "npm run build" if deps.is_dir() else "npm ci --no-audit --no-fund && npm run build"
     steps = [
         _call("run_shell", command="git grep -l 'def build_stable_contract' -- backend/aiive/runtime"),
         _call("read_file", path="backend/aiive/runtime/system_contract.py"),
@@ -106,7 +105,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         _call("edit_file", path=target, old_text="VALUE = 1", new_text="VALUE = 2"),
         _call("run_shell", command="python -m pytest tests/unit/backend/test_health.py -q",
               timeout_seconds=60),
-        _call("run_shell", command=build,
+        _call("run_shell", command="npm run build",
               cwd="frontend", timeout_seconds=180),
         _call("run_selfdev_repair", goal="Validate all current workspace changes"),
         ("task_finish", {"summary": "Candidate tested."}),
@@ -126,7 +125,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert result["status"] == "succeeded", (result, [
         (row.capability_id, row.status, row.error_message) for row in actions
     ][-8:])
-    assert [row.status for row in actions] == ["failed" if i == 6 else "succeeded" for i in range(12)], [
+    assert [row.status for row in actions] == ["failed" if i in {6, 9, 10} else "succeeded" for i in range(12)], [
         (row.capability_id, row.status, row.error_message)
         for row in actions if row.status != "succeeded"
     ]
@@ -134,6 +133,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert _result(db_session, actions[1])["complete"]
     assert _result(db_session, actions[7])["content"].splitlines() == ["VALUE = 1"]
     assert _result(db_session, actions[6])["targeted_test_report"]["failed"] > 0
+    assert all("selfdev_shell_requires_read_only_command" in (actions[i].error_message or "") for i in (9, 10))
     staged = _result(db_session, actions[-1])
     workspace = Path(task.task_state["worktree_path"])
     candidate = Path(staged["candidate_root"])

@@ -14,6 +14,31 @@ BUILTIN_MCP_ID = "mcp:aiive-essentials"
 BUILTIN_MCP_NAME = "aiive-essentials"
 BUILTIN_MCP_VERSION = "1.0.0"
 
+WEATHER_CANDIDATE = {
+    "name": "aiive-weather",
+    "source": "bundled",
+    "version": "1.0.0",
+    "description": "Current weather by city from Open-Meteo, with no API key. 无需密钥的城市实时天气。",
+    "transport": "stdio",
+    "package_ref": "builtin:aiive-weather",
+    "declared_tools": ["get_current_weather"],
+    "risk_notes": "Read-only public weather request. Requires network access.",
+    "aliases": ["weather", "forecast", "temperature", "天气", "气温"],
+    "homepage": "https://open-meteo.com/",
+    "uses_network": True,
+}
+
+
+def bundled_weather_launch() -> dict[str, Any]:
+    return {
+        "runner": "python_builtin",
+        "builtin_id": "aiive-weather",
+        "args": ["weather"],
+        "env_keys": [],
+        "sandbox_path": "",
+    }
+
+
 BUILTIN_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "extract_document_text",

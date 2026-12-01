@@ -17,6 +17,18 @@ from aiive.knowledge.document_reader import extract_document
 from aiive.web import fetch_web_page, search_web
 
 mcp = FastMCP("AIive Essentials")
+weather_mcp = FastMCP("AIive Weather")
+
+
+@weather_mcp.tool()
+def get_current_weather(city: str) -> dict[str, Any]:
+    """Get current conditions for a city from the public Open-Meteo API without an API key."""
+    from aiive.mcp.weather import current_weather
+
+    result = current_weather(city)
+    if not result["ok"]:
+        raise ValueError(result["error"] + (f": {result['reason']}" if result.get("reason") else ""))
+    return result
 
 
 @mcp.tool()
@@ -47,4 +59,4 @@ def web_fetch(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    (weather_mcp if sys.argv[1:] == ["weather"] else mcp).run(transport="stdio")

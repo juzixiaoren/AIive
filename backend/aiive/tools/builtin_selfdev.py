@@ -126,6 +126,11 @@ class RunSelfdevRepairTool(BaseTool):
             root = workspace_path(ctx, workspace or ".")
             if root != workspace_path(ctx):
                 return {"ok": False, "error": "workspace_must_be_task_root"}
+            from aiive.tools.shell_sessions import cancel_task_sessions
+
+            # Clear sessions left by older Workers before staging a candidate.
+            if cancel_task_sessions(ctx.task_id):
+                return {"ok": False, "error": "legacy_shell_sessions_cancelling"}
             result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files)
             if result.get("ok") and promote:
                 result["promotion"] = _promote_slot(ctx.task_id)

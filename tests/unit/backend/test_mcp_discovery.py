@@ -75,8 +75,9 @@ class TestSearchMCP:
     def test_catalog_only_recommends_maintained_installable_presets(self):
         """内置预设不再推荐已经归档的 Brave/GitHub/Postgres/Puppeteer 包。"""
         results = search_mcp_candidates("")
-        assert len(results) == 4
-        assert all(r.source == "official_reference" and r.installable for r in results)
+        assert len(results) == 5
+        assert {r.source for r in results} == {"official_reference", "bundled"}
+        assert all(r.installable for r in results)
         names = {r.name for r in results}
         assert not any(token in " ".join(names) for token in ("github", "brave", "postgres", "puppeteer"))
 
@@ -124,3 +125,62 @@ def test_registry_read_retries_transport_failure_before_reporting_a_missing_cand
 
     monkeypatch.setattr(registry, "_read_once", unavailable)
     assert registry.resolve_checked("registry:io.example/clock") == (None, "registry_lookup_failed:ConnectError")
+
+def test_official_registry_reports_pages_and_lookup_failure(monkeypatch):
+    import httpx
+    from aiive.mcp import official_registry as registry
+
+    row = {"server": {"name": "io.vendor/weather", "version": "1.0.0", "remotes": [{"type": "sse"}]},
+           "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
+    calls = []
+
+    def read(url, params):
+        calls.append(dict(params))
+        if "cursor" not in params:
+            return {"servers": [row], "metadata": {"nextCursor": "page-two"}}
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(registry, "_read", read)
+    result = registry.search_report("weather")
+    assert calls[1]["cursor"] == "page-two"
+    assert result.statistics() == {"status": "partial", "pages": 1, "scanned": 1, "matches": 1,
+                                   "installable": 0, "unsupported": 1, "truncated": True, "error": "ConnectError"}
+
+
+def test_discovery_combines_explicit_npm_and_github_without_a_catalog_package(monkeypatch):
+    from aiive.mcp import community, official_registry
+    from aiive.mcp.discovery import discover, resolve_candidate
+
+    commit = "a" * 40
+    release = {
+        "name": "@example/weather-mcp", "version": "1.2.3", "bin": {"weather-mcp": "dist/index.js"},
+        "description": "No API key weather MCP", "gitHead": commit,
+        "repository": {"url": "git+https://github.com/owner/weather-mcp.git"},
+        "dist": {"integrity": "sha512-" + "A" * 86 + "==",
+                 "tarball": "https://registry.npmjs.org/@example/weather-mcp/-/weather-mcp-1.2.3.tgz"},
+    }
+
+    def read(url, params=None):
+        if url.endswith("/search/repositories"):
+            return {"total_count": 1, "items": [{"full_name": "owner/weather-mcp", "default_branch": "main"}]}
+        if "/commits/" in url:
+            return {"sha": commit}
+        if url.endswith("/package.json"):
+            return release
+        if url.endswith("/-/v1/search"):
+            return {"total": 0, "objects": []}
+        assert url.startswith(community.NPM)
+        return release
+
+    monkeypatch.setattr(community, "_read", read)
+    monkeypatch.setattr(official_registry, "_read", lambda *_: {"servers": []})
+    candidates, sources = discover("天气", npm_package="@example/weather-mcp@1.2.3")
+    items = {candidate.source: candidate for candidate in candidates}
+    assert sources["official_registry"]["status"] == "no_matches"
+    assert sources["npm_registry"]["installable"] == sources["github"]["installable"] == 1
+    assert items["github"].commit == commit and items["user_npm"].integrity == release["dist"]["integrity"]
+    resolved, error = resolve_candidate(items["github"].name, "1.2.3")
+    assert resolved and not error and resolved.descriptor_hash == items["github"].descriptor_hash
+    release["gitHead"] = "b" * 40
+    resolved, error = resolve_candidate(items["github"].name, "1.2.3")
+    assert resolved and not resolved.installable
