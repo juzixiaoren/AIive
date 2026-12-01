@@ -496,8 +496,10 @@ def test_null_redirection_and_multiple_authorized_directories(tmp_path):
         ("grep -n '/etc/passwd' code.py", [], False),
         ("rg -e '/etc/passwd' --glob '*.py' .", [], False),
         ("awk '{print $1}' code.py", [], True),
+        ("awk -F / -v sep=/ '{print $1}' code.py setting=/etc/passwd", [], True),
         ("curl 'https://example.com/a?q=/etc/passwd'", [], False),
         ("curl --output=../secret https://example.com", ["../secret"], False),
+        ("curl -w @/etc/passwd https://example.com", ["/etc/passwd"], False),
         ("npm install @scope/weather@1.0.0", [], False),
         ("npm --prefix=../outside ci", ["../outside"], False),
         ("npm install file:../ outside", ["../"], False),
@@ -524,6 +526,7 @@ def test_sed_range_can_run_as_scoped_read_only_shell(tmp_path):
     (tmp_path / "code.py").write_text("header\ndef verify():\n    pass\ndef enable():\nfooter\n", encoding="utf-8")
     command = "sed -n '/def verify/,/def enable/p' code.py"
     assert classify_shell_command(command).read_only
+    assert not classify_shell_command("cat code.py >&output.txt").read_only
     result = run_bash(command, cwd=str(tmp_path))
     assert result["ok"]
     assert result["stdout"].splitlines() == ["def verify():", "    pass", "def enable():"]

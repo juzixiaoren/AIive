@@ -62,6 +62,7 @@ class DiscoveryResult:
     def statistics(self) -> dict[str, Any]:
         installable = sum(c.installable for c in self.candidates)
         status = ("partial" if self.error and self.pages else "failed" if self.error
+                  else "not_requested" if not self.pages
                   else "ok" if installable else "unsupported" if self.candidates else "no_matches")
         return {"status": status, "pages": self.pages, "scanned": self.scanned,
                 "matches": len(self.candidates), "installable": installable,
@@ -243,11 +244,11 @@ def discover(goal: str, *, npm_package: str = "") -> tuple[list[MCPServerCandida
         query = "weather"
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = {
-            "official_registry": pool.submit(official_registry.search_report, query),
+            "official_registry": pool.submit(official_registry.search_report, query) if query else None,
             "npm_registry": pool.submit(community.search_npm, query, npm_package),
             "github": pool.submit(community.search_github, query),
         }
-        reports = {source: job.result() for source, job in jobs.items()}
+        reports = {source: job.result() if job is not None else DiscoveryResult() for source, job in jobs.items()}
     builtin = search_mcp_candidates(query)
     reports["builtin"] = DiscoveryResult(builtin, scanned=len(_BUILTIN_CATALOG) + 1, pages=1)
     from itertools import zip_longest

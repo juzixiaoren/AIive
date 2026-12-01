@@ -50,7 +50,7 @@ _OPERATOR = re.compile(r"(?:[0-9]+(?=[<>]))?(?:<<<|<<-|<<|&>>|&>|>>|<>|>&|<&|>\|
 # These options can execute programs or write output even under a normally read-only command.
 _READER_EFFECTS = {
     "rg": ("--pre", "--follow", "-L"),
-    "grep": ("--dereference-recursive",),
+    "grep": ("--dereference-recursive", "-R"),
     "sort": ("--output", "--compress-program"),
     "git": ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "--paginate", "-O"),
     "file": ("-C", "--compile"),
@@ -227,7 +227,9 @@ _PATTERN_OPTIONS = {
 _PATH_OPTIONS = {
     "curl": {"-o", "--output", "-D", "--dump-header", "-K", "--config", "-T", "--upload-file",
              "-b", "--cookie", "-c", "--cookie-jar", "--cacert", "--capath", "-E", "--cert",
-             "--key", "--netrc-file", "--trace", "--trace-ascii", "--output-dir", "--libcurl"},
+             "--key", "--netrc-file", "--trace", "--trace-ascii", "--output-dir", "--libcurl",
+             "--etag-save", "--etag-compare", "--alt-svc", "--hsts", "--proxy-key", "--proxy-cert",
+             "--proxy-cacert", "--proxy-capath", "--crlfile", "--proxy-crlfile"},
     "git": {"-C", "-O", "--git-dir", "--work-tree", "--output", "--pathspec-from-file", "--exclude-from",
             "--separate-git-dir", "--reference", "--reference-if-able"},
     "npm": {"--prefix", "--cache", "--userconfig", "--globalconfig"},
@@ -238,7 +240,7 @@ _PATH_OPTIONS = {
     "mv": {"-t", "--target-directory"},
     "ln": {"-t", "--target-directory"},
 }
-_CURL_FILE_VALUES = {"-d", "--data", "--data-ascii", "--data-binary", "--data-urlencode",
+_CURL_FILE_VALUES = {"-w", "--write-out", "-d", "--data", "--data-ascii", "--data-binary", "--data-urlencode",
                      "-F", "--form", "-H", "--header", "--json", "--proxy-header"}
 _FORCED_COMPLEX = {"find", "awk", "gawk", "mawk", "python", "python3", "python.exe", "node", "node.exe"}
 
@@ -248,7 +250,10 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
     expressions: list[str] = []
     positional: list[str] = []
     opaque = exe in _FORCED_COMPLEX
-    pattern_command = exe in {"sed", "grep", "rg", "awk", "gawk", "mawk"}
+    is_awk = exe in {"awk", "gawk", "mawk"}
+    pattern_command = is_awk or exe in {"sed", "grep", "rg"}
+    pattern_options = {**_PATTERN_OPTIONS, "-F": "value", "-v": "value", "--assign": "value",
+                       "--field-separator": "value"} if is_awk else _PATTERN_OPTIONS
     options = True
     pattern_file = False
     index = 0
@@ -266,7 +271,7 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
         keys = _PATH_OPTIONS.get(exe, set())
         if not arg.startswith("--") and len(arg) > 2:
             # grep -nePATTERN and curl -oFILE consume the rest of the same word.
-            flags = (set(_PATTERN_OPTIONS) & {"-e", "-f", "-A", "-B", "-C", "-m", "-g", "-t", "-T"}
+            flags = (set(pattern_options) & {"-e", "-f", "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-F", "-v"}
                      if pattern_command else keys | (_CURL_FILE_VALUES if exe == "curl" else set()))
             for offset in range(1, len(arg)):
                 if "-" + arg[offset] in flags:
@@ -274,7 +279,7 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
                     break
                 if not pattern_command:
                     break
-        kind = ("path" if key in keys else _PATTERN_OPTIONS.get(key, "") if pattern_command
+        kind = ("path" if key in keys else pattern_options.get(key, "") if pattern_command
                 else "file_value" if exe == "curl" and key in _CURL_FILE_VALUES else "")
         if exe in {"python", "python3", "python.exe", "node", "node.exe"} and key in {
             "-c", "-m", "-e", "--eval", "-p", "--print",
@@ -321,7 +326,7 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
         files_mode = exe == "rg" and "--files" in args
         if not expressions and not pattern_file and positional and not files_mode:
             expressions.append(positional.pop(0))
-        paths.extend(positional)
+        paths.extend(path for path in positional if not is_awk or not re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", path))
         if exe == "sed":
             opaque |= any(not _safe_sed(expr) for expr in expressions)
     elif exe == "git":
@@ -339,7 +344,8 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
                         paths.append(grep_args[grep_args.index(flag) + 1])
             elif subcommand in {"fetch", "pull", "push", "ls-remote"}:
                 # These may name a local repository as well as a configured remote.
-                paths.extend(arg for arg in positional[1:] if arg.startswith(("/", "./", "../", "file://")))
+                paths.extend(arg.removeprefix("file://") for arg in positional[1:]
+                             if arg.startswith(("/", "./", "../", "file://")))
             elif subcommand in {"add", "rm", "mv", "restore", "status", "ls-files", "diff", "log", "show", "blame", "grep"}:
                 paths.extend(p for p in positional[1:] if p in before_separator and (
                     subcommand in {"add", "rm", "mv", "restore", "status", "ls-files"} or p.startswith(("/", "./", "../", "\\")) or ntpath.splitdrive(p)[0]

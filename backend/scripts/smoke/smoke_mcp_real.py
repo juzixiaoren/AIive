@@ -20,7 +20,7 @@ def run(args: argparse.Namespace) -> None:
     from aiive.mcp.runtime_client import get_runtime_client
     from aiive.tools.registry import ToolRegistry
 
-    def show(step, result):
+    def show(step: str, result: object) -> None:
         print(step, json.dumps(result, ensure_ascii=False), flush=True)
 
     Base.metadata.create_all(engine)
@@ -37,6 +37,7 @@ def run(args: argparse.Namespace) -> None:
         show("install", outcome)
         assert outcome["ok"], outcome
         cap_id = outcome["capability_id"]
+        assert isinstance(cap_id, str)
         registry = ToolRegistry()
         service = CapabilityLifecycleService(db, registry=registry)
         verified = service.verify(cap_id)

@@ -145,21 +145,23 @@ def _run_npm_install(
     flags = [
         "--prefix", str(sandbox_dir), f"--registry={community.NPM}",
         "--userconfig", str(user_config), "--globalconfig", str(global_config),
-        "--cache", str(sandbox_dir / ".npm-cache"), "--git", str(sandbox_dir / "git-disabled"),
+        "--git", str(sandbox_dir / "git-disabled"),
         "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel", "error",
         "--fetch-retries=1", "--fetch-timeout=20000",
     ]
     deadline = time.monotonic() + NPM_INSTALL_TIMEOUT_SECONDS
     try:
-        for action in (["install", f"{package_name}@{version}", "--package-lock-only", "--save-exact"], ["ci"]):
-            proc = subprocess.run(
-                [*argv, *action, *flags], capture_output=True, encoding="utf-8", errors="replace",
-                timeout=max(0.1, deadline - time.monotonic()), cwd=str(sandbox_dir), env=install_env,
-            )
-            if proc.returncode:
-                return {"ok": False, "error": f"npm {action[0]} exit={proc.returncode}: {(proc.stderr or '')[-800:]}"}
-            if action[0] == "install":
-                _validate_lock(sandbox_dir, package_name, version, integrity, tarball)
+        # Cache payload paths can exceed Windows path length limits inside node_modules installations.
+        with tempfile.TemporaryDirectory(prefix="aiive-npm-") as cache:
+            for action in (["install", f"{package_name}@{version}", "--package-lock-only", "--save-exact"], ["ci"]):
+                proc = subprocess.run(
+                    [*argv, *action, *flags, "--cache", cache], capture_output=True, encoding="utf-8", errors="replace",
+                    timeout=max(0.1, deadline - time.monotonic()), cwd=str(sandbox_dir), env=install_env,
+                )
+                if proc.returncode:
+                    return {"ok": False, "error": f"npm {action[0]} exit={proc.returncode}: {(proc.stderr or '')[-800:]}"}
+                if action[0] == "install":
+                    _validate_lock(sandbox_dir, package_name, version, integrity, tarball)
     except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return {"ok": False, "error": f"npm installation failed: {exc}"}
 

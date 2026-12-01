@@ -227,7 +227,7 @@ class TestInstaller:
         install = db.query(MCPInstallRecord).filter(
             MCPInstallRecord.capability_id == cap.id
         ).one()
-        assert "/tmp/" not in (install.sandbox_path or "")
+        assert Path(install.sandbox_path).is_relative_to(installer_mod.SANDBOX_ROOT)
 
     def test_npm_failure_returns_honest_error(self, db, monkeypatch):
         def _fake_npm(package_name, version, sandbox_dir, *_):
