@@ -52,9 +52,13 @@ class DelegateTaskTool(BaseTool):
         goal_plan: dict[str, Any] | None = None,
         attachment_ids: list[str] | None = None,
         ctx: RunContext | None = None,
-        *, publish_pr: bool = False,
+        *, publish_pr: bool = False, capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
+        if capability_gap_task_id and (
+            task_type != "self_improvement" or goal_plan is not None or deterministic_action or target_node_id
+        ):
+            raise ValueError("capability_gap_requires_self_improvement_worker")
         if publish_pr and (not allow_network or goal_plan is not None or task_type not in SELFDEV_TASK_TYPES):
             raise ValueError("publish_pr_requires_selfdev_task_with_network")
         if goal_plan is not None:
@@ -123,7 +127,19 @@ class DelegateTaskTool(BaseTool):
         brief = normalize_task_brief(effective_task_type, raw_brief)
         db = SessionLocal()
         try:
+            from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
+
+            repair_id = None
+            parent = None
+            evidence = {}
+            if capability_gap_task_id:
+                parent, repair_id, evidence, existing = prepare_gap_repair(db, run_ctx.thread_id, capability_gap_task_id)
+                if existing is not None:
+                    return {"task_id": existing.id, "status": existing.status, "title": existing.title,
+                            "task_type": existing.task_type, "already_delegated": True}
+                brief["initial_input"]["capability_gap"] = evidence
             task = TaskRepository(db).create_task(
+                task_id=repair_id,
                 thread_id=run_ctx.thread_id,
                 source_turn_record_id=run_ctx.turn_record_id or None,
                 goal=goal,
@@ -133,6 +149,8 @@ class DelegateTaskTool(BaseTool):
                 budgets=budgets,
                 target_node_id=target_node_id or None,
             )
+            if parent is not None:
+                link_gap_sources(db, task.id, parent, evidence)
             db.commit()
             return {
                 "task_id": task.id,
@@ -245,6 +263,13 @@ class GetTaskStatusTool(BaseTool):
                 "budgets": task.budgets or {},
                 "artifact_count": len(detail["artifacts"]),
             }
+            from aiive.task_runtime.capability_gap import gap_evidence
+            source_gap = ((task.task_brief or {}).get("initial_input") or {}).get("capability_gap")
+            if task.task_type in SELFDEV_TASK_TYPES and isinstance(source_gap, dict):
+                result["repair_source_task_id"] = source_gap.get("source_task_id")
+            gap = gap_evidence(db, task)
+            if gap:
+                result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
             report = task.report or {}
             repair = next((action for action in reversed(detail["actions"])
                            if action["capability_id"] == "run_selfdev_repair"
@@ -460,6 +485,7 @@ def build_main_agent_registry() -> ToolRegistry:
             "goal": {"type": "str", "required": True, "minLength": 1},
             "task_type": {"type": "str", "default": "general",
                           "description": "在用户电脑目录开发、查找或交付文件用 desktop_project，并传 allowed_roots。服务器编程用 coding，自修改用 self_improvement。"},
+            "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},
             "skill_id": {
                 "type": "str",
                 "description": "可选 Skill ID；先用 list_skills 查询。",

@@ -17,9 +17,8 @@ def persist_capability_plan(db: Session, goal: str) -> dict[str, Any]:
     llm = default_llm_client()
     planner = CapabilityPlanner(llm)
 
-    candidates_raw = planner.search_candidates([goal])
-    evaluations = planner.evaluate_candidates(candidates_raw)
-    plan = planner.generate_plan(goal, candidates_raw, evaluations)
+    plan = planner.plan_from_goal(goal)
+    evaluations = plan.candidates
 
     db_plan = CapabilityPlan(
         goal=plan.goal,
@@ -48,7 +47,7 @@ def persist_capability_plan(db: Session, goal: str) -> dict[str, Any]:
         "plan_id": db_plan.id,
         "goal_summary": plan.goal_summary,
         "missing_type": plan.missing_capability_type,
-        "candidates_found": len(candidates_raw),
+        "candidates_found": len(evaluations),
         "selected": plan.selected,
         "risk_summary": plan.risk_summary,
         "status": plan.status,

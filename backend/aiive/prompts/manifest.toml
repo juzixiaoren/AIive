@@ -6,7 +6,7 @@ variables = []
 
 [prompts."agent.task_terminal_review"]
 file = "agent/task_terminal_review.md"
-version = "1.0.0"
+version = "1.1.0"
 role = "system"
 variables = []
 
@@ -66,7 +66,7 @@ variables = ["error_text"]
 
 [prompts."task_runtime.worker_system"]
 file = "task_runtime/worker_system.md"
-version = "3.6.0"
+version = "3.7.0"
 role = "system"
 variables = []
 

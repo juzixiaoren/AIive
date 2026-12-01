@@ -374,6 +374,8 @@ Web 记忆页可按内容、类型、生命周期状态和固定标记查找历�
 - `aiive-essentials` — 随应用启用的零下载 stdio MCP（文档提取、网页搜索、网页抓取）
 
 ### 自进化
+当任务以部分完成或失败结束时，主 Agent 可通过 `get_task_status` 查看仍然存在的能力目录缺口；在用户委托自进化后，将返回的来源 ID 作为 `delegate_task(task_type="self_improvement", capability_gap_task_id=...)` 的参数。修复任务继承原目标、验收条件和缺口证据，重复委派复用同一任务，验证与发布沿用现有槽位流程。
+
 - `create_selfdev_plan` — 生成自进化补丁计划
 - `apply_patch_to_inactive_slot` / `promote_slot` / `rollback_slot` — 槽位管理
 - `publish_task_pr` / `get_task_pr_status` — 把已验证的自修改提交到 GitHub 草稿 PR，跟进 CI 并在同一分支修复。[发布端配置、旧槽位迁移与按提交部署](docs/architecture/selfdev-github.md)
