@@ -70,7 +70,7 @@ class DiscoveryResult:
                 "error": self.error}
 
 
-def _compute_hash(candidate: dict[str, Any]) -> str:
+def compute_candidate_hash(candidate: dict[str, Any]) -> str:
     """计算候选条目的 SHA256 哈希（取前 16 位）。
 
     参数:
@@ -187,7 +187,7 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
                 if entry["source"] == "official_reference"
                 else "trusted"
             )
-            descriptor_hash = _compute_hash(candidate_data)
+            descriptor_hash = compute_candidate_hash(candidate_data)
 
             results.append(MCPServerCandidate(
                 name=entry["name"],

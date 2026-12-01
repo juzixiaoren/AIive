@@ -17,7 +17,7 @@ PACKAGE = re.compile(r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?")
 
 
-def _read(url: str, params: dict[str, str] | None = None) -> dict[str, Any]:
+def read_public_json(url: str, params: dict[str, str] | None = None) -> dict[str, Any]:
     try:
         return _read_once(url, params)
     except httpx.HTTPStatusError as error:
@@ -90,7 +90,7 @@ def search_report(query: str) -> DiscoveryResult:
     seen: set[str] = set()
     try:
         for _ in range(3):
-            page = _read(BASE, params)
+            page = read_public_json(BASE, params)
             rows = page["servers"]
             result.pages += 1
             result.scanned += len(rows)
@@ -130,9 +130,9 @@ def resolve_checked(name: str, version: str = "", registry_version: str = "") ->
         return None, "invalid_registry_name"
     try:
         endpoint = f"{BASE}/{quote(server, safe='')}/versions/"
-        item = candidate(_read(endpoint + quote(registry_version or "latest", safe="")))
+        item = candidate(read_public_json(endpoint + quote(registry_version or "latest", safe="")))
         if not registry_version and item and version and item.version != version:
-            item = candidate(_read(endpoint + quote(version, safe="")))
+            item = candidate(read_public_json(endpoint + quote(version, safe="")))
         return (item, "") if item and item.name == name and (not version or item.version == version) else (None, "candidate_unavailable")
     except httpx.HTTPStatusError as exc:
         return None, f"registry_http_{exc.response.status_code}"

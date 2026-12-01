@@ -1303,9 +1303,7 @@ class CapabilityLifecycleService:
             if name != base and not name.startswith((
                 f"{base}{_VERSION_DIR_SEPARATOR}", f"{base}--install-", installer_mod.sandbox_install_prefix(cap.name),
             )):
-                from aiive.mcp.installer import _hash
-
-                if cap.name.startswith("registry:") and path.parent == root / ("registry-" + _hash(cap.name)):
+                if cap.name.startswith("registry:") and path.parent == root / installer_mod.legacy_registry_install_root(cap.name):
                     owned.append(path)
                     continue
                 logger.warning(

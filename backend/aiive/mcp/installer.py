@@ -66,6 +66,10 @@ def sanitize_dir_name(name: str) -> str:
     return cleaned or "unnamed"
 
 
+def legacy_registry_install_root(name: str) -> str:
+    return f"registry-{_hash(name)}"
+
+
 def sandbox_install_prefix(name: str) -> str:
     return f"mcp-{_hash(name)}--install-"
 
@@ -235,7 +239,7 @@ def install_to_dir(
             if candidate.source == "official_registry" and integrity:
                 community.verify_registry_digest(release.artifact_url, integrity)
             integrity = release.integrity
-        except community._ERRORS as exc:
+        except community.METADATA_ERRORS as exc:
             return {"ok": False, "installed": False, "error": f"npm_artifact_lookup_failed:{exc}"}
 
         npm_result = _run_npm_install(package_name, version, target_dir, integrity, release.artifact_url, release.bin_name)

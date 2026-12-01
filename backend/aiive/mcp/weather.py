@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 import httpx
 
-from aiive.mcp.official_registry import _read
+from aiive.mcp.official_registry import read_public_json
 
 
 def current_weather(city: str) -> dict[str, Any]:
@@ -14,11 +14,11 @@ def current_weather(city: str) -> dict[str, Any]:
     if not 2 <= len(city) <= 120:
         return {"ok": False, "error": "city must contain 2 to 120 characters"}
     try:
-        matches = _read("https://geocoding-api.open-meteo.com/v1/search", {"name": city, "count": "1"}).get("results") or []
+        matches = read_public_json("https://geocoding-api.open-meteo.com/v1/search", {"name": city, "count": "1"}).get("results") or []
         if not matches:
             return {"ok": False, "error": "city_not_found", "query": city}
         location = matches[0]
-        weather = _read("https://api.open-meteo.com/v1/forecast", {
+        weather = read_public_json("https://api.open-meteo.com/v1/forecast", {
             "latitude": str(location["latitude"]),
             "longitude": str(location["longitude"]),
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
@@ -35,7 +35,7 @@ def current_weather(city: str) -> dict[str, Any]:
 
 def _wttr_weather(city: str) -> dict[str, Any]:
     try:
-        weather = _read(f"https://wttr.in/{quote(city, safe='')}", {"format": "j1"})
+        weather = read_public_json(f"https://wttr.in/{quote(city, safe='')}", {"format": "j1"})
         conditions = weather["current_condition"][0]
         area = weather["nearest_area"][0]
         return {

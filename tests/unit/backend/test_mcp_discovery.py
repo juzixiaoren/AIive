@@ -95,7 +95,7 @@ def test_registry_candidate_must_match_exact_package_and_transport(monkeypatch):
     pkg = {"registryType": "npm", "identifier": "@vendor/demo", "version": "1.2.3", "transport": {"type": "stdio"}}
     row = {"server": {"name": "io.vendor/demo", "packages": [pkg]},
            "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
-    monkeypatch.setattr(registry, "_read", lambda *args: row)
+    monkeypatch.setattr(registry, "read_public_json", lambda *args: row)
     candidate = registry.resolve("registry:io.vendor/demo")
     assert candidate and candidate.installable and candidate.package_ref == "npm:@vendor/demo"
     assert registry.resolve("registry:io.other/demo") is None
@@ -140,7 +140,7 @@ def test_official_registry_reports_pages_and_lookup_failure(monkeypatch):
             return {"servers": [row], "metadata": {"nextCursor": "page-two"}}
         raise httpx.ConnectError("offline")
 
-    monkeypatch.setattr(registry, "_read", read)
+    monkeypatch.setattr(registry, "read_public_json", read)
     result = registry.search_report("weather")
     assert calls[1]["cursor"] == "page-two"
     assert result.statistics() == {"status": "partial", "pages": 1, "scanned": 1, "matches": 1,
@@ -172,8 +172,8 @@ def test_discovery_combines_explicit_npm_and_github_without_a_catalog_package(mo
         assert url.startswith(community.NPM)
         return release
 
-    monkeypatch.setattr(community, "_read", read)
-    monkeypatch.setattr(official_registry, "_read", lambda *_: {"servers": []})
+    monkeypatch.setattr(community, "read_public_json", read)
+    monkeypatch.setattr(official_registry, "read_public_json", lambda *_: {"servers": []})
     candidates, sources = discover("天气", npm_package="@example/weather-mcp@1.2.3")
     items = {candidate.source: candidate for candidate in candidates}
     assert sources["official_registry"]["status"] == "no_matches"

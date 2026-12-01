@@ -10,20 +10,20 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from aiive.mcp.discovery import DiscoveryResult, MCPServerCandidate, _compute_hash
-from aiive.mcp.official_registry import PACKAGE, VERSION, _read
+from aiive.mcp.discovery import DiscoveryResult, MCPServerCandidate, compute_candidate_hash
+from aiive.mcp.official_registry import PACKAGE, VERSION, read_public_json
 
 NPM = "https://registry.npmjs.org"
 GITHUB = "https://api.github.com"
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _COMMIT = re.compile(r"[a-f0-9]{40}")
-_ERRORS = (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError)
+METADATA_ERRORS = (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError)
 
 
 def npm_artifact(name: str, version: str) -> dict[str, Any]:
     if not PACKAGE.fullmatch(name) or not VERSION.fullmatch(version):
         raise ValueError("invalid_npm_identity")
-    release = _read(f"{NPM}/{quote(name, safe='')}/{quote(version, safe='')}")
+    release = read_public_json(f"{NPM}/{quote(name, safe='')}/{quote(version, safe='')}")
     if release.get("name") != name or release.get("version") != version:
         raise ValueError("npm_identity_changed")
     return release
@@ -80,7 +80,7 @@ def npm_candidate(name: str, version: str, *, explicit: bool = False) -> MCPServ
         risk_notes="Third-party code. Treat network use as possible and review the package before verify.",
         installable=not reason, install_reason=reason,
     )
-    candidate.descriptor_hash = _compute_hash(asdict(candidate))
+    candidate.descriptor_hash = compute_candidate_hash(asdict(candidate))
     if explicit:
         candidate.source = "user_npm"
         # The explicit lookup and discovery use the same install identity.
@@ -97,7 +97,7 @@ def _npm_spec(spec: str) -> tuple[str, str]:
 def _lookup_npm(name: str, version: str) -> MCPServerCandidate:
     try:
         return npm_candidate(name, version)
-    except _ERRORS as exc:
+    except METADATA_ERRORS as exc:
         return MCPServerCandidate(
             name=f"npm:{name}", source="npm_registry", version=version, transport="stdio",
             package_ref=f"npm:{name}", description="", installable=False,
@@ -116,7 +116,7 @@ def search_npm(query: str, explicit: str = "") -> DiscoveryResult:
             return result
         terms = query if re.search(r"\bmcp\b", query, re.I) else f"{query} mcp"
         for offset in (0, 10):
-            page = _read(f"{NPM}/-/v1/search", {"text": terms[:180], "size": "10", "from": str(offset)})
+            page = read_public_json(f"{NPM}/-/v1/search", {"text": terms[:180], "size": "10", "from": str(offset)})
             rows = [row["package"] for row in page["objects"]]
             result.pages += 1
             result.scanned += len(rows)
@@ -132,11 +132,12 @@ def search_npm(query: str, explicit: str = "") -> DiscoveryResult:
                 packages.append((name, version))
                 names.add(f"npm:{name}")
             with ThreadPoolExecutor(max_workers=5) as pool:
-                result.candidates.extend(pool.map(lambda pair: _lookup_npm(*pair), packages))
+                lookups = [pool.submit(_lookup_npm, name, version) for name, version in packages]
+                result.candidates.extend(job.result() for job in lookups)
             result.truncated = int(page.get("total", 0)) > offset + len(rows)
             if not rows or not result.truncated:
                 break
-    except _ERRORS as exc:
+    except METADATA_ERRORS as exc:
         result.error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
     return result
 
@@ -150,12 +151,12 @@ def _github_candidate(repo: str, ref: str, description: str = "") -> MCPServerCa
         installable=False,
     )
     try:
-        commit = str(_read(f"{GITHUB}/repos/{repo}/commits/{quote(ref, safe='')}")["sha"])
+        commit = str(read_public_json(f"{GITHUB}/repos/{repo}/commits/{quote(ref, safe='')}")["sha"])
         if not _COMMIT.fullmatch(commit) or (_COMMIT.fullmatch(ref) and commit != ref):
             raise ValueError("github_commit_unverified")
         result.commit = commit
         result.name = f"github:{repo}@{commit}"
-        manifest = _read(f"https://raw.githubusercontent.com/{repo}/{commit}/package.json")
+        manifest = read_public_json(f"https://raw.githubusercontent.com/{repo}/{commit}/package.json")
         name, version = str(manifest.get("name", "")), str(manifest.get("version", ""))
         result.version = version
         result.package_ref = f"npm:{name}"
@@ -176,7 +177,7 @@ def _github_candidate(repo: str, ref: str, description: str = "") -> MCPServerCa
     except httpx.HTTPStatusError as exc:
         result.install_reason = ("requires a root package.json and a published npm release tied to the commit"
                                  if exc.response.status_code == 404 else f"github_lookup_http_{exc.response.status_code}")
-    except _ERRORS as exc:
+    except METADATA_ERRORS as exc:
         result.install_reason = f"github_candidate_unavailable:{type(exc).__name__}"
     return result
 
@@ -189,7 +190,7 @@ def search_github(query: str) -> DiscoveryResult:
     if not re.search(r"\bmcp\b", terms, re.I):
         terms += " mcp"
     try:
-        data = _read(f"{GITHUB}/search/repositories", {"q": terms + " in:name,description,topics fork:false",
+        data = read_public_json(f"{GITHUB}/search/repositories", {"q": terms + " in:name,description,topics fork:false",
                                                         "per_page": "6"})
         rows = data["items"]
         result.scanned, result.pages = len(rows), 1
@@ -198,7 +199,7 @@ def search_github(query: str) -> DiscoveryResult:
             futures = [pool.submit(_github_candidate, row["full_name"], row["default_branch"],
                                    str(row.get("description") or "")) for row in rows if not row.get("archived")]
             result.candidates = [future.result() for future in futures]
-    except _ERRORS as exc:
+    except METADATA_ERRORS as exc:
         result.error = type(exc).__name__
     return result
 
@@ -214,5 +215,5 @@ def resolve(name: str, version: str) -> tuple[MCPServerCandidate | None, str]:
         if result.name != name or result.version != version:
             return None, result.install_reason or "github_identity_changed"
         return result, ""
-    except _ERRORS as exc:
+    except METADATA_ERRORS as exc:
         return None, f"candidate_lookup_failed:{type(exc).__name__}"
