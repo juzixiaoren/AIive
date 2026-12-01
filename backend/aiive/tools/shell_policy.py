@@ -42,8 +42,8 @@ FILE_COMMANDS = frozenset({
     "md", "rd", "del", "erase", "copy", "move", "ren",
     "rename", "mklink",
 })
-_SEPARATORS = frozenset({";", "&&", "||", "|", "\n"})
-_REDIRECTIONS = frozenset({">", ">>", "<", "<>"})
+_SEPARATORS = frozenset({";", "&", "&&", "||", "|", "|&", "\n"})
+_REDIRECTIONS = frozenset({">", ">>", "<", "<>", ">&", "<&", "&>", "&>>", ">|"})
 _DYNAMIC = re.compile(r"[$`]")
 # These options can execute programs or write output even under a normally read-only command.
 _READER_EFFECTS = {
@@ -99,7 +99,7 @@ def classify_shell_command(command: str, *, windows_shell: bool = False) -> Shel
         command_name = part[0].replace("\\", "/").casefold()
         executable = posixpath.basename(command_name)
         args = part[1:]
-        network = executable in NETWORK_COMMANDS or (
+        network = executable in NETWORK_COMMANDS or (executable == "npm" and any(a in {"install", "i", "ci", "exec"} for a in args)) or (
             executable == "git" and bool(args) and args[0] in {"clone", "fetch", "pull", "push", "ls-remote"}
         )
         uses_network |= network
@@ -172,10 +172,17 @@ def _windows_from_msys(token: str) -> str:
     return f"{match.group(1).upper()}:/{rest}"
 
 
+def scoped_shell_cwd(workspace: str, cwd: str, allowed_roots: tuple[str, ...]) -> str:
+    target = (Path(workspace) / cwd).resolve()
+    if not any(target.is_relative_to(Path(root).resolve()) for root in (workspace, *allowed_roots)):
+        raise ValueError("path_outside_task_workspace")
+    return str(target)
+
+
 def shell_path_violations(
     command: str, *, cwd: str, allowed_roots: tuple[str, ...] | list[str] | None,
     remote: bool = False,
-    excluded_root: str = "",
+    excluded_root: str = "", workspace_exception: str = "",
 ) -> tuple[list[str], bool]:
     """Check explicit arguments, including relative paths and redirect targets."""
     windows_shell = remote and bool(ntpath.splitdrive(cwd)[0])
@@ -183,26 +190,42 @@ def shell_path_violations(
         argv = _command_tokens(command, windows_shell=windows_shell)
     except ValueError:
         return [], True
-    violations: list[str] = []
+    def excluded(path: str) -> bool:
+        if not excluded_root or (workspace_exception and path_within(path, workspace_exception)):
+            return False
+        return path_within(path, excluded_root) or path_within(excluded_root, path)
+
+    violations: list[str] = [cwd] if workspace_exception and excluded(cwd) else []
     dynamic = bool(_DYNAMIC.search(command) or (windows_shell and re.search(r"%[^%]+%", command)))
     path_module = ntpath if windows_shell else posixpath
     command_start = True
     executable = ""
     redirect_target = False
+    pending_cd = None
     for raw in argv:
         if raw in _SEPARATORS or (raw and set(raw) == {"\n"}):
+            if pending_cd:
+                if raw in {"&&", ";", "\n"}:
+                    cwd = pending_cd
+                if raw != "&&":
+                    dynamic = True
+            pending_cd = None
             command_start, redirect_target = True, False
             continue
         if raw in _REDIRECTIONS:
             redirect_target = True
             continue
-        if command_start:
+        if command_start and not redirect_target:
             command_start = False
             executable = raw.casefold()
-            continue
+            if "/" not in raw and "\\" not in raw:
+                continue
         token = raw.split("=", 1)[1] if raw.startswith("--") and "=" in raw else raw
         is_target = redirect_target
         redirect_target = False
+        if is_target and (token == "/dev/null" and not windows_shell
+                          or token.casefold() == "nul" and (windows_shell or not remote and os.name == "nt")):
+            continue
         if executable == "sort" and token.startswith("-o") and len(token) > 2:
             token = token[2:]
         if not token or token.startswith("-") or _DYNAMIC.search(token):
@@ -223,7 +246,9 @@ def shell_path_violations(
             except (OSError, RuntimeError):
                 violations.append(token)
                 continue
-        if excluded_root and (path_within(resolved, excluded_root) or path_within(excluded_root, resolved)):
+        if executable == "cd" and not is_target:
+            pending_cd = resolved
+        if excluded(resolved):
             violations.append(token)
         elif allowed_roots is not None and not any(path_within(resolved, root) for root in allowed_roots):
             violations.append(token)

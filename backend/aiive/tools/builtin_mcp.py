@@ -8,14 +8,14 @@ from sqlalchemy.orm import Session
 
 
 
-def persist_capability_plan(db: Session, goal: str) -> dict[str, Any]:
+def persist_capability_plan(db: Session, goal: str, *, include_registry: bool = False) -> dict[str, Any]:
     """Evaluate the existing MCP catalog and stage the plan in the caller transaction."""
     from aiive.core.llm_client import default_llm_client
     from aiive.db.models import CapabilityPlan
     from aiive.mcp.capability_planner import CapabilityPlanner
 
     llm = default_llm_client()
-    planner = CapabilityPlanner(llm)
+    planner = CapabilityPlanner(llm, include_registry=include_registry)
 
     plan = planner.plan_from_goal(goal)
     evaluations = plan.candidates
@@ -57,7 +57,7 @@ def persist_capability_plan(db: Session, goal: str) -> dict[str, Any]:
 class PlanCapabilityTool(DatabaseTool):
     @override
     def _run(self, db: Session, goal: str):
-        return persist_capability_plan(db, goal)
+        return persist_capability_plan(db, goal, include_registry=True)
 
 
 class SearchMcpTool(BaseTool):
@@ -72,10 +72,13 @@ class SearchMcpTool(BaseTool):
             MCP 候选服务器信息列表，每项包含 name、source、version、description 等
         """
         from aiive.mcp.discovery import search_mcp_candidates
-        candidates = search_mcp_candidates(goal)
-        return {"catalog": "local_allowlist", "has_match": bool(candidates), "candidates": [
+        from aiive.mcp.official_registry import search
+        remote, error = search(goal)
+        candidates = remote + search_mcp_candidates(goal)
+        return {"catalog": "official_registry_and_builtin", "registry_error": error, "has_match": bool(candidates), "candidates": [
             {"name": c.name, "source": c.source, "version": c.version, "description": c.description,
-             "risk_notes": c.risk_notes, "declared_tools": c.declared_tools, "required_env": c.required_env}
+             "descriptor_hash": c.descriptor_hash, "transport": c.transport, "package_ref": c.package_ref, "installable": c.installable,
+             "launch_args": c.launch_args, "risk_notes": c.risk_notes, "declared_tools": c.declared_tools, "required_env": c.required_env}
             for c in candidates
         ]}
 
@@ -107,6 +110,8 @@ class InstallMcpSandboxTool(DatabaseTool):
         if c is None or c.version != version:
             return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
                     "error": "Search the local catalog again and use its exact name and version."}
+        if not c.installable:
+            return {"ok": False, "error": c.risk_notes or "candidate_not_installable"}
         requested_env = set(env_keys or ())
         undeclared_env = requested_env - set(c.required_env)
         if undeclared_env:
@@ -121,10 +126,22 @@ class InstallMcpSandboxTool(DatabaseTool):
                 "risk_notes": c.risk_notes, "trust_level": c.definition_trust_level,
                 "homepage": c.homepage,
             },
-            launch_args=launch_args or [],
+            launch_args=c.launch_args if launch_args is None else launch_args,
             env_keys=sorted(requested_env),
         )
         if result.get("ok"):
-            result.update(usable=False, next_step="verify_and_enable_in_capability_manager",
+            result.update(usable=False, next_step="manage_mcp_capability: verify then enable",
                           version=c.version, source=c.source)
         return result
+
+
+class ManageMcpCapabilityTool(DatabaseTool):
+    @override
+    def _run(self, db: Session, capability_id: str, action: str):
+        from aiive.capability.lifecycle import CapabilityLifecycleService
+
+        service = CapabilityLifecycleService(db)
+        handlers = {"verify": service.verify, "enable": service.enable, "disable": service.disable}
+        if not capability_id.startswith("mcp:") or action not in handlers:
+            return {"ok": False, "error": "invalid_mcp_lifecycle_request"}
+        return handlers[action](capability_id)

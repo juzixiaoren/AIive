@@ -2,7 +2,7 @@
 MCP 安装器：管理 MCP（Model Context Protocol）服务器的真实沙箱安装和冒烟记账。
 
 真实安装流程：
-1. 包名白名单校验（只允许 discovery 目录中列出的 npm 包）
+1. 核对内置包目录或官方 Registry 的发布身份、传输方式与固定 npm 版本
 2. `npm install <package> --prefix <sandbox_dir>` 真实安装到仓库根 .data/mcp_sandbox/
 3. 解析已安装包 package.json 的 bin 字段，得到 stdio server 的 js 入口
 4. 将启动信息（entry_js / args / env_keys / sandbox_path）写入 Capability.definition["launch"]
@@ -215,7 +215,15 @@ def install_to_dir(
 
     # 白名单校验：只允许安装 discovery 目录中列出的包
     from aiive.mcp.discovery import allowed_npm_packages
-    if package_name not in allowed_npm_packages():
+    if candidate_name.startswith("registry:"):
+        from aiive.mcp.official_registry import resolve
+        candidate = resolve(candidate_name)
+        if (not candidate or not candidate.installable or candidate.package_ref != package_ref
+                or candidate.version != version or set(env_keys or ()) - set(candidate.required_env)):
+            return {"ok": False, "installed": False, "error": "registry identity or package version changed"}
+        if launch_args is None:
+            launch_args = candidate.launch_args
+    elif package_name not in allowed_npm_packages():
         return {"ok": False, "installed": False,
                 "error": f"package not in MCP catalog whitelist: {package_name}"}
 
@@ -299,6 +307,10 @@ def install_sandbox(
         失败时如实返回 {"ok": False, "installed": False, "error": ...}
     """
     sandbox_dir = target_dir or (SANDBOX_ROOT / sanitize_dir_name(candidate_name))
+    if candidate_name.startswith("registry:") and target_dir is None:
+        sandbox_dir = SANDBOX_ROOT / ("registry-" + _hash(candidate_name)) / version
+        if not _EXACT_SEMVER_RE.fullmatch(version):
+            return {"ok": False, "installed": False, "error": "exact version required"}
     staged = install_to_dir(
         candidate_name=candidate_name,
         package_ref=package_ref,

@@ -141,6 +141,10 @@ class CapabilityBroker:
             return PreparedCapability(None, ActionPolicyDecision("block", "capability_disabled"))
         if not validate_tool_params(registration, arguments).ok:
             return PreparedCapability(registration, ActionPolicyDecision("block", "invalid_tool_arguments"))
+        if capability_id == "manage_mcp_capability" and arguments.get("action") in {"verify", "enable"}:
+            managed = self.db.query(Capability).filter_by(capability_id=arguments.get("capability_id")).one_or_none()
+            if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
+                return PreparedCapability(registration, ActionPolicyDecision("block", "secret_access_not_in_task_scope"))
         workspace = self.workspace_context(task)
         from aiive.task_runtime.router import CODING_CAPABILITIES
 
@@ -152,7 +156,12 @@ class CapabilityBroker:
             if not scope.allows_capability(capability_id):
                 return PreparedCapability(registration, ActionPolicyDecision("block", "capability_not_in_task_scope"))
             try:
-                workspace_arguments = self.workspace_arguments(workspace_root, capability_id, arguments)
+                if capability_id == "run_shell":
+                    from aiive.tools.shell_policy import scoped_shell_cwd
+                    cwd = scoped_shell_cwd(workspace_root, arguments.get("cwd") or ".", scope.allowed_roots)
+                    workspace_arguments = {**arguments, "cwd": cwd}
+                else:
+                    workspace_arguments = self.workspace_arguments(workspace_root, capability_id, arguments)
             except (ValueError, OSError, RuntimeError) as exc:
                 return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)))
         # Workspace paths are resolved against the isolated copy, including when it lives under the project root.
@@ -167,6 +176,7 @@ class CapabilityBroker:
             decision=self.policy.decide(
                 registration, scope, capability_id, workspace_arguments if workspace_arguments is not None else arguments,
                 trust=trust or ToolTrustPolicy.load(self.db), workspace_root=workspace_root,
+                canonical_source_root=workspace["canonical_source_root"],
             ),
             workspace_arguments=workspace_arguments,
         )
@@ -433,7 +443,7 @@ class CapabilityBroker:
                 action.capability_id, action.arguments or {}, "task_runtime",
                 RunContext(thread_id=task.thread_id, trace_id=task.id, source="task_runtime",
                            task_id=task.id, agent_run_id=run.id, action_id=action.id,
-                           **workspace, user_timezone=(task.task_brief.get("initial_input") or {}).get("user_timezone")),
+                           shell_allowed_roots=scope.allowed_roots, **workspace, user_timezone=(task.task_brief.get("initial_input") or {}).get("user_timezone")),
                 expected_descriptor_hash=action.descriptor_hash, channel="task_action",
                 on_wait=renew_execution if action.capability_id in SELFDEV_LONG_ACTIONS | {"run_shell"} else None,
                 authorization={

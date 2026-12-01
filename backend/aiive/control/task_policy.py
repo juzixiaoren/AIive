@@ -31,6 +31,7 @@ class TaskPolicyEngine:
         *,
         trust: ToolTrustPolicy | None = None,
         workspace_root: str | None = None,
+        canonical_source_root: str = "",
     ) -> ActionPolicyDecision:
         if registration is None:
             return ActionPolicyDecision("block", "unknown_capability")
@@ -53,15 +54,18 @@ class TaskPolicyEngine:
             verdict = classify_shell_command(command, windows_shell=remote and bool(ntpath.splitdrive(cwd)[0]))
             if verdict.uses_network and not scope.allow_network:
                 return ActionPolicyDecision("block", "network_access_not_in_task_scope")
-            violations, _ = shell_path_violations(
+            violations, dynamic = shell_path_violations(
                 command,
                 cwd=cwd,
-                allowed_roots=(workspace_root,) if workspace_root else scope.allowed_roots,
-                remote=remote,
+                allowed_roots=(*scope.allowed_roots, workspace_root) if workspace_root else scope.allowed_roots,
+                remote=remote, excluded_root=canonical_source_root if workspace_root else "",
+                workspace_exception=workspace_root or "",
             )
             if violations:
                 detail = ",".join(violations[:3])
                 return ActionPolicyDecision("block", f"shell_path_outside_task_scope:{detail}")
+            if dynamic and not verdict.reason.startswith("dynamic") and (trust or ToolTrustPolicy()).mode != "full_trust":
+                return ActionPolicyDecision("approval", "shell_dynamic_path_requires_approval")
         if reason := (trust or ToolTrustPolicy()).approval_reason(registration, arguments):
             return ActionPolicyDecision("approval", reason)
         return ActionPolicyDecision("allow", "task_scope_and_policy_allow")

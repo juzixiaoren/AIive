@@ -469,3 +469,20 @@ def test_bash_probe_timeout_is_retryable_and_success_is_cached(monkeypatch):
     assert len(calls) == 2
     assert calls[0]["timeout"] == 3
     assert calls[0]["env"]["AIIVE_TEST_BASH_PROBE"] == "inherited"
+
+
+def test_null_redirection_and_multiple_authorized_directories(tmp_path):
+    from aiive.tools.shell_policy import scoped_shell_cwd, shell_path_violations
+
+    workspace, shared = tmp_path / "workspace", tmp_path / "shared data"
+    workspace.mkdir()
+    shared.mkdir()
+    roots = (str(workspace), str(shared))
+    assert scoped_shell_cwd(str(workspace), str(shared), roots) == str(shared)
+    assert shell_path_violations("npm install xxx > /dev/null 2>&1", cwd=str(workspace), allowed_roots=roots) == ([], False)
+    assert not shell_path_violations(f'cat "{shared.as_posix()}/file"', cwd=str(workspace), allowed_roots=roots)[0]
+    assert shell_path_violations("cat /etc/passwd | cat > /dev/null", cwd="/work", allowed_roots=["/work"], remote=True)[0]
+    assert shell_path_violations("echo x > /dev/random", cwd="/work", allowed_roots=["/work"], remote=True)[0]
+    assert not shell_path_violations("echo test > NUL", cwd="C:/Work", allowed_roots=["C:/Work"], remote=True)[0]
+    with pytest.raises(ValueError):
+        scoped_shell_cwd(str(workspace), str(tmp_path), roots)

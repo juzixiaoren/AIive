@@ -40,6 +40,7 @@ class MCPServerCandidate:
     required_env: list[str] = field(default_factory=list)
     homepage: str = ""
     installable: bool = True
+    launch_args: list[str] = field(default_factory=list)
     match_score: int = 0
 
 
@@ -184,6 +185,9 @@ def search_mcp_candidates(goal: str) -> list[MCPServerCandidate]:
 
 def get_candidate_by_name(name: str) -> MCPServerCandidate | None:
     """按精确名称从目录中取出候选（不存在返回 None）。"""
+    if name.startswith("registry:"):
+        from aiive.mcp.official_registry import resolve
+        return resolve(name)
     for candidate in search_mcp_candidates(""):
         if candidate.name == name:
             return candidate

@@ -1093,16 +1093,36 @@ def test_repeated_broker_rejections_stop_across_runs(db_session, capability_id, 
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
 
     assert runtime.run(task.id)["status"] == "queued"
-    assert runtime.run(task.id)["status"] == "queued"
     result = runtime.run(task.id)
 
     assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "no_progress"
+    assert result["report"]["stop_reason"] == "repeated_action_failure"
     assert result["report"]["unresolved"][0].startswith(f"{outcome}:{capability_id}:")
-    assert task.usage["model_calls"] == task.usage["tool_failures"] == 3
+    assert task.usage["model_calls"] == task.usage["tool_failures"] == 2
     events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_failed").all()
-    assert len(events) == 3
+    assert len(events) == 2
     assert all(event.payload["outcome"] == outcome for event in events)
+
+
+def test_denied_action_can_recover_with_different_resource(db_session, tmp_path) -> None:
+    source = tmp_path / "available.txt"
+    source.write_text("inside scope", encoding="utf-8")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {
+        "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["read_text_file"],
+    }}, budgets={"max_actions_per_run": 1, "max_runs": 8})
+    agent = SequenceAgent(
+        ActionProposal(decision="action", capability_id="read_text_file", arguments={"path": str(tmp_path.parent / "other.txt")}),
+        ActionProposal(decision="action", capability_id="read_text_file", arguments={"path": str(source)}),
+        ActionProposal(decision="finish", summary="read authorized file"),
+    )
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    for _ in range(5):
+        result = runtime.run(task.id)
+        if result["status"] != "queued":
+            break
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert result["status"] == "succeeded"
+    assert [a.status for a in actions] == ["failed", "succeeded"]
 
 
 def test_missing_required_tool_stops_before_the_first_model_call(db_session) -> None:

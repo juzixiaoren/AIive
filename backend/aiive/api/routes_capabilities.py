@@ -55,7 +55,7 @@ def plan_from_goal(request: PlanRequest, db: Session = Depends(get_db)):
     """
     try:
         llm = default_llm_client()
-        planner = CapabilityPlanner(llm)
+        planner = CapabilityPlanner(llm, include_registry=True)
         plan = planner.plan_from_goal(request.goal)
         evaluations = plan.candidates
 
@@ -129,6 +129,9 @@ def activate_capability(plan_id: str, db: Session = Depends(get_db)):
     if candidate is None:
         return _fail(f"Selected candidate not in catalog: {plan.selected_candidate}")
 
+    selected = next((item for item in plan.candidates or [] if item.get("name") == candidate.name), {})
+    if candidate.name.startswith("registry:") and (not candidate.installable or selected.get("version") != candidate.version):
+        return _fail("Registry package changed. Create a new plan.")
     full_id = f"mcp:{candidate.name}"
     cap = (
         db.query(Capability)
@@ -154,7 +157,8 @@ def activate_capability(plan_id: str, db: Session = Depends(get_db)):
                 "risk_notes": candidate.risk_notes,
                 "trust_level": candidate.definition_trust_level,
             },
-            env_keys=candidate.required_env,
+            launch_args=candidate.launch_args,
+            env_keys=[] if candidate.name.startswith("registry:") else candidate.required_env,
         )
         if not install_result.get("ok"):
             return _fail(f"install failed: {install_result.get('error')}")

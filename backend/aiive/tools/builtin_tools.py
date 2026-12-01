@@ -85,6 +85,7 @@ from aiive.tools.builtin_knowledge import (
 )
 from aiive.tools.builtin_mcp import (
     InstallMcpSandboxTool,
+    ManageMcpCapabilityTool,
     PlanCapabilityTool,
     SearchMcpTool,
 )
@@ -388,16 +389,18 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "expected_content_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "description": "续读时传入上一页的 content_hash。"},
          }, "low", False, False),
         # MCP 集成
-        ("search_mcp", SearchMcpTool, "按目标搜索本地 MCP 白名单目录；无匹配仅表示当前目录没有条目。",
+        ("search_mcp", SearchMcpTool, "按关键词搜索官方 MCP Registry 和内置目录；检查 installable、固定版本和启动参数。",
          {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
-        ("install_mcp_sandbox", InstallMcpSandboxTool, "经用户批准安装本地目录中的固定版本。安装后在能力管理中验证并启用。",
+        ("install_mcp_sandbox", InstallMcpSandboxTool, "安装发现的固定版本；用 manage_mcp_capability 验证并启用，再发现其工具。",
          {
              "candidate_name": {"type": "str", "minLength": 1, "required": True},
              "version": {"type": "str", "minLength": 1, "required": True},
              "launch_args": {"type": "list", "description": "例如 filesystem MCP 的允许根目录"},
              "env_keys": {"type": "list", "description": "仅透传 catalog 声明或用户明确授权的环境变量名"},
          }, "high", True, False),
-        ("plan_capability", PlanCapabilityTool, "在本地 MCP 白名单目录中查找候选并生成风险与安装计划。",
+        ("manage_mcp_capability", ManageMcpCapabilityTool, "按 capability_id 验证、启用或停用已安装的 MCP。",
+         {"capability_id": {"type": "str", "required": True}, "action": {"type": "str", "enum": ["verify", "enable", "disable"], "required": True}}, "high", True, False),
+        ("plan_capability", PlanCapabilityTool, "搜索官方 Registry 和内置 MCP 目录，生成风险与安装计划。",
          {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
         # 自进化
         ("create_selfdev_plan", CreateSelfdevPlanTool, "收集当前工作区的规划上下文，Worker 负责制定计划。",
@@ -463,6 +466,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     external_effect_modes = {
         **dict.fromkeys(("run_shell", "edit_file", "write_file", "apply_patch"), "non_repeatable_external"),
         "install_mcp_sandbox": "non_repeatable_external",
+        "manage_mcp_capability": "non_repeatable_external",
         "forget": "externally_reconcilable",
         "safe_delete": "non_repeatable_external",
         "apply_patch_to_inactive_slot": "non_repeatable_external",
@@ -471,7 +475,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "run_selfdev_repair": "non_repeatable_external",
         "publish_task_pr": "externally_reconcilable",
     }
-    network_capabilities = {"web_search", "fetch_web_page", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
+    network_capabilities = {"web_search", "fetch_web_page", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
     for cap_id, tool_type, desc, params, risk, writes_ext, can_del in tools:
         safety = _build_safety(
             cap_id, risk_level=risk,

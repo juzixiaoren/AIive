@@ -24,7 +24,8 @@ class RunShellTool(BaseTool):
         workspace = None
         if ctx and ctx.task_workspace:
             workspace = workspace_path(ctx)
-            cwd = str(workspace_path(ctx, cwd or "."))
+            from aiive.tools.shell_policy import scoped_shell_cwd
+            cwd = scoped_shell_cwd(str(workspace), cwd or ".", ctx.shell_allowed_roots)
             env = {
                 "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", ""))),
                 "PYTHONPATH": str(workspace / "backend"),

@@ -91,6 +91,7 @@ class RunContext:
     task_id: str = ""
     agent_run_id: str = ""
     action_id: str = ""
+    shell_allowed_roots: tuple[str, ...] = ()
     task_workspace: str = ""
     canonical_source_root: str = ""
     workspace_env: dict[str, str | None] = field(default_factory=dict)

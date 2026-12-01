@@ -666,7 +666,9 @@ class TaskRepository:
         if action.status == ActionStatus.UNKNOWN.value and status == ActionStatus.SUCCEEDED.value:
             task = self.db.get(AgentTask, action.task_id)
             if task is not None and (task.task_state or {}).get("no_progress"):
-                task.task_state = {**task.task_state, "no_progress": []}
+                state = {**task.task_state, "no_progress": []}
+                state.pop("action_failure", None)
+                task.task_state = state
         action.status = status
         action.updated_at = utcnow()
         if status in {ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value} and action.started_at is None:

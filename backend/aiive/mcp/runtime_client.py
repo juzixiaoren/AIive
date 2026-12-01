@@ -380,7 +380,11 @@ class MCPRuntimeClient:
     def configure(self, capability_id: str, spec: MCPLaunchSpec) -> None:
         """登记能力的启动规格；子进程在首次请求时惰性启动。"""
         with self._lock:
+            previous = self._specs.get(capability_id)
+            stale = self._workers.pop(capability_id, None) if previous is not None and previous != spec else None
             self._specs[capability_id] = spec
+        if stale is not None:
+            stale.stop()
 
     def is_configured(self, capability_id: str) -> bool:
         with self._lock:

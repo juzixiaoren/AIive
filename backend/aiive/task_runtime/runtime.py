@@ -99,7 +99,7 @@ class PersistentTaskRuntime:
                 initial_budget_issue = self._budget_issue(
                     candidate, budget, before_model=self.repo.ready_action(candidate.id) is None,
                 )
-        report_only = pending_report is not None or initial_budget_issue is not None or already_stalled
+        report_only = bool(candidate and ((candidate.task_state or {}).get("action_failure") or {}).get("attempts", 0) >= 2) or pending_report is not None or initial_budget_issue is not None or already_stalled
         task, run = self.repo.start_run(
             task_id, trigger="report" if report_only else trigger, count_toward_budget=not report_only,
         )
@@ -298,7 +298,7 @@ class PersistentTaskRuntime:
                     validation = validate_tool_params(registration, proposal.arguments)
                     if not validation.ok:
                         correction_failures += 1
-                        self._record_outcome(task, "invalid_proposal", proposal.capability_id, "invalid_tool_arguments")
+                        self._record_outcome(task, "invalid_tool_arguments", proposal.capability_id, "invalid_tool_arguments", arguments=proposal.arguments)
                         if stalled := self._stop_if_stalled(task, run):
                             return stalled
                         budget_issue = self._budget_issue(task, budget, before_model=True)
@@ -449,9 +449,10 @@ class PersistentTaskRuntime:
                 outcome = (
                     "definition_changed" if stale else
                     "capability_unavailable" if prepared.decision.reason in {"unknown_capability", "capability_disabled"}
+                    else "invalid_tool_arguments" if prepared.decision.reason == "invalid_tool_arguments"
                     else "policy_denied"
                 )
-                self._record_outcome(task, outcome, proposal.capability_id, block_reason)
+                self._record_outcome(task, outcome, proposal.capability_id, block_reason, arguments=proposal.arguments)
                 self.repo.transition_action(
                     action, ActionStatus.FAILED.value,
                     error=block_reason,
@@ -512,12 +513,40 @@ class PersistentTaskRuntime:
 
     @staticmethod
     def _record_outcome(
-        task: AgentTask, outcome: str, subject: str, reason: str, *, progress: bool = False,
+        task: AgentTask, outcome: str, subject: str, reason: str, *, progress: bool = False, arguments: dict[str, Any] | None = None,
     ) -> None:
         state = dict(task.task_state or {})
         recent = state.get("no_progress") or []
         if progress:
             state.pop("workspace_observations", None)
+            state.pop("action_failure", None)
+        elif arguments is not None and outcome in {
+            "policy_denied", "invalid_tool_arguments", "precondition_failed", "capability_unavailable",
+        }:
+            import posixpath
+            from aiive.control.scope import PATH_ARGUMENTS, URL_ARGUMENTS
+
+            resources = {k: v for k, v in arguments.items() if k in PATH_ARGUMENTS | URL_ARGUMENTS}
+            if outcome == "invalid_tool_arguments":
+                resources = arguments
+            elif reason in {"network_access_not_in_task_scope", "secret_access_not_in_task_scope",
+                            "unknown_capability", "capability_disabled"}:
+                resources = {}
+            root_cause = reason
+            if reason.startswith("shell_path_outside_task_scope:"):
+                paths = reason.split(":", 1)[1].split(",")
+                root_cause = "shell_path_outside_task_scope:" + ",".join(sorted(
+                    posixpath.normpath(p.replace("\\", "/")) for p in paths
+                ))
+            identity = json.dumps([subject, outcome, root_cause, resources], sort_keys=True, default=str)
+            fingerprint = hashlib.sha256(identity.encode()).hexdigest()
+            previous = state.get("action_failure") or {}
+            state["action_failure"] = {
+                "fingerprint": fingerprint, "capability": subject, "outcome": outcome, "reason": reason[:600],
+                "attempts": previous.get("attempts", 0) + 1 if previous.get("fingerprint") == fingerprint else 1,
+            }
+        elif arguments is not None:
+            state.pop("action_failure", None)
         state["no_progress"] = [] if progress else [
             *recent[-(PersistentTaskRuntime._progress_limit(task) - 1):], f"{outcome}:{subject}:{reason}"[:600],
         ]
@@ -530,6 +559,12 @@ class PersistentTaskRuntime:
 
     def _stop_if_stalled(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
         recent = (task.task_state or {}).get("no_progress") or []
+        failure = (task.task_state or {}).get("action_failure") or {}
+        if failure.get("attempts", 0) >= 2:
+            detail = f"{failure['outcome']}:{failure['capability']}:{failure['reason']}"
+            return self._complete(task, run, status="partial", stop_reason="repeated_action_failure",
+                                  summary=f"同一操作遇到相同阻碍两次：{detail}", unresolved=[detail],
+                                  model=run.model, token_usage=run.token_usage)
         if len(recent) < self._progress_limit(task):
             return None
         return self._complete(
@@ -763,7 +798,7 @@ class PersistentTaskRuntime:
         broker = CapabilityBroker(self.db)
         issues = broker.validate_preconditions(action)
         if issues:
-            self._record_outcome(task, "precondition_failed", action.capability_id, ";".join(issues))
+            self._record_outcome(task, "precondition_failed", action.capability_id, ";".join(issues), arguments=action.arguments)
             self.repo.transition_action(
                 action, ActionStatus.INVALIDATED.value,
                 error=";".join(issues), payload={"issues": issues, "outcome": "precondition_failed"},
@@ -895,7 +930,7 @@ class PersistentTaskRuntime:
                 error=str(result.get("error") or "execution_cancelled"),
             )
         elif outcome == "invalidated":
-            self._record_outcome(task, "precondition_failed", action.capability_id, str(result.get("error", "")))
+            self._record_outcome(task, "precondition_failed", action.capability_id, str(result.get("error", "")), arguments=action.arguments)
             self.repo.transition_action(
                 action, ActionStatus.INVALIDATED.value,
                 error=str(result.get("error", "precondition_failed")),
@@ -905,9 +940,10 @@ class PersistentTaskRuntime:
             category = {
                 "unknown_tool": "capability_unavailable", "capability_disabled": "capability_unavailable",
                 "policy_denied": "policy_denied", "access_denied": "policy_denied",
+                "invalid_tool_arguments": "invalid_tool_arguments", "precondition_failed": "precondition_failed",
                 "descriptor_changed": "definition_changed",
             }.get(error_type, "execution_failed")
-            self._record_outcome(task, category, action.capability_id, str(result.get("error", error_type)))
+            self._record_outcome(task, category, action.capability_id, str(result.get("error", error_type)), arguments=action.arguments)
             evidence = self.evidence.capture_result(
                 self.db, task_id=task.id, run_id=run.id, action=action, result=result,
                 kind="tool_error",

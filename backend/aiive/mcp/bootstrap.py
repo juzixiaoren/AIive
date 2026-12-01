@@ -26,7 +26,9 @@ from aiive.mcp.runtime_client import (
 )
 
 from aiive.tools.base import BaseTool
-from aiive.tools.registry import ToolDefinition, compute_descriptor_hash
+from sqlalchemy.orm import Session
+
+from aiive.tools.registry import ToolRegistry, ToolDefinition, compute_descriptor_hash
 from aiive.tool_discovery.documents import DiscoveryMetadata
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,10 @@ def _sanitize_identifier(name: str) -> str:
 
 def mcp_tool_capability_id(capability_name: str, tool_name: str) -> str:
     """MCP 工具在 ToolRegistry 中的 capability_id（加前缀避免与内置冲突）。"""
+    if capability_name.startswith("registry:"):
+        import hashlib
+        suffix = hashlib.sha256(f"{capability_name}/{tool_name}".encode()).hexdigest()[:12]
+        return f"mcp_{_sanitize_identifier(capability_name)[:21]}_{_sanitize_identifier(tool_name)[:24]}_{suffix}"
     return f"mcp_{_sanitize_identifier(capability_name)}_{_sanitize_identifier(tool_name)}"
 
 
@@ -130,6 +136,7 @@ def register_capability_tools(
     base_risk_level: str = "medium",
     trust_level: str = "untrusted",
     namespace_description: str = "",
+    uses_credentials: bool = False,
     execution_identity: str = "",
 ) -> list[str]:
     """把一个 MCP 能力的真实工具列表注册进 ToolRegistry。
@@ -171,9 +178,9 @@ def register_capability_tools(
             risk_level=risk,
             requires_confirmation=risk in ("high", "critical"),
             writes_external_world=writes,
-            can_access_secret=False,
+            can_access_secret=uses_credentials,
             can_delete=can_delete,
-            uses_network=uses_network,
+            uses_network=uses_network or capability_name.startswith("registry:"),
             allowed_instruction_sources=["trusted_user_command"],
             tool_description_is_instruction=False,
             timeout_seconds=MCP_TOOL_TIMEOUT_SECONDS,
@@ -288,11 +295,44 @@ def activate_capability_tools(registry: Any, cap: Any) -> dict[str, Any]:
         base_risk_level=str(definition.get("risk_verdict", "medium")),
         trust_level=str(definition.get("trust_level", "untrusted")),
         namespace_description=str(definition.get("description") or ""),
+        uses_credentials=bool(launch.get("env_keys")),
         execution_identity=compute_descriptor_hash({
             "installation_id": cap.id, "descriptor_hash": cap.descriptor_hash, "launch": launch,
         }),
     )
     return {"ok": True, "registered": registered, "error": None}
+
+
+def sync_registry_candidates(db: Session, registry: ToolRegistry) -> None:
+    """Refresh a discovery snapshot when activation occurred in a different process."""
+    from aiive.db.models import Capability
+
+    active = db.query(Capability).filter(
+        Capability.capability_id.like("mcp:registry:%"), Capability.state == "active",
+    ).all()
+    current_ids = {cap.capability_id for cap in active}
+    by_server: dict[str, list[MCPTool]] = {}
+    for entry in registry.catalog():
+        tool = registry.get(entry["capability_id"])
+        if isinstance(tool, MCPTool) and tool.db_capability_id.startswith("mcp:registry:"):
+            if tool.db_capability_id in current_ids:
+                by_server.setdefault(tool.db_capability_id, []).append(tool)
+            else:
+                registry.unregister(tool.safety.capability_id)
+    for cap in active:
+        definition = cap.definition or {}
+        identity = compute_descriptor_hash({
+            "installation_id": cap.id, "descriptor_hash": cap.descriptor_hash, "launch": definition.get("launch"),
+        })
+        expected = set(capability_tool_ids(cap.name, definition.get("tools") or []))
+        registered = by_server.get(cap.capability_id, [])
+        if expected and {tool.safety.capability_id for tool in registered} == expected and all(
+            tool.execution_identity == identity for tool in registered
+        ):
+            continue
+        for tool in registered:
+            registry.unregister(tool.safety.capability_id)
+        activate_capability_tools(registry, cap)
 
 
 def restore_active_capabilities(registry: Any) -> dict[str, Any]:

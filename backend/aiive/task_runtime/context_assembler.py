@@ -333,6 +333,9 @@ def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
     compact.pop("seen_tool_definitions", None)
     compact.pop("workspace_observations", None)
     compact.pop("workspace_delivery", None)
+    failure = compact.get("action_failure")
+    if isinstance(failure, dict):
+        compact["action_failure"] = {key: failure.get(key) for key in ("outcome", "reason", "capability", "attempts")}
     compact.pop("validation_feedback", None)
     compact.pop("validation_messages", None)
     inputs = state.get("inputs")

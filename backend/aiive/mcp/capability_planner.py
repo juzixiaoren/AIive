@@ -55,7 +55,8 @@ class InstallPlan:
 class CapabilityPlanner:
     """能力规划器：分析目标 → 搜索候选 → 评估风险 → 生成安装计划。"""
 
-    def __init__(self, llm_client: LLMClient) -> None:
+    def __init__(self, llm_client: LLMClient, *, include_registry: bool = False) -> None:
+        self.include_registry: bool = include_registry
         self._llm: LLMClient = llm_client
 
     def analyze_goal(self, goal: str) -> dict[str, Any]:
@@ -84,6 +85,10 @@ class CapabilityPlanner:
         from aiive.mcp.discovery import search_mcp_candidates
         query = " ".join(keywords)
         candidates = search_mcp_candidates(query)
+        if self.include_registry:
+            from aiive.mcp.official_registry import search
+            remote, _ = search(query)
+            candidates = [item for item in remote if item.installable] + candidates
         return [
             {
                 "name": c.name, "source": c.source, "version": c.version,

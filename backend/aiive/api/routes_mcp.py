@@ -30,7 +30,9 @@ def search_mcp(request: MCPSearchRequest):
         匹配的 MCP 候选工具列表，包含名称、版本、描述等
     """
     try:
-        candidates = search_mcp_candidates(request.goal)
+        from aiive.mcp.official_registry import search
+        remote, _ = search(request.goal)
+        candidates = remote + search_mcp_candidates(request.goal)
         return [
             {
                 "name": c.name,

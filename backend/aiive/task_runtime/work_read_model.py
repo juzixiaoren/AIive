@@ -90,6 +90,7 @@ def approval_preview(approval: ApprovalRequest) -> dict[str, Any]:
         "desktop_fs_delete": ("path", "recursive"),
         "desktop_fs_write": ("path",),
         "install_mcp_sandbox": ("candidate_name", "version"),
+        "manage_mcp_capability": ("capability_id", "action"),
     }
     for key in fields.get(tool, ()):
         if isinstance(args.get(key), (str, bool, int)):
@@ -108,8 +109,12 @@ def approval_preview(approval: ApprovalRequest) -> dict[str, Any]:
     if tool == "install_mcp_sandbox":
         from aiive.mcp.discovery import get_candidate_by_name
 
-        candidate = get_candidate_by_name(str(args.get("candidate_name", "")))
-        result["source"] = candidate.source if candidate else "local_allowlist"
+        name = str(args.get("candidate_name", ""))
+        if name.startswith("registry:"):
+            result["source"] = "official_registry"
+        else:
+            candidate = get_candidate_by_name(name)
+            result["source"] = candidate.source if candidate else "local_allowlist"
         result["env_names"] = list(args.get("env_keys") or [])
         result["launch_args"] = list(args.get("launch_args") or [])
         result["lifecycle_scripts"] = "disabled"

@@ -66,7 +66,9 @@ def build_registry_for_thread(
     db: Session, thread_id: str, target_node_id: str | None = None,
 ) -> ToolRegistry:
     """复制基础注册表，并叠加线程或 Task 显式指定的在线节点能力。"""
+    from aiive.mcp.bootstrap import sync_registry_candidates
     registry = get_tool_registry().snapshot()
+    sync_registry_candidates(db, registry)
     try:
         node = desktop_node_service.resolve_task_node(db, thread_id, target_node_id)
     except Exception:

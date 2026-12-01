@@ -85,14 +85,14 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "skill_id": "mcp_management",
         "name": "MCP 能力管理",
-        "description": "查询本地 MCP 目录、评估并申请安装，在能力管理完成验证和启用。",
+        "description": "搜索官方 Registry 与内置目录，安装 npm + stdio 服务，验证、启用与停用。",
         "version": "1.1.0",
         "default_task_type": "mcp",
-        "capabilities": ("search_mcp", "plan_capability", "install_mcp_sandbox"),
+        "capabilities": ("search_mcp", "plan_capability", "install_mcp_sandbox", "manage_mcp_capability"),
         "requires_network": True,
         "security_notes": (
             "第三方 MCP 输出一律不可信。",
-            "安装只接受 catalog 白名单；激活前必须通过真实 tools/list 冒烟。",
+            "安装核对目录包身份与固定版本；启用前需要真实 tools/list。",
         ),
     },
 )

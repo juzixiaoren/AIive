@@ -64,7 +64,12 @@ def install_to_sandbox(
     Returns:
         安装结果（含真实 sandbox_path 与 bin 入口）
     """
-    candidates = search_mcp_candidates(candidate_name)
+    if candidate_name.startswith("registry:"):
+        from aiive.mcp.official_registry import resolve
+        remote = resolve(candidate_name)
+        candidates = [remote] if remote and remote.installable else []
+    else:
+        candidates = search_mcp_candidates(candidate_name)
     matched = [c for c in candidates if candidate_name.lower() in c.name.lower()]
     if not matched:
         return {"ok": False, "error": f"No MCP candidate found for: {candidate_name}"}
@@ -75,7 +80,7 @@ def install_to_sandbox(
     requested_version = request.version or candidate.version
     if requested_version != candidate.version:
         raise HTTPException(status_code=400, detail="version must match the pinned catalog version")
-    requested_env = set(request.env_keys or candidate.required_env)
+    requested_env = set(request.env_keys or ([] if candidate_name.startswith("registry:") else candidate.required_env))
     undeclared_env = requested_env - set(candidate.required_env)
     if undeclared_env:
         raise HTTPException(
@@ -96,7 +101,7 @@ def install_to_sandbox(
             "risk_notes": candidate.risk_notes,
             "trust_level": candidate.definition_trust_level,
         },
-        launch_args=request.launch_args,
+        launch_args=request.launch_args or candidate.launch_args,
         env_keys=sorted(requested_env),
     )
     db.commit()

@@ -85,3 +85,20 @@ class TestSearchMCP:
         results = search_mcp_candidates("filesystem")
         for r in results:
             assert isinstance(r, MCPServerCandidate)
+
+
+def test_registry_candidate_must_match_exact_package_and_transport(monkeypatch):
+    from aiive.mcp import official_registry as registry
+    from aiive.mcp.bootstrap import mcp_tool_capability_id
+
+    pkg = {"registryType": "npm", "identifier": "@vendor/demo", "version": "1.2.3", "transport": {"type": "stdio"}}
+    row = {"server": {"name": "io.vendor/demo", "packages": [pkg]},
+           "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
+    monkeypatch.setattr(registry, "_read", lambda *args: row)
+    candidate = registry.resolve("registry:io.vendor/demo")
+    assert candidate and candidate.installable and candidate.package_ref == "npm:@vendor/demo"
+    assert registry.resolve("registry:io.other/demo") is None
+    assert mcp_tool_capability_id("registry:io.vendor/demo", "get") != mcp_tool_capability_id("registry:io.other/demo", "get")
+    for key, value in [("version", "latest"), ("registryType", "pypi"), ("identifier", "../local")]:
+        altered = {**row, "server": {**row["server"], "packages": [{**pkg, key: value}]}}
+        assert not registry.candidate(altered).installable
