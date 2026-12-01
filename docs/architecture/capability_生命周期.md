@@ -20,6 +20,17 @@ install_sandbox → state=sandbox → run_smoke(通过) → state=active → 注
 - 注册表（ToolRegistry）、数据库（`capabilities`）、文件系统（沙箱目录）三者
   没有一致性核查手段。
 
+### Worker 如何引入目录之外的能力
+
+`search_mcp` 搜索官方 MCP Registry 并补充内置候选，返回来源、精确版本、启动参数及安装条件。
+对于 Registry 候选，安装器按服务身份重新读取发布信息，核对 npm 包和版本，再安装到独立目录。
+当前支持 npm + stdio，其他传输和启动配置在搜索结果中给出限制。Registry 查询需要任务网络授权。
+
+安装完成后，Worker 用 `manage_mcp_capability` 依次执行 `verify` 和 `enable`。验证使用真实
+`tools/list` 取得工具定义。需要审批的 Action 进入现有等待流程。启用后，主 Agent 可通过
+`search_worker_capabilities` 发现并委派，Worker 按任务权限调用。各进程从数据库同步已启用的
+工具定义，服务重启后可恢复注册。停用可通过同一入口执行 `disable`。
+
 ## 2. 状态机
 
 `backend/aiive/capability/states.py` 是唯一裁决处，非法转换直接抛
