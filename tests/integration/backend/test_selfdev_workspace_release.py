@@ -86,12 +86,13 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     thread = Thread(title="SelfDev Worker")
     db_session.add(thread)
     db_session.flush()
+    deps = repo / "frontend" / "node_modules"
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, task_type="selfdev", goal="Test cumulative workspace repair and candidate release.",
-        task_brief={"acceptance_criteria": ["Preserve prompt and desktop edits after fixing test failures."]},
+        task_brief={"acceptance_criteria": ["Preserve prompt and desktop edits after fixing test failures."],
+                    "scope": {"allow_network": not deps.is_dir()}},
         budgets={"max_actions_per_run": 24}, enqueue=False,
     )
-    deps = repo / "frontend" / "node_modules"
     build = "npm run build" if deps.is_dir() else "npm ci --no-audit --no-fund && npm run build"
     steps = [
         _call("run_shell", command="git grep -l 'def build_stable_contract' -- backend/aiive/runtime"),
@@ -126,7 +127,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         (row.capability_id, row.status, row.error_message) for row in actions
     ][-8:])
     assert [row.status for row in actions] == ["failed" if i == 6 else "succeeded" for i in range(12)], [
-        (row.capability_id, row.status, row.error_message, _result(db_session, row))
+        (row.capability_id, row.status, row.error_message)
         for row in actions if row.status != "succeeded"
     ]
     assert "backend/aiive/runtime/system_contract.py" in _result(db_session, actions[0])["stdout"].replace("\\", "/")

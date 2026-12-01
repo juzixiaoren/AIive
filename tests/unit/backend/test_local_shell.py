@@ -479,6 +479,8 @@ def test_null_redirection_and_multiple_authorized_directories(tmp_path):
     shared.mkdir()
     roots = (str(workspace), str(shared))
     assert scoped_shell_cwd(str(workspace), str(shared), roots) == str(shared)
+    assert classify_shell_command("npm ci --no-audit --no-fund && npm run build").uses_network
+    assert not classify_shell_command("npm run build").uses_network
     assert shell_path_violations("npm install xxx > /dev/null 2>&1", cwd=str(workspace), allowed_roots=roots) == ([], False)
     assert not shell_path_violations(f'cat "{shared.as_posix()}/file"', cwd=str(workspace), allowed_roots=roots)[0]
     assert shell_path_violations("cat /etc/passwd | cat > /dev/null", cwd="/work", allowed_roots=["/work"], remote=True)[0]

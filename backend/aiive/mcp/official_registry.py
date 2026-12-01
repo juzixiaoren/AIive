@@ -18,6 +18,17 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9
 
 
 def _read(url: str, params: dict[str, str] | None = None) -> dict[str, Any]:
+    try:
+        return _read_once(url, params)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code not in {502, 503, 504}:
+            raise
+    except httpx.TransportError:
+        pass
+    return _read_once(url, params)
+
+
+def _read_once(url: str, params: dict[str, str] | None) -> dict[str, Any]:
     with httpx.stream("GET", url, params=params, timeout=6) as response:
         response.raise_for_status()
         data = bytearray()
@@ -81,11 +92,17 @@ def search(query: str) -> tuple[list[MCPServerCandidate], str]:
 
 
 def resolve(name: str) -> MCPServerCandidate | None:
+    return resolve_checked(name)[0]
+
+
+def resolve_checked(name: str) -> tuple[MCPServerCandidate | None, str]:
     server = name.removeprefix("registry:")
     if not SERVER.fullmatch(server):
-        return None
+        return None, "invalid_registry_name"
     try:
         item = candidate(_read(f"{BASE}/{quote(server, safe='')}/versions/latest"))
-        return item if item and item.name == name else None
-    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
-        return None
+        return (item, "") if item and item.name == name else (None, "candidate_unavailable")
+    except httpx.HTTPStatusError as exc:
+        return None, f"registry_http_{exc.response.status_code}"
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        return None, f"registry_lookup_failed:{type(exc).__name__}"

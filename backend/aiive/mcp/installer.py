@@ -216,10 +216,13 @@ def install_to_dir(
     # 白名单校验：只允许安装 discovery 目录中列出的包
     from aiive.mcp.discovery import allowed_npm_packages
     if candidate_name.startswith("registry:"):
-        from aiive.mcp.official_registry import resolve
-        candidate = resolve(candidate_name)
+        from aiive.mcp.official_registry import resolve_checked
+        candidate, error = resolve_checked(candidate_name)
+        if error:
+            return {"ok": False, "installed": False, "error_type": "mcp_registry_lookup_failed", "error": error}
         if (not candidate or not candidate.installable or candidate.package_ref != package_ref
-                or candidate.version != version or set(env_keys or ()) - set(candidate.required_env)):
+                or candidate.version != version or set(env_keys or ()) - set(candidate.required_env)
+                or definition.get("registry_descriptor_hash", candidate.descriptor_hash) != candidate.descriptor_hash):
             return {"ok": False, "installed": False, "error": "registry identity or package version changed"}
         if launch_args is None:
             launch_args = candidate.launch_args

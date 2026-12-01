@@ -106,10 +106,16 @@ class InstallMcpSandboxTool(DatabaseTool):
         """
         from aiive.mcp.discovery import get_candidate_by_name
         from aiive.mcp.installer import install_sandbox
-        c = get_candidate_by_name(candidate_name)
+        if candidate_name.startswith("registry:"):
+            from aiive.mcp.official_registry import resolve_checked
+            c, error = resolve_checked(candidate_name)
+            if error:
+                return {"ok": False, "error_type": "mcp_registry_lookup_failed", "error": error}
+        else:
+            c = get_candidate_by_name(candidate_name)
         if c is None or c.version != version:
             return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
-                    "error": "Search the local catalog again and use its exact name and version."}
+                    "error": "Search the catalog again and use its exact name and version."}
         if not c.installable:
             return {"ok": False, "error": c.risk_notes or "candidate_not_installable"}
         requested_env = set(env_keys or ())
@@ -124,7 +130,7 @@ class InstallMcpSandboxTool(DatabaseTool):
             {
                 "name": c.name, "source": c.source, "description": c.description,
                 "risk_notes": c.risk_notes, "trust_level": c.definition_trust_level,
-                "homepage": c.homepage,
+                "homepage": c.homepage, "registry_descriptor_hash": c.descriptor_hash,
             },
             launch_args=c.launch_args if launch_args is None else launch_args,
             env_keys=sorted(requested_env),

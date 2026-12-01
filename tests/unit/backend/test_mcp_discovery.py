@@ -102,3 +102,25 @@ def test_registry_candidate_must_match_exact_package_and_transport(monkeypatch):
     for key, value in [("version", "latest"), ("registryType", "pypi"), ("identifier", "../local")]:
         altered = {**row, "server": {**row["server"], "packages": [{**pkg, key: value}]}}
         assert not registry.candidate(altered).installable
+
+
+def test_registry_read_retries_transport_failure_before_reporting_a_missing_candidate(monkeypatch):
+    import httpx
+    from aiive.mcp import official_registry as registry
+
+    attempts = []
+    def read_once(url, params):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("timeout")
+        return {"servers": []}
+
+    monkeypatch.setattr(registry, "_read_once", read_once)
+    assert registry.search("clock") == ([], "")
+    assert len(attempts) == 2
+
+    def unavailable(url, params):
+        raise httpx.ConnectError("unavailable")
+
+    monkeypatch.setattr(registry, "_read_once", unavailable)
+    assert registry.resolve_checked("registry:io.example/clock") == (None, "registry_lookup_failed:ConnectError")
