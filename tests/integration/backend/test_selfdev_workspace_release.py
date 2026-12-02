@@ -19,7 +19,6 @@ from tests.unit.backend.test_coding_workspace import ScriptedCodingModel, _call,
 
 
 def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, monkeypatch):
-    from aiive.eval import gate
     from aiive.prompts import get_prompt_registry
     from aiive.supervisor.client import SupervisorClient
     from aiive.supervisor.daemon import Supervisor, SupervisorConfig
@@ -75,8 +74,6 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert (deploy.active_app_root() / ".env.example").is_file()
     assert deploy.read_manifest(deploy.base_dir / "B")["slot"] == "B"
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
-    evaluate = gate.evaluate_promotion_gate
-    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda candidate: evaluate(candidate, persist=False))
 
     contract = "backend/aiive/prompts/agent/stable_contract.md"
     heading = (source / contract).read_text(encoding="utf-8").splitlines()[0]

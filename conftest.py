@@ -96,7 +96,9 @@ def pytest_sessionfinish(session, exitstatus) -> None:
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
-    destination = ROOT / "tests/artifacts/validation/cleanup" / str(os.getpid()) / "cleanup_report.json"
+    configured = os.environ.get("AIIVE_TEST_CLEANUP_REPORT_ROOT")
+    report_root = Path(configured) if configured else ROOT / "tests/artifacts/validation/cleanup"
+    destination = report_root / str(os.getpid()) / "cleanup_report.json"
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

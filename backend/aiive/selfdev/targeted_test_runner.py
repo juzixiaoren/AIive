@@ -318,6 +318,7 @@ class TargetedTestRunner:
                    "PYTHONIOENCODING": "utf-8", "AIIVE_SOURCE_ROOT": str(self._repo_root.resolve()),
                    "AIIVE_DATA_DIR": str(Path(state) / "data"), "AIIVE_SLOTS_ROOT": str(Path(state) / "slots"),
                    "AIIVE_RUNTIME_DIR": str(Path(state) / "runtime"), "AIIVE_SLOT": "",
+                   "AIIVE_TEST_CLEANUP_REPORT_ROOT": str(Path(state) / "cleanup"),
                    "AIIVE_RUNTIME_APP_ROOT": "", "AIIVE_ENV_FILE": str(self._repo_root / ".env")}
             return self._run_test_processes(test_files, artifact_dir, env=env)
 

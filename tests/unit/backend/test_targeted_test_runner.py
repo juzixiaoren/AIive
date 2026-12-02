@@ -4,6 +4,7 @@
 """
 
 import shutil
+from pathlib import Path
 
 from aiive.selfdev.targeted_test_runner import CODING_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST, TargetedTestRunner
 
@@ -172,3 +173,22 @@ class TestTargetedTestRunner:
         assert result["failed"] == 1 and result["deferred"] == 1
         assert result["missing_capabilities"] == ["docker_buildx"]
         assert any(argv[1:5] == ["compose", "-f", "infra/compose.custom.yml", "config"] for argv in commands)
+
+
+
+def test_candidate_pytest_does_not_write_cleanup_reports_into_candidate(tmp_path, monkeypatch):
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    observed = []
+
+    def run(test_files, artifact_dir, *, env):
+        root = Path(env["AIIVE_TEST_CLEANUP_REPORT_ROOT"])
+        assert root.is_absolute() and not root.is_relative_to(candidate)
+        assert root.parent.exists()
+        observed.append(root)
+        return {"results": []}
+
+    runner = TargetedTestRunner(candidate)
+    monkeypatch.setattr(runner, "_run_test_processes", run)
+    assert runner._run_tests(["tests/unit/backend/test_health.py"], None) == {"results": []}
+    assert not observed[0].parent.exists()
