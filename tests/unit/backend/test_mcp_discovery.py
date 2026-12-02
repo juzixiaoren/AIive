@@ -1,5 +1,7 @@
 """测试 MCP 服务发现——搜索候选服务器及其元数据。"""
-from aiive.mcp.discovery import MCPServerCandidate, search_mcp_candidates
+import pytest
+
+from aiive.mcp.discovery import DiscoveryResult, MCPServerCandidate, search_mcp_candidates
 
 
 class TestMCPServerCandidate:
@@ -93,7 +95,7 @@ def test_registry_candidate_must_match_exact_package_and_transport(monkeypatch):
     from aiive.mcp.bootstrap import mcp_tool_capability_id
 
     pkg = {"registryType": "npm", "identifier": "@vendor/demo", "version": "1.2.3", "transport": {"type": "stdio"}}
-    row = {"server": {"name": "io.vendor/demo", "packages": [pkg]},
+    row = {"server": {"name": "io.vendor/demo", "version": "9.0.0", "packages": [pkg]},
            "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
     monkeypatch.setattr(registry, "read_public_json", lambda *args: row)
     candidate = registry.resolve("registry:io.vendor/demo")
@@ -184,3 +186,105 @@ def test_discovery_combines_explicit_npm_and_github_without_a_catalog_package(mo
     release["gitHead"] = "b" * 40
     resolved, error = resolve_candidate(items["github"].name, "1.2.3")
     assert resolved and not resolved.installable
+
+@pytest.mark.parametrize(("names", "pages", "truncated", "error", "expected"), [
+    ([], 0, False, "", "not_requested"),
+    ([], 0, False, "timeout", "failed"),
+    ([], 1, True, "timeout", "failed"),
+    (["usable"], 1, True, "timeout", "partial"),
+    (["unsupported"], 1, False, "timeout", "partial"),
+    ([], 2, True, "", "partial"),
+    (["usable"], 2, True, "", "partial"),
+    (["usable"], 1, False, "", "ok"),
+    (["unsupported"], 1, False, "", "unsupported"),
+    ([], 1, False, "", "no_matches"),
+])
+def test_discovery_statistics_distinguish_partial_from_empty(names, pages, truncated, error, expected):
+    candidates = [MCPServerCandidate(name, "test", "1.0.0", "", "stdio", "",
+                                     installable=name == "usable") for name in names]
+    assert DiscoveryResult(candidates, pages=pages, truncated=truncated, error=error).statistics()["status"] == expected
+
+
+def test_official_registry_page_limit_preserves_partial_status(monkeypatch):
+    from aiive.mcp import official_registry
+
+    cursors = []
+    def read(_url, params):
+        cursors.append(params.get("cursor"))
+        return {"servers": [], "metadata": {"nextCursor": str(len(cursors))}}
+    monkeypatch.setattr(official_registry, "read_public_json", read)
+    result = official_registry.search_report("weather")
+    assert cursors == [None, "1", "2"]
+    assert result.truncated and result.statistics()["status"] == "partial"
+
+
+def test_npm_short_pages_and_candidate_lookup_failure(monkeypatch):
+    import httpx
+    from aiive.mcp import community
+
+    offsets = []
+    def read(url, params=None):
+        if params is None:
+            raise httpx.ConnectError("package metadata unavailable")
+        offset = int(params["from"])
+        offsets.append(offset)
+        return {"total": 3, "objects": [{"package": {
+            "name": f"weather-mcp-{offset}", "version": "1.2.3",
+        }}]}
+    monkeypatch.setattr(community, "read_public_json", read)
+    result = community.search_npm("weather")
+    assert offsets == [0, 1]
+    assert result.scanned == 2 and result.truncated
+    assert result.error == "ConnectError" and result.statistics()["status"] == "failed"
+
+
+def test_github_incomplete_search_without_items_is_partial(monkeypatch):
+    from aiive.mcp import community
+
+    monkeypatch.setattr(community, "read_public_json", lambda *_: {
+        "items": [], "incomplete_results": True, "total_count": 0,
+    })
+    result = community.search_github("weather")
+    assert result.truncated and result.statistics()["status"] == "partial"
+
+
+def test_search_tool_reports_empty_partial_source_and_discovers_bundled_weather(monkeypatch):
+    from aiive.mcp import community, official_registry
+    from aiive.mcp.discovery import discover
+    from aiive.tools.builtin_mcp import SearchMcpTool
+    from tests.tool_helpers import invoke_test_tool
+
+    monkeypatch.setattr(official_registry, "read_public_json", lambda *_: {"servers": []})
+    monkeypatch.setattr(community, "read_public_json", lambda url, *_: (
+        {"items": [], "total_count": 0, "incomplete_results": True}
+        if url.startswith(community.GITHUB) else {"objects": [], "total": 0}
+    ))
+    candidates, sources = discover("天气")
+    weather = next(candidate for candidate in candidates if candidate.name == "aiive-weather")
+    assert (weather.source, weather.installable, weather.required_env, weather.uses_network) == ("bundled", True, [], True)
+    assert sources["github"]["status"] == "partial"
+    assert sources["official_registry"]["status"] == "no_matches"
+
+    output = invoke_test_tool(SearchMcpTool, goal="zzzzunmatchedcapability")
+    assert output["has_match"] is False
+    assert output["sources"]["github"]["status"] == "partial"
+    assert "registry_error" not in output
+
+
+def test_registry_upgrade_resolves_historical_package_without_guessing_server_version(monkeypatch):
+    from aiive.mcp import official_registry
+
+    def row(server_version, package_version):
+        return {"server": {"name": "io.vendor/weather", "version": server_version, "packages": [{
+            "identifier": "weather-mcp", "registryType": "npm", "version": package_version,
+            "transport": {"type": "stdio"},
+        }]}, "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
+
+    def fetch(url):
+        if url.endswith("/latest"):
+            return row("9.0.0", "3.0.0")
+        assert url.endswith("/versions")
+        return {"servers": [row("9.0.0", "3.0.0"), row("2026.5.1", "2.0.0")]}
+    monkeypatch.setattr(official_registry, "read_public_json", fetch)
+    candidate, error = official_registry.resolve_checked("registry:io.vendor/weather", "2.0.0")
+    assert candidate and not error and candidate.registry_version == "2026.5.1"

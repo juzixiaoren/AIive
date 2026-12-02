@@ -135,7 +135,7 @@ class TestMCPInstaller:
         )
         assert result["ok"] is False
         assert result["installed"] is False
-        assert result["error"] == "candidate_unavailable"
+        assert "candidate_unavailable" in result["error"]
         assert db_session.query(Capability).count() == 0
 
     def test_npm_failure_is_honest_and_writes_nothing(self, db_session, monkeypatch, resolved_npm):

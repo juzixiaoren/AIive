@@ -177,7 +177,7 @@ class TestInstaller:
         )
         assert result["ok"] is False
         assert result["installed"] is False
-        assert result["error"] == "candidate_unavailable"
+        assert "candidate_unavailable" in result["error"]
 
     def test_rejects_non_npm_ref(self, db):
         result = install_sandbox(
@@ -561,3 +561,141 @@ def test_bundled_weather_real_protocol_and_dynamic_scope(db, monkeypatch):
         assert "city must contain" in str(call)
     finally:
         client.close(cap_id)
+
+@pytest.mark.parametrize(("name", "identity", "missing"), [
+    ("registry:io.vendor/weather", {}, {"candidate_descriptor_hash", "registry_version"}),
+    ("registry:io.vendor/weather", {"candidate_descriptor_hash": "hash"}, {"registry_version"}),
+    ("registry:io.vendor/weather", {"candidate_descriptor_hash": "hash", "registry_version": "9.0.0"}, set()),
+    ("npm:@vendor/weather", {}, {"candidate_descriptor_hash"}),
+    ("npm:@vendor/weather", {"candidate_descriptor_hash": "hash"}, set()),
+    ("github:vendor/weather@commit", {}, {"candidate_descriptor_hash"}),
+    ("github:vendor/weather@commit", {"candidate_descriptor_hash": "hash"}, set()),
+    ("aiive-weather", {}, set()),
+])
+def test_mcp_install_tool_schema_requires_exact_identity_by_source(name, identity, missing):
+    from aiive.core.function_calling import function_definition
+    from aiive.tools.registry import get_tool_registry
+    from aiive.tools.tool_validation import validate_tool_params
+
+    tool = get_tool_registry().get("install_mcp_sandbox")
+    assert tool is not None
+    assert "allOf" in function_definition(tool)["parameters"]
+    result = validate_tool_params(tool, {"candidate_name": name, "version": "1.2.3", **identity})
+    assert {issue.path for issue in result.issues} == missing
+
+
+@pytest.fixture
+def pinned_registry_install(monkeypatch, tmp_path):
+    import httpx
+    from aiive.mcp import official_registry
+
+    name = "registry:io.vendor/weather"
+    package = "npm:@vendor/weather"
+    row = {"server": {"name": "io.vendor/weather", "version": "9.0.0", "packages": [{
+        "registryType": "npm", "identifier": "@vendor/weather", "version": "1.2.3",
+        "transport": {"type": "stdio"},
+    }]}, "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}}}
+
+    def fetch(url):
+        if url.endswith("/9.0.0"):
+            return row
+        request = httpx.Request("GET", url)
+        raise httpx.HTTPStatusError("unknown Registry server version", request=request,
+                                    response=httpx.Response(404, request=request))
+
+    candidate = official_registry.candidate(row)
+    assert candidate and candidate.installable
+    installs = []
+
+    def fake_npm(*args):
+        installs.append(args)
+        return {"ok": True, "entry_js": str(tmp_path / "server.js"), "sandbox_path": str(args[2])}
+
+    monkeypatch.setattr(official_registry, "read_public_json", fetch)
+    monkeypatch.setattr(installer_mod, "SANDBOX_ROOT", tmp_path / "mcp_sandbox")
+    monkeypatch.setattr(installer_mod.community, "npm_candidate",
+                        lambda name, version: MCPServerCandidate(name, "npm_registry", version, "", "stdio", package))
+    monkeypatch.setattr(installer_mod, "_run_npm_install", fake_npm)
+    return name, candidate, row, installs
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"candidate_descriptor_hash": ""}, "Missing candidate_descriptor_hash"),
+    ({"registry_version": ""}, "Missing registry_version"),
+    ({"registry_version": "1.2.3"}, "Registry server version no longer matches"),
+    ({"registry_version": "latest"}, "exact server version"),
+    ({"candidate_descriptor_hash": "old"}, "descriptor hash no longer matches"),
+    ({"version": "0.0.1"}, "Package version no longer matches"),
+])
+def test_mcp_install_api_and_tool_agree_on_identity_errors(db, pinned_registry_install, overrides, error):
+    from fastapi import HTTPException
+    from aiive.api.routes_mcp_install import InstallRequest, install_to_sandbox
+    from aiive.tools.builtin_mcp import InstallMcpSandboxTool
+    from tests.tool_helpers import invoke_test_tool
+
+    name, candidate, _, installs = pinned_registry_install
+    identity = {"version": candidate.version, "candidate_descriptor_hash": candidate.descriptor_hash,
+                "registry_version": candidate.registry_version, **overrides}
+    tool_result = invoke_test_tool(InstallMcpSandboxTool, db=db, candidate_name=name, **identity)
+    assert not tool_result["ok"] and error in tool_result["error"]
+    with pytest.raises(HTTPException) as invalid:
+        install_to_sandbox(name, InstallRequest(package_ref=candidate.package_ref, **identity), db)
+    assert invalid.value.status_code == 400 and error in invalid.value.detail
+    assert not installs
+
+
+def test_registry_install_records_both_versions_and_rechecks_identity(db, pinned_registry_install):
+    from aiive.api.routes_mcp_install import InstallRequest, install_to_sandbox
+    from aiive.db.models import Capability
+    from aiive.tools.builtin_mcp import InstallMcpSandboxTool
+    from tests.tool_helpers import invoke_test_tool
+
+    name, candidate, row, installs = pinned_registry_install
+    identity = {"version": candidate.version, "candidate_descriptor_hash": candidate.descriptor_hash,
+                "registry_version": candidate.registry_version}
+    tool = invoke_test_tool(InstallMcpSandboxTool, db=db, candidate_name=name, **identity)
+    assert tool["ok"] and tool["version"] == "1.2.3"
+    api = install_to_sandbox(name, InstallRequest(package_ref=candidate.package_ref, **identity), db)
+    assert api["ok"] and [args[1] for args in installs] == ["1.2.3", "1.2.3"]
+    definition = db.query(Capability).filter_by(capability_id=api["capability_id"]).one().definition
+    assert definition["version"] == "1.2.3" and definition["registry_version"] == "9.0.0"
+
+    row["server"]["version"] = "9.0.1"
+    changed = install_sandbox(db, name, candidate.package_ref, candidate.version, "stdio", [], definition)
+    assert not changed["ok"] and "Registry server version no longer matches" in changed["error"]
+    assert len(installs) == 2
+
+
+def test_installer_rejects_unpinned_dynamic_candidate_before_lookup(db, monkeypatch):
+    from aiive.mcp import official_registry
+
+    def unexpected_lookup(*args):
+        pytest.fail("identity fields must be validated before making a request")
+    monkeypatch.setattr(official_registry, "read_public_json", unexpected_lookup)
+    outcome = install_sandbox(db, "registry:io.vendor/weather", "npm:weather", "1.2.3", "stdio",
+                              [], {"candidate_descriptor_hash": "hash"})
+    assert not outcome["ok"] and "Missing registry_version" in outcome["error"]
+
+def test_worker_evidence_preserves_large_mcp_search_status_and_install_identity():
+    import json
+    from aiive.task_runtime.evidence import SUMMARY_LIMIT, _summary
+
+    candidate = {
+        "name": "registry:io.vendor/weather", "version": "1.2.3", "registry_version": "9.0.0",
+        "descriptor_hash": "a" * 64, "source": "official_registry", "installable": True,
+        "required_env": [], "description": "long metadata " * 100, "uses_network": True,
+    }
+    sources = {
+        "official_registry": {"status": "partial", "truncated": True, "matches": 50, "installable": 1, "error": ""},
+        "npm_registry": {"status": "failed", "truncated": False, "matches": 0, "installable": 0, "error": "ConnectError"},
+        "github": {"status": "no_matches", "truncated": False, "matches": 0, "installable": 0, "error": ""},
+        "builtin": {"status": "ok", "truncated": False, "matches": 1, "installable": 1, "error": ""},
+    }
+    summary = _summary("search_mcp", {"ok": True, "result": {"sources": sources, "candidates": [candidate] * 50}})
+    preview = json.loads(summary)
+    assert len(summary) <= SUMMARY_LIMIT
+    assert preview["sources"] == sources
+    assert preview["omitted_candidates"] > 0
+    assert preview["candidates"][0]["descriptor_hash"] == candidate["descriptor_hash"]
+    assert preview["candidates"][0]["registry_version"] == "9.0.0"
+    assert "read_task_evidence" in preview["hint"]

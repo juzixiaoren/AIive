@@ -61,8 +61,9 @@ class DiscoveryResult:
 
     def statistics(self) -> dict[str, Any]:
         installable = sum(c.installable for c in self.candidates)
-        status = ("partial" if self.error and self.pages else "failed" if self.error
-                  else "not_requested" if not self.pages
+        status = ("failed" if self.error and not self.candidates
+                  else "partial" if self.error or self.truncated
+                  else "not_requested" if not (self.pages or self.candidates)
                   else "ok" if installable else "unsupported" if self.candidates else "no_matches")
         return {"status": status, "pages": self.pages, "scanned": self.scanned,
                 "matches": len(self.candidates), "installable": installable,
@@ -239,7 +240,7 @@ def discover(goal: str, *, npm_package: str = "") -> tuple[list[MCPServerCandida
 
     from aiive.mcp import community, official_registry
 
-    query = goal
+    query = goal.strip()
     if any(word in goal for word in ("天气", "气温", "预报")):
         query = "weather"
     with ThreadPoolExecutor(max_workers=3) as pool:

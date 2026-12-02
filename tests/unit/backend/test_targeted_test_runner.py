@@ -5,7 +5,7 @@
 
 import shutil
 
-from aiive.selfdev.targeted_test_runner import CODING_TEST, SELFDEV_FLOW_TEST, TargetedTestRunner
+from aiive.selfdev.targeted_test_runner import CODING_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST, TargetedTestRunner
 
 
 class TestTargetedTestRunner:
@@ -24,6 +24,23 @@ class TestTargetedTestRunner:
         tests = runner._select_tests(["backend/aiive/tools/registry.py"])
         assert len(tests) > 0
         assert any("tool_registry" in t for t in tests)
+
+    def test_mcp_installation_and_registration_select_the_protocol_integration_test(self):
+        runner = TargetedTestRunner()
+        paths = (
+            "backend/aiive/mcp/discovery.py",
+            "backend/aiive/mcp/bootstrap.py",
+            "backend/aiive/tools/builtin_mcp.py",
+            "backend/aiive/tools/builtin_tools.py",
+            "backend/aiive/tools/registry.py",
+            "backend/aiive/tools/tool_validation.py",
+            "backend/aiive/api/routes_mcp_install.py",
+            "backend/aiive/capability/lifecycle.py",
+        )
+        for path in paths:
+            assert MCP_PIPELINE_TEST in runner._select_tests([path]), path
+        assert runner._select_tests(list(paths)).count(MCP_PIPELINE_TEST) == 1
+        assert MCP_PIPELINE_TEST not in runner._select_tests(["backend/aiive/tools/builtin_shell.py"])
 
     def test_no_tests_for_frontend_changes(self):
         """前端变更不应对应后端测试。"""

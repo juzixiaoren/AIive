@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, TaskArtifact, TaskEvidence
-from aiive.runtime.tool_output_guard import guard_tool_output
+from aiive.runtime.tool_output_guard import UNTRUSTED_NOTE, guard_tool_output
 from aiive.storage.object_store import ObjectRef, get_range, import_content_addressed, put_content_addressed
 
 
@@ -36,6 +36,9 @@ def _summary(
     而不是在字符预算处把 JSON 从中间切断。
     """
     text = json.dumps(value, ensure_ascii=False, default=str)
+    if tool_name == "search_mcp" and len(text) > SUMMARY_LIMIT:
+        if summary := _mcp_search_summary(value):
+            return summary
     limit = 32000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
     return guard_tool_output(
         tool_name,
@@ -45,6 +48,43 @@ def _summary(
         tool_call_id=tool_call_id,
         max_chars=limit,
     ).content
+
+
+def _mcp_search_summary(value: Any) -> str | None:
+    """Keep source completeness and whole installation identities in the Worker's evidence budget."""
+    if not isinstance(value, dict):
+        return None
+    result = value.get("result", value)
+    if not isinstance(result, dict):
+        return None
+    sources, candidates = result.get("sources"), result.get("candidates")
+    if not isinstance(sources, dict) or not isinstance(candidates, list):
+        return None
+
+    preview: list[dict[str, Any]] = []
+    summary = {
+        "ok": bool(value.get("ok", True)),
+        "sources": {
+            key: {**{field: stats[field] for field in ("status", "truncated", "matches", "installable") if field in stats},
+                  "error": str(stats.get("error", ""))[:80]}
+            for key, stats in sources.items() if isinstance(stats, dict)
+        },
+        "candidates": preview,
+        "omitted_candidates": len(candidates),
+        "hint": "通过 read_task_evidence 和 next_offset 读取完整候选及启动参数。",
+        "note": UNTRUSTED_NOTE,
+    }
+    fields = ("name", "source", "version", "registry_version", "descriptor_hash", "installable",
+              "install_reason", "required_env", "uses_network", "launch_args")
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        preview.append({field: candidate[field] for field in fields if field in candidate and candidate[field] != ""})
+        if len(json.dumps(summary, ensure_ascii=False, separators=(",", ":"))) > SUMMARY_LIMIT:
+            preview.pop()
+            break
+    summary["omitted_candidates"] = len(candidates) - len(preview)
+    return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
 
 
 FULL_OBSERVATION_TOOLS = frozenset({

@@ -69,7 +69,7 @@ class SearchMcpTool(BaseTool):
 
         candidates, sources = discover(goal, npm_package=npm_package)
         return {"catalog": "dynamic_mcp", "sources": sources,
-                "registry_error": sources["official_registry"]["error"], "has_match": bool(candidates),
+                "has_match": bool(candidates),
                 "candidates": [asdict(candidate) for candidate in candidates]}
 
 
@@ -84,30 +84,12 @@ class InstallMcpSandboxTool(DatabaseTool):
         candidate_descriptor_hash: str = "",
         registry_version: str = "",
     ):
-        """将 MCP 候选服务器安装到沙箱环境。
+        from aiive.mcp.installer import InstallIdentityError, install_sandbox, resolve_install_candidate
 
-        流程:
-        1. 搜索匹配的候选
-        2. 调用 install_sandbox 安装到数据库
-
-        参数:
-            candidate_name: 候选服务器名称
-
-        返回:
-            安装结果字典
-        """
-        from aiive.mcp.discovery import resolve_candidate
-        from aiive.mcp.installer import install_sandbox
-
-        c, error = resolve_candidate(candidate_name, version, registry_version)
-        if c is None or c.version != version:
-            return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
-                    "error": error or "Search again and use the exact candidate version."}
-        if not c.installable:
-            return {"ok": False, "error": c.install_reason or "candidate_not_installable"}
-        if c.source in {"official_registry", "npm_registry", "github"} and candidate_descriptor_hash != c.descriptor_hash:
-            return {"ok": False, "error_type": "mcp_catalog_candidate_changed",
-                    "error": "Pass the descriptor_hash from the search result as candidate_descriptor_hash."}
+        try:
+            c = resolve_install_candidate(candidate_name, version, candidate_descriptor_hash, registry_version)
+        except InstallIdentityError as exc:
+            return exc.result()
         requested_env = set(env_keys or ())
         undeclared_env = requested_env - set(c.required_env)
         if undeclared_env:

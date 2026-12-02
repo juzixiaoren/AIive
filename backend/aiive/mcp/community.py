@@ -55,8 +55,11 @@ def strong_integrity(value: str) -> bool:
     return bool(re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", value))
 
 
-def npm_candidate(name: str, version: str, *, explicit: bool = False) -> MCPServerCandidate:
-    release = npm_artifact(name, version)
+def npm_candidate(name: str, version: str) -> MCPServerCandidate:
+    return _npm_release_candidate(name, version, npm_artifact(name, version))
+
+
+def _npm_release_candidate(name: str, version: str, release: dict[str, Any]) -> MCPServerCandidate:
     dist = release.get("dist") or {}
     integrity, artifact = str(dist.get("integrity") or ""), str(dist.get("tarball") or "")
     # Choose only an unambiguous published Node executable.
@@ -81,9 +84,6 @@ def npm_candidate(name: str, version: str, *, explicit: bool = False) -> MCPServ
         installable=not reason, install_reason=reason,
     )
     candidate.descriptor_hash = compute_candidate_hash(asdict(candidate))
-    if explicit:
-        candidate.source = "user_npm"
-        # The explicit lookup and discovery use the same install identity.
     return candidate
 
 
@@ -97,27 +97,50 @@ def _npm_spec(spec: str) -> tuple[str, str]:
 def _lookup_npm(name: str, version: str) -> MCPServerCandidate:
     try:
         return npm_candidate(name, version)
-    except METADATA_ERRORS as exc:
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
         return MCPServerCandidate(
             name=f"npm:{name}", source="npm_registry", version=version, transport="stdio",
             package_ref=f"npm:{name}", description="", installable=False,
-            install_reason=f"npm_metadata_lookup_failed:{type(exc).__name__}",
+            install_reason="npm release no longer available",
         )
+
+
+def _search_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http_{exc.response.status_code}"
+    return str(exc) if isinstance(exc, ValueError) else type(exc).__name__
 
 
 def search_npm(query: str, explicit: str = "") -> DiscoveryResult:
     result = DiscoveryResult()
-    try:
-        if explicit:
+    if explicit:
+        try:
             name, version = _npm_spec(explicit)
-            result.candidates.append(npm_candidate(name, version, explicit=True))
-            result.scanned = result.pages = 1
-        if not query:
-            return result
-        terms = query if re.search(r"\bmcp\b", query, re.I) else f"{query} mcp"
-        for offset in (0, 10):
+            candidate = npm_candidate(name, version)
+            candidate.source = "user_npm"
+            result.candidates.append(candidate)
+            result.pages += 1
+            result.scanned += 1
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                result.pages += 1
+            else:
+                result.error = _search_error(exc)
+        except METADATA_ERRORS as exc:
+            result.error = _search_error(exc)
+    if not query:
+        return result
+
+    terms = query if re.search(r"\bmcp\b", query, re.I) else f"{query} mcp"
+    offset = 0
+    try:
+        for _ in range(2):
             page = read_public_json(f"{NPM}/-/v1/search", {"text": terms[:180], "size": "10", "from": str(offset)})
             rows = [row["package"] for row in page["objects"]]
+            offset += len(rows)
+            result.truncated = offset < int(page["total"])
             result.pages += 1
             result.scanned += len(rows)
             packages = []
@@ -133,12 +156,15 @@ def search_npm(query: str, explicit: str = "") -> DiscoveryResult:
                 names.add(f"npm:{name}")
             with ThreadPoolExecutor(max_workers=5) as pool:
                 lookups = [pool.submit(_lookup_npm, name, version) for name, version in packages]
-                result.candidates.extend(job.result() for job in lookups)
-            result.truncated = int(page.get("total", 0)) > offset + len(rows)
+                for lookup in lookups:
+                    try:
+                        result.candidates.append(lookup.result())
+                    except METADATA_ERRORS as exc:
+                        result.error = result.error or _search_error(exc)
             if not rows or not result.truncated:
                 break
     except METADATA_ERRORS as exc:
-        result.error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        result.error = result.error or _search_error(exc)
     return result
 
 
@@ -169,16 +195,15 @@ def _github_candidate(repo: str, ref: str, description: str = "") -> MCPServerCa
                 or release.get("gitHead") != commit):
             result.install_reason = "npm release does not link this root package to the verified GitHub commit"
             return result
-        candidate = npm_candidate(name, version)
+        candidate = _npm_release_candidate(name, version, release)
         candidate.source, candidate.name, candidate.commit = result.source, result.name, commit
         candidate.homepage = result.homepage
         candidate.descriptor_hash = sha256(f"{repo.casefold()}:{commit}:{candidate.descriptor_hash}".encode()).hexdigest()
         return candidate
     except httpx.HTTPStatusError as exc:
-        result.install_reason = ("requires a root package.json and a published npm release tied to the commit"
-                                 if exc.response.status_code == 404 else f"github_lookup_http_{exc.response.status_code}")
-    except METADATA_ERRORS as exc:
-        result.install_reason = f"github_candidate_unavailable:{type(exc).__name__}"
+        if exc.response.status_code != 404:
+            raise
+        result.install_reason = "requires a root package.json and a published npm release tied to the commit"
     return result
 
 
@@ -194,13 +219,23 @@ def search_github(query: str) -> DiscoveryResult:
                                                         "per_page": "6"})
         rows = data["items"]
         result.scanned, result.pages = len(rows), 1
-        result.truncated = bool(data.get("incomplete_results")) or int(data.get("total_count", 0)) > len(rows)
+        result.truncated = bool(data.get("incomplete_results")) or int(data["total_count"]) > len(rows)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(_github_candidate, row["full_name"], row["default_branch"],
-                                   str(row.get("description") or "")) for row in rows if not row.get("archived")]
-            result.candidates = [future.result() for future in futures]
+            futures = []
+            for row in rows:
+                try:
+                    if not row.get("archived"):
+                        futures.append(pool.submit(_github_candidate, row["full_name"], row["default_branch"],
+                                                   str(row.get("description") or "")))
+                except (KeyError, AttributeError, TypeError):
+                    result.error = result.error or "invalid_github_candidate"
+            for future in futures:
+                try:
+                    result.candidates.append(future.result())
+                except METADATA_ERRORS as exc:
+                    result.error = result.error or _search_error(exc)
     except METADATA_ERRORS as exc:
-        result.error = type(exc).__name__
+        result.error = result.error or _search_error(exc)
     return result
 
 

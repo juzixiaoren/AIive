@@ -22,6 +22,7 @@ from aiive.project_paths import source_root, worker_subprocess_env
 CODING_TEST = "tests/unit/backend/test_coding_workspace.py"
 WORKER_CONTRACT_TEST = "tests/integration/backend/test_agent_contract_recovery.py"
 SELFDEV_FLOW_TEST = "tests/integration/backend/test_selfdev_workspace_release.py"
+MCP_PIPELINE_TEST = "tests/integration/backend/test_mcp_pipeline.py"
 TEST_MAPPING = {
     "backend/aiive/tools/code_navigation.py": ["tests/unit/backend/test_code_navigation.py"],
     "backend/aiive/selfdev/git": ["tests/unit/backend/test_github_selfdev.py"],
@@ -50,7 +51,16 @@ TEST_MAPPING = {
         "tests/unit/backend/test_local_shell.py", "tests/unit/backend/test_shell_output_capture.py",
         "tests/unit/backend/test_tool_execution_cancellation.py", "tests/unit/backend/test_tool_result_contract.py",
     ],
-    "backend/aiive/mcp/": ["tests/unit/backend/test_mcp_discovery.py", "tests/unit/backend/test_mcp_installer.py", "tests/unit/backend/test_mcp_runtime_client.py"],
+    "backend/aiive/mcp/": [
+        "tests/unit/backend/test_mcp_discovery.py", "tests/unit/backend/test_mcp_installer.py",
+        "tests/unit/backend/test_mcp_runtime_client.py", MCP_PIPELINE_TEST,
+    ],
+    "backend/aiive/tools/builtin_mcp.py": [MCP_PIPELINE_TEST],
+    "backend/aiive/tools/builtin_tools.py": [MCP_PIPELINE_TEST],
+    "backend/aiive/tools/registry.py": [MCP_PIPELINE_TEST],
+    "backend/aiive/tools/tool_validation.py": [MCP_PIPELINE_TEST],
+    "backend/aiive/api/routes_mcp": [MCP_PIPELINE_TEST],
+    "backend/aiive/capability/lifecycle.py": ["tests/unit/backend/test_capability_lifecycle.py", MCP_PIPELINE_TEST],
     "backend/aiive/supervisor/": ["tests/unit/backend/test_slot_manager.py", "tests/unit/backend/test_supervisor_health.py"],
     "backend/aiive/selfdev/": [
         "tests/unit/backend/test_selfdev_planner.py", "tests/unit/backend/test_selfdev_repair.py",
@@ -72,7 +82,7 @@ TEST_MAPPING = {
         "tests/unit/backend/test_persistent_task_runtime.py", "tests/unit/backend/test_worker_tool_injection.py",
         "tests/unit/backend/test_tool_discovery.py",
     ],
-    "backend/aiive/task_runtime/evidence.py": ["tests/unit/backend/test_worker_tool_result_backfill.py"],
+    "backend/aiive/task_runtime/evidence.py": ["tests/unit/backend/test_worker_tool_result_backfill.py", MCP_PIPELINE_TEST],
     "backend/aiive/tool_discovery/": [
         "tests/unit/backend/test_tool_discovery.py", "tests/unit/backend/test_worker_tool_injection.py",
     ],

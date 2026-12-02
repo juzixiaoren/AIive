@@ -49,9 +49,11 @@ def candidate(row: dict[str, Any]) -> MCPServerCandidate | None:
         return None
     if (row.get("_meta") or {}).get("io.modelcontextprotocol.registry/official", {}).get("status") != "active":
         return None
+    registry_version = server.get("version")
+    pinned = isinstance(registry_version, str) and bool(registry_version.strip()) and registry_version not in {"latest", ".", ".."}
     packages = server.get("packages") or []
     reason = "requires npm package with stdio transport"
-    for pkg in packages:
+    for pkg in packages if pinned else []:
         ident = pkg.get("identifier", "")
         version = pkg.get("version", "")
         if not (pkg.get("registryType") == "npm" and (pkg.get("transport") or {}).get("type") == "stdio"
@@ -72,14 +74,16 @@ def candidate(row: dict[str, Any]) -> MCPServerCandidate | None:
         else:
             return MCPServerCandidate(name="registry:" + name, source="official_registry", version=version,
                 description=str(server.get("description", ""))[:500], transport="stdio", package_ref="npm:" + ident,
-                descriptor_hash=sha256(json.dumps([name, server.get("version"), pkg], sort_keys=True).encode()).hexdigest(),
-                registry_version=str(server.get("version") or ""),
+                descriptor_hash=sha256(json.dumps([name, registry_version, pkg], sort_keys=True).encode()).hexdigest(),
+                registry_version=str(registry_version),
                 integrity=str(pkg.get("fileSha256") or ""),
                 required_env=[e["name"] for e in pkg.get("environmentVariables") or []],
                 homepage=str(server.get("websiteUrl") or ""), launch_args=args)
         reason = "requires unsupported parameter substitution"
+    if not pinned:
+        reason = "requires an exact Registry server version"
     remote = (server.get("remotes") or [{}])[0]
-    return MCPServerCandidate(name="registry:" + name, source="official_registry", version=server.get("version", ""),
+    return MCPServerCandidate(name="registry:" + name, source="official_registry", version="", registry_version=str(registry_version or ""),
         description=str(server.get("description", ""))[:500], transport=remote.get("type", "unsupported"),
         package_ref="", installable=False, install_reason=reason, risk_notes=reason)
 
@@ -88,6 +92,7 @@ def search_report(query: str) -> DiscoveryResult:
     result = DiscoveryResult()
     params = {"search": query[:200], "version": "latest", "limit": "25"}
     seen: set[str] = set()
+    cursors: set[str] = set()
     try:
         for _ in range(3):
             page = read_public_json(BASE, params)
@@ -98,6 +103,7 @@ def search_report(query: str) -> DiscoveryResult:
                 try:
                     item = candidate(row)
                 except (ValueError, KeyError, AttributeError, TypeError):
+                    result.error = result.error or "invalid_registry_candidate"
                     continue
                 if item and item.name not in seen:
                     result.candidates.append(item)
@@ -106,9 +112,12 @@ def search_report(query: str) -> DiscoveryResult:
             result.truncated = bool(cursor)
             if not cursor:
                 break
-            if cursor == params.get("cursor"):
-                raise ValueError("registry_repeated_cursor")
-            params = {**params, "cursor": str(cursor)}
+            cursor = str(cursor)
+            if cursor in cursors:
+                result.error = "registry_repeated_cursor"
+                break
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
     except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
         result.error = type(exc).__name__
     result.candidates.sort(key=lambda item: not item.installable)
@@ -129,12 +138,24 @@ def resolve_checked(name: str, version: str = "", registry_version: str = "") ->
     if not SERVER.fullmatch(server):
         return None, "invalid_registry_name"
     try:
-        endpoint = f"{BASE}/{quote(server, safe='')}/versions/"
-        item = candidate(read_public_json(endpoint + quote(registry_version or "latest", safe="")))
-        if not registry_version and item and version and item.version != version:
-            item = candidate(read_public_json(endpoint + quote(version, safe="")))
-        return (item, "") if item and item.name == name and (not version or item.version == version) else (None, "candidate_unavailable")
+        endpoint = f"{BASE}/{quote(server, safe='')}/versions"
+        item = candidate(read_public_json(f"{endpoint}/{quote(registry_version or 'latest', safe='')}"))
+        if not item or item.name != name:
+            return None, "candidate_unavailable"
+        if registry_version and item.registry_version != registry_version:
+            return None, "registry_version_mismatch"
+        if not version or item.version == version:
+            return item, ""
+        if not registry_version:
+            # Upgrades accept an npm version. Match it against packages in the server's release history.
+            for row in read_public_json(endpoint)["servers"]:
+                historical = candidate(row)
+                if historical and historical.name == name and historical.installable and historical.version == version:
+                    return historical, ""
+        return None, "package_version_mismatch"
     except httpx.HTTPStatusError as exc:
+        if registry_version and exc.response.status_code == 404:
+            return None, "registry_version_unavailable"
         return None, f"registry_http_{exc.response.status_code}"
     except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as exc:
         return None, f"registry_lookup_failed:{type(exc).__name__}"

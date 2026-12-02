@@ -389,16 +389,16 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "expected_content_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "description": "续读时传入上一页的 content_hash。"},
          }, "low", False, False),
         # MCP 集成
-        ("search_mcp", SearchMcpTool, "搜索官方 Registry、npm、GitHub 与内置 MCP。可明确提供 npm_package（name@固定版本）。检查各来源统计、installable 和权限。",
+        ("search_mcp", SearchMcpTool, "搜索 Registry、npm、GitHub 和内置 MCP。可指定 npm_package（name@固定版本）。以 sources 判断完整性，partial 表示还有未检索内容或部分查询失败。",
          {"goal": {"type": "str", "maxLength": 200}, "npm_package": {"type": "str", "maxLength": 200}}, "low", False, False),
-        ("install_mcp_sandbox", InstallMcpSandboxTool, "安装发现的固定版本；用 manage_mcp_capability 验证并启用，再发现其工具。",
+        ("install_mcp_sandbox", InstallMcpSandboxTool, "安装搜索结果。registry:/npm:/github: 必须传 candidate_descriptor_hash，registry: 还必须传 registry_version。安装后用 manage_mcp_capability 验证并启用。",
          {
              "candidate_name": {"type": "str", "minLength": 1, "required": True},
-             "version": {"type": "str", "minLength": 1, "required": True},
-             "candidate_descriptor_hash": {"type": "str", "description": "动态候选必填，使用 search_mcp 返回的 descriptor_hash"},
-             "registry_version": {"type": "str", "description": "官方 Registry 服务器版本，使用 search_mcp 的 registry_version"},
+             "version": {"type": "str", "minLength": 1, "required": True, "description": "搜索结果中的安装版本，npm 包使用包版本"},
+             "candidate_descriptor_hash": {"type": "str", "description": "registry:/npm:/github: 必填，使用 search_mcp 返回的 descriptor_hash"},
+             "registry_version": {"type": "str", "description": "registry: 必填，使用 search_mcp 的服务器 registry_version"},
              "launch_args": {"type": "list", "description": "例如 filesystem MCP 的允许根目录"},
-             "env_keys": {"type": "list", "description": "仅透传 catalog 声明或用户明确授权的环境变量名"},
+             "env_keys": {"type": "list", "description": "只传 required_env 中已获授权的环境变量名"},
          }, "high", True, False),
         ("manage_mcp_capability", ManageMcpCapabilityTool, "按 capability_id 验证、启用或停用已安装的 MCP。",
          {"capability_id": {"type": "str", "required": True}, "action": {"type": "str", "enum": ["verify", "enable", "disable"], "required": True}}, "high", True, False),
@@ -498,6 +498,25 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         if cap_id == "shell_session":
             # The bounded wait fits inside the ordinary Action and resource leases.
             safety = replace(safety, timeout_seconds=MAX_WAIT_SECONDS + 10)
-        registry.register(tool_type(ToolDefinition(safety=safety, description=desc, parameters=params,
-                                                   discovery=builtin_discovery(cap_id),
-                                                   cancellation_policy=CancellationPolicy.TRANSACTIONAL if issubclass(tool_type, DatabaseTool) else CancellationPolicy.COOPERATIVE if cap_id in {"run_shell", "shell_session"} else CancellationPolicy.NONE)))
+        tool = tool_type(ToolDefinition(
+            safety=safety, description=desc, parameters=params, discovery=builtin_discovery(cap_id),
+            cancellation_policy=CancellationPolicy.TRANSACTIONAL if issubclass(tool_type, DatabaseTool)
+            else CancellationPolicy.COOPERATIVE if cap_id in {"run_shell", "shell_session"} else CancellationPolicy.NONE,
+        ))
+        if cap_id == "install_mcp_sandbox":
+            from aiive.mcp.installer import DYNAMIC_CANDIDATE_PREFIXES, REGISTRY_CANDIDATE_PREFIX
+            from aiive.tools.tool_validation import canonical_tool_schema
+
+            schema = canonical_tool_schema(tool)
+            schema["allOf"] = [
+                {
+                    "if": {"properties": {"candidate_name": {"pattern": f"^(?:{prefixes})"}}, "required": ["candidate_name"]},
+                    "then": {"required": [field], "properties": {field: {"pattern": r"\S"}}},
+                }
+                for prefixes, field in (
+                    ("|".join(DYNAMIC_CANDIDATE_PREFIXES), "candidate_descriptor_hash"),
+                    (REGISTRY_CANDIDATE_PREFIX, "registry_version"),
+                )
+            ]
+            tool = tool.with_definition(replace(tool.definition, input_schema=schema))
+        registry.register(tool)

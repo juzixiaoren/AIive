@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from aiive.db.models import Capability, CapabilityVersion, MCPInstallRecord
 from aiive.mcp import community
-from aiive.mcp.discovery import resolve_candidate
+from aiive.mcp.discovery import MCPServerCandidate, resolve_candidate
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,60 @@ SANDBOX_ROOT = data_path("mcp_sandbox")
 # 描述符指纹刻意排除的易变键：launch 含安装路径（重装会变），lifecycle 随
 # 启停/验证时间戳变化。二者都不属于"能力定义"本身，不应让旧审批失效。
 _VOLATILE_DEFINITION_KEYS = frozenset({"launch", "lifecycle"})
+
+
+DYNAMIC_CANDIDATE_PREFIXES = ("registry:", "npm:", "github:")
+REGISTRY_CANDIDATE_PREFIX = "registry:"
+
+
+class InstallIdentityError(ValueError):
+    def __init__(self, message: str, *, code: str = "mcp_catalog_candidate_changed") -> None:
+        super().__init__(message)
+        self.code: str = code
+
+    def result(self) -> dict[str, Any]:
+        return {"ok": False, "installed": False, "error_type": self.code, "error": str(self)}
+
+
+def _require_install_identity(name: str, version: str, descriptor_hash: str, registry_version: str) -> None:
+    if name.startswith(DYNAMIC_CANDIDATE_PREFIXES):
+        required = [("version", version, "version"), ("candidate_descriptor_hash", descriptor_hash, "descriptor_hash")]
+        if name.startswith(REGISTRY_CANDIDATE_PREFIX):
+            required.append(("registry_version", registry_version, "registry_version"))
+        for field, value, source in required:
+            if not value.strip():
+                raise InstallIdentityError(f"Missing {field}. Copy {source} from search_mcp.",
+                                           code="mcp_candidate_identity_required")
+        if name.startswith(REGISTRY_CANDIDATE_PREFIX) and registry_version in {"latest", ".", ".."}:
+            raise InstallIdentityError("registry_version must be the exact server version from search_mcp.")
+
+
+def _resolve_install_candidate(
+    name: str, version: str, descriptor_hash: str, registry_version: str,
+) -> MCPServerCandidate:
+    candidate, error = resolve_candidate(name, version, registry_version)
+    if not candidate or candidate.name != name or (version and candidate.version != version):
+        if error in {"registry_version_mismatch", "registry_version_unavailable"}:
+            raise InstallIdentityError("Registry server version no longer matches. Search again and copy registry_version.")
+        if error == "package_version_mismatch":
+            raise InstallIdentityError("Package version no longer matches. Search again and copy version.")
+        raise InstallIdentityError(f"Candidate identity could not be resolved ({error or 'candidate_identity_changed'}). Search again.")
+    if not candidate.installable:
+        raise InstallIdentityError(candidate.install_reason or "Candidate cannot be installed.",
+                                   code="mcp_candidate_not_installable")
+    if registry_version and name.startswith(REGISTRY_CANDIDATE_PREFIX) and candidate.registry_version != registry_version:
+        raise InstallIdentityError("Registry server version no longer matches. Search again and copy registry_version.")
+    if descriptor_hash and candidate.descriptor_hash != descriptor_hash:
+        raise InstallIdentityError("Candidate descriptor hash no longer matches. Search again and copy descriptor_hash to candidate_descriptor_hash.")
+    return candidate
+
+
+def resolve_install_candidate(
+    name: str, version: str, descriptor_hash: str, registry_version: str,
+) -> MCPServerCandidate:
+    """Resolve an install request from the exact identity shown in discovery."""
+    _require_install_identity(name, version, descriptor_hash, registry_version)
+    return _resolve_install_candidate(name, version, descriptor_hash, registry_version)
 
 
 def _hash(data: str) -> str:
@@ -207,15 +261,14 @@ def install_to_dir(
             "error": "MCP version must be an exact semantic version",
         }
 
-    candidate, error = resolve_candidate(candidate_name, version, str(definition.get("registry_version") or ""))
-    if (not candidate or not candidate.installable or package_ref != candidate.package_ref
-            or version != candidate.version or transport != candidate.transport):
-        return {"ok": False, "installed": False, "error": error or (
-            candidate.install_reason if candidate and candidate.install_reason else "candidate_identity_changed"
-        )}
-    expected = definition.get("candidate_descriptor_hash")
-    if expected and expected != candidate.descriptor_hash:
-        return {"ok": False, "installed": False, "error": "candidate_descriptor_changed"}
+    try:
+        candidate = _resolve_install_candidate(candidate_name, version,
+                                               str(definition.get("candidate_descriptor_hash") or ""),
+                                               str(definition.get("registry_version") or ""))
+    except InstallIdentityError as exc:
+        return exc.result()
+    if package_ref != candidate.package_ref or transport != candidate.transport:
+        return {"ok": False, "installed": False, "error": "package_ref and transport must match the candidate"}
     if set(env_keys or ()) - set(candidate.required_env):
         return {"ok": False, "installed": False, "error": "undeclared_mcp_environment"}
     args = candidate.launch_args if launch_args is None else launch_args
@@ -256,6 +309,8 @@ def install_to_dir(
     merged = dict(definition)
     merged.update(source=candidate.source, integrity=integrity, commit=candidate.commit,
                   uses_network=candidate.uses_network, launch=launch_config)
+    if candidate.name.startswith(DYNAMIC_CANDIDATE_PREFIXES):
+        merged.update(candidate_descriptor_hash=candidate.descriptor_hash, registry_version=candidate.registry_version)
     if candidate.source == "bundled":
         merged["risk_verdict"] = "low"
     # 包身份、固定版本和声明工具参与描述符指纹；升级或重装后不得沿用旧审批。
@@ -321,6 +376,11 @@ def install_sandbox(
         安装结果字典；成功时包含 capability_id、state、entry_js 等，
         失败时如实返回 {"ok": False, "installed": False, "error": ...}
     """
+    try:
+        _require_install_identity(candidate_name, version, str(definition.get("candidate_descriptor_hash") or ""),
+                                  str(definition.get("registry_version") or ""))
+    except InstallIdentityError as exc:
+        return exc.result()
     if len(candidate_name) > 124 or not EXACT_SEMVER.fullmatch(version):
         return {"ok": False, "installed": False, "error": "MCP version must be an exact semantic version"}
     if target_dir is None and not package_ref.startswith("builtin:"):
