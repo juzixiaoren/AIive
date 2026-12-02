@@ -105,10 +105,10 @@ Journal，以 result hash 对账，再恢复 Task，绝不盲目重试未知副�
 ## 恢复、并发和观察
 
 - Outbox 的 `agent_task_run` 是唯一 Worker 唤醒入口；operation id 保证入队幂等。
-- Startup/周期 scanner 回收过期 AgentRun；已成功 Action 不重放，未知 Action 等待对账。
-- 数据库资源锁以排序后的资源键获取并带租约；GUI 使用每 Node 唯一 foreground key。
-- 代码 Task 只有显式声明 `isolation_mode=git_worktree` 时才创建独立 worktree，并将
-  Task scope 收紧到该 workspace。
+- Startup/周期 scanner 回收过期 AgentRun。确定性失败按操作和资源状态拦截重放，暂时性失败可在冷却或环境变化后重试。未知 Action 完成对账后才能继续。
+- 一次模型响应可以提交多个 Action。整批先校验结构和参数，再持久化每条 Action 及其顺序。控制决策独立提交。审批和对账期间，后续 Action 保持待执行。
+- 数据库资源锁以排序后的资源键获取并带租约。副作用按顺序由 Broker 派发。PostgreSQL 下互不冲突的内置文件读取可以并发。
+- 同一任务可声明多个后端工作区。Action 使用放置 ID 选择资源，独立 worktree 或 snapshot 分别创建、恢复和回收。仅创建失败且未使用的工作区可替换。Desktop 仍使用独立节点和目录授权。
 - File、time 和 node Watcher 只产生事件和 Task wake，不调用 LLM 轮询。
 
 ### Main Agent 跟进任务终态
@@ -140,6 +140,8 @@ Main Agent 通过 `get_task_status` 查看原始目标、验收标准、报告�
 默认保留现有的八步 Run 批大小，24 个 Action 配合 32 次决策为发现、纠错和收尾留出空间，八次 Run 容纳多批执行和等待后恢复。累计 Token 默认取配置的模型窗口两倍，出厂窗口为 256,000，适用于重复发送上下文的 Worker 决策循环。90 天限制任务生命周期，涵盖跨周、跨月计划和等待。常规执行资源由 Run、Action、调用次数、Token 等预算控制。美元估算使用服务端配置的模型单价，独立成稿记录单独的 Token 用量。
 
 ## Evidence、UI 与 API
+
+验收契约使用从 1 开始的 acceptance_index 关联原始要求。客观验证追踪同一任务的成功 Action、工具回执或产物。主观要求记录 Agent 的判断依据，报告保存每项使用的验证方法。
 
 大型结果不进入 Prompt：超过阈值后完整字节写入内容寻址 Object Store，数据库只保存
 摘要、hash 和引用；REST 支持上限明确的 range read。Task Center 展示 Task、AgentRun、

@@ -67,8 +67,15 @@ test("desktop project edits, searches and delivers a Go source file", async () =
   try {
     const file = path.join(project, "main.go");
     await run("desktop_fs_mkdir", { path: project });
+    assert.equal((await run("desktop_fs_stat", { path: file })).exists, false);
     await run("desktop_fs_write_text", { path: file, content: 'package main\nfunc main(){println("hello")}\n' });
+    const before = await run("desktop_fs_stat", { path: file });
+    assert.equal(before.exists, true);
+    assert.match(before.mtime_ns, /^[0-9]+$/);
+    assert.match(before.file_id, /^[0-9]+:[0-9]+$/);
     await run("desktop_fs_edit_text", { path: file, old_text: "hello", new_text: "$& world" });
+    const after = await run("desktop_fs_stat", { path: file });
+    assert.notEqual(after.size, before.size);
     if (!spawnSync("gofmt", ["-h"]).error) {
       const formatted = await run("desktop_exec", { cwd: project, command: "gofmt -w main.go" });
       assert.equal(formatted.exit_code, 0, formatted.stderr);

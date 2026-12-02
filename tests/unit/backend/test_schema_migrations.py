@@ -334,7 +334,11 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         events = Table("agent_task_events", metadata, autoload_with=conn)
         conn.execute(threads.insert().values(id="thread", title="Worker migration", created_at=now, updated_at=now))
         for identity, kind, status, target, brief, state in (
-            ("repair", "selfdev", "running", None, {"goal": "repair", "scope": {
+            ("repair", "selfdev", "running", None, {"goal": "repair",
+             "acceptance_criteria": ["Repair is usable", "Read the result"],
+             "verification_contract": {"criteria": [{"id": "read", "description": "Read the result",
+                 "verification": "tool_result", "capability_id": "read_file"}]},
+             "scope": {
                 "allowed_roots": [workspace], "isolation_mode": "git_worktree", "allow_network": True,
             }, "initial_input": {"skill_id": "mcp_management", "selfdev_project_root": source}},
              {"worktree_path": workspace, "source_repository": source, "no_progress": ["historic"]}),
@@ -360,13 +364,20 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         assert rows["repair"]["status"] == "running"
         recovery = rows["repair"]["task_state"]["workspaces"]["backend"]
         assert recovery["path"] == workspace and recovery["source_repository"] == source
-        assert recovery["protected_source"]
+        assert recovery["protected_source"] and recovery["workspace_id"] == "backend"
+        assert rows["repair"]["task_brief"]["workspace_requests"][0]["workspace_id"] == "backend"
+        assert [(item["id"], item["acceptance_index"], item["verification"])
+                for item in rows["repair"]["task_brief"]["verification_contract"]["criteria"]] == [
+            ("read", 2, "tool_result"), ("acceptance-1", 1, "agent_judgment"),
+        ]
+        assert "workspace_id" in Base.metadata.tables["agent_actions"].c
         assert rows["repair"]["task_brief"]["scope"] == {"allowed_roots": [source], "allow_network": True}
         assert rows["repair"]["task_brief"]["skill_ids"] == ["mcp_management"]
         assert rows["repair"]["budgets"]["max_tool_failures"] == 9
         assert rows["desktop"]["target_node_id"] == "node" and rows["desktop"]["status"] == "blocked_node"
         assert "max_tool_failures" not in rows["desktop"]["budgets"]
-        assert rows["desktop"]["task_brief"]["workspace_requests"][0]["resource"] == "desktop_directory"
+        desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
+        assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
         assert rows["goal"]["task_state"]["goal"] == plan
         assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
     engine.dispose()

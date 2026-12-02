@@ -14,7 +14,7 @@ from aiive.db.models import AgentRun, AgentTask, TaskEvidence
 from aiive.prompts import get_prompt_registry
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.workspace import local_workspace
+from aiive.task_runtime.workspace import backend_workspaces, local_workspace
 from aiive.task_runtime.evidence import EvidenceStore, FULL_OBSERVATION_TOOLS
 from aiive.task_runtime.tool_injection import build_tool_view, discovery_state
 from aiive.tools.registry import ToolRegistry
@@ -141,6 +141,8 @@ class TaskContextAssembler:
         return {
             **({"continuation": continuation} if continuation is not None else {}),
             "workspace": workspace or None,
+            "workspaces": list(backend_workspaces(task).values()),
+            "action_batch_limit": (current_run.input_snapshot or {}).get("action_batch_limit") if current_run else None,
             "desktop_workspaces": desktop,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
@@ -174,6 +176,7 @@ class TaskContextAssembler:
                     "sequence": item.sequence,
                     "created_at": timestamp(item.created_at, zone),
                     "capability_id": item.capability_id,
+                    "workspace_id": item.workspace_id,
                     "status": item.status,
                     "arguments": _bounded_value(item.arguments, 3000),
                     "result_summary": _bounded_value(item.result_summary, 2000),

@@ -23,7 +23,7 @@ CONTROLS = {
     "task_load_skill": ("load_skill", ("skill_id",)),
     "task_unload_skill": ("unload_skill", ("skill_id",)),
     "task_update_handoff": ("update_handoff", ("handoff_update",)),
-    "task_request_workspace": ("request_workspace", ("workspace_request",)),
+    "task_request_workspace": ("request_workspace", ("workspace_request", "replace_workspace_id")),
     "task_read_handoff_message": ("read_handoff_message", ("reference_id", "offset")),
 }
 
@@ -55,7 +55,7 @@ class WorkerFunctions:
             return {key: definition for item in value.values() for key, definition in referenced_definitions(item).items()}
         for name, (_, keys) in CONTROLS.items():
             properties = {key: deepcopy(fields[key]) for key in keys}
-            required = [key for key in keys if key not in {"report_status", "risks", "unresolved", "namespace_ids", "limit", "verification_claims", "offset"}]
+            required = [key for key in keys if key not in {"report_status", "risks", "unresolved", "namespace_ids", "limit", "verification_claims", "offset", "replace_workspace_id"}]
             definitions = referenced_definitions(properties)
             description = f"Task control: {CONTROLS[name][0]}. Produce a decision only."
             for key in ("question", "query", "capability_id", "skill_id"):
@@ -78,9 +78,9 @@ class WorkerFunctions:
             elif name == "task_read_handoff_message":
                 description = "Read a single declared handoff message using its reference ID and optional offset."
             elif name == "task_request_workspace":
-                description = "Request a directory or isolated Git workspace inside an already authorized root."
+                description = "Request an authorized workspace. Supply replace_workspace_id to replace a failed unused backend workspace."
             elif name == "task_finish":
-                description = "Submit a completed, partial or failed result with Evidence or Artifact IDs for each verification criterion."
+                description = "Submit a completed, partial or failed result with Evidence or Artifact IDs for objective criteria or a rationale for agent_judgment criteria."
             schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
             if definitions:
                 schema["$defs"] = definitions
@@ -100,7 +100,7 @@ class WorkerFunctions:
             arguments = deepcopy(definition["input_schema"])
             definitions = arguments.pop("$defs", {})
             properties = {"arguments": arguments, **{
-                key: deepcopy(fields[key]) for key in ("effects", "summary", "progress_draft")
+                key: deepcopy(fields[key]) for key in ("effects", "summary", "progress_draft", "workspace_id")
             }}
             if (definition.get("writes_external_world") and capability_id not in {"edit_file", "write_file"}
                     and {"path", "source", "file_path"}.intersection(arguments.get("properties", {}))):

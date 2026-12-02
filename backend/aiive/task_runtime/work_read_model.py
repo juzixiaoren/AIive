@@ -1067,6 +1067,7 @@ class WorkReadModel:
                     "next_cursor": preview["next_cursor"],
                     "risks": (task.report or {}).get("risks", []),
                     "unresolved": (task.report or {}).get("unresolved", []),
+                    "verification": (task.report or {}).get("verification", []),
                 }
                 if task.report
                 else None,

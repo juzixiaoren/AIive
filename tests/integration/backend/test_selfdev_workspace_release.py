@@ -107,7 +107,10 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         _call("run_shell", command="npm run build",
               cwd="frontend", timeout_seconds=180),
         _call("run_selfdev_repair", goal="Validate all current workspace changes"),
-        ("task_finish", {"summary": "Candidate tested."}),
+        ("task_finish", {"summary": "Candidate tested.", "verification_claims": [{
+            "criterion_id": "acceptance-1",
+            "rationale": "The protected candidate contains both workspace edits and the repair passed targeted validation.",
+        }]}),
     ]
 
     class UseInstalledDependencies(ScriptedCodingModel):

@@ -37,7 +37,8 @@ class RunShellTool(BaseTool):
                 raise ValueError("task_workspace_required")
             from aiive.tools.shell_sessions import start_session
 
-            return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds), env or {})
+            return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds), env or {},
+                                 workspace_id=ctx.task_workspace_id or "backend")
         if ctx and ctx.task_id and workspace is None:
             env = {**ctx.workspace_env, **(env or {})}
         before = _stamp(workspace)
@@ -65,6 +66,7 @@ class ShellSessionTool(BaseTool):
         return read_session(
             ctx.task_id, session_id, stdout_offset, stderr_offset, limit, cancel,
             wait_seconds=max(1, wait_seconds) if ctx.task_workspace else wait_seconds,
+            workspace_id=ctx.task_workspace_id or "backend",
             cancel_check=_cancel_check(_execution) if _execution else None,
         )
 

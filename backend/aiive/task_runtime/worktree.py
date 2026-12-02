@@ -45,12 +45,20 @@ class WorktreeIsolation:
             raise ValueError("invalid_task_id")
         return safe
 
-    @staticmethod
-    def path_for(task_id: str) -> Path:
-        safe = WorktreeIsolation._safe_task_id(task_id)
+    @classmethod
+    def storage_key(cls, task_id: str, workspace_id: str = "backend") -> str:
+        safe = cls._safe_task_id(task_id)
+        if workspace_id == "backend":
+            return safe
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,35}", workspace_id):
+            raise ValueError("invalid_workspace_id")
+        return f"{safe}--{workspace_id}"
+
+    @classmethod
+    def path_for(cls, task_id: str, workspace_id: str = "backend") -> Path:
         from aiive.storage.data_paths import data_path
 
-        return data_path("task-worktrees", safe)
+        return data_path("task-worktrees", cls.storage_key(task_id, workspace_id))
 
     def _is_registered_worktree(self, destination: Path) -> bool:
         if not destination.is_dir():
@@ -60,18 +68,22 @@ class WorktreeIsolation:
             probe.returncode == 0
             and bool(probe.stdout.strip())
             and Path(probe.stdout.strip()).resolve() == destination.resolve()
+            and self._common_dir(destination) == self._common_dir(self.repo_root)
         )
 
-    def create(self, task_id: str, base_ref: str = "HEAD", *, checkout: bool = True) -> Path:
-        destination = self.path_for(task_id)
+    @staticmethod
+    def _common_dir(path: Path) -> Path:
+        return Path(run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], path, check=True).stdout.strip()).resolve()
+
+    def create(self, task_id: str, base_ref: str = "HEAD", *, checkout: bool = True, workspace_id: str = "backend") -> Path:
+        destination = self.path_for(task_id, workspace_id)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             if self._is_registered_worktree(destination):
                 return destination
             raise RuntimeError("worktree_destination_conflict")
 
-        safe_task_id = self._safe_task_id(task_id)
-        branch = f"aiive/task-{safe_task_id}"
+        branch = f"aiive/task-{self.storage_key(task_id, workspace_id)}"
         branch_ref = f"refs/heads/{branch}"
         branch_probe = run_git(
             ["show-ref", "--verify", "--quiet", branch_ref], self.repo_root, check=False,
@@ -92,11 +104,13 @@ class WorktreeIsolation:
         run_git(command[1:], self.repo_root, check=True)
         return destination
 
-    def remove(self, task_id: str, *, force: bool = False) -> None:
-        destination = self.path_for(task_id)
+    def remove(self, task_id: str, *, force: bool = False, workspace_id: str = "backend") -> None:
+        destination = self.path_for(task_id, workspace_id)
         if not destination.exists():
             return
+        if not self._is_registered_worktree(destination):
+            raise ValueError("worktree_destination_conflict")
         flags = ["--force"] if force else []
         run_git(["worktree", "remove", *flags, str(destination)], self.repo_root, check=True)
         if force:
-            run_git(["branch", "-D", f"aiive/task-{self._safe_task_id(task_id)}"], self.repo_root, check=False)
+            run_git(["branch", "-D", f"aiive/task-{self.storage_key(task_id, workspace_id)}"], self.repo_root, check=False)

@@ -485,7 +485,7 @@ def test_worker_repairs_malformed_arguments_with_original_protocol_fields(db, wi
     assert decision.proposal.decision == "finish"
     assert requests[1]["thinking"] == {"type": "enabled"}
     assert requests[1]["tool_choice"] == "auto"
-    assert requests[1]["parallel_tool_calls"] is False
+    assert requests[1]["parallel_tool_calls"] is True
     assert assistants(requests[1])[-1]["reasoning_content"] == PRIVATE + "worker"
     assert PRIVATE not in str(decision.input_snapshot)
     assert requests[1]["messages"][-1]["tool_call_id"] == "broken"
@@ -512,3 +512,28 @@ def test_legacy_provenance_and_token_budget(db):
         "provider": "deepseek", "reasoning_content": "Think about constraints. " * 200,
     }}]
     assert counter.count_messages(model, with_reasoning).estimated_tokens > counter.count_messages(model, plain).estimated_tokens + 200
+
+
+
+def test_worker_keeps_both_native_deepseek_tool_calls(db, wire):
+    from aiive.task_runtime.function_decisions import proposal_function_name
+    from aiive.tools.registry import get_tool_registry
+
+    client, responses, requests = wire
+    thread = Thread(title="native batch")
+    db.add(thread)
+    db.flush()
+    task = AgentTask(thread_id=thread.id, title="Batch", goal="Read two receipts")
+    db.add(task)
+    db.commit()
+    definition = get_tool_registry().definition("read_task_evidence")
+    assert definition is not None
+    name = proposal_function_name("read_task_evidence")
+    responses.append(reply(PRIVATE + "batch", calls=[
+        call("wire-first", name, '{"arguments":{"evidence_id":"first"}}'),
+        call("wire-second", name, '{"arguments":{"evidence_id":"second"}}'),
+    ]))
+    decision = TaskAgentExecutor(db, client).decide(task, [definition])
+    assert requests[0]["parallel_tool_calls"] is True
+    assert [p.arguments["evidence_id"] for p in decision.proposals] == ["first", "second"]
+    assert [entry["id"] for entry in decision.input_snapshot["model_tool_calls"]] == ["wire-first", "wire-second"]

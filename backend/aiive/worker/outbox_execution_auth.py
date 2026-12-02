@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import text as sa_text
 
@@ -290,6 +290,37 @@ def execute_in_tool_thread(executor: Any, invoke: Callable[[], Any], timeout: fl
             raise
     finally:
         # Runs on the parent thread even if the child timed out or raised.
+        require_execution_authorization()
+
+
+_ReadResult = TypeVar("_ReadResult")
+
+
+def execute_parallel_reads(reads: list[Callable[[], _ReadResult]]) -> list[_ReadResult]:
+    """Use independent authorization connections while read-only calls are in flight."""
+    parent = _STATE.get()
+    claimed = parent.claimed if parent else None
+    if parent is not None:
+        _release_shared(parent)
+        parent.suspended_for_forget = True
+
+    def read(invoke: Callable[[], _ReadResult]) -> _ReadResult:
+        with shared_execution_authorization():
+            state = _STATE.get()
+            if state is not None:
+                state.claimed = claimed
+            if claimed is not None:
+                from aiive.worker.job_source_guard import guard_job_sources_visible
+
+                _, blocked = guard_job_sources_visible(claimed)
+                if blocked is not None:
+                    raise RuntimeError(blocked.reason)
+            return invoke()
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(reads), thread_name_prefix="worker-read") as pool:
+            return list(pool.map(read, reads))
+    finally:
         require_execution_authorization()
 
 

@@ -14,7 +14,9 @@ def normalize_task_brief(goal: str, raw: dict[str, Any] | None) -> TaskBrief:
     if scope.get("allowed_capabilities"):
         scope["capability_policy"] = "restricted"
     brief["scope"] = scope
-    return TaskBrief.model_validate({**brief, "goal": goal.strip()})
+    normalized = TaskBrief.model_validate({**brief, "goal": goal.strip()})
+    normalized.verification_contract = normalized.verification_contract.cover(normalized.acceptance_criteria)
+    return normalized
 
 
 def protected_workspace_request() -> dict[str, str]:

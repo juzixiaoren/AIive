@@ -401,6 +401,7 @@ def shell_path_violations(
     command: str, *, cwd: str, allowed_roots: tuple[str, ...] | list[str] | None,
     remote: bool = False,
     excluded_root: str = "", workspace_exception: str = "",
+    observed_paths: list[str] | None = None,
 ) -> tuple[list[str], bool]:
     """Check explicit arguments, including relative paths and redirect targets."""
     windows_shell = remote and bool(ntpath.splitdrive(cwd)[0])
@@ -430,6 +431,8 @@ def shell_path_violations(
                 continue
             resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
             dynamic |= is_dynamic
+            if resolved and observed_paths is not None:
+                observed_paths.append(resolved)
             if resolved and (excluded(resolved) or allowed_roots is not None and not any(
                 path_within(resolved, root) for root in allowed_roots
             )):
@@ -444,6 +447,8 @@ def shell_path_violations(
                 continue
             resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
             dynamic |= is_dynamic
+            if resolved and observed_paths is not None:
+                observed_paths.append(resolved)
             if resolved and (excluded(resolved) or allowed_roots is not None and not any(
                 path_within(resolved, root) for root in allowed_roots
             )):

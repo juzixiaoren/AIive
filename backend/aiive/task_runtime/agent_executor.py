@@ -37,6 +37,11 @@ class AgentDecision:
     input_snapshot: dict[str, Any]
     prompt_refs: list[str]
     call_message: AIMessage | None = None
+    additional_proposals: tuple[ActionProposal, ...] = ()
+
+    @property
+    def proposals(self) -> tuple[ActionProposal, ...]:
+        return (self.proposal, *self.additional_proposals)
 
 
 class TaskAgentExecutor:
@@ -120,9 +125,8 @@ class TaskAgentExecutor:
         ):
             output_limit["legacy_thinking_fallback"] = True
         try:
-            # Thinking providers may reject forced tool_choice. Exactly one call is
-            # still enforced locally by validate_calls(require_one=True), with bounded repair.
-            response = model.bind_tools(definitions, tool_choice="auto", parallel_tool_calls=False, **output_limit).invoke(
+            # Use the provider's native tool_calls array. Control exclusivity is decided locally.
+            response = model.bind_tools(definitions, tool_choice="auto", parallel_tool_calls=True, **output_limit).invoke(
                 call_messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
             )
         except TaskContentUnavailable:
@@ -146,31 +150,45 @@ class TaskAgentExecutor:
         if remaining is not None and not usage.get("total_tokens"):
             usage = {"prompt_tokens": size, "completion_tokens": max_output, "total_tokens": size + max_output}
         actual_model = str(response.response_metadata.get("model_name") or self.llm.default_model)
-        validation = validate_calls(response, functions.registry, require_one=True)
+        from aiive.core.function_calling import CallValidation, output_error
+
+        calls = response.tool_calls
+        validation = validate_calls(response, functions.registry)
+        control_mixed = len(calls) > 1 and any(call["name"] not in functions.capabilities for call in calls)
+        if not calls or control_mixed or len(calls) > 32:
+            count = output_error("tool_call_count", expected="one control or up to 32 action proposals", received=str(len(calls)))
+            validation = CallValidation({
+                str(call["id"]): {**count, "issues": [*count["issues"], *validation.errors.get(str(call["id"]), {}).get("issues", [])]}
+                for call in calls
+            } or {"$": count})
+        proposals: list[ActionProposal] = []
+        if validation.ok:
+            for call in calls:
+                try:
+                    proposals.append(functions.proposal(call["name"], call["args"]))
+                except ValidationError as error:
+                    payload = output_error("decision_payload")
+                    payload["issues"] = [{"path": ".".join(map(str, item["loc"])) or "$", "code": item["type"],
+                        "message": item["msg"][:240], "expected": "valid decision fields",
+                        "received": type(item.get("input")).__name__} for item in error.errors(include_url=False)]
+                    validation.errors[str(call["id"])] = payload
         if not validation.ok:
-            for call in response.tool_calls:
-                payload = validation.errors.get(str(call["id"]))
-                if payload is not None and call["name"] in functions.capabilities:
+            for call in calls:
+                payload = validation.errors.setdefault(str(call["id"]), {
+                    "ok": False, "error_type": "batch_aborted_due_to_invalid_arguments", "retryable": True,
+                    "instruction": "整批未执行，请重新提交完整调用。",
+                })
+                if call["name"] in functions.capabilities:
                     payload["capability_id"] = functions.capabilities[call["name"]]
             payload = next(iter(validation.errors.values()))
             raise AgentOutputValidationError(payload.get("issues", []), token_usage=usage, model=actual_model,
                                              payload=payload, feedback=validation.retry_turn(response))
-        call = response.tool_calls[0]
-        try:
-            proposal = functions.proposal(call["name"], call["args"])
-        except ValidationError as error:
-            # Domain DTO invariants (e.g. whitespace-only question) remain strict.
-            from aiive.core.function_calling import CallValidation, output_error
-            issues = [{"path": ".".join(map(str, item["loc"])) or "$", "code": item["type"],
-                       "message": item["msg"][:240], "expected": "valid decision fields",
-                       "received": type(item.get("input")).__name__} for item in error.errors(include_url=False)]
-            payload = output_error("decision_payload")
-            payload["issues"] = issues
-            validation = CallValidation({str(call["id"]): payload})
-            raise AgentOutputValidationError(issues, token_usage=usage, model=actual_model,
-                                             payload=payload, feedback=validation.retry_turn(response)) from error
-        snapshot["model_tool_call"] = {"id": call["id"], "name": call["name"], "capability_id": proposal.capability_id}
-        return AgentDecision(proposal=proposal, model=actual_model, token_usage=usage,
+        audit = [{"id": call["id"], "name": call["name"], "capability_id": proposal.capability_id}
+                 for call, proposal in zip(calls, proposals, strict=True)]
+        snapshot["model_tool_call"] = audit[0]
+        snapshot["model_tool_calls"] = audit
+        return AgentDecision(proposal=proposals[0], additional_proposals=tuple(proposals[1:]),
+                             model=actual_model, token_usage=usage,
                              input_snapshot=attachment_reference_snapshot(snapshot), prompt_refs=prompt_refs, call_message=response)
 
     def generate_report(

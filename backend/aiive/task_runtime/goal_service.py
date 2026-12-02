@@ -657,6 +657,11 @@ class GoalService:
         ]
         if missing:
             raise GoalError("goal_missing_evidence:" + ",".join(missing))
+        from aiive.task_runtime.verification import verify_finish
+
+        issues = verify_finish(self.db, task, [], succeeded=True)
+        if issues:
+            raise GoalError("goal_verification_required:" + ",".join(issues))
         now = utcnow()
         plan.status = GoalStatus.COMPLETED
         plan.current_step_id = None
@@ -726,6 +731,16 @@ class GoalService:
         )
         return True
 
+    def requires_final_verification(self, task: AgentTask) -> bool:
+        plan = self.load_plan(task)
+        if plan is None:
+            return True
+        current = plan.current_step()
+        if current is not None and current.schedule is not None and current.kind != GoalStepKind.AUTONOMOUS.value:
+            if next_occurrence(current.schedule, utcnow()) is not None:
+                return False
+        return all(step is current or step.status in FINISHED_STEP_STATES for step in plan.steps)
+
     def on_step_finished(self, task: AgentTask, run: AgentRun, report: dict[str, Any]) -> str:
         """一次 Run 结束后的步骤结算：advance / wait / complete。"""
         plan = self.load_plan(task)
@@ -734,9 +749,17 @@ class GoalService:
         step = plan.current_step()
         now = utcnow()
         status = str(report.get("status") or "")
-        evidence = [str(item) for item in (report.get("evidence_refs") or []) if item]
+        from aiive.task_runtime.verification import valid_verification_reference
+        from aiive.task_runtime.read_repository import TaskReadRepository
+        from aiive.task_runtime.schemas import VerificationCriterion
+
+        reader = TaskReadRepository(self.db)
+        criterion = VerificationCriterion(id="goal-step", description="Goal step receipt", verification="evidence")
+        evidence = [item for item in (report.get("evidence_refs") or [])
+                    if isinstance(item, str) and valid_verification_reference(reader, task.id, criterion, item)]
         if step is not None:
-            step.evidence_refs = sorted({*step.evidence_refs, *evidence})
+            step.evidence_refs = sorted({*evidence, *(ref for ref in step.evidence_refs
+                if valid_verification_reference(reader, task.id, criterion, ref))})
             if status == "succeeded" and step.requires_evidence and not step.evidence_refs:
                 # 不允许仅凭 LLM 宣称成功就推进目标。
                 step.status = GoalStepStatus.FAILED

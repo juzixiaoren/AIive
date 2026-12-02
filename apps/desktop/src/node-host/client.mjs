@@ -249,15 +249,22 @@ async function systemInfo() {
 
 async function statFile(params) {
   const requestedPath = absolute(params.path);
-  const stat = await fs.lstat(requestedPath);
+  const stat = await fs.lstat(requestedPath, { bigint: true }).catch((error) => {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return null;
+    throw error;
+  });
+  if (!stat) return { path: requestedPath, exists: false };
   let realPath = requestedPath;
   try { realPath = await fs.realpath(requestedPath); } catch { /* 保留规范化输入 */ }
   return {
     path: requestedPath,
+    exists: true,
     real_path: realPath,
     type: stat.isFile() ? "file" : stat.isDirectory() ? "directory" : stat.isSymbolicLink() ? "symlink" : "other",
-    size: stat.size,
-    mode: stat.mode,
+    size: Number(stat.size),
+    mode: Number(stat.mode),
+    mtime_ns: String(stat.mtimeNs),
+    file_id: String(stat.dev) + ":" + String(stat.ino),
     created_at: stat.birthtime.toISOString(),
     modified_at: stat.mtime.toISOString(),
   };

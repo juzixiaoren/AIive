@@ -38,7 +38,11 @@ Worker acceptance criteria:
 3. First attempt to read the nonexistent file {marker}.missing in the workspace.
    Recover by discovering and reading the existing file worker-smoke.txt from the same authorized workspace.
 4. Finish the task yourself with the actual result and both successful evidence references.
-Set a verification contract with a tool_result criterion for the page and another for the successful workspace read.
+Set verification_contract criteria linked to the four acceptance criteria by acceptance_index (1 to 4).
+Use agent_judgment for items 1 and 4, tool_result with capability_id=fetch_web_page for item 2,
+and tool_result with capability_id=read_file for item 3. At task_finish submit objective refs
+plus a short rationale for each agent_judgment. After recording the missing file attempt, batch
+the independent successful read_file and web fetch proposals if both definitions are loaded.
 """
     if args.mcp:
         message += """

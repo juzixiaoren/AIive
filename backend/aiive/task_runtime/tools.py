@@ -415,7 +415,7 @@ def build_main_agent_registry() -> ToolRegistry:
     registry = ToolRegistry()
     deterministic_schema = ActionProposal.model_json_schema()
     deterministic_schema["properties"] = {key: value for key, value in deterministic_schema["properties"].items()
-                                          if key in {"capability_id", "arguments", "preconditions", "effects", "summary"}}
+                                          if key in {"capability_id", "arguments", "preconditions", "effects", "summary", "workspace_id"}}
     deterministic_schema["required"] = ["capability_id"]
     registry.register(_registration(
         "list_skills",

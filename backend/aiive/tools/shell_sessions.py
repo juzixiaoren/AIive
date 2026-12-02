@@ -50,10 +50,20 @@ def _owner_alive(pid: int) -> bool:
     return pid_alive(pid)
 
 
-def start_session(task_id: str, command: str, cwd: str, timeout: float, env: dict[str, Any]) -> dict[str, Any]:
+def session_workspace(task_id: str, session_id: str) -> str:
+    try:
+        return _read(_directory(task_id, session_id) / "workspace.json")["workspace_id"]
+    except FileNotFoundError:
+        return "backend"
+
+
+def start_session(
+    task_id: str, command: str, cwd: str, timeout: float, env: dict[str, Any], *, workspace_id: str = "backend",
+) -> dict[str, Any]:
     session_id = str(uuid4())
     directory = _directory(task_id, session_id)
     directory.mkdir(parents=True)
+    _save(directory / "workspace.json", {"workspace_id": workspace_id})
     state_path = directory / "state.json"
     _save(state_path, {"status": "starting", "pid": os.getpid()})
     backend = str(Path(__file__).resolve().parents[2])
@@ -131,8 +141,10 @@ def _read_stream(path: str, offset: int, limit: int, *, live: bool) -> str:
 def read_session(
     task_id: str, session_id: str, stdout_offset: int = 0, stderr_offset: int = 0,
     limit: int = 4000, cancel: bool = False, *, wait_seconds: int = 0,
-    cancel_check: Callable[[], bool] | None = None,
+    cancel_check: Callable[[], bool] | None = None, workspace_id: str = "backend",
 ) -> dict[str, Any]:
+    if session_workspace(task_id, session_id) != workspace_id:
+        return {"ok": False, "error": "shell_session_not_found"}
     directory = _directory(task_id, session_id)
     deadline = time.monotonic() + min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
     cancel_file = directory / "cancel"
@@ -186,19 +198,21 @@ def read_session(
         time.sleep(min(_POLL_INTERVAL, remaining))
 
 
-def task_has_live_sessions(task_id: str) -> bool:
-    return _live_sessions(task_id, cancel=False)
+def task_has_live_sessions(task_id: str, *, workspace_id: str | None = None) -> bool:
+    return _live_sessions(task_id, cancel=False, workspace_id=workspace_id)
 
 
-def cancel_task_sessions(task_id: str) -> bool:
-    return _live_sessions(task_id, cancel=True)
+def cancel_task_sessions(task_id: str, *, workspace_id: str | None = None) -> bool:
+    return _live_sessions(task_id, cancel=True, workspace_id=workspace_id)
 
 
-def _live_sessions(task_id: str, *, cancel: bool) -> bool:
+def _live_sessions(task_id: str, *, cancel: bool, workspace_id: str | None) -> bool:
     """Request cancellation and report whether any live process still owns a session."""
     live = False
     for state_file in data_path("shell-sessions", str(UUID(task_id))).glob("*/state.json"):
         try:
+            if workspace_id is not None and session_workspace(task_id, state_file.parent.name) != workspace_id:
+                continue
             state = _read(state_file)
             if state["status"] != "finished" and _owner_alive(state["pid"]):
                 if cancel:

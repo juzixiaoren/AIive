@@ -121,6 +121,8 @@ class WatcherService:
                 return {"exists": False}
             raise ValueError("desktop_watch_stat_failed")
         data = result["result"]
+        if data.get("exists") is False:
+            return {"exists": False}
         return {"exists": True, "modified_at": data["modified_at"], "size": data["size"]}
 
     def poll_due(self, *, now: datetime | None = None, limit: int = 100) -> int:

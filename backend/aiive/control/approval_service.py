@@ -20,6 +20,7 @@ def _approval_hash(action: AgentAction, expires_at: datetime, checkpoint_id: str
         "action_id": action.id,
         "task_id": action.task_id,
         "capability_id": action.capability_id,
+        **({"workspace_id": action.workspace_id} if action.workspace_id is not None else {}),
         "target_node_id": action.target_node_id,
         "idempotency_key": action.idempotency_key,
         "checkpoint_id": checkpoint_id,
@@ -131,8 +132,8 @@ class TaskApprovalService:
             else:
                 from aiive.task_runtime.action_failures import record_failure
 
-                prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments)
-                record_failure(task, action, "approval_denied", "user_denied",
+                prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments, workspace_id=action.workspace_id)
+                record_failure(self.db, task, action, "approval_denied", "user_denied",
                                prepared.workspace_arguments or action.arguments, None, None)
                 self.repo.transition_task(task, TaskStatus.QUEUED.value)
                 self.repo.enqueue_run(task, trigger="approval_denied")
@@ -148,7 +149,7 @@ class TaskApprovalService:
             return self._payload(approval, idempotent=False)
 
         expected_hash = _approval_hash(action, expires or now, str(approval.checkpoint_id or ""))
-        prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments or {})
+        prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments or {}, workspace_id=action.workspace_id)
         precondition_issues = CapabilityBroker.validate_preconditions(action)
         integrity_ok = (
             action.arguments_hash == approval.tool_args_hash

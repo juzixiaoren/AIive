@@ -585,6 +585,7 @@ class TaskRepository:
         preconditions: dict[str, Any] | None = None,
         effects: dict[str, Any] | None = None,
         target_node_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> AgentAction:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
@@ -600,6 +601,7 @@ class TaskRepository:
             sequence=sequence,
             capability_id=capability_id,
             target_node_id=target_node_id,
+            workspace_id=workspace_id,
             arguments=arguments,
             arguments_hash=sha256_json(arguments),
             descriptor_hash=descriptor_hash,
@@ -668,11 +670,16 @@ class TaskRepository:
         from aiive.task_runtime.read_repository import TaskReadRepository
         return row if row is not None and TaskReadRepository(self.db).visible_child("agent_task_checkpoint", row) else None
 
-    def ready_action(self, task_id: str) -> AgentAction | None:
+    def _ready_actions(self, task_id: str):
         return self.db.query(AgentAction).filter(
-            AgentAction.task_id == task_id,
-            AgentAction.status == ActionStatus.READY.value,
-        ).order_by(AgentAction.sequence.asc()).first()
+            AgentAction.task_id == task_id, AgentAction.status == ActionStatus.READY.value,
+        ).order_by(AgentAction.sequence.asc())
+
+    def ready_action(self, task_id: str) -> AgentAction | None:
+        return self._ready_actions(task_id).first()
+
+    def ready_actions(self, task_id: str) -> list[AgentAction]:
+        return self._ready_actions(task_id).all()
 
     def cancel_task(self, task_id: str, *, reason: str = "user_cancelled") -> AgentTask:
         task = self.get_task(task_id, for_update=True)
@@ -715,9 +722,9 @@ class TaskRepository:
             ApprovalRequest.decided_at: utcnow(),
             ApprovalRequest.completed_at: utcnow(),
         }, synchronize_session=False)
-        from aiive.task_runtime.workspace import local_workspace
+        from aiive.task_runtime.workspace import backend_workspaces
 
-        if local_workspace(task):
+        if backend_workspaces(task):
             from aiive.tools.shell_sessions import cancel_task_sessions
 
             cancel_task_sessions(task.id)
@@ -816,7 +823,7 @@ class TaskRepository:
             {
                 "id": action.id, "sequence": action.sequence,
                 "run_id": action.run_id, "execution_run_id": action.execution_run_id,
-                "capability_id": action.capability_id, "status": action.status,
+                "capability_id": action.capability_id, "status": action.status, "workspace_id": action.workspace_id,
                 "risk_level": action.risk_level, "requires_approval": action.requires_approval,
                 "arguments": action.arguments, "result_summary": action.result_summary,
                 "evidence_refs": action.evidence_refs or [], "error": action.error_message,

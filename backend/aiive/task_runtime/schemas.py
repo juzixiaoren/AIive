@@ -134,9 +134,14 @@ class TaskScopeModel(BaseModel):
     capability_policy: Literal["unified", "restricted"] = "unified"
 
 
+WorkspaceId = Annotated[str, Field(min_length=1, max_length=36, pattern=r"^[a-z0-9][a-z0-9-]*$")]
+
+
 class WorkspaceRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
+    workspace_id: WorkspaceId | None = None
+    purpose: str = Field(default="", max_length=240)
     resource: Literal["directory", "git_repository", "desktop_directory"]
     root: str = Field(min_length=1, max_length=4096)
     isolation: Literal["shared", "git_worktree", "snapshot"] = "shared"
@@ -182,7 +187,8 @@ class VerificationCriterion(BaseModel):
 
     id: Annotated[str, Field(min_length=1, max_length=64)]
     description: str = Field(min_length=1, max_length=1000)
-    verification: Literal["evidence", "artifact", "tool_result", "test"]
+    verification: Literal["evidence", "artifact", "tool_result", "test", "agent_judgment"]
+    acceptance_index: int | None = Field(default=None, ge=1, le=64)
     required: bool = True
     capability_id: str = Field(default="", max_length=255)
 
@@ -190,7 +196,7 @@ class VerificationCriterion(BaseModel):
 class VerificationContract(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
-    criteria: list[VerificationCriterion] = Field(default_factory=list, max_length=16)
+    criteria: list[VerificationCriterion] = Field(default_factory=list, max_length=192)
 
     @model_validator(mode="after")
     def unique_ids(self) -> "VerificationContract":
@@ -198,12 +204,48 @@ class VerificationContract(BaseModel):
             raise ValueError("verification_criterion_ids_must_be_unique")
         return self
 
+    def cover(self, acceptance: list[str]) -> "VerificationContract":
+        """Resolve explicit links and legacy exact matches, then make gaps visible as judgments."""
+        criteria = [item.model_copy() for item in self.criteria]
+        used = {item.id for item in criteria}
+        covered = set()
+        for item in criteria:
+            index = item.acceptance_index
+            if index is not None:
+                if index > len(acceptance):
+                    raise ValueError("invalid_verification_acceptance_index")
+                covered.add(index)
+        for item in criteria:
+            if item.acceptance_index is None:
+                match = next((index for index, requirement in enumerate(acceptance, 1)
+                              if index not in covered and requirement.strip() == item.description), None)
+                if match is not None:
+                    item.acceptance_index = match
+                    covered.add(match)
+            if item.acceptance_index is not None:
+                item.required = True
+        for index, requirement in enumerate(acceptance, 1):
+            if index in covered:
+                continue
+            identity = f"acceptance-{index}"
+            suffix = 1
+            while identity in used:
+                suffix += 1
+                identity = f"acceptance-{index}-{suffix}"
+            used.add(identity)
+            criteria.append(VerificationCriterion(
+                id=identity, description=requirement.strip()[:1000] or f"Acceptance requirement {index}",
+                verification="agent_judgment", acceptance_index=index,
+            ))
+        return VerificationContract(criteria=criteria)
+
 
 class VerificationClaim(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
     criterion_id: str = Field(min_length=1, max_length=64)
-    refs: list[ReferenceId] = Field(min_length=1, max_length=10)
+    refs: list[ReferenceId] = Field(default_factory=list, max_length=10)
+    rationale: str = Field(default="", max_length=2000)
 
 
 class TaskBrief(BaseModel):
@@ -245,6 +287,7 @@ class ActionProposal(BaseModel):
     ]
     capability_id: str = ""
     descriptor_hash: str = ""
+    workspace_id: WorkspaceId | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     preconditions: dict[str, Any] = Field(default_factory=dict)
     effects: dict[str, Any] = Field(default_factory=dict)
@@ -259,12 +302,13 @@ class ActionProposal(BaseModel):
     report_status: Literal["succeeded", "partial", "failed"] = "succeeded"
     risks: list[ReportNote] = Field(default_factory=list, max_length=16)
     unresolved: list[ReportNote] = Field(default_factory=list, max_length=16)
-    verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=16)
+    verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=192)
     skill_id: str = Field(default="", max_length=128)
     handoff_update: HandoffContext | None = None
     reference_id: str = Field(default="", max_length=36)
     offset: int = Field(default=0, ge=0, le=100_000)
     workspace_request: WorkspaceRequest | None = None
+    replace_workspace_id: WorkspaceId | None = None
     question: str = ""
     watch: dict[str, Any] = Field(default_factory=dict)
 
@@ -309,3 +353,4 @@ class TaskReport(BaseModel):
     budget_exhausted: bool | None = None
     report_usage: dict[str, int] | None = None
     report_incomplete: bool | None = None
+    verification: list[dict[str, Any]] | None = None
