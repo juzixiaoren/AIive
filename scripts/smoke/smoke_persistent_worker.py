@@ -25,11 +25,12 @@ def main() -> None:
     scope = "read_write" if args.protected_repository else "read_only"
     resource = "git_repository" if args.protected_repository else "directory"
     isolation = "git_worktree" if args.protected_repository else "shared"
+    max_tokens = 1_500_000 if args.mcp or args.protected_repository else 512_000
     message = f"""Delegate exactly one persistent Worker task with title {title}.
 Use a normal LLM Worker. Do not select any initial Skill or run the work in chat.
 I authorize public network access and access to {workspace}; no secrets.
 Set allowed_roots to [{workspace}] and allow_network to true.
-Set budgets to max_model_calls=80, max_actions=48, max_runs=16.
+Set budgets to max_model_calls=80, max_actions=48, max_actions_per_run=16, max_runs=16, max_total_tokens={max_tokens}.
 Include this workspace request: resource={resource}, root={workspace}, isolation={isolation}, access={scope}.
 Worker acceptance criteria:
 1. Discover and load the web research Skill at runtime, then discover a search or web fetch tool.
@@ -84,9 +85,11 @@ workspace and run the candidate verification tool. Do not promote, deploy or pub
     events = task["events"]
     loaded = {event["payload"].get("skill", {}).get("skill_id") for event in events
               if event["event_type"] == "worker_context" and event["payload"].get("decision") == "load_skill"}
-    failures = [item["sequence"] for item in actions if item["status"] == "failed"]
-    reads = [item["sequence"] for item in actions if item["status"] == "succeeded" and
-             item["capability_id"] in {"read_file", "read_text_file"}]
+    file_reads = [item for item in actions if item["capability_id"] in {"read_file", "read_text_file"}]
+    failures = [item["sequence"] for item in file_reads if item["status"] == "failed" and
+                str(item["arguments"].get("path", "")).endswith(f"{marker}.missing")]
+    reads = [item["sequence"] for item in file_reads if item["status"] == "succeeded" and item["evidence_refs"] and
+             str(item["arguments"].get("path", "")).endswith("worker-smoke.txt")]
     checks = {
         "configured_model": any(run.get("model") for run in task["runs"]),
         "dynamic_skill": "web_research" in loaded and not task["task_brief"]["skill_ids"],
@@ -101,10 +104,15 @@ workspace and run the candidate verification tool. Do not promote, deploy or pub
         "successful_report": task["status"] == "succeeded" and bool(task["report"].get("evidence_refs")),
     }
     if args.mcp:
-        checks["mcp_lifecycle"] = {"install_mcp_sandbox", "manage_mcp_capability"} <= successful
-        checks["mcp_call"] = any(key.startswith("mcp_") and "everything" in key for key in successful)
+        lifecycle = {item["arguments"].get("action") for item in actions
+                     if item["capability_id"] == "manage_mcp_capability" and item["status"] == "succeeded"}
+        checks["mcp_lifecycle"] = "install_mcp_sandbox" in successful and {"verify", "enable"} <= lifecycle
+        checks["mcp_call"] = any(key.startswith("mcp_") and "everything_echo" in key for key in successful)
     if args.protected_repository:
-        checks["candidate_verified"] = "run_selfdev_repair" in successful
+        checks["candidate_verified"] = ("run_selfdev_repair" in successful
+            and task["task_state"].get("workspace_delivery", {}).get("verified") is True
+            and any(item["status"] == "succeeded" and item["capability_id"] in {"write_file", "edit_file"}
+                    and str(item["arguments"].get("path", "")).endswith(f"{marker}.smoke.md") for item in actions))
     print(json.dumps({"task_id": identity, "status": task["status"], "checks": checks,
                       "actions": sorted(successful)}, ensure_ascii=False, indent=2))
     if not all(checks.values()):
