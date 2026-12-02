@@ -1129,7 +1129,7 @@ def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> No
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).one().status == "succeeded"
 
 
-def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, tmp_path, monkeypatch) -> None:
+def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypatch) -> None:
     ToolTrustPolicy.save(db_session, "full_trust", None)
     capabilities = ["desktop_fs_write_text", "desktop_fs_move", "desktop_fs_delete", "desktop_exec"]
     node = DesktopNode(
@@ -1141,22 +1141,23 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, tmp_path
     db_session.flush()
     monkeypatch.setattr(desktop_connection_manager, "is_connected", lambda node_id: node_id == node.id)
     called = []
+    root = "D:/Workspace"
 
     def dispatch(**envelope):
-        assert envelope["scope"]["allowed_roots"] == [str(tmp_path)]
+        assert envelope["scope"]["allowed_roots"] == [root]
         called.append(envelope["capability_id"])
         return {"ok": True, "result": {"capability_id": envelope["capability_id"]}}
 
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", dispatch)
     task = _task(db_session, _thread(db_session), target_node_id=node.id, task_brief={"scope": {
-        "allowed_roots": [str(tmp_path)], "allowed_capabilities": capabilities,
+        "allowed_roots": [root], "allowed_capabilities": capabilities,
     }})
-    first, second = str(tmp_path / "a.txt"), str(tmp_path / "b.txt")
+    first, second = f"{root}/a.txt", f"{root}/b.txt"
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="desktop_fs_write_text", arguments={"path": first, "content": "new"}),
         ActionProposal(decision="action", capability_id="desktop_fs_move", arguments={"source": first, "destination": second}),
         ActionProposal(decision="action", capability_id="desktop_fs_delete", arguments={"path": second}),
-        ActionProposal(decision="action", capability_id="desktop_exec", arguments={"command": "rm local.txt", "cwd": str(tmp_path)}),
+        ActionProposal(decision="action", capability_id="desktop_exec", arguments={"command": "rm local.txt", "cwd": root}),
         ActionProposal(decision="finish", summary="finished"),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"

@@ -208,9 +208,9 @@ def test_window_filters_old_records(db_session, tmp_path) -> None:
 
 def test_group_cap_keeps_structural_first(db_session, tmp_path) -> None:
     thread_id = _thread(db_session)
-    for index in range(5):
+    for detail in ("registry unavailable", "receipt corrupt", "invalid path", "content missing", "permission denied"):
         for _ in range(2):
-            _task(db_session, thread_id, error=f"fail {index}")
+            _task(db_session, thread_id, error=detail)
     _selfdev(db_session)
 
     batch = _collector(tmp_path, max_groups=3).collect(db_session)

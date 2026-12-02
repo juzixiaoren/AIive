@@ -64,7 +64,7 @@ class TaskAgentExecutor:
             remaining -= int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
         minimum_output = min(budget.reserved_output_tokens, self.profile.min_output_tokens)
         while True:
-            messages, prompt_refs = assembler.render(task, snapshot)
+            messages, prompt_refs = assembler.render(snapshot)
             call_messages = [*convert_to_messages(messages), *feedback]
             budget_messages = convert_to_openai_messages(call_messages)
             # Conversion for counting strips LangChain metadata. The bounded repair

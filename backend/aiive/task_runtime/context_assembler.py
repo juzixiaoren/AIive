@@ -212,12 +212,10 @@ class TaskContextAssembler:
         snapshot = self.snapshot(
             task, capabilities, registry=registry, discovery_registry=discovery_registry,
         )
-        messages, prompt_refs = self.render(task, snapshot)
+        messages, prompt_refs = self.render(snapshot)
         return messages, snapshot, prompt_refs
 
-    def render(
-        self, task: AgentTask, snapshot: dict[str, Any],
-    ) -> tuple[list[dict[str, str]], list[str]]:
+    def render(self, snapshot: dict[str, Any]) -> tuple[list[dict[str, str]], list[str]]:
         prompts = get_prompt_registry()
         system = prompts.render("task_runtime.worker_system")
         from copy import deepcopy

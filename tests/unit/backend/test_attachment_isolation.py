@@ -168,7 +168,6 @@ def test_multiple_grants_and_forget_before_cache_access(files, db_session, monke
         "system",
         "forgotten",
         "duplicate",
-        "wrong_skill",
     ],
 )
 def test_creation_rejects_invalid_grants_atomically(files, db_session, failure):
@@ -191,8 +190,6 @@ def test_creation_rejects_invalid_grants_atomically(files, db_session, failure):
         )
     elif failure == "duplicate":
         ids = [a.id, a.id]
-    else:
-        skill = "web_research"
     db_session.flush()
     count = db_session.query(AgentTask).count()
     with pytest.raises((ValueError, HTTPException)):

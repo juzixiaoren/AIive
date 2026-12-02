@@ -155,7 +155,7 @@ class SkillService:
 
         query = query.strip().casefold()
         terms = set(tokens(query))
-        ranked = []
+        ranked: list[tuple[int, SkillDefinition]] = []
         for skill in self.list():
             text = " ".join((skill.skill_id, skill.name, skill.description, *skill.capabilities)).casefold()
             score = (10 if query == skill.skill_id else 3 if query in text else 0) + len(terms & set(tokens(text)))
