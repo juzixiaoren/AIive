@@ -1008,9 +1008,13 @@ class PersistentTaskRuntime:
     ) -> str:
         # Broker 会 commit/reload 边界，重新绑定实体。
         refreshed_task = self.repo.get_task(task.id, for_update=True)
+        if refreshed_task is None:
+            from aiive.task_runtime.read_repository import TaskContentUnavailable
+
+            raise TaskContentUnavailable("task_unavailable_after_dispatch")
         refreshed_action = self.db.get(AgentAction, action.id)
-        if refreshed_task is None or refreshed_action is None:
-            raise RuntimeError("task_or_action_disappeared_after_dispatch")
+        if refreshed_action is None:
+            raise TaskNotRunnableError("action_disappeared_after_dispatch")
         self.db.refresh(refreshed_task)
         self.db.refresh(refreshed_action)
         if (refreshed_task.current_run_id != run.id or refreshed_action.execution_run_id != run.id

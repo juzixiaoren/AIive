@@ -117,7 +117,7 @@ class Model:
 
         self.definitions = definitions
         self.bound_names.append({item["function"]["name"] for item in definitions})
-        assert kwargs == {"tool_choice": "auto", "parallel_tool_calls": False,
+        assert kwargs == {"tool_choice": "auto", "parallel_tool_calls": True,
                           "max_tokens": ContextBudget.default().reserved_output_tokens}
         return self
 

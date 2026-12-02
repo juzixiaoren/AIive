@@ -3,10 +3,13 @@ from threading import Barrier
 
 from aiive.db.models import AgentAction, TaskEvidence
 from aiive.tools.workspace_files import ReadFileTool
+from aiive.worker import outbox_execution_auth as auth
 from tests.integration.backend.test_unified_worker_batches import FINISH, call, describe, make_task, request, runtime
 
 
-def test_parallel_workspace_reads_observe_committed_intents_before_any_execution(pg_sessionmaker, tmp_path, monkeypatch):
+def test_parallel_workspace_reads_observe_committed_intents_before_any_execution(
+    pg_sessionmaker, pg_engine, tmp_path, monkeypatch,
+):
     roots = [tmp_path / name for name in ("alpha", "beta")]
     for root in roots:
         root.mkdir()
@@ -25,7 +28,8 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
         return original(self, path, ctx=ctx, **ranges)
 
     monkeypatch.setattr(ReadFileTool, "_run", synchronize)
-    with pg_sessionmaker() as db:
+    monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)
+    with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         task = make_task(db, roots, [request(root, root.name) for root in roots])
         worker = runtime(db, *describe("read_file"), [
             call("read_file", "alpha", path="item.txt"),
