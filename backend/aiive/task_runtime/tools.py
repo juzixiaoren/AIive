@@ -11,8 +11,9 @@ from fastapi.encoders import jsonable_encoder
 from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.router import SELFDEV_TASK_TYPES, device_task_type, normalize_task_brief
-from aiive.task_runtime.schemas import TaskBudget, ActionProposal
+from aiive.task_runtime.schemas import (
+    ActionProposal, HandoffContext, TaskBudget, VerificationContract, WorkspaceRequest,
+)
 from aiive.task_runtime.goal_plan import GoalPlan
 from aiive.tools.base import BaseTool
 from aiive.tools.quick_web_search import QUICK_WEB_SEARCH_TIMEOUT_SECONDS, QuickWebSearchTool
@@ -33,7 +34,6 @@ class DelegateTaskTool(BaseTool):
     @override
     def _run(self,
         goal: str,
-        task_type: str = "general",
         skill_id: str = "",
         title: str = "",
         acceptance_criteria: list[str] | None = None,
@@ -44,87 +44,52 @@ class DelegateTaskTool(BaseTool):
         allowed_hosts: list[str] | None = None,
         allow_network: bool | None = None,
         allow_secrets: bool = False,
-        isolation_mode: str = "shared",
         env: dict[str, str | None] | None = None,
         deterministic_action: dict[str, Any] | None = None,
         target_node_id: str = "",
         budgets: dict[str, Any] | None = None,
         goal_plan: dict[str, Any] | None = None,
         attachment_ids: list[str] | None = None,
+        skill_ids: list[str] | None = None,
+        workspace_requests: list[dict[str, Any]] | None = None,
+        handoff_context: dict[str, Any] | None = None,
+        verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
         *, publish_pr: bool = False, capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
-        if capability_gap_task_id and (
-            task_type != "self_improvement" or goal_plan is not None or deterministic_action or target_node_id
-        ):
-            raise ValueError("capability_gap_requires_self_improvement_worker")
-        if publish_pr and (not allow_network or goal_plan is not None or task_type not in SELFDEV_TASK_TYPES):
-            raise ValueError("publish_pr_requires_selfdev_task_with_network")
-        if goal_plan is not None:
-            if attachment_ids:
-                raise ValueError("goal_plan_attachment_authorization_not_supported")
-            return _delegate_goal(
-                run_ctx,
-                goal=goal,
-                title=title,
-                raw_plan=goal_plan,
-                acceptance_criteria=acceptance_criteria or [],
-                constraints=constraints or [],
-                budgets=budgets,
-                scope={
-                    "allowed_roots": allowed_roots or [], "allowed_capabilities": allowed_capabilities or [],
-                    "allowed_hosts": allowed_hosts or [], "allow_network": bool(allow_network),
-                    "allow_secrets": allow_secrets, "isolation_mode": isolation_mode, "env": env or {},
-                },
-            )
-        selected_skill = None
-        if skill_id:
-            from aiive.skills.catalog import SkillService
-
-            with SessionLocal() as skill_db:
-                selected_skill = SkillService(skill_db).get(skill_id)
-            if selected_skill is None:
-                raise ValueError("skill_not_found")
-        effective_task_type = (
-            selected_skill.default_task_type
-            if selected_skill is not None and task_type == "general"
-            else task_type
-        )
-        if allowed_capabilities:
-            # 调用方显式给出的能力列表是真实授权约束，保持 restricted。
-            effective_capabilities = list(allowed_capabilities)
-            capability_policy = "restricted"
-        else:
-            # Skill 只提供指令与网络需求，不再用技能 profile 缩小可发现能力面。
-            effective_capabilities = []
-            capability_policy = "unified"
-        raw_brief = {
+        if capability_gap_task_id and (goal_plan is not None or deterministic_action):
+            raise ValueError("capability_gap_requires_agent_execution")
+        if publish_pr and not allow_network:
+            raise ValueError("publish_pr_requires_network_authorization")
+        raw_brief: dict[str, Any] = {
             "acceptance_criteria": acceptance_criteria or [],
             "constraints": constraints or [],
             "required_capabilities": required_capabilities or [],
+            "workspace_requests": workspace_requests or [],
+            "skill_ids": list(dict.fromkeys([*([skill_id] if skill_id else []), *(skill_ids or [])])),
+            "handoff_context": handoff_context or {},
+            "verification_contract": verification_contract or {},
             "scope": {
                 "allowed_roots": allowed_roots or [],
-                "allowed_capabilities": effective_capabilities,
-                "capability_policy": capability_policy,
+                "allowed_capabilities": allowed_capabilities or [],
                 "allowed_hosts": allowed_hosts or [],
-                "allow_network": allow_network if allow_network is not None else bool(
-                    selected_skill and selected_skill.requires_network
-                ),
+                "allow_network": bool(allow_network),
                 "allow_secrets": allow_secrets,
-                "isolation_mode": isolation_mode,
                 "env": env or {},
             },
             "initial_input": {
                 **({"publish_pr_requested": True} if publish_pr else {}),
-                "attachment_ids": attachment_ids if attachment_ids is not None else [],
+                "attachment_ids": attachment_ids or [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
-                **({"skill_id": selected_skill.skill_id} if selected_skill else {}),
                 **({"deterministic_action": deterministic_action} if deterministic_action else {}),
             },
         }
-        effective_task_type = device_task_type(effective_task_type, target_node_id)
-        brief = normalize_task_brief(effective_task_type, raw_brief)
+        if goal_plan is not None:
+            if deterministic_action:
+                raise ValueError("goal_plan_requires_agent_execution")
+            return _delegate_goal(run_ctx, goal=goal, title=title, raw_plan=goal_plan, brief=raw_brief,
+                                  budgets=budgets, target_node_id=target_node_id or None)
         db = SessionLocal()
         try:
             from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
@@ -136,16 +101,15 @@ class DelegateTaskTool(BaseTool):
                 parent, repair_id, evidence, existing = prepare_gap_repair(db, run_ctx.thread_id, capability_gap_task_id)
                 if existing is not None:
                     return {"task_id": existing.id, "status": existing.status, "title": existing.title,
-                            "task_type": existing.task_type, "already_delegated": True}
-                brief["initial_input"]["capability_gap"] = evidence
+                            "already_delegated": True}
+                raw_brief["initial_input"]["capability_gap"] = evidence
             task = TaskRepository(db).create_task(
                 task_id=repair_id,
                 thread_id=run_ctx.thread_id,
                 source_turn_record_id=run_ctx.turn_record_id or None,
                 goal=goal,
                 title=title or None,
-                task_type=effective_task_type,
-                task_brief=brief,
+                task_brief=raw_brief,
                 budgets=budgets,
                 target_node_id=target_node_id or None,
             )
@@ -156,8 +120,7 @@ class DelegateTaskTool(BaseTool):
                 "task_id": task.id,
                 "status": task.status,
                 "title": task.title,
-                "task_type": task.task_type,
-                "skill_id": selected_skill.skill_id if selected_skill else None,
+                "skill_ids": raw_brief["skill_ids"],
                 "summary": "任务已进入持久执行队列；结束后对话会跟进，状态、审批和产物也可在任务中心查看。",
             }
         except Exception:
@@ -174,36 +137,30 @@ def _delegate_goal(
     goal: str,
     title: str,
     raw_plan: dict[str, Any],
-    acceptance_criteria: list[str],
-    constraints: list[str],
+    brief: dict[str, Any],
     budgets: dict[str, Any] | None,
-    scope: dict[str, Any],
+    target_node_id: str | None,
 ) -> dict[str, Any]:
     """把结构化计划落成"待确认"的长期目标任务（不入执行队列）。"""
-    from aiive.task_runtime.goal_plan import GOAL_TASK_TYPE, GoalPlan, summarize
+    from aiive.task_runtime.goal_plan import summarize
     from aiive.task_runtime.goal_service import GoalService
 
     payload = dict(raw_plan)
     if run_ctx.user_timezone:
         payload.setdefault("timezone", run_ctx.user_timezone)
-    if acceptance_criteria and not payload.get("acceptance"):
-        payload["acceptance"] = acceptance_criteria
+    if brief["acceptance_criteria"] and not payload.get("acceptance"):
+        payload["acceptance"] = brief["acceptance_criteria"]
     # 先做纯模型校验：计划非法时不落库，直接把可读错误返回给主 Agent。
     GoalPlan.model_validate({**payload, "status": "proposed", "created_at": "1970-01-01T00:00:00+00:00"})
     db = SessionLocal()
     try:
-        brief = normalize_task_brief(GOAL_TASK_TYPE, {
-            "acceptance_criteria": list(payload.get("acceptance") or []),
-            "constraints": constraints,
-            "scope": scope,
-            "initial_input": {"goal": True, **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {})},
-        })
+        brief["acceptance_criteria"] = list(payload.get("acceptance") or [])
         task = TaskRepository(db).create_task(
             thread_id=run_ctx.thread_id,
             source_turn_record_id=run_ctx.turn_record_id or None,
             goal=goal,
             title=title or None,
-            task_type=GOAL_TASK_TYPE,
+            target_node_id=target_node_id,
             task_brief=brief,
             budgets=budgets,
             enqueue=False,
@@ -255,7 +212,6 @@ class GetTaskStatusTool(BaseTool):
             result: dict[str, Any] = {
                 "task_id": task.id,
                 "title": task.title,
-                "task_type": task.task_type,
                 "status": task.status,
                 "created_at": task.created_at.isoformat(),
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
@@ -265,7 +221,7 @@ class GetTaskStatusTool(BaseTool):
             }
             from aiive.task_runtime.capability_gap import gap_evidence
             source_gap = ((task.task_brief or {}).get("initial_input") or {}).get("capability_gap")
-            if task.task_type in SELFDEV_TASK_TYPES and isinstance(source_gap, dict):
+            if isinstance(source_gap, dict):
                 result["repair_source_task_id"] = source_gap.get("source_task_id")
             gap = gap_evidence(db, task)
             if gap:
@@ -483,14 +439,12 @@ def build_main_agent_registry() -> ToolRegistry:
         "创建可跨会话、审批和重启持续执行的任务。复杂、全文文档或跨轮工作委托为任务；普通聊天附件问题可直接使用 read_attachment。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1},
-            "task_type": {"type": "str", "default": "general",
-                          "description": "在用户电脑目录开发、查找或交付文件用 desktop_project，并传 allowed_roots。服务器编程用 coding，自修改用 self_improvement。"},
             "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},
             "skill_id": {
                 "type": "str",
                 "description": "可选 Skill ID；先用 list_skills 查询。",
             },
-            "attachment_ids": {"type": "list", "description": "聊天附件任务的明确授权 ID 列表，仅用于 document_processing；目标文本不授予附件权限。"},
+            "attachment_ids": {"type": "list", "description": "聊天附件任务的明确授权 ID 列表，目标文本不授予附件权限。"},
             "title": {"type": "str", "description": "简短任务标题，完整目标和约束请写入 goal 和 constraints。"},
             "acceptance_criteria": {"type": "list"},
             "constraints": {"type": "list"},
@@ -504,15 +458,24 @@ def build_main_agent_registry() -> ToolRegistry:
             },
             "required_capabilities": {
                 "type": "list", "items": {"type": "string"},
-                "description": "可选，只列没有替代方案的必需工具 ID。缺失时立即返回部分报告，无需调用 Worker 模型。",
+                "description": "可选，列出用户明确要求使用的能力 ID。确定性执行器会先校验能力是否可用。",
             },
             "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
             "allow_network": {"type": "bool", "default": False},
             "publish_pr": {"type": "bool", "default": False, "description": "自开发任务提交草稿 PR 并验收 CI。需要 allow_network=true。"},
             "allow_secrets": {"type": "bool", "default": False},
-            "isolation_mode": {
-                "type": "str", "enum": ["shared", "git_worktree"], "default": "shared",
-                "description": "代码任务可显式要求独立 Git worktree",
+            "workspace_requests": {
+                "type": "list", "schema": {"type": "array", "items": WorkspaceRequest.model_json_schema()},
+                "description": "明确请求使用已授权的目录、桌面目录或 Git worktree。修改 AIive 源码需要隔离的 Git workspace。",
+            },
+            "skill_ids": {"type": "list", "items": {"type": "string"}, "description": "用户选定的初始 Skill ID。"},
+            "handoff_context": {
+                "type": "dict", "schema": HandoffContext.model_json_schema(),
+                "description": "交接关键用户决定、事实、限制、排除方案、已尝试路径和来源 ID。",
+            },
+            "verification_contract": {
+                "type": "dict", "schema": VerificationContract.model_json_schema(),
+                "description": "可验证的验收条件与所需证据类型。",
             },
             "env": {"type": "dict", "description": "当前代码任务的 Bash 环境变量覆盖，null 表示移除"},
             "deterministic_action": {
@@ -520,7 +483,7 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "dict",
                 "description": "可选；目标已完全确定时直接给出 capability_id/arguments/preconditions/effects，仍经过 Broker 与审批",
             },
-            "target_node_id": {"type": "str", "description": "目标电脑的节点 ID。省略时使用线程绑定或唯一在线设备。"},
+            "target_node_id": {"type": "str", "description": "目标电脑的节点 ID。桌面目录请求省略节点时使用线程绑定或唯一在线设备。"},
             "budgets": {"type": "dict", "schema": TaskBudget.model_json_schema()},
             "goal_plan": {
                 "schema": GoalPlan.model_json_schema(),

@@ -20,8 +20,6 @@ from aiive.db.models import AgentTaskEvent
 from aiive.task_runtime.evidence import EvidenceStore, artifact_bytes
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
-from aiive.task_runtime.router import device_task_type, normalize_task_brief
-from aiive.task_runtime.schemas import TaskBrief
 from aiive.task_runtime.work_read_model import WorkReadModel, WorkReadRetry
 
 
@@ -34,7 +32,6 @@ class CreateAgentTaskRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=36)
     goal: str = Field(min_length=1, max_length=20_000)
     title: str = Field(default="", max_length=255)
-    task_type: str = Field(default="general", max_length=64)
     source_turn_record_id: str | None = None
     target_node_id: str | None = None
     task_brief: dict[str, Any] = Field(default_factory=dict)
@@ -83,17 +80,13 @@ def resolve_task_action(
 @router.post("")
 def create_agent_task(request: CreateAgentTaskRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
-        brief = normalize_task_brief(device_task_type(request.task_type, request.target_node_id), request.task_brief)
-        brief["goal"] = request.goal
-        TaskBrief.model_validate(brief)
         task = TaskRepository(db).create_task(
             thread_id=request.thread_id,
             source_turn_record_id=request.source_turn_record_id,
             goal=request.goal,
             title=request.title or None,
-            task_type=request.task_type,
             target_node_id=request.target_node_id,
-            task_brief=brief,
+            task_brief=request.task_brief,
             budgets=request.budgets,
             priority=request.priority,
         )
@@ -361,7 +354,7 @@ def answer_goal_step_question(task_id: str, request: AnswerGoalQuestionRequest,
     try:
         with db.begin_nested():
             task = TaskReadRepository(db).get_task(task_id, for_update=True)
-            if task is None or task.task_type != "long_term_goal":
+            if task is None or not GoalService.is_goal_task(task):
                 raise HTTPException(status_code=404, detail="goal_not_found")
             try:
                 plan = GoalPlan.model_validate((task.task_state or {}).get("goal"))

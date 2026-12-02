@@ -227,7 +227,7 @@ def test_thread_scrub_covers_runtime_task_and_summary_tables(
     ))
 
     agent_task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="task title",
+        id=_id(), thread_id=thread_id, title="task title",
         goal="task goal", status="queued", executor_type="llm", priority=0,
         task_brief={"b": "brief"}, task_state={"s": "state"},
         report={"r": "report"}, last_error="boom", created_at=_now(),
@@ -365,12 +365,12 @@ def test_task_object_deleted_only_after_db_commit_and_respects_sharing(
     shared_bucket, shared_key = _object(tmp_path, b"shared")
 
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_now(),
     )
     other_task = AgentTask(
-        id=_id(), thread_id=other_thread, task_type="research", title="t2", goal="g2",
+        id=_id(), thread_id=other_thread, title="t2", goal="g2",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_now(),
     )
@@ -538,7 +538,7 @@ def test_cutoff_keeps_post_request_data_but_cleans_old_derived(
         source_event_id=new_ev,
     )
     new_task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="new task",
+        id=_id(), thread_id=thread_id, title="new task",
         goal="new goal", status="queued", executor_type="llm", priority=0,
         task_brief={"x": 1}, task_state={"y": 1}, created_at=_at(60),
     )
@@ -621,12 +621,12 @@ def test_time_range_uses_each_table_real_time_column(db_session: Session) -> Non
         description="outside", thread_id=outside, created_at=_at(3600),
     ))
     task_in = AgentTask(
-        id=_id(), thread_id=inside, task_type="research", title="inside", goal="g",
+        id=_id(), thread_id=inside, title="inside", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_at(-60),
     )
     task_out = AgentTask(
-        id=_id(), thread_id=outside, task_type="research", title="outside", goal="g",
+        id=_id(), thread_id=outside, title="outside", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_at(3600),
     )
@@ -717,7 +717,7 @@ def test_object_delete_failure_is_retryable(
     thread_id = _thread(db_session)
     bucket, key = _object(tmp_path, b"retry-object")
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_now(),
     )
@@ -763,7 +763,7 @@ def test_two_target_records_sharing_object_delete_once(
     bucket, key = _object(tmp_path, b"shared-target-object")
     tasks = [
         AgentTask(
-            id=_id(), thread_id=thread_id, task_type="research", title=f"t{i}",
+            id=_id(), thread_id=thread_id, title=f"t{i}",
             goal="g", status="queued", executor_type="llm", priority=0,
             task_brief={}, task_state={}, created_at=_now(),
         )
@@ -796,7 +796,7 @@ def test_all_user_scrubs_task_runtime_and_knowledge(db_session: Session) -> None
     second = _thread(db_session)
     for thread_id, title in ((first, "one"), (second, "two")):
         db_session.add(AgentTask(
-            id=_id(), thread_id=thread_id, task_type="research", title=title,
+            id=_id(), thread_id=thread_id, title=title,
             goal="goal", status="queued", executor_type="llm", priority=0,
             task_brief={"b": 1}, task_state={"s": 1}, created_at=_now(),
         ))
@@ -898,7 +898,7 @@ def test_purge_object_failure_retryable_and_no_verify_enqueued(
     thread_id = _thread(db_session)
     bucket, key = _object(tmp_path, b"purge-retry-object")
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_now(),
     )
@@ -944,12 +944,12 @@ def test_cleanup_preserves_other_thread_queries_and_knowledge_search(
     target_thread = _thread(db_session)
     keep_thread = _thread(db_session)
     target_task = AgentTask(
-        id=_id(), thread_id=target_thread, task_type="research", title="target",
+        id=_id(), thread_id=target_thread, title="target",
         goal="g", status="queued", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_now(),
     )
     keep_task = AgentTask(
-        id=_id(), thread_id=keep_thread, task_type="research", title="keep-title",
+        id=_id(), thread_id=keep_thread, title="keep-title",
         goal="keep-goal", status="queued", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_now(),
     )
@@ -989,7 +989,7 @@ def test_time_range_scrubs_task_children_without_erasing_parent_history(
 ) -> None:
     thread_id = _thread(db_session)
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="long task",
+        id=_id(), thread_id=thread_id, title="long task",
         goal="goal", status="running", executor_type="llm", priority=0,
         task_brief={"initial_input": "keep brief"},
         task_state={"current_action": "keep", "evidence_id": "pending"},
@@ -1334,7 +1334,7 @@ def test_every_scrubbed_field_residue_detected(db_session: Session) -> None:
         trace_id=trace, created_at=_now(),
     )
     task_rt = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="task",
+        id=_id(), thread_id=thread_id, title="task",
         goal="goal", status="running", executor_type="llm", priority=0,
         task_brief={"initial_input": "brief"}, task_state={"current_action": "a"},
         report={"r": 1}, last_error="err", created_at=_now(),
@@ -1723,7 +1723,7 @@ def test_purge_verify_chain_and_residue_keeps_shield(
     db_session.add(WorkingState(id=_id(), thread_id=thread_id, current_objective="obj"))
     bucket, key = _object(tmp_path, b"purge-chain-object")
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0, task_brief={},
         task_state={}, created_at=_now(),
     )

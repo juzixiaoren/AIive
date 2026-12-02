@@ -28,6 +28,12 @@ def _file_owner(reader: TaskReadRepository, task: AgentTask, identity: str, kind
         parent = visible_continuation_parent(reader, task, link)
         if parent is not None:
             return parent.id
+    from aiive.task_runtime.handoff import declared_reference, file_owner
+
+    if declared_reference(task, kind, identity):
+        owner = file_owner(reader, task, kind, identity)
+        if owner is not None:
+            return owner
     return task.id
 
 

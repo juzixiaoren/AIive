@@ -88,9 +88,11 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     db_session.flush()
     deps = repo / "frontend" / "node_modules"
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="selfdev", goal="Test cumulative workspace repair and candidate release.",
+        thread_id=thread.id, goal="Test cumulative workspace repair and candidate release.",
         task_brief={"acceptance_criteria": ["Preserve prompt and desktop edits after fixing test failures."],
-                    "scope": {"allow_network": not deps.is_dir()}},
+                    "scope": {"allowed_roots": [str(source)], "allow_network": not deps.is_dir()},
+                    "workspace_requests": [{"resource": "git_repository", "root": str(source),
+                                            "isolation": "git_worktree", "access": "read_write"}]},
         budgets={"max_actions_per_run": 24}, enqueue=False,
     )
     steps = [
@@ -113,7 +115,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
 
     class UseInstalledDependencies(ScriptedCodingModel):
         def invoke(self, messages, **kwargs):
-            installed = Path(task.task_state["worktree_path"]) / "frontend" / "node_modules"
+            installed = Path(task.task_state["workspaces"]["backend"]["path"]) / "frontend" / "node_modules"
             if deps.is_dir() and not installed.is_dir():
                 subprocess.run(["node", "-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
                                 str(deps), str(installed)], check=True, capture_output=True)
@@ -133,9 +135,9 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert _result(db_session, actions[1])["complete"]
     assert _result(db_session, actions[7])["content"].splitlines() == ["VALUE = 1"]
     assert _result(db_session, actions[6])["targeted_test_report"]["failed"] > 0
-    assert all("selfdev_shell_requires_read_only_command" in (actions[i].error_message or "") for i in (9, 10))
+    assert all("protected_source_requires_candidate_tools" in (actions[i].error_message or "") for i in (9, 10))
     staged = _result(db_session, actions[-1])
-    workspace = Path(task.task_state["worktree_path"])
+    workspace = Path(task.task_state["workspaces"]["backend"]["path"])
     candidate = Path(staged["candidate_root"])
     for root in (workspace, candidate):
         assert not (root / ".env").exists()

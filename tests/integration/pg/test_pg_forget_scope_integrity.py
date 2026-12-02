@@ -149,7 +149,7 @@ def test_pg_task_time_range_children(pg_sessionmaker) -> None:
     try:
         thread_id = _thread(s)
         task = AgentTask(
-            id=_id(), thread_id=thread_id, task_type="research", title="long task",
+            id=_id(), thread_id=thread_id, title="long task",
             goal="goal", status="running", executor_type="llm", priority=0,
             task_brief={"initial_input": "keep"}, task_state={},
             created_at=_at(-3600),
@@ -370,7 +370,7 @@ def test_pg_field_residue_detection(pg_sessionmaker) -> None:
             summary_version=1, created_at=_now(),
         )
         task = AgentTask(
-            id=_id(), thread_id=thread_id, task_type="research", title="t",
+            id=_id(), thread_id=thread_id, title="t",
             goal="g", status="running", executor_type="llm", priority=0,
             task_brief={}, task_state={}, created_at=_now(),
         )

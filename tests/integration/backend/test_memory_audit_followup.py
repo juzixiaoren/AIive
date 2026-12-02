@@ -91,9 +91,8 @@ def test_evidence_artifact_and_task_copies_block_before_object_reads(
     assert origin.id != event.id
     from aiive.control.capability_broker import CapabilityBroker
 
-    task.task_type = "selfdev"
     task.task_brief = {**task.task_brief, "scope": {"capability_policy": "unified"}}
-    assert CapabilityBroker(db).prepare(task, "promote_slot", {}).decision.outcome == "approval"
+    assert CapabilityBroker(db).prepare(task, "promote_slot", {}).decision.outcome == "block"
     shield(db, event)
     spy = Mock(
         side_effect=AssertionError("authorization must precede external byte read")
@@ -101,7 +100,7 @@ def test_evidence_artifact_and_task_copies_block_before_object_reads(
     monkeypatch.setattr(module, "get_range", spy)
     assert (
         CapabilityBroker(db).prepare(task, "promote_slot", {}).decision.reason
-        == "promotion_requires_passing_isolated_evaluation"
+        == "protected_source_workspace_required"
     )
     assert TaskReadRepository(db).task_visible(task)  # E1 remains visible.
     for store, item in ((EvidenceStore, evidence), (ArtifactStore, artifact)):

@@ -16,12 +16,7 @@ _FAMILIES = (
     ("knowledge", r"\bknowledge base\b|知识库"),
     ("web_research", r"\b(?:web search|research|look up|browse)\b|调研|联网|搜索|查找"),
 )
-_TYPE_ALIASES = {"research": "web_research", "code": "coding", "self_improvement": "selfdev"}
-
-
-def family_for(text: str, task_type: str = "general") -> str:
-    if task_type not in {"general", "chat", ""}:
-        return _TYPE_ALIASES.get(task_type, task_type)[:64]
+def family_for(text: str) -> str:
     return next((family for family, pattern in _FAMILIES if re.search(pattern, text, re.I)), "general")
 
 

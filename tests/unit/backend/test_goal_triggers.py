@@ -91,7 +91,6 @@ def _propose(db, thread: Thread, plan: dict):
         thread_id=thread.id,
         goal="触发规则测试",
         title="触发规则测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )

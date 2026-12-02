@@ -625,7 +625,7 @@ def test_pg_agent_task_blocked_then_allowed(pg_sessionmaker, monkeypatch) -> Non
         ev = _event(s, thread_id, "secret", turn.turn_id)
         task = AgentTask(
             id=_id(), thread_id=thread_id, source_turn_record_id=turn.id,
-            task_type="research", title="t", goal="g", status="queued",
+            title="t", goal="g", status="queued",
             executor_type="llm", priority=0, task_brief={}, task_state={},
             created_at=_now(),
         )

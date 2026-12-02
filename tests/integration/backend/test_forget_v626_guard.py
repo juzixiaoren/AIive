@@ -85,7 +85,7 @@ def test_goal_trigger_blocked_before_llm_when_shielded(
     turn = _turn(db_session, thread_id, _now())
     ev = _event(db_session, thread_id, "secret", _now(), turn_id=turn.turn_id)
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_now(),
     )

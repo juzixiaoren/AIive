@@ -1,64 +1,27 @@
-"""规范化 TaskBrief 的发现策略，并选择任务执行器。"""
+"""Persistent task creation and explicit deterministic execution requests."""
 from __future__ import annotations
 
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-SELFDEV_TASK_TYPES = frozenset({"self_improvement", "selfdev", "lifecycle"})
-DESKTOP_TASK = "desktop_project"
-CODING_TASK_TYPES = SELFDEV_TASK_TYPES | {"coding", "code", DESKTOP_TASK}
-CODING_CAPABILITIES = ("read_file", "edit_file", "write_file", "apply_patch", "shell_session")
-SELFDEV_CAPABILITIES = (
-    "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
-    "promote_slot", "get_promotion_status", "rollback_slot", "get_runtime_identity",
-    "publish_task_pr", "get_task_pr_status",
-)
+from aiive.task_runtime.schemas import TaskBrief
 
 
-def device_task_type(task_type: str, node_id: str | None) -> str:
-    return DESKTOP_TASK if node_id and task_type in {"code", "coding"} else task_type
-
-
-def with_selfdev_scope(task_type: str, brief: dict[str, Any]) -> dict[str, Any]:
-    if task_type not in CODING_TASK_TYPES:
-        return brief
-    if task_type == DESKTOP_TASK:
-        return {**brief, "scope": {**(brief.get("scope") or {}), "isolation_mode": "shared"}}
-    from aiive.project_paths import source_root
-
-    root = source_root()
-    scope = dict(brief.get("scope") or {})
-    if not scope.get("allowed_capabilities"):
-        scope["capability_policy"] = "unified"
-    initial = dict(brief.get("initial_input") or {})
-    roots = scope.get("allowed_roots") or []
-    if task_type in SELFDEV_TASK_TYPES:
-        previous = initial.get("selfdev_project_root")
-        roots = list(dict.fromkeys([str(root), *(value for value in roots if value != previous)]))
-        initial["selfdev_project_root"] = str(root)
-    scope["allowed_roots"] = roots or [str(root)]
-    scope["isolation_mode"] = "git_worktree"
-    return {**brief, "scope": scope, "initial_input": initial}
-
-
-def normalize_task_brief(task_type: str, raw: dict[str, Any] | None) -> dict[str, Any]:
-    """规范化任务 brief，并确定能力策略。
-
-    统一 Agent 模型：不再用 task_type 预置能力白名单。只有调用方显式给出
-    allowed_capabilities 时才按 restricted 执行授权校验；否则标记为 unified，
-    Agent 可以发现全部可用能力，真实约束（路径根、域名、密钥、节点可用性、
-    策略与审批）不受影响。
-    """
+def normalize_task_brief(goal: str, raw: dict[str, Any] | None) -> TaskBrief:
     brief = dict(raw or {})
     scope = dict(brief.get("scope") or {})
     if scope.get("allowed_capabilities"):
         scope["capability_policy"] = "restricted"
-    else:
-        scope["allowed_capabilities"] = []
-        scope["capability_policy"] = "unified"
     brief["scope"] = scope
-    return with_selfdev_scope(task_type, brief)
+    return TaskBrief.model_validate({**brief, "goal": goal.strip()})
+
+
+def protected_workspace_request() -> dict[str, str]:
+    from aiive.project_paths import source_root
+
+    return {"resource": "git_repository", "root": str(source_root()),
+            "isolation": "git_worktree", "access": "read_write"}
 
 
 def select_executor_type(task_brief: dict[str, Any]) -> str:
@@ -75,11 +38,13 @@ def enqueue_selfdev_task(
     from aiive.runtime.conversation_state import get_current_thread_id
     from aiive.task_runtime.repository import TaskRepository
 
+    workspace = protected_workspace_request()
     return TaskRepository(db).create_task(
-        thread_id=get_current_thread_id(db), task_type="selfdev", goal=goal,
+        thread_id=get_current_thread_id(db), goal=goal,
         task_brief={
             "acceptance_criteria": acceptance_criteria or [],
-            **({"scope": {"allow_network": True}} if publish_pr else {}),
+            "workspace_requests": [workspace],
+            "scope": {"allowed_roots": [workspace["root"]], "allow_network": publish_pr},
             "initial_input": {**(initial_input or {}), "files": files or [], "promote_requested": promote,
                               **({"publish_pr_requested": True} if publish_pr else {})},
         },

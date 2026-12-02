@@ -72,7 +72,6 @@ def _propose(db, thread: Thread, plan: dict | None = None) -> AgentTask:
         thread_id=thread.id,
         goal="三个月后开始求职",
         title="求职计划",
-        task_type="long_term_goal",
         # 测试只需要一个确定可执行的能力；真实提案走 unified 能力面。
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,

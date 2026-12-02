@@ -87,7 +87,6 @@ def _confirmed_goal(db: Session, thread: Thread) -> AgentTask:
         thread_id=thread.id,
         goal="溢出测试",
         title="溢出测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )

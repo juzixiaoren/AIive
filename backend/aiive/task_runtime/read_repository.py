@@ -445,7 +445,7 @@ class TaskReadRepository:
     def task_candidates(self, thread_id: str, before: tuple[datetime, str] | None = None, limit: int = 128) -> list[AgentTask]:
         from sqlalchemy import and_, or_
         query = self.db.query(AgentTask).options(load_only(
-            *TASK_VISIBILITY_COLUMNS, AgentTask.title, AgentTask.task_type,
+            *TASK_VISIBILITY_COLUMNS, AgentTask.title,
             AgentTask.status, AgentTask.updated_at, AgentTask.target_node_id,
         )).filter_by(thread_id=thread_id)
         if before is not None:

@@ -93,7 +93,7 @@ def test_paused_goal_blocks_approval_and_expiry_then_resumes(db_session):
     from aiive.control.approval_service import TaskApprovalService
     from aiive.db.models import AgentAction, AgentRun, ApprovalRequest, OutboxJob
     thread = _thread(db_session)
-    task = TaskRepository(db_session).create_task(thread_id=thread,goal="goal",task_type="long_term_goal",enqueue=False)
+    task = TaskRepository(db_session).create_task(thread_id=thread,goal="goal",enqueue=False)
     task.status = "blocked_approval"
     task.task_state = {"goal":{"status":"paused","steps":[{"id":"step","title":"step"}]}}
     run = AgentRun(id="approval-run",task_id=task.id,run_index=1)
@@ -195,17 +195,20 @@ def test_expired_question_rejected_without_creating_input(db_session):
     assert db_session.query(Event).filter_by(event_type="task_input").count() == before
 
 
-def test_active_goal_action_approval_uses_existing_service(db_session):
+def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path):
     from aiive.control.approval_service import TaskApprovalService
     from aiive.db.models import ApprovalRequest, Thread
     from aiive.task_runtime.runtime import PersistentTaskRuntime
     from aiive.task_runtime.schemas import ActionProposal
     from tests.unit.backend.test_persistent_task_runtime import _task, SequenceAgent
-    task = _task(db_session,db_session.get(Thread,_thread(db_session)),task_brief={"scope":{"allowed_capabilities":["rollback_slot"]}})
-    agent = SequenceAgent(ActionProposal(decision="action", capability_id="rollback_slot"))
+    target = tmp_path / "old.txt"
+    target.write_text("fixture", encoding="utf8")
+    task = _task(db_session, db_session.get(Thread, _thread(db_session)), task_brief={
+        "scope": {"allowed_capabilities": ["safe_delete"], "allowed_roots": [str(tmp_path)]}})
+    agent = SequenceAgent(ActionProposal(decision="action", capability_id="safe_delete", arguments={"path": str(target)}))
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     approval = db_session.query(ApprovalRequest).filter_by(task_id=task.id).one()
-    task.task_type = "long_term_goal"
+
     task.task_state = {**task.task_state,"goal":{"status":"active","steps":[{"id":"step","title":"step"}]}}
     db_session.flush()
     assert TaskApprovalService(db_session).decide(approval.id,"approve")["action"] == "succeeded"

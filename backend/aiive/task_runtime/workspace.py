@@ -10,8 +10,9 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -24,9 +25,170 @@ from aiive.project_paths import worker_subprocess_env
 
 from aiive.storage.data_paths import data_path, data_root
 from aiive.task_runtime.worktree import WorktreeIsolation, run_git
+from aiive.control.scope import TaskScope, path_within
+from aiive.task_runtime.schemas import TaskBrief, WorkspaceRequest
 
 TERMINAL = {"succeeded", "failed", "partial", "cancelled", "expired"}
 _last_scan = 0.0
+
+
+def local_workspace(task: AgentTask) -> dict[str, Any]:
+    return ((task.task_state or {}).get("workspaces") or {}).get("backend") or {}
+
+
+def protected_path(path: Path) -> bool:
+    from aiive.project_paths import slots_root, source_root
+
+    root = source_root()
+    slots = slots_root()
+    return any(path.is_relative_to(protected) for protected in (root, slots))
+
+
+def protected_repository(root: Path) -> bool:
+    from aiive.project_paths import source_root
+
+    canonical = source_root()
+    if root == canonical:
+        return True
+    try:
+        for path in (root, canonical):
+            if not (path / ".git").exists():
+                return False
+        common = [run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], path, check=True)
+                  for path in (root, canonical)]
+        return Path(common[0].stdout.strip()).resolve() == Path(common[1].stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def effective_scope(task: AgentTask, *, desktop: bool = False) -> TaskScope:
+    brief = task.task_brief or {}
+    scope = TaskScope.from_brief(brief)
+    requests = brief.get("workspace_requests") or []
+    remote_roots = [item["root"] for item in requests if item["resource"] == "desktop_directory"]
+    if desktop:
+        roots = tuple(remote for remote in remote_roots if any(path_within(remote, root) for root in scope.allowed_roots))
+        return replace(scope, allowed_roots=roots, env={})
+    workspace = local_workspace(task)
+    roots = tuple(root for root in scope.allowed_roots
+                  if not any(path_within(root, remote) or path_within(remote, root) for remote in remote_roots))
+    if workspace.get("isolation") in {"git_worktree", "snapshot"}:
+        source = Path(workspace["source_repository"]).resolve()
+        roots = tuple(root for root in roots if not (
+            source.is_relative_to(Path(root).expanduser().resolve())
+            or Path(root).expanduser().resolve().is_relative_to(source)
+        ))
+        if any(source.is_relative_to(Path(root).expanduser().resolve()) for root in scope.allowed_roots):
+            roots = (workspace["path"], *roots)
+    elif workspace and any(path_within(workspace["path"], root) for root in scope.allowed_roots):
+        roots = tuple(dict.fromkeys([workspace["path"], *roots]))
+    return replace(scope, allowed_roots=roots)
+
+
+class WorkspaceManager:
+    def __init__(self, db: Session):
+        self.db: Session = db
+
+    def validate_requests(self, brief: TaskBrief, thread_id: str, node_id: str | None) -> str | None:
+        from aiive.db.models import DesktopNode, ThreadDesktopBinding
+        from aiive.desktop.node_service import desktop_node_service
+
+        local = [item for item in brief.workspace_requests if item.resource != "desktop_directory"]
+        remote = [item for item in brief.workspace_requests if item.resource == "desktop_directory"]
+        if len(local) > 1:
+            raise ValueError("one_backend_workspace_supported")
+        if remote and not node_id:
+            binding = self.db.get(ThreadDesktopBinding, thread_id)
+            node = None if binding else desktop_node_service.resolve_online_node(self.db, thread_id)
+            node_id = binding.node_id if binding else node.id if node else None
+        device = self.db.get(DesktopNode, node_id) if node_id else None
+        if (node_id or remote) and device is None:
+            raise ValueError("desktop_workspace_requires_selected_device")
+        if device and not remote and not local and brief.scope.allowed_roots:
+            path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
+            if not all(path_type(root).is_absolute() for root in brief.scope.allowed_roots):
+                raise ValueError("desktop_workspace_requires_absolute_directory")
+            remote = [WorkspaceRequest(resource="desktop_directory", root=root, access="read_write")
+                      for root in brief.scope.allowed_roots]
+            brief.workspace_requests = remote
+        for item in brief.workspace_requests:
+            permitted = brief.scope.allowed_roots
+            if item.resource == "desktop_directory" and device:
+                path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
+                authorized = (path_type(item.root).is_absolute()
+                              and any(path_type(root).is_absolute() and path_within(item.root, root) for root in permitted))
+            else:
+                path = Path(item.root).expanduser()
+                authorized = path.is_absolute() and any(
+                    Path(root).expanduser().is_absolute() and path.resolve().is_relative_to(Path(root).expanduser().resolve())
+                    for root in permitted
+                )
+                if authorized and item.access == "read_write":
+                    protected = protected_path(path.resolve()) or protected_repository(path.resolve())
+                    from aiive.project_paths import slots_root, source_root
+                    if protected and (item.isolation != "git_worktree" or path.resolve().is_relative_to(slots_root())
+                                      or (path.resolve() != source_root() and not protected_repository(path.resolve()))):
+                        raise ValueError("protected_source_requires_isolated_repository")
+            if not authorized:
+                raise ValueError("workspace_root_outside_task_scope")
+            if item.isolation == "snapshot" and item.resource != "directory":
+                raise ValueError("snapshot_requires_backend_directory")
+            if item.isolation == "git_worktree" and item.resource != "git_repository":
+                raise ValueError("git_worktree_requires_git_repository")
+        return node_id
+
+    def ensure(self, task: AgentTask, run_id: str) -> None:
+        from aiive.task_runtime.repository import TaskRepository
+
+        request = next((item for item in (task.task_brief or {}).get("workspace_requests", [])
+                        if item["resource"] != "desktop_directory"), None)
+        if request is None:
+            return
+        current = local_workspace(task)
+        if current:
+            path = Path(current["path"])
+            if not path.is_dir() or path.resolve() != path:
+                raise ValueError("stored_workspace_unavailable")
+            if current["isolation"] in {"git_worktree", "snapshot"}:
+                if path != WorktreeIsolation.path_for(task.id) or not metadata_path(path).is_file():
+                    raise ValueError("stored_workspace_unavailable")
+                metadata = read_metadata(path)
+                if Path(metadata["source"]).resolve() != Path(current["source_repository"]).resolve():
+                    raise ValueError("workspace_source_mismatch")
+                if "revision" not in current:
+                    task.task_state = {**(task.task_state or {}), "workspaces": {
+                        "backend": {**current, "revision": metadata.get("base_commit")},
+                    }}
+            return
+        root = Path(request["root"]).expanduser().resolve(strict=True)
+        isolation = request["isolation"]
+        protected = protected_repository(root)
+        revision = None
+        path = root
+        if isolation == "git_worktree":
+            if not protected:
+                # WorktreeIsolation also supports a directory snapshot for protected deployments without Git.
+                git_root = run_git(["rev-parse", "--show-toplevel"], root, check=True).stdout.strip()
+                if root != Path(git_root).resolve():
+                    raise ValueError("git_worktree_requires_repository_root")
+            path, metadata = create_workspace(task.id, root, selfdev=protected)
+            if Path(metadata["source"]).resolve() != root:
+                raise ValueError("workspace_source_mismatch")
+            revision = metadata.get("base_commit")
+        elif isolation == "snapshot":
+            path, metadata = create_workspace(task.id, root, snapshot=True)
+            if Path(metadata["source"]).resolve() != root:
+                raise ValueError("workspace_source_mismatch")
+        elif not root.is_dir():
+            raise ValueError("workspace_directory_unavailable")
+        workspace = {
+            "status": "ready", "path": str(path), "isolation": isolation, "revision": revision,
+            **({"source_repository": str(root), "protected_source": protected} if request["resource"] == "git_repository" or isolation == "snapshot" else {}),
+        }
+        task.task_state = {**(task.task_state or {}), "workspaces": {"backend": workspace}}
+        TaskRepository(self.db).append_event(
+            task.id, "workspace_ready", workspace, visibility="task", run_id=run_id,
+        )
 
 
 def source_files(root: Path, *, git: bool = False) -> list[str]:
@@ -153,13 +315,15 @@ def checkout_source_files(workspace: Path) -> None:
             path.unlink()
 
 
-def create_workspace(task_id: str, canonical: Path, *, selfdev: bool = False) -> tuple[Path, dict[str, Any]]:
+def create_workspace(
+    task_id: str, canonical: Path, *, selfdev: bool = False, snapshot: bool = False,
+) -> tuple[Path, dict[str, Any]]:
     workspace = WorktreeIsolation.path_for(task_id)
     workspace.parent.mkdir(parents=True, exist_ok=True)
     if metadata_path(workspace).is_file() and workspace.is_dir():
         return workspace, read_metadata(workspace)
     try:
-        isolation = WorktreeIsolation(canonical)
+        isolation = None if snapshot else WorktreeIsolation(canonical)
     except (ValueError, FileNotFoundError):
         isolation = None
     if isolation is not None:
@@ -327,9 +491,9 @@ def reap_workspaces(db: Session) -> None:
             metadata = read_metadata(workspace) if metadata_path(workspace).is_file() else None
             if task is not None and (metadata or (workspace / ".git").is_file()):
                 _archive_changes(db, task, workspace, metadata or {
-                    "git": True, "files": {}, "source": (task.task_state or {}).get("source_repository"),
+                    "git": True, "files": {}, "source": local_workspace(task).get("source_repository"),
                 })
-            repository = (metadata or {}).get("source") or ((task.task_state or {}).get("source_repository") if task else None)
+            repository = (metadata or {}).get("source") or (local_workspace(task).get("source_repository") if task else None)
             if repository and (workspace / ".git").is_file():
                 WorktreeIsolation(Path(repository)).remove(workspace.name, force=True)
             else:

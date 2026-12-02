@@ -98,10 +98,8 @@ class TaskAgentExecutor:
         from aiive.forget.durable_sources import persist_sources
 
         uses = context_uses(snapshot.get("experience", []))
-        builtin_skill = snapshot.get("skill")
-        if builtin_skill:
-            uses.append({"id": builtin_skill["skill_id"], "version": builtin_skill["version"],
-                         "kind": "skill", "builtin": True})
+        uses.extend({"id": skill["skill_id"], "version": skill["version"], "kind": "skill", "builtin": skill["builtin"]}
+                    for skill in snapshot.get("skills", []) if skill["status"] == "ready")
         if uses:
             refs = source_payload(self.db, uses)
             persist_sources(self.db, "agent_task", task_id, {

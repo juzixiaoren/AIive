@@ -8,9 +8,10 @@ from typing import Any
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from aiive.control.scope import TaskScope
-from aiive.db.models import AgentTask, AgentTaskWatch, DesktopNode, ThreadDesktopBinding
-from aiive.task_runtime.repository import TaskRepository, utcnow
+from aiive.control.scope import path_within
+from aiive.task_runtime.workspace import effective_scope
+from aiive.db.models import AgentAction, AgentTask, AgentTaskWatch, DesktopNode, ThreadDesktopBinding
+from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL, FileWatch, NodeWatch, TimeWatch, parse_instant
 
@@ -39,7 +40,7 @@ class WatcherService:
         if isinstance(parsed, TimeWatch):
             next_check = parse_instant(parsed.config.at)
         if isinstance(parsed, FileWatch):
-            config["path"] = str(self._local_path(task, parsed.config.path))
+            config = self._file_config(task, config)
         if isinstance(parsed, NodeWatch):
             node_id = parsed.config.node_id or task.target_node_id
             if not node_id:
@@ -51,7 +52,7 @@ class WatcherService:
             task_id=task.id,
             watch_type=parsed.watch_type,
             config=config,
-            cursor=self._snapshot(parsed.watch_type, config),
+            cursor=self._snapshot(parsed.watch_type, config, task=task),
             status="active",
             next_check_at=next_check,
         )
@@ -67,19 +68,60 @@ class WatcherService:
         ))
 
     @staticmethod
-    def _local_path(task: AgentTask, value: str) -> Path:
-        if task.task_type == "desktop_project":
-            raise ValueError("desktop_file_watch_requires_desktop_observation")
+    def _file_config(task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
+        value = str(config.get("path") or "")
+        desktop = effective_scope(task, desktop=True)
+        capable = desktop.allows_capability("desktop_fs_stat")
+        in_desktop = bool(task.target_node_id and any(path_within(value, root) for root in desktop.allowed_roots))
+        location = config.get("location")
+        if location == "desktop" or (location is None and in_desktop):
+            if not in_desktop or not capable or config.get("node_id", task.target_node_id) != task.target_node_id:
+                raise ValueError("desktop_watch_path_outside_task_scope")
+            return {**config, "location": "desktop", "node_id": task.target_node_id}
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("watch_path_requires_absolute_backend_path")
-        scope = TaskScope.from_brief(task.task_brief or {})
         path = path.resolve()
-        for root in map(Path, scope.allowed_roots):
+        for root in map(Path, effective_scope(task).allowed_roots):
             root = root.expanduser()
             if root.is_absolute() and path.is_relative_to(root.resolve()):
-                return path
+                return {**config, "location": "backend", "path": str(path)}
         raise ValueError("watch_path_outside_task_scope")
+
+    def _desktop_snapshot(self, task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
+        import uuid
+
+        from aiive.control.capability_broker import CapabilityBroker
+        from aiive.desktop.connection_manager import DesktopDispatchError, desktop_connection_manager
+        from aiive.worker.job_source_guard import task_sources_visible
+
+        node_id = config["node_id"]
+        if not task_sources_visible(self.db, task.id):
+            raise ValueError("watch_source_unavailable")
+        if not desktop_connection_manager.is_connected(node_id):
+            return {"unavailable": True}
+        params = {"path": config["path"]}
+        prepared = CapabilityBroker(self.db).prepare(task, "desktop_fs_stat", params)
+        if prepared.decision.outcome != "allow" or prepared.registration is None:
+            raise ValueError(prepared.decision.reason)
+        if prepared.registration.executor_node_id != node_id:
+            raise ValueError("desktop_watch_node_changed")
+        identity = str(uuid.uuid4())
+        try:
+            result = desktop_connection_manager.dispatch_action_sync(
+                node_id=node_id, task_id=task.id, run_id=task.current_run_id or task.id,
+                action_id=identity, idempotency_key=identity, arguments_hash=sha256_json(params),
+                capability_id="desktop_fs_stat", params=params, preconditions={},
+                scope=effective_scope(task, desktop=True).as_envelope(), fencing_token=identity, timeout_seconds=8,
+            )
+        except DesktopDispatchError:
+            return {"unavailable": True}
+        if not result["ok"]:
+            if str(result.get("error", "")).startswith("ENOENT:"):
+                return {"exists": False}
+            raise ValueError("desktop_watch_stat_failed")
+        data = result["result"]
+        return {"exists": True, "modified_at": data["modified_at"], "size": data["size"]}
 
     def poll_due(self, *, now: datetime | None = None, limit: int = 100) -> int:
         now = now or utcnow()
@@ -97,16 +139,24 @@ class WatcherService:
                     raise ValueError("watch_invalid_interval")
                 if watch.watch_type == "time" and _parse_time(config.get("at")) is None:
                     raise ValueError("watch_invalid_at")
+                owner = None
                 if watch.watch_type == "file":
                     if config.get("condition", "changed") not in {"changed", "exists", "missing"}:
                         raise ValueError("watch_invalid_file_condition")
                     owner = self.repo.get_task(watch.task_id)
                     if owner is None:
                         raise ValueError("watch_task_not_found")
-                    config = {**config, "path": str(self._local_path(owner, str(config.get("path") or "")))}
+                    config = self._file_config(owner, config)
                 if watch.watch_type == "node" and config.get("status", "online") not in {"online", "offline"}:
                     raise ValueError("watch_invalid_node_status")
-                current = self._snapshot(watch.watch_type, config)
+                current = self._snapshot(watch.watch_type, config, task=owner)
+                if current.get("unavailable"):
+                    watch.next_check_at = now + timedelta(seconds=interval)
+                    continue
+                if (watch.cursor or {}).get("unavailable") and config.get("condition") == "changed":
+                    watch.cursor = current
+                    watch.next_check_at = now + timedelta(seconds=interval)
+                    continue
                 if watch.watch_type not in SUPPORTED_WATCHES or current.get("status") == "missing":
                     raise ValueError("watch_target_unavailable")
             except (ValueError, TypeError, OSError, RuntimeError) as error:
@@ -167,7 +217,13 @@ class WatcherService:
             DesktopNode.lease_expires_at.is_not(None),
             DesktopNode.lease_expires_at > now,
         ).count()
-        routing = [AgentTask.target_node_id == node_id]
+        routing = [
+            AgentTask.target_node_id == node_id,
+            self.db.query(AgentAction.id).filter(
+                AgentAction.task_id == AgentTask.id, AgentAction.target_node_id == node_id,
+                AgentAction.status == "ready",
+            ).exists(),
+        ]
         if bound_threads:
             from sqlalchemy import and_
             routing.append(and_(AgentTask.target_node_id.is_(None), AgentTask.thread_id.in_(bound_threads)))
@@ -186,10 +242,12 @@ class WatcherService:
             self.repo.checkpoint(task.id, reason="node_online")
         return len(tasks)
 
-    def _snapshot(self, watch_type: str, config: dict[str, Any]) -> dict[str, Any]:
+    def _snapshot(self, watch_type: str, config: dict[str, Any], *, task: AgentTask | None = None) -> dict[str, Any]:
         if watch_type == "time":
             return {"now": utcnow().isoformat(), "at": config.get("at")}
         if watch_type == "file":
+            if config.get("location") == "desktop" and task is not None:
+                return self._desktop_snapshot(task, config)
             path = Path(str(config.get("path") or "")).expanduser()
             try:
                 stat = path.stat()

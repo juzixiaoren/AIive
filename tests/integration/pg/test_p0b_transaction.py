@@ -62,7 +62,7 @@ def test_failed_answer_rolls_back_source_and_signals_on_postgres(pg_sessionmaker
     with pg_sessionmaker() as db:
         db.add(Thread(id="thread"))
         db.commit()
-        task = TaskRepository(db).create_task(thread_id="thread",goal="test",task_type="long_term_goal",enqueue=False)
+        task = TaskRepository(db).create_task(thread_id="thread",goal="test",enqueue=False)
         task.task_state = {"goal":{"status":"active","steps":[{"id":"step","title":"step","status":"waiting_user","note":"question"}]}}
         db.commit()
         sent.clear()

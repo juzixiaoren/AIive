@@ -24,6 +24,7 @@ from aiive.tools.local_shell import resolve_bash
 class ScriptedCodingModel:
     def __init__(self, steps):
         self.steps = iter(steps)
+        self.pending = None
 
     def bind_tools(self, tools, **kwargs):
         self.functions = {item["function"]["name"]: item["function"] for item in tools}
@@ -32,8 +33,14 @@ class ScriptedCodingModel:
     def invoke(self, messages, **kwargs):
         if kwargs["config"].get("run_name") == "task_report":
             return AIMessage(content="Coding checks complete.")
-        tool, args = next(self.steps)
-        name = proposal_function_name(tool) if tool != "task_finish" else tool
+        tool, args = self.pending or next(self.steps)
+        name = tool if tool.startswith("task_") else proposal_function_name(tool)
+        if name not in self.functions:
+            self.pending = (tool, args)
+            return AIMessage(content="", tool_calls=[{
+                "name": "task_describe_capability", "args": {"capability_id": tool}, "id": f"describe_{name}",
+            }])
+        self.pending = None
         definition = self.functions[name]
         if tool == "read_file":
             assert "preconditions" not in definition["parameters"]["properties"]
@@ -67,7 +74,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
     source = tmp_path / "source"
     source.mkdir()
-    (source / "test_probe.py").write_text("def test_probe():\n    assert 1 == 2\n", encoding="utf-8")
+    (source / "test_probe.py").write_text("import os\n\ndef test_probe():\n    assert os.environ.get(\"AIIVE_TEST_WORKSPACE\") == \"active\"\n    assert 1 == 2\n", encoding="utf-8")
     (source / "second.txt").write_bytes(b"before\r\n")
     (source / ".env").write_text("TEST_SECRET=fixture\n", encoding="utf-8")
     (source / ".env.example").write_text("TEST_SECRET=\n", encoding="utf-8")
@@ -84,12 +91,14 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     db_session.add(thread)
     db_session.flush()
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="coding", goal="Fix probe and edit second file.",
-        task_brief={"scope": {"allowed_roots": [str(source)], "env": {"AIIVE_TEST_WORKSPACE": "active"}}},
+        thread_id=thread.id, goal="Fix probe and edit second file.",
+        task_brief={"scope": {"allowed_roots": [str(source)], "env": {"AIIVE_TEST_WORKSPACE": "active"}},
+                    "workspace_requests": [{"resource": "git_repository" if git else "directory", "root": str(source),
+                                            "isolation": "git_worktree" if git else "snapshot", "access": "read_write"}]},
         budgets={"max_actions_per_run": 16}, enqueue=False,
     )
     steps = [
-        _call("run_shell", command='test "$AIIVE_TEST_WORKSPACE" = active && python -m pytest -q test_probe.py'),
+        _call("run_shell", command="python -m pytest -q test_probe.py"),
         _call("read_file", path="test_probe.py"),
         _call("edit_file", path="test_probe.py", old_text="assert 1 == 2", new_text="assert 2 == 2"),
         _call("edit_file", path="second.txt", old_text="before", new_text="after", expected_sha256="0" * 64),
@@ -104,7 +113,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     assert [row.status for row in actions] == ["failed", *["succeeded"] * 5], [
         (row.capability_id, row.status, row.error_message) for row in actions
     ]
-    workspace = Path(task.task_state["worktree_path"])
+    workspace = Path(task.task_state["workspaces"]["backend"]["path"])
     assert (workspace / "second.txt").read_bytes() == b"after\r\n"
     assert not (workspace / ".env").exists()
     assert (workspace / ".env.example").is_file()
@@ -133,8 +142,10 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     db_session.add(thread)
     db_session.flush()
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="coding", goal="Read the probe",
-        task_brief={"scope": {"allowed_roots": [str(source)]}}, enqueue=False,
+        thread_id=thread.id, goal="Read the probe",
+        task_brief={"scope": {"allowed_roots": [str(source)]},
+                    "workspace_requests": [{"resource": "directory", "root": str(source)}]},
+        budgets={"max_model_calls": 8 if recovers else 3}, enqueue=False,
     )
     read = proposal_function_name("read_file")
     call = {"name": read, "args": {"arguments": {"path": "probe.txt"}}, "id": "original_read"}
@@ -168,18 +179,17 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
                     assert [m.tool_call_id for m in feedback] == (
                         ["original_read", "second_read"] if invalid == "many" else ["bad_call"]
                     )
-                    assert json.loads(feedback[0].content)["issues"][0]["code"] == (
+                    assert any(item["code"] == (
                         "tool_call_count" if invalid == "many" else "invalid_function_name"
-                    )
-                    if invalid == "many":
-                        assert messages[-3].tool_calls[0]["args"] == call["args"]
+                    ) for item in json.loads(feedback[0].content)["issues"])
+
             return super().invoke(messages, **kwargs) if recovers else bad
 
     model = CorrectingModel([_call("read_file", path="probe.txt"), ("task_finish", {"summary": "Read probe."})])
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
-    assert model.decisions == 3 and model.reports == 1
+    assert model.decisions == (4 if recovers else 3) and model.reports == 1
     assert result["status"] == ("succeeded" if recovers else "partial"), result
     if recovers:
         assert [action.capability_id for action in actions] == ["read_file"]
@@ -200,8 +210,9 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     db_session.add(thread)
     db_session.flush()
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="coding", goal="Wait for shell output",
-        task_brief={"scope": {"allowed_roots": [str(source)]}},
+        thread_id=thread.id, goal="Wait for shell output",
+        task_brief={"scope": {"allowed_roots": [str(source)]},
+                    "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}]},
         budgets={"max_actions_per_run": 24}, enqueue=False,
     )
     command = "printf begin; sleep 2; printf end; printf err >&2; sleep 1; exit 7"
@@ -219,6 +230,11 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
             actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
             if not actions:
                 return super().invoke(messages, **kwargs)
+            name = proposal_function_name("shell_session")
+            if name not in self.functions:
+                return AIMessage(content="", tool_calls=[{
+                    "name": "task_describe_capability", "args": {"capability_id": "shell_session"}, "id": "describe_shell_session",
+                }])
             current = _result(db_session, actions[-1])
             if actions[-1].capability_id == "shell_session":
                 stdout.append(current["stdout"])

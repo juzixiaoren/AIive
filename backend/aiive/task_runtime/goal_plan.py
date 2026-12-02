@@ -8,7 +8,6 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
-GOAL_TASK_TYPE = "long_term_goal"
 MAX_STEPS = 32
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
@@ -498,3 +497,10 @@ def _step_brief(step: GoalStep) -> dict[str, Any]:
         "missed_count": step.missed_count,
         "note": step.note,
     }
+
+
+def has_goal_plan():
+    """SQL candidate filter shared by SQLite and PostgreSQL; GoalService validates the plan."""
+    from aiive.db.models import AgentTask
+
+    return AgentTask.task_state["goal"]["status"].as_string().is_not(None)

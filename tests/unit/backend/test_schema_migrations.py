@@ -312,3 +312,61 @@ def test_failed_reminder_backfill_is_scoped_and_preserves_payload(monkeypatch, t
                 assert db.get(Event, key).payload == expected
     finally:
         engine.dispose()
+
+
+
+def test_worker_migration_preserves_active_resources_and_historical_event(monkeypatch, tmp_path):
+    from sqlalchemy import MetaData, Table, select
+
+    database_url = f"sqlite:///{tmp_path / 'live-worker.db'}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "c94b1d6ea753")
+    engine = create_engine(database_url)
+    source = str(tmp_path / "source")
+    workspace = str(tmp_path / "data" / "task-worktrees" / "repair")
+    plan = {"status": "active", "current_step_id": "first", "steps": [{"id": "first"}]}
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        metadata = MetaData()
+        threads = Table("threads", metadata, autoload_with=conn)
+        tasks = Table("agent_tasks", metadata, autoload_with=conn)
+        events = Table("agent_task_events", metadata, autoload_with=conn)
+        conn.execute(threads.insert().values(id="thread", title="Worker migration", created_at=now, updated_at=now))
+        for identity, kind, status, target, brief, state in (
+            ("repair", "selfdev", "running", None, {"goal": "repair", "scope": {
+                "allowed_roots": [workspace], "isolation_mode": "git_worktree", "allow_network": True,
+            }, "initial_input": {"skill_id": "mcp_management", "selfdev_project_root": source}},
+             {"worktree_path": workspace, "source_repository": source, "no_progress": ["historic"]}),
+            ("desktop", "desktop_project", "blocked_node", "node", {"goal": "desktop",
+             "scope": {"allowed_roots": [r"C:\Projects\Demo"], "allow_secrets": False}}, {}),
+            ("goal", "long_term_goal", "queued", None, {"goal": "goal"}, {"goal": plan}),
+        ):
+            conn.execute(tasks.insert().values(
+                id=identity, thread_id="thread", task_type=kind, title=identity, goal=identity, status=status,
+                target_node_id=target, executor_type="agent", priority=50, version=1,
+                task_brief=brief, task_state=state, budgets={"max_actions": 48, "max_tool_failures": 16 if target else 9},
+                usage={}, created_at=now, updated_at=now,
+            ))
+        conn.execute(events.insert().values(id="historic", task_id="repair", sequence=1, event_type="task_created",
+                                           visibility="task", payload={"task_type": "selfdev"}, created_at=now))
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        metadata = MetaData()
+        tasks = Table("agent_tasks", metadata, autoload_with=conn)
+        events = Table("agent_task_events", metadata, autoload_with=conn)
+        rows = {row["id"]: row for row in conn.execute(select(tasks)).mappings()}
+        assert "task_type" not in tasks.c and "task_type" not in Base.metadata.tables["agent_tasks"].c
+        assert rows["repair"]["status"] == "running"
+        recovery = rows["repair"]["task_state"]["workspaces"]["backend"]
+        assert recovery["path"] == workspace and recovery["source_repository"] == source
+        assert recovery["protected_source"]
+        assert rows["repair"]["task_brief"]["scope"] == {"allowed_roots": [source], "allow_network": True}
+        assert rows["repair"]["task_brief"]["skill_ids"] == ["mcp_management"]
+        assert rows["repair"]["budgets"]["max_tool_failures"] == 9
+        assert rows["desktop"]["target_node_id"] == "node" and rows["desktop"]["status"] == "blocked_node"
+        assert "max_tool_failures" not in rows["desktop"]["budgets"]
+        assert rows["desktop"]["task_brief"]["workspace_requests"][0]["resource"] == "desktop_directory"
+        assert rows["goal"]["task_state"]["goal"] == plan
+        assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
+    engine.dispose()

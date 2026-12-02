@@ -129,7 +129,7 @@ def test_atomic_turn_and_task_capture_and_cancel(experience_db, api):
     thread = _thread(db)
     turn = _turn(db, thread, 1, "Summarize a PDF document")
     task = TaskRepository(db).create_task(
-        thread_id=thread.id, source_turn_record_id=turn.id, task_type="document",
+        thread_id=thread.id, source_turn_record_id=turn.id,
         goal="Summarize the PDF", enqueue=False,
     )
     db.commit()
@@ -296,7 +296,7 @@ def test_reflector_selects_independent_positive_examples(experience_db):
     _finalize(parent)
     for _ in range(5):
         task = TaskRepository(db).create_task(
-            thread_id=thread.id, source_turn_record_id=parent.id, task_type="document",
+            thread_id=thread.id, source_turn_record_id=parent.id,
             goal="Summarize a PDF document", enqueue=False,
         )
         db.commit()
@@ -354,7 +354,7 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
     assert SkillService(db).get(detail["insight_id"]).version == "1"
 
     task = TaskRepository(db).create_task(
-        thread_id=thread.id, task_type="document", goal="Summarize a PDF document", enqueue=False,
+        thread_id=thread.id, goal="Summarize a PDF document", enqueue=False,
     )
     db.commit()
     messages, snapshot, _ = TaskContextAssembler(db).messages(task, [])

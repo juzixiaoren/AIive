@@ -218,7 +218,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
 
     child = db.get(AgentTask, child_id)
     scope = TaskScope.from_brief(child.task_brief)
-    assert not scope.allow_network and not scope.allow_secrets and not scope.allows_capability("run_shell")
+    assert not scope.allow_network and not scope.allow_secrets and not scope.allowed_roots
     assert child.goal == request["instruction"] and parent.report["summary"] == original
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").json()["continuation"]["source_task_id"] == parent.id
     assembler = TaskContextAssembler(db)

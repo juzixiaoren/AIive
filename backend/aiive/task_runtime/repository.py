@@ -23,7 +23,7 @@ from aiive.db.models import (
     TaskEvidence,
     Thread,
 )
-from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskBrief, TaskBudget, TaskStatus, WorkContinuation
+from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskBudget, TaskStatus, WorkContinuation
 from aiive.task_runtime.state_machine import ensure_transition
 from aiive.task_runtime.errors import TaskNotFoundError, TaskTerminalError, TaskNotRunnableError
 
@@ -181,7 +181,6 @@ class TaskRepository:
         thread_id: str,
         goal: str,
         title: str | None = None,
-        task_type: str = "general",
         source_turn_record_id: str | None = None,
         target_node_id: str | None = None,
         task_brief: dict[str, Any] | None = None,
@@ -199,47 +198,23 @@ class TaskRepository:
             from aiive.forget.durable_sources import references_visible
             if not references_visible(self.db, {"turn_record": [source_turn_record_id]}):
                 raise ValueError("task_source_unavailable")
-        # ``goal`` 是 API/Meta Tool 的权威用户输入，不能被 task_brief 内同名字段覆盖。
-        from aiive.task_runtime.router import device_task_type, normalize_task_brief, CODING_TASK_TYPES, DESKTOP_TASK
-
-        task_type = device_task_type(task_type.strip() or "general", target_node_id)
-        if task_type == DESKTOP_TASK:
-            from aiive.db.models import DesktopNode, ThreadDesktopBinding
-            from aiive.desktop.node_service import desktop_node_service
-
-            if not target_node_id:
-                binding = self.db.get(ThreadDesktopBinding, thread_id)
-                if binding:
-                    target_node_id = binding.node_id
-                else:
-                    node = desktop_node_service.resolve_online_node(self.db, thread_id)
-                    target_node_id = node.id if node else None
-            device = self.db.get(DesktopNode, target_node_id) if target_node_id else None
-            if device is None:
-                raise ValueError("desktop_project_requires_selected_device")
-            from pathlib import PurePosixPath, PureWindowsPath
-
-            roots = ((task_brief or {}).get("scope") or {}).get("allowed_roots") or []
-            path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
-            if not roots or not all(isinstance(root, str) and path_type(root).is_absolute() for root in roots):
-                raise ValueError("desktop_project_requires_allowed_directory")
-        raw_brief = dict(task_brief or {})
-        if task_type in CODING_TASK_TYPES:
-            raw_brief = normalize_task_brief(task_type, raw_brief)
-        brief = TaskBrief.model_validate({**raw_brief, "goal": goal})
+        from aiive.task_runtime.router import normalize_task_brief
+        from aiive.task_runtime.workspace import WorkspaceManager
         from aiive.runtime.attachment_access import validate_task_attachments
-        authorized_attachments = validate_task_attachments(self.db, thread_id, brief.initial_input or {})
-        if task_type in CODING_TASK_TYPES or brief.scope.isolation_mode == "git_worktree":
-            from aiive.config import settings
 
-            budgets = {
-                "max_actions": settings.aiive_coding_max_actions,
-                "max_model_calls": settings.aiive_coding_max_model_calls,
-                "max_runs": settings.aiive_coding_max_runs,
-                "max_tool_failures": settings.aiive_coding_max_tool_failures,
-                "max_total_tokens": settings.aiive_coding_max_total_tokens,
-                **{key: value for key, value in (budgets or {}).items() if value is not None},
-            }
+        brief = normalize_task_brief(goal, task_brief)
+        target_node_id = WorkspaceManager(self.db).validate_requests(brief, thread_id, target_node_id)
+        authorized_attachments = validate_task_attachments(self.db, thread_id, brief.initial_input)
+        if brief.skill_ids:
+            from aiive.skills.catalog import SkillService
+
+            skills = SkillService(self.db)
+            selected = [skills.get(key) for key in brief.skill_ids]
+            if any(item is None for item in selected):
+                raise ValueError("skill_not_found")
+            brief.skill_ids = list(dict.fromkeys(item.skill_id for item in selected if item is not None))
+        if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network:
+            raise ValueError("publish_pr_requires_network_authorization")
         budget = TaskBudget.for_new_task(budgets)
         from aiive.task_runtime.router import select_executor_type
 
@@ -247,7 +222,6 @@ class TaskRepository:
             id=task_id,
             thread_id=thread_id,
             source_turn_record_id=source_turn_record_id,
-            task_type=task_type,
             title=(title or goal.strip().splitlines()[0])[:255],
             goal=goal.strip(),
             status=TaskStatus.QUEUED.value,
@@ -290,11 +264,14 @@ class TaskRepository:
                 *(("task_artifact", identity) for identity in continuation.artifact_ids),
                 *(("task_evidence", identity) for identity in continuation.evidence_ids),
             ])
+        from aiive.task_runtime.handoff import bind_references
+
+        bind_references(self.db, task, brief.handoff_context)
         self.db.flush()
         self.append_event(
             task.id,
             "task_created",
-            {"title": task.title, "goal": task.goal, "task_type": task.task_type},
+            {"title": task.title, "goal": task.goal},
             visibility="conversation",
             dedupe_key="task_created",
         )
@@ -663,12 +640,6 @@ class TaskRepository:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
         ensure_transition("action", action.status, status)
-        if action.status == ActionStatus.UNKNOWN.value and status == ActionStatus.SUCCEEDED.value:
-            task = self.db.get(AgentTask, action.task_id)
-            if task is not None and (task.task_state or {}).get("no_progress"):
-                state = {**task.task_state, "no_progress": []}
-                state.pop("action_failure", None)
-                task.task_state = state
         action.status = status
         action.updated_at = utcnow()
         if status in {ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value} and action.started_at is None:
@@ -744,7 +715,9 @@ class TaskRepository:
             ApprovalRequest.decided_at: utcnow(),
             ApprovalRequest.completed_at: utcnow(),
         }, synchronize_session=False)
-        if (task.task_state or {}).get("worktree_path"):
+        from aiive.task_runtime.workspace import local_workspace
+
+        if local_workspace(task):
             from aiive.tools.shell_sessions import cancel_task_sessions
 
             cancel_task_sessions(task.id)
@@ -788,7 +761,6 @@ class TaskRepository:
         return {
             "id": task.id,
             "thread_id": task.thread_id,
-            "task_type": task.task_type,
             "title": task.title,
             "goal": task.goal,
             "status": task.status,
@@ -817,7 +789,6 @@ class TaskRepository:
         result: dict[str, Any] = {
             "id": task.id,
             "thread_id": task.thread_id,
-            "task_type": task.task_type,
             "title": task.title,
             "goal": task.goal,
             "status": task.status,

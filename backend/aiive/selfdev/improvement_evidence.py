@@ -336,7 +336,7 @@ class EvidenceCollector:
             if not detail:
                 detail = f"task ended {task.status}"
             signature = normalize_signature(detail)
-            capability = _text(task.task_type, 64) or "general"
+            capability = "task_goal"
             items.append(EvidenceItem(
                 evidence_id=f"agent_task:{task.id}",
                 category=CATEGORY_TASK,

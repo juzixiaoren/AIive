@@ -58,7 +58,6 @@ def _goal(db: Session, thread_id: str, steps: list[dict[str, Any]]) -> str:
         thread_id=thread_id,
         goal="状态一致性测试",
         title="状态一致性测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )

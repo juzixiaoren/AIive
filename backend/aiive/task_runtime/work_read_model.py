@@ -674,7 +674,6 @@ class WorkReadModel:
         return {
             "task_id": task.id,
             "title": task.title,
-            "task_type": task.task_type,
             "task_status": task.status,
             "bucket": bucket,
             "bucket_reason": reason,
@@ -756,7 +755,7 @@ class WorkReadModel:
     def _load_task(self, task_id: str, *, detail: bool = False) -> AgentTask:
         columns = TASK_VISIBILITY_COLUMNS
         if detail:
-            columns = (*columns, AgentTask.title, AgentTask.task_type, AgentTask.status,
+            columns = (*columns, AgentTask.title, AgentTask.status,
                        AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error)
         task = self.db.query(AgentTask).options(load_only(*columns)).filter(AgentTask.id == task_id).one_or_none()
         if task is None:
@@ -1048,7 +1047,6 @@ class WorkReadModel:
             for k in (
                 "task_id",
                 "title",
-                "task_type",
                 "task_status",
                 "created_at",
                 "updated_at",

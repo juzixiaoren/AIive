@@ -551,7 +551,7 @@ def _seed_running_action(db, capability_id: str):
     """造一条运行中的 Task/Run/Action，验证占用检查与派发拒绝。"""
     db.add(Thread(id="thread-lifecycle", title="lifecycle"))
     task = AgentTask(
-        id="task-lifecycle", thread_id="thread-lifecycle", task_type="general",
+        id="task-lifecycle", thread_id="thread-lifecycle",
         title="running task", goal="use capability", status="running",
         executor_type="agent", priority=0,
         task_brief={"allowed_capabilities": [capability_id]},

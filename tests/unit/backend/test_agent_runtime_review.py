@@ -203,6 +203,11 @@ def test_token_budget_preflights_and_delivers_unmetered_continued_report(db_sess
         "scope": {"allowed_capabilities": ["get_runtime_identity"]},
     })
     task.usage = {**task.usage, "prompt_tokens": 280_000}
+    from aiive.tools.registry import get_tool_registry
+    from aiive.task_runtime.tool_injection import merge_state, record_definition
+
+    definition = get_tool_registry().definition("get_runtime_identity")
+    task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
     model = Mock()
     model.bind_tools.return_value.invoke.return_value = AIMessage(
         content="", tool_calls=[{"id": "clock", "name": proposal_function_name("get_runtime_identity"),

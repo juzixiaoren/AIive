@@ -270,10 +270,11 @@ def _build_task(
     report_usage = (task.report or {}).get("report_usage") or {}
     token_usage = sum(part.get(key, 0) for part in (usage, report_usage)
                       for key in ("prompt_tokens", "completion_tokens"))
+    family = family_for(" ".join((task.goal, *(action.capability_id.replace("_", " ") for action in actual))))
     return ExperienceEpisode(
         id=identity, kind="task", source_id=task.id, thread_id=task.thread_id,
         parent_id=stable_id("turn", task.source_turn_record_id) if task.source_turn_record_id else None,
-        task_type=task.task_type, family=family_for(task.goal, task.task_type), outcome=outcome,
+        task_type=family, family=family, outcome=outcome,
         refs={"run_ids": [run.id for run in runs], "action_ids": [action.id for action in actions],
               "task_event_ids": [event.id for event in events], "verification_event_id": proof.id if proof else None,
               "evidence_ids": [item.id for item in reader.evidence(task.id)],

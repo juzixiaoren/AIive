@@ -3,7 +3,6 @@ import {
   buckets,
   deviceLabel,
   statusLabel,
-  taskTypeLabel,
   type Attention,
   type Bucket,
 } from "../../../../shared/work/types";
@@ -153,7 +152,7 @@ function WorkDetail({
     <div className="mobile-detail">
       <section>
         <small>
-          {taskTypeLabel(task.task_type)} · {statusLabel(task.task_status)}
+          {statusLabel(task.task_status)}
         </small>
         <h1>{task.title}</h1>
         <p>{task.goal}</p>

@@ -116,17 +116,12 @@ def test_explicit_allowlist_list_read_progress_and_main(files, db_session):
 
 
 @pytest.mark.parametrize("skill", ["document_processing", "web_research", ""])
-def test_no_grant_or_wrong_skill_cannot_read(files, db_session, skill):
+def test_missing_grant_cannot_be_supplied_by_skill(files, db_session, skill):
     (a, _), main = files
     task, worker = task_for(db_session, main, skill=skill, goal="attachment " + a.id)
     assert task.task_state["required_attachment_ids"] == []  # Goal text grants nothing.
-    if skill == "document_processing":
-        assert invoke_test_tool(tools.ListThreadAttachmentsTool, ctx=worker)["attachments"] == []
-        error = "attachment_not_authorized"
-    else:
-        with pytest.raises(ValueError, match="attachment_skill_required"):
-            invoke_test_tool(tools.ListThreadAttachmentsTool, ctx=worker)
-        error = "attachment_skill_required"
+    assert invoke_test_tool(tools.ListThreadAttachmentsTool, ctx=worker)["attachments"] == []
+    error = "attachment_not_authorized"
     with pytest.raises(ValueError, match=error):
         invoke_test_tool(tools.ReadAttachmentTool, a.id, ctx=worker)
     with pytest.raises(ValueError, match=error):
@@ -363,7 +358,8 @@ def test_structured_required_ids_drive_full_completion(files, db_session, finish
         agent_executor=SequenceAgent(
             ActionProposal(
                 decision="finish", report_status="succeeded", summary="完整分析"
-            )
+            ),
+            ActionProposal(decision="finish", report_status="partial", summary="还有附件待处理。"),
         ),
     ).run(task.id)
     assert result["status"] == ("succeeded" if finish_all else "partial")

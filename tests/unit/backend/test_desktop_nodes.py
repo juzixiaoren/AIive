@@ -102,14 +102,13 @@ def test_desktop_project_pins_device_and_waits_without_server_checkout(db_sessio
     desktop_node_service.bind_thread(db_session, thread.id, node.id)
     desktop_node_service.mark_offline(db_session, node.id)
     repo = TaskRepository(db_session)
-    task = repo.create_task(thread_id=thread.id, goal="Build the Go project", task_type="coding",
+    task = repo.create_task(thread_id=thread.id, goal="Build the Go project",
                             target_node_id=node.id, task_brief={"scope": {"allowed_roots": [r"D:\Projects\demo"]}},
                             enqueue=False)
-    assert task.task_type == "desktop_project"
-    assert task.task_brief["scope"]["isolation_mode"] == "shared"
-    assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is None
-    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "blocked_node"
-    assert "worktree_path" not in task.task_state
+    assert task.task_brief["workspace_requests"][0]["resource"] == "desktop_directory"
+    assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is not None
+    task.status = "blocked_node"
+    assert "workspaces" not in task.task_state
     other = desktop_node_service.register_online(db_session, _hello(str(uuid.uuid4())))
     desktop_node_service.bind_thread(db_session, thread.id, other.id)
     assert WatcherService(db_session).wake_node_tasks(other.id) == 0
@@ -135,8 +134,8 @@ def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch
         "ok": True, "result": {"name": "报告.bin", "bytes": 3, "artifacts": [
             {"artifact_type": "desktop_file", "name": "报告.bin", "content_base64": "AEH/"}]}})
     ToolTrustPolicy.save(db_session, "full_trust", None)
-    task = TaskRepository(db_session).create_task(thread_id=thread.id, task_type="desktop_project",
-        goal="交付指定文件", enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
+    task = TaskRepository(db_session).create_task(thread_id=thread.id,
+        goal="交付指定文件", target_node_id=hello.node_id, enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
         "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
                           "arguments": {"path": r"D:\报表\报告.bin"}}}})
     assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "succeeded"

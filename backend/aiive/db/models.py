@@ -1762,7 +1762,6 @@ class AgentTask(Base):
     source_turn_record_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("turn_records.id", ondelete="SET NULL"), nullable=True
     )
-    task_type: Mapped[str] = mapped_column(String(64), nullable=False, default="general")
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")

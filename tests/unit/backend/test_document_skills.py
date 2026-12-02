@@ -34,7 +34,7 @@ def _write_docx(path, paragraphs: list[str]) -> None:
 def test_builtin_skill_catalog_is_ready_and_backed_by_skill_files() -> None:
     skills = list_skills()
     assert {skill.skill_id for skill in skills} == {
-        "document_processing", "web_research", "knowledge_base", "mcp_management",
+        "document_processing", "web_research", "knowledge_base", "mcp_management", "protected_source_delivery",
     }
     web = get_skill("web_research")
     assert web is not None and web.requires_network is True
@@ -130,11 +130,12 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
     task = db_session.get(AgentTask, result["result"]["task_id"])
     assert task is not None
     scope = task.task_brief["scope"]
-    assert scope["allow_network"] is True
+    assert scope["allow_network"] is False
     assert scope["allowed_capabilities"] == []
     assert scope["capability_policy"] == "unified"
     messages, snapshot, _refs = TaskContextAssembler(db_session).messages(
         task, [{"capability_id": "web_search"}],
     )
-    assert snapshot["skill"]["skill_id"] == "web_research"
-    assert "Active Skill: 联网研究" in messages[0]["content"]
+    assert snapshot["skills"][0]["skill_id"] == "web_research"
+    assert "联网研究" in messages[1]["content"]
+    assert "Active Skill" not in messages[0]["content"]

@@ -6,9 +6,9 @@
 
 ## 当前 Worker 工作流
 
-一般开发使用 `delegate_task(task_type="coding")`，并通过 `allowed_roots` 指定项目根。AIive 自身改动使用 `self_improvement` 或 `selfdev`。管理端 `POST /api/selfdev/repair` 返回 HTTP 202 和任务 ID。接受改进候选也会创建 Worker 任务并传入验收标准与证据。
+开发与 AIive 修复使用同一个 Worker。用 workspace_requests 指定 Git 仓库或目录；allowed_roots 保存用户授权的项目根。AIive 自身改动必须使用受保护仓库的隔离副本。管理端 POST /api/selfdev/repair 返回 HTTP 202 和任务 ID。Worker 可按需加载 protected_source_delivery Skill。
 
-Task Runtime 优先创建 Git worktree，缺少 Git 元数据时创建文件系统副本。Worker 在同一目录调用 `run_shell`、`read_file`、`edit_file`、`write_file` 和 `apply_patch`。任务目录内的这些调用无需人工审批。后台 Bash 会话通过 `shell_session` 查询、续读或取消。终态工作区默认保留七天，清理前将变更文件和删除清单归档为任务 Artifact。
+Workspace Manager 创建 Git worktree 或请求的目录快照。Worker 在同一目录发现并调用文件工具。受保护工作区的 Shell 限于只读操作，测试与构建由候选验证工具运行。终态隔离副本默认保留七天，清理前将变更文件和删除清单归档为 Artifact。
 
 SelfDev 保存创建工作区时的活跃版本信息。Worker 用当前代码和测试错误迭代，`run_selfdev_repair` 冻结工作区并验证非活跃槽位。定向测试和 SafetyGate 通过后才登记可晋升的候选指纹。发布和回滚仍使用现有发布流程。
 

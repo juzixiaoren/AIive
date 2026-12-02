@@ -1,7 +1,7 @@
 """长期目标生命周期：提案确认、步骤推进、定时触发、沉默策略与完成校验。
 
 设计约束（复用优先）：
-- 目标本身仍是一条 AgentTask（task_type=long_term_goal），步骤存在 task_state["goal"]，
+- 目标本身仍是一条 AgentTask，步骤存在 task_state["goal"]，
   不新建任务引擎、不新增表；Checkpoint 继续保存 plan 快照，重启后可恢复。
 - 定时触发复用 AgentTaskWatch（time watcher）+ Outbox agent_task_run，唤醒幂等由
   watch 状态与 operation_id 双重保证。
@@ -20,7 +20,7 @@ from aiive.config import settings
 from aiive.db.models import AgentRun, AgentTask, AgentTaskWatch, Event, Thread
 from aiive.task_runtime.goal_plan import (
     FINISHED_STEP_STATES,
-    GOAL_TASK_TYPE,
+    has_goal_plan,
     GoalPlan,
     GoalStatus,
     GoalStep,
@@ -61,7 +61,7 @@ class GoalService:
     # ------------------------------------------------------------------
     @staticmethod
     def is_goal_task(task: AgentTask) -> bool:
-        return task.task_type == GOAL_TASK_TYPE and isinstance((task.task_state or {}).get("goal"), dict)
+        return "goal" in (task.task_state or {})
 
     def load_plan(self, task: AgentTask) -> GoalPlan | None:
         from aiive.task_runtime.read_repository import TaskReadRepository
@@ -110,7 +110,6 @@ class GoalService:
             # 规则从提案时刻开始生效：避免确认后到首次扫描之间的事件被漏掉。
             step.armed_at = _iso(now)
         self._record_plan_sources(task, raw_plan)
-        task.task_type = GOAL_TASK_TYPE
         task.task_state = self._state_with_plan(task, plan)
         self.repo.transition_task(
             task, TaskStatus.BLOCKED_USER.value,
@@ -973,7 +972,7 @@ class GoalService:
     def scan_due_reminders(self, *, now: datetime | None = None, limit: int = 50) -> int:
         now = now or utcnow()
         tasks = self.db.query(AgentTask).filter(
-            AgentTask.task_type == GOAL_TASK_TYPE,
+            has_goal_plan(),
             AgentTask.status == TaskStatus.BLOCKED_USER.value,
             AgentTask.wake_at.is_not(None),
             AgentTask.wake_at <= now,

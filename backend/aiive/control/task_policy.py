@@ -33,7 +33,7 @@ class TaskPolicyEngine:
         trust: ToolTrustPolicy | None = None,
         workspace_root: str | None = None,
         canonical_source_root: str = "",
-        selfdev: bool = False,
+        protected_workspace: bool = False,
     ) -> ActionPolicyDecision:
         if registration is None:
             return ActionPolicyDecision("block", "unknown_capability")
@@ -54,6 +54,11 @@ class TaskPolicyEngine:
             if not cwd or not scope.allowed_roots:
                 return ActionPolicyDecision("block", "shell_requires_scoped_cwd")
             verdict = classify_shell_command(command, windows_shell=remote and bool(ntpath.splitdrive(cwd)[0]))
+            if not remote and arguments.get("env") and (
+                not isinstance(arguments["env"], dict)
+                or any(key not in scope.env for key in arguments["env"])
+            ):
+                return ActionPolicyDecision("block", "shell_environment_not_in_task_scope")
             if verdict.uses_network and not scope.allow_network:
                 return ActionPolicyDecision("block", "network_access_not_in_task_scope")
             violations, dynamic = shell_path_violations(
@@ -66,8 +71,8 @@ class TaskPolicyEngine:
             if violations:
                 detail = ",".join(violations[:3])
                 return ActionPolicyDecision("block", f"shell_path_outside_task_scope:{detail}", "shell_path_outside_task_scope")
-            if selfdev and (remote or dynamic or not verdict.read_only or arguments.get("background") or arguments.get("env")):
-                return ActionPolicyDecision("block", "selfdev_shell_requires_read_only_command")
+            if protected_workspace and (remote or dynamic or not verdict.read_only or arguments.get("background") or arguments.get("env")):
+                return ActionPolicyDecision("block", "protected_workspace_shell_requires_read_only_command")
             if dynamic and (trust or ToolTrustPolicy()).mode != "full_trust":
                 return ActionPolicyDecision("approval", "shell_dynamic_path_requires_approval")
         if reason := (trust or ToolTrustPolicy()).approval_reason(registration, arguments):

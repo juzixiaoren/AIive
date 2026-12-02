@@ -89,7 +89,7 @@ class TaskBudget(BaseModel):
         description="单次 Run 的 Action 批大小上限；本轮能力发现也占一个批位置。任务总 Action 上限见 max_actions。",
     )
     max_tool_failures: int | None = Field(
-        default=settings.aiive_worker_default_max_tool_failures, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"],
+        default=None, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"],
         description="累计工具执行失败次数上限；审批等待、取消、前置条件失效和执行结果未知不计入。",
     )
     max_total_tokens: int | None = Field(
@@ -130,10 +130,80 @@ class TaskScopeModel(BaseModel):
     allowed_hosts: list[str] = Field(default_factory=list, max_length=64)
     allow_network: bool = False
     allow_secrets: bool = False
-    isolation_mode: Literal["shared", "git_worktree"] = "shared"
     env: dict[str, str | None] = Field(default_factory=dict)
-    # unified：不按任务类型/技能收窄能力面；restricted：allowed_capabilities 为授权白名单。
-    capability_policy: Literal["unified", "restricted"] = "restricted"
+    capability_policy: Literal["unified", "restricted"] = "unified"
+
+
+class WorkspaceRequest(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    resource: Literal["directory", "git_repository", "desktop_directory"]
+    root: str = Field(min_length=1, max_length=4096)
+    isolation: Literal["shared", "git_worktree", "snapshot"] = "shared"
+    access: Literal["read_only", "read_write"] = "read_only"
+
+
+ReferenceId = Annotated[str, Field(min_length=1, max_length=36)]
+
+
+class HandoffReference(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    kind: Literal["message", "evidence", "artifact"]
+    id: ReferenceId
+
+
+class HandoffNote(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(min_length=1, max_length=600)
+    sources: list[HandoffReference] = Field(default_factory=list, max_length=3)
+
+
+class HandoffContext(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    decisions: list[HandoffNote] = Field(default_factory=list, max_length=8)
+    relevant_facts: list[HandoffNote] = Field(default_factory=list, max_length=8)
+    user_constraints: list[HandoffNote] = Field(default_factory=list, max_length=8)
+    rejected_alternatives: list[HandoffNote] = Field(default_factory=list, max_length=8)
+    previous_attempts: list[HandoffNote] = Field(default_factory=list, max_length=8)
+    references: list[HandoffReference] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def bound_size(self) -> "HandoffContext":
+        if len(self.model_dump_json()) > 12000:
+            raise ValueError("handoff_context_too_large")
+        return self
+
+
+class VerificationCriterion(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    id: Annotated[str, Field(min_length=1, max_length=64)]
+    description: str = Field(min_length=1, max_length=1000)
+    verification: Literal["evidence", "artifact", "tool_result", "test"]
+    required: bool = True
+    capability_id: str = Field(default="", max_length=255)
+
+
+class VerificationContract(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    criteria: list[VerificationCriterion] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def unique_ids(self) -> "VerificationContract":
+        if len({item.id for item in self.criteria}) != len(self.criteria):
+            raise ValueError("verification_criterion_ids_must_be_unique")
+        return self
+
+
+class VerificationClaim(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    criterion_id: str = Field(min_length=1, max_length=64)
+    refs: list[ReferenceId] = Field(min_length=1, max_length=10)
 
 
 class TaskBrief(BaseModel):
@@ -145,6 +215,10 @@ class TaskBrief(BaseModel):
     required_capabilities: list[str] = Field(default_factory=list, max_length=128)
     scope: TaskScopeModel = Field(default_factory=TaskScopeModel)
     initial_input: dict[str, Any] = Field(default_factory=dict)
+    workspace_requests: list[WorkspaceRequest] = Field(default_factory=list, max_length=8)
+    skill_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=6)
+    handoff_context: HandoffContext = Field(default_factory=HandoffContext)
+    verification_contract: VerificationContract = Field(default_factory=VerificationContract)
 
 
 class WorkContinuation(BaseModel):
@@ -167,6 +241,7 @@ class ActionProposal(BaseModel):
 
     decision: Literal[
         "action", "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
+        "search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message",
     ]
     capability_id: str = ""
     descriptor_hash: str = ""
@@ -184,6 +259,12 @@ class ActionProposal(BaseModel):
     report_status: Literal["succeeded", "partial", "failed"] = "succeeded"
     risks: list[ReportNote] = Field(default_factory=list, max_length=16)
     unresolved: list[ReportNote] = Field(default_factory=list, max_length=16)
+    verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=16)
+    skill_id: str = Field(default="", max_length=128)
+    handoff_update: HandoffContext | None = None
+    reference_id: str = Field(default="", max_length=36)
+    offset: int = Field(default=0, ge=0, le=100_000)
+    workspace_request: WorkspaceRequest | None = None
     question: str = ""
     watch: dict[str, Any] = Field(default_factory=dict)
 
@@ -199,10 +280,18 @@ class ActionProposal(BaseModel):
             raise ValueError("ask_user decision requires question")
         if self.decision == "watch" and not self.watch:
             raise ValueError("watch decision requires watch config")
-        if self.decision == "search_capabilities" and not self.query.strip():
+        if self.decision in {"search_capabilities", "search_skills"} and not self.query.strip():
             raise ValueError("search_capabilities decision requires query")
         if self.decision == "describe_capability" and not self.capability_id.strip():
             raise ValueError("describe_capability decision requires capability_id")
+        if self.decision in {"load_skill", "unload_skill"} and not self.skill_id.strip():
+            raise ValueError("skill decision requires skill_id")
+        if self.decision == "read_handoff_message" and not self.reference_id:
+            raise ValueError("message reference required")
+        if self.decision == "update_handoff" and self.handoff_update is None:
+            raise ValueError("update_handoff requires handoff_update")
+        if self.decision == "request_workspace" and self.workspace_request is None:
+            raise ValueError("request_workspace requires workspace_request")
         return self
 
 

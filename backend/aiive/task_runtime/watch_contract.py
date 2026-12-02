@@ -37,7 +37,8 @@ class TimeConfig(BaseModel):
 class FileConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    path: str = Field(min_length=1, description="Absolute path in an allowed root on the backend host.")
+    path: str = Field(min_length=1, description="Absolute path in an authorized workspace.")
+    location: Literal["backend", "desktop"] | None = None
     condition: Literal["exists", "missing", "changed"] = Field(
         default="changed", description="changed compares existence, size and modification time.",
     )

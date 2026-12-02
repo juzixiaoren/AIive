@@ -93,7 +93,7 @@ def _run_session(task_id: str, session_id: str) -> None:
         _save(state_path, {"status": "starting", "pid": os.getpid()})
         result = run_bash(
             spec["command"], cwd=spec["cwd"], timeout_seconds=spec["timeout"],
-            env=spec["env"], keep_logs=True,
+            env=spec["env"], keep_logs=True, task_scoped=True,
             cancel_check=lambda: (directory / "cancel").exists(),
             on_start=lambda paths: _save(
                 state_path, {"status": "running", "pid": os.getpid(), "streams": paths},

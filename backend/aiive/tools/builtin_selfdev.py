@@ -169,7 +169,10 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
             return {"ok": False, "error": result.get("detail", "publisher_request_failed")}
         return result
     except (httpx.HTTPError, ValueError):
-        return {"ok": False, "error": "github_publisher_unavailable", "recover_with": "get_task_pr_status"}
+        if payload is not None:
+            return {"ok": False, "error": "github_publication_unknown", "error_type": "execution_unknown",
+                    "side_effect_started": True, "outcome_known": False}
+        return {"ok": False, "error": "github_publisher_unavailable"}
 
 
 class PublishTaskPrTool(BaseTool):

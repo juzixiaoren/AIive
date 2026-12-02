@@ -96,6 +96,12 @@ def setup_job(db):
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}})
     claimed = ClaimedJob(str(uuid.uuid4()), "agent_task_run", {"task_id": task.id}, None, 0, 3, "claim", 1, "test")
     ensure_running_claim(claimed, db=db)
+    from aiive.task_runtime.tool_injection import merge_state, record_definition
+    from aiive.tools.registry import get_tool_registry
+
+    definition = get_tool_registry().definition("get_runtime_identity")
+    task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
+    db.commit()
     return task.id, claimed
 
 
@@ -503,7 +509,7 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
         registry.unregister(exporter)
 
 
-def test_worker_resident_stays_bound_during_embedding_failure(durable_db, monkeypatch, worker_discovery):
+def test_worker_discovers_tool_during_embedding_failure(durable_db, monkeypatch, worker_discovery):
     from sqlalchemy.orm import Session
 
     from aiive.tools.registry import get_tool_registry
@@ -526,7 +532,8 @@ def test_worker_resident_stays_bound_during_embedding_failure(durable_db, monkey
     durable_db.expire_all()
     task = durable_db.get(AgentTask, task_id)
     assert task.status == "succeeded"
-    assert proposal_function_name("list_reminders") in model.bound_names[0]
+    assert proposal_function_name("list_reminders") not in model.bound_names[0]
+    assert proposal_function_name("list_reminders") in model.bound_names[1]
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).one().status == "succeeded"
 
 

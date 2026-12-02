@@ -37,7 +37,6 @@ def test_packaged_catalog_loads_and_has_audit_identity() -> None:
     assert {
         "agent.task_terminal_review",
         "task_runtime.worker_system",
-        "task_runtime.selfdev_delivery",
         "task_runtime.task_context",
         "task_runtime.task_report",
         "task_runtime.evidence_summary",

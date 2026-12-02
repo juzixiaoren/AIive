@@ -38,9 +38,11 @@ class RunShellTool(BaseTool):
             from aiive.tools.shell_sessions import start_session
 
             return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds), env or {})
+        if ctx and ctx.task_id and workspace is None:
+            env = {**ctx.workspace_env, **(env or {})}
         before = _stamp(workspace)
         result = run_bash(
-            command, cwd=cwd, timeout_seconds=timeout_seconds, env=env,
+            command, cwd=cwd, timeout_seconds=timeout_seconds, env=env, task_scoped=bool(ctx and ctx.task_id),
             cancel_check=_cancel_check(_execution) if _execution else None,
         )
         if before is not None:

@@ -373,7 +373,7 @@ Worker 的 `search_mcp` 同时返回官方 Registry 和内置候选。远端检�
 
 Shell 的默认 cwd 为任务工作区，也可选择明确授权的其他目录。路径策略检查显式参数和重定向目标，识别空设备；这层静态检查不提供操作系统级沙箱。需要隔离不可信命令时应使用独立服务用户或容器。
 
-Worker 将确定性 Action 失败的类别、原因、资源指纹和尝试次数写入任务状态。首次拒绝返回具体原因；相同阻碍再次出现时以 `repeated_action_failure` 结束并交付部分报告。成功进展清除连续失败状态。未知外部结果继续走既有对账路径。
+持久 Worker 按目标动态加载工具和 Skill。任务通过资源请求声明 Workspace，通过 Scope 授权操作，通过验收契约提交可追溯的 Evidence。失败回执支持调整方案，重复失败只阻挡同一 Action 的重放。未知副作用进入对账。详见 [持久任务 Worker](docs/architecture/persistent_worker.md)。
 - `search_mcp` — 搜索 MCP 候选服务器
 - `install_mcp_sandbox` — 安装到沙箱
 - `plan_capability` — 分析目标 → 搜索 → 评估风险 → 生成计划

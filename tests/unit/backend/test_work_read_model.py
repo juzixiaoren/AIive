@@ -10,7 +10,6 @@ def project(status="queued", goal=None, events=None, approvals=None, actions=Non
         id="t",
         thread_id="thread",
         title="task",
-        task_type="general",
         status=status,
         task_state={"goal": goal} if goal else {},
         target_node_id=None,

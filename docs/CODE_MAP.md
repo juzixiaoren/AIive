@@ -131,7 +131,7 @@
 
 Main Agent 通过 `runtime/turn_tool_surface.py::build_turn_tool_registry` 绑定任务元工具、附件、提醒、记忆、遗忘和 `notify_user`。有未关闭问题时追加 `answer_goal_question`。Schema 与 Token 预算同源。
 
-持久任务 Worker 使用 **Tool Discovery V2**。小目录（最多 12 个且满足定义预算）直接绑定授权工具。较大目录先绑定常驻能力，`task_search_capabilities` 对当前快照执行 Exact + BM25 + 可选 Dense 的 RRF 排序，返回 Namespace 与工具摘要，同时自动保存最多五个可绑定的定义引用。`task_describe_capability` 用于单独加载与刷新。`task_runtime/tool_injection.py` 从当前执行视图重建 Schema，经 `WorkerFunctions` 的 `in_scope` 检查后生成 `propose_*`。Broker 继续执行 Scope、Policy、审批、资源锁和契约指纹校验。详见 [工具注入方案分析](architecture/工具注入方案分析.md)。
+持久任务 Worker 使用 **Tool Discovery V2**。所有目录先绑定统一的常驻读取能力，`task_search_capabilities` 对当前快照执行 Exact + BM25 + 可选 Dense 的 RRF 排序，返回 Namespace 与工具摘要，同时自动保存最多五个可绑定的定义引用。`task_describe_capability` 用于单独加载与刷新。`task_runtime/tool_injection.py` 从当前执行视图重建 Schema，经 `WorkerFunctions` 的 `in_scope` 检查后生成 `propose_*`。Broker 继续执行 Scope、Policy、审批、资源锁和契约指纹校验。详见 [持久任务 Worker](architecture/persistent_worker.md) 和 [工具注入方案分析](architecture/工具注入方案分析.md)。
 
 ### 2.3 记忆系统
 

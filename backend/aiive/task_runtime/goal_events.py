@@ -20,7 +20,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentTask, OutboxJob
-from aiive.task_runtime.goal_plan import GOAL_TASK_TYPE
+from aiive.task_runtime.goal_plan import has_goal_plan
 from aiive.task_runtime.repository import utcnow
 from aiive.task_runtime.schemas import TaskStatus
 
@@ -92,7 +92,7 @@ def _bounded_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         key: value
         for key, value in data.items()
         if isinstance(value, (str, int, float, bool)) and key in {
-            "task_id", "status", "task_type", "run_id", "operation_id",
+            "task_id", "status", "run_id", "operation_id",
             "request_id", "goal", "title", "failure_reason", "reason",
         }
     }
@@ -103,7 +103,7 @@ def _bounded_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
 def has_active_goal_subscribers(db: Session, *, thread_id: str | None = None) -> bool:
     """是否存在可能订阅该事件的目标；无目标时不制造 Outbox 噪声。"""
     query = db.query(AgentTask.id).filter(
-        AgentTask.task_type == GOAL_TASK_TYPE,
+        has_goal_plan(),
         AgentTask.status.in_(tuple(ACTIVE_GOAL_STATES)),
     )
     if thread_id:
@@ -194,7 +194,9 @@ def event_from_job_payload(payload: dict[str, Any]) -> GoalEvent | None:
 
 def publish_task_terminal_event(db: Session, task: AgentTask, status: str) -> OutboxJob | None:
     """任务到达终态时发布事件；目标自身任务不发布，避免自激。"""
-    if task.task_type == GOAL_TASK_TYPE:
+    from aiive.task_runtime.goal_service import GoalService
+
+    if GoalService.is_goal_task(task):
         return None
     event_type = TASK_CANCELLED if status == TaskStatus.CANCELLED.value else TASK_COMPLETED
     return publish_goal_event(
@@ -206,7 +208,6 @@ def publish_task_terminal_event(db: Session, task: AgentTask, status: str) -> Ou
         payload={
             "task_id": task.id,
             "status": status,
-            "task_type": task.task_type,
             "title": task.title,
         },
     )

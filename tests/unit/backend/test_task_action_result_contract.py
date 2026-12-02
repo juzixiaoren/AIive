@@ -46,7 +46,6 @@ def _task(db_session, thread: Thread, capability_ids: list[str], roots: list[str
         thread_id=thread.id,
         goal="验证 Action 终态",
         title="Action 终态",
-        task_type="general",
         task_brief={"scope": scope},
         enqueue=False,
     )

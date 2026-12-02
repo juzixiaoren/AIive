@@ -21,7 +21,7 @@ from aiive.task_runtime.goal_events import ACTIVE_GOAL_STATES, GoalEvent
 from aiive.task_runtime.goal_plan import (
     FINISHED_STEP_STATES,
     dependencies_met,
-    GOAL_TASK_TYPE,
+    has_goal_plan,
     GoalPlan,
     GoalStatus,
     GoalStep,
@@ -102,7 +102,7 @@ class GoalTriggerService:
         acquire_forget_shared_lock(self.db)
         moment = now or utcnow()
         tasks = self.db.query(AgentTask).filter(
-            AgentTask.task_type == GOAL_TASK_TYPE,
+            has_goal_plan(),
             AgentTask.status.in_(tuple(ACTIVE_TASK_STATES)),
         ).order_by(AgentTask.updated_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
         fired = 0
@@ -176,7 +176,7 @@ class GoalTriggerService:
         acquire_forget_shared_lock(self.db)
         moment = utcnow()
         query = self.db.query(AgentTask).filter(
-            AgentTask.task_type == GOAL_TASK_TYPE,
+            has_goal_plan(),
             AgentTask.status.in_(tuple(ACTIVE_TASK_STATES)),
         )
         if event.thread_id:

@@ -97,7 +97,7 @@ def test_outbox_payload_contract_scrubs_all_job_types(db_session: Session) -> No
     thread_id = _thread(db_session)
     ev = _event(db_session, thread_id, "secret", _now())
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t",
+        id=_id(), thread_id=thread_id, title="t",
         goal="g", status="queued", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_now(),
     )
@@ -481,7 +481,7 @@ def _mk_task_with_children(
     db: Session, thread_id: str, *, task_at: datetime, child_at: datetime,
 ) -> tuple[str, str, str]:
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="task",
+        id=_id(), thread_id=thread_id, title="task",
         goal="goal", status="running", executor_type="llm", priority=0,
         task_brief={}, task_state={"evidence_id": "pending"},
         created_at=task_at,

@@ -20,7 +20,7 @@ from tests.unit.backend.test_turn_event_injection import _running_turn
 def goal(db, *, event_type=None):
     thread, turn, original = source(db)
     task = TaskRepository(db).create_task(thread_id=thread.id, goal="independent goal",
-        task_type="long_term_goal", source_turn_record_id=turn.id, enqueue=False)
+        source_turn_record_id=turn.id, enqueue=False)
     step = {"id": "next", "title": "next", "kind": "autonomous"}
     if event_type:
         step["trigger"] = {"kind": "event_condition", "event_types": [event_type]}
