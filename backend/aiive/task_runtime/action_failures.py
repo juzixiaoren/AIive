@@ -69,7 +69,7 @@ def _remote_observations(db: Session, task: AgentTask, node: str, args: dict[str
     ).where(
         AgentAction.task_id == task.id, AgentAction.target_node_id == node, AgentAction.status == "succeeded",
         AgentAction.capability_id == "desktop_fs_stat",
-        TaskEvidence.task_id == task.id, TaskEvidence.kind == "tool_result",
+        TaskEvidence.task_id == task.id, TaskEvidence.kind.in_(["tool_result", "desktop_reconciliation"]),
     ).order_by(AgentAction.sequence.desc()).limit(200))
     observations = {}
     for action, evidence in rows:

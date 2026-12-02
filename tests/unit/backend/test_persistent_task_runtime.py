@@ -1146,6 +1146,8 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
     def dispatch(**envelope):
         assert envelope["scope"]["allowed_roots"] == [root]
         called.append(envelope["capability_id"])
+        desktop_reconciliation_service.record_ack(db_session, node.id, envelope["action_id"], "started")
+        db_session.commit()
         return {"ok": True, "result": {"capability_id": envelope["capability_id"]}}
 
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", dispatch)

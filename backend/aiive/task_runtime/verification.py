@@ -87,7 +87,7 @@ def _test_passed(
         and not re.search(r"\b(?:ran 0 tests|no tests (?:ran|found)|0 tests (?:passed|run))\b", output, re.IGNORECASE)
         and bool(re.fullmatch(
             r"(?:python(?:3)? -m (?:pytest|unittest)|pytest|(?:npm|pnpm) (?:test|run test(?::[\w-]+)?)|"
-            r"node --test|cargo test|go test|dotnet test)(?: [\w./:=*+-]+)*", command,
+            + r"node --test|cargo test|go test|dotnet test)(?: [\w./:=*+-]+)*", command,
         ))
     )
 
@@ -220,7 +220,7 @@ def _resource_issues(task: AgentTask, db: Session | None = None) -> list[str]:
             ["promotion_requires_candidate_changes"] if initial.get("promote_requested") else [])
     from aiive.tools.shell_sessions import task_has_live_sessions
 
-    if task_has_live_sessions(task.id, workspace_id=workspace.get("workspace_id") or "backend"):
+    if task.id and task_has_live_sessions(task.id, workspace_id=workspace.get("workspace_id") or "backend"):
         return ["workspace_shell_session_active"]
     delivery = state.get("workspace_delivery") or {}
     digest = snapshot_hash(files)

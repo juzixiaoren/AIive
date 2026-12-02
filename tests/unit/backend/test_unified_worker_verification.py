@@ -138,8 +138,8 @@ def test_replay_distinguishes_transient_resources_and_changed_parameters(db_sess
     assert action_failures.previous_failure(db, task, key, args, None)["classification"] == "deterministic"
     path.write_text("changed", encoding="utf-8")
     assert action_failures.previous_failure(db, task, key, args, None) is None
-    action_failures.record_failure(db, task, action, "execution_failed", "connection reset", args, None,
-                                   {"error_type": "network_error"})
+    action_failures.record_failure(db, task, action, "execution_failed", "transport failed", args, None,
+                                   {"error_type": "execution_failed", "details": {"exception_type": "ConnectError"}})
     for changed in (action_failures.operation_key("read_file", args, "v2", {}, None),
                     action_failures.operation_key("read_file", {**args, "offset": 1}, "v1", {}, None)):
         assert action_failures.previous_failure(db, task, changed, args, None) is None

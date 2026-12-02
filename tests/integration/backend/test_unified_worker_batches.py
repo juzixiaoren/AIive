@@ -133,7 +133,11 @@ def test_failed_workspace_is_replaced_without_touching_independent_git_copies(db
     (residue / "incomplete.txt").touch()
     replacement = tmp_path / "working-docs"
     replacement.mkdir()
-    manager.request(task, run.id, WorkspaceRequest(root=str(replacement), resource="directory"), replace_id="docs")
+    manager.register_request(task, WorkspaceRequest(root=str(replacement), resource="directory"), replace_id="docs")
+    db_session.commit()
+    assert "docs" not in task.task_state["workspaces"]
+    # A different Run can recreate the registered request after interruption.
+    WorkspaceManager(db_session).ensure(task, run.id)
     assert not residue.exists()
     assert task.task_state["workspaces"]["docs"]["path"] == str(replacement)
     assert [item["root"] for item in task.task_brief["workspace_requests"]] == [str(repo_a), str(repo_b), str(replacement)]
@@ -149,7 +153,7 @@ def test_failed_workspace_is_replaced_without_touching_independent_git_copies(db
         **healthy, "plugin": {**healthy["plugin"], "status": "failed"},
     }}
     with pytest.raises(ValueError, match="failed_unused"):
-        manager.request(task, run.id, WorkspaceRequest(root=str(replacement), resource="directory"), replace_id="plugin")
+        manager.register_request(task, WorkspaceRequest(root=str(replacement), resource="directory"), replace_id="plugin")
     manager.ensure(task, run.id)
     (a / "item.txt").write_text("first change to archive", encoding="utf-8")
     task.status = "succeeded"
@@ -244,3 +248,26 @@ def test_unknown_action_holds_other_actions_until_reconciled(db_session, tmp_pat
     assert (tmp_path / "remaining.txt").read_text() == "still runs"
     assert db_session.query(AgentRun).filter_by(task_id=task.id).count() == 2
     assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_unknown").count() == 1
+
+
+
+def test_worker_can_replace_failed_request_and_immediately_use_it(db_session, tmp_path):
+    missing, good = tmp_path / "missing", tmp_path / "good"
+    good.mkdir()
+    (good / "item.txt").write_text("replacement data", encoding="utf-8")
+    task = make_task(db_session, (missing, good), (request(missing, "files"),))
+
+    def propose_replacement():
+        assert task.task_state["workspaces"]["files"]["status"] == "failed"
+        return [("task_request_workspace", {
+            "replace_workspace_id": "files",
+            "workspace_request": request(good, "files"),
+        })]
+
+    result = runtime(db_session, propose_replacement, *describe("read_file"), [
+        call("read_file", "files", path="item.txt"),
+    ], FINISH).run(task.id)
+    assert result["status"] == "succeeded"
+    row, = actions(db_session, task.id)
+    assert _result(db_session, row)["content"] == "replacement data"
+    assert task.task_brief["workspace_requests"] == [request(good, "files")]

@@ -253,9 +253,9 @@ class WorkspaceManager:
                if request.resource == "git_repository" or isolated else {}),
         }
 
-    def request(
-        self, task: AgentTask, run_id: str, request: WorkspaceRequest, *, replace_id: str | None = None,
-    ) -> dict[str, Any]:
+    def register_request(
+        self, task: AgentTask, request: WorkspaceRequest, *, replace_id: str | None = None,
+    ) -> WorkspaceRequest:
         from sqlalchemy import or_
         from aiive.db.models import AgentAction
 
@@ -296,9 +296,7 @@ class WorkspaceManager:
             }}
         task.task_brief = brief.model_dump(mode="json")
         task.target_node_id = node_id
-        self.ensure(task, run_id, saved.workspace_id)
-        record = local_workspace(task, saved.workspace_id)
-        return {"workspace_request": saved.model_dump(mode="json"), "workspace": record or None}
+        return saved
 
     @staticmethod
     def _discard_unused(task_id: str, identity: str, old: WorkspaceRequest) -> None:

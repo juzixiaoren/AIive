@@ -42,7 +42,7 @@ from aiive.task_runtime.tool_injection import (
     record_search,
 )
 from aiive.control.scope import TaskScope
-from aiive.task_runtime.workspace import WorkspaceManager
+from aiive.task_runtime.workspace import WorkspaceManager, local_workspace
 from aiive.tools.base import outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
 
@@ -646,9 +646,17 @@ class PersistentTaskRuntime:
                 current = self.repo.get_task(task.id, for_update=True)
                 if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
                     raise TaskNotRunnableError("workspace_request_owner_changed")
-                payload.update(WorkspaceManager(self.db).request(
-                    current, run.id, proposal.workspace_request, replace_id=proposal.replace_workspace_id,
-                ))
+                workspaces = WorkspaceManager(self.db)
+                request = workspaces.register_request(current, proposal.workspace_request,
+                                                      replace_id=proposal.replace_workspace_id)
+                payload["workspace_request"] = request.model_dump(mode="json")
+                # Recovery can provision the registered resource if this Run stops before creation.
+                self.db.commit()
+                current = self.repo.get_task(task.id, for_update=True)
+                if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
+                    raise TaskNotRunnableError("workspace_request_owner_changed")
+                workspaces.ensure(current, run.id, request.workspace_id)
+                payload["workspace"] = local_workspace(current, request.workspace_id) or None
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             payload["error"] = str(error)[:600]
         self.repo.append_event(task.id, "worker_context", payload, visibility="internal", run_id=run.id)
@@ -1005,11 +1013,14 @@ class PersistentTaskRuntime:
             raise RuntimeError("task_or_action_disappeared_after_dispatch")
         self.db.refresh(refreshed_task)
         self.db.refresh(refreshed_action)
-        if refreshed_task.current_run_id != run.id or refreshed_action.status != ActionStatus.DISPATCHED.value:
+        if (refreshed_task.current_run_id != run.id or refreshed_action.execution_run_id != run.id
+                or refreshed_action.status not in {ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value}):
             raise TaskNotRunnableError("action_dispatch_owner_changed")
         task = refreshed_task
         action = refreshed_action
         outcome = action_outcome(result)
+        if outcome == "invalidated" and action.status == ActionStatus.RUNNING.value:
+            outcome = "failed"
         error_type = str(result.get("error_type", ""))
         if action.capability_id in {"publish_task_pr", "get_task_pr_status"} and outcome == "succeeded":
             payload = result.get("result") or {}
