@@ -198,6 +198,14 @@ class DesktopActionAck(BaseModel):
     status: Literal["received", "started"]
 
 
+_LEGACY_ERROR_CODES = frozenset({
+    "access_denied", "connection_error", "desktop_envelope_invalid", "desktop_node_offline",
+    "desktop_operation_timeout", "file_not_found", "invalid_arguments", "invalid_tool_arguments",
+    "main_loop_unavailable", "network_error", "network_timeout", "path_not_found", "permission_denied",
+    "rate_limited", "resource_busy",
+})
+
+
 def classify_pending_error(error: str, error_type: str = "", status: str = "", result: Any = None) -> str:
     """Preserve a Node error code, with a fallback for message-only v2 receipts."""
     if not error_type and isinstance(result, dict) and isinstance(result.get("error_type"), str):
@@ -212,7 +220,9 @@ def classify_pending_error(error: str, error_type: str = "", status: str = "", r
         return error_type
     if tag.startswith("precondition_"):
         return "precondition_failed"
-    if tag.isascii() and tag and (tag.isupper() or "_" in tag) and tag.replace("_", "").isalnum():
+    # Legacy message-only receipts only identify known tags and native errno codes.
+    if tag in _LEGACY_ERROR_CODES or (tag.startswith("E") and tag.isascii() and tag.isupper()
+                                     and tag.replace("_", "").isalnum()):
         return tag
     return "execution_failed"
 
