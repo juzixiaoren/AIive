@@ -166,6 +166,9 @@ class GetTaskStatusTool(BaseTool):
             gap = gap_evidence(db, task)
             if gap:
                 result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
+            pause = (task.task_state or {}).get("budget_pause")
+            if isinstance(pause, dict):
+                result["budget_pause"] = pause
             report = task.report or {}
             repair = next((action for action in reversed(detail["actions"])
                            if action["capability_id"] == "run_selfdev_repair"

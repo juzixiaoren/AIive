@@ -44,3 +44,40 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
         evidence = db.query(TaskEvidence).filter_by(task_id=task_id).all()
         assert {item.action_id for item in evidence} == {row.id for row in rows}
         assert {item.inline_payload["result"]["content"].strip() for item in evidence} == {"alpha", "beta"}
+
+
+def test_postgres_redacts_derived_capability_and_its_version(pg_session):
+    from aiive.db.models import Capability, CapabilityVersion, Event, Thread
+    from aiive.forget.content_scope import ContentScope
+    from aiive.forget.durable_sources import persist_sources
+    from aiive.task_runtime.repository import utcnow
+    from aiive.tools.derived_capabilities import load_json_transforms, scrub_derived_capabilities
+    from aiive.tools.registry import ToolRegistry, compute_descriptor_hash
+
+    thread = Thread(title="Derived tool")
+    pg_session.add(thread)
+    pg_session.flush()
+    event = Event(thread_id=thread.id, trace_id=thread.id, event_type="user_message", payload={"content": "counts"})
+    definition = {"description": "Count items", "expression": "length(items)", "language": "jmespath"}
+    digest = compute_descriptor_hash(definition)
+    name = f"json_transform:count_items:{digest}"
+    capability = Capability(capability_id=name, name="count_items", definition=definition,
+                            state="active", descriptor_hash=digest)
+    pg_session.add_all([event, capability])
+    pg_session.flush()
+    version = CapabilityVersion(capability_id=capability.id, version=digest, descriptor_hash=digest,
+                                definition_snapshot=definition, state="active")
+    pg_session.add(version)
+    persist_sources(pg_session, "capability", capability.id, {"source_event_id": event.id})
+    pg_session.commit()
+    registry = ToolRegistry()
+    load_json_transforms(pg_session, registry)
+    assert registry.get(name) is not None
+
+    scope = ContentScope("operation", "history_only", "event", utcnow(), event_ids={event.id})
+    assert scrub_derived_capabilities(pg_session, scope) == 1
+    pg_session.commit()
+    registry = ToolRegistry()
+    load_json_transforms(pg_session, registry)
+    assert registry.get(name) is None
+    assert capability.definition == {} and version.definition_snapshot == {}

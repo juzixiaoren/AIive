@@ -133,7 +133,7 @@ def transform_parents(db: Session, identities: Iterable[str]) -> list[tuple[str,
 
 
 def scrub_derived_capabilities(db: Session, scope: ContentScope) -> int:
-    from sqlalchemy import and_, or_
+    from sqlalchemy import and_, or_, select
     from aiive.db.forget_models import ContentProvenanceRef
 
     ref = ContentProvenanceRef
@@ -141,11 +141,10 @@ def scrub_derived_capabilities(db: Session, scope: ContentScope) -> int:
     matches = [and_(ref.source_type == kind, ref.source_id.in_(values)) for kind, values in sources.items() if values]
     if not matches:
         return 0
-    candidates = (
-        db.query(Capability).join(ref, ref.owner_id == Capability.id)
-        .filter(ref.owner_type == "capability", or_(*matches), Capability.capability_id.startswith(PREFIX))
-        .distinct().all()
-    )
+    owner_ids = select(ref.owner_id).where(ref.owner_type == "capability", or_(*matches))
+    candidates = db.query(Capability).filter(
+        Capability.id.in_(owner_ids), Capability.capability_id.startswith(PREFIX),
+    ).all()
     for row in candidates:
         row.capability_id = f"redacted_transform:{row.id}"
         row.name = "[redacted]"
