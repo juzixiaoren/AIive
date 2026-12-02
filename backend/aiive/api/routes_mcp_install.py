@@ -249,6 +249,7 @@ def list_installed_capabilities(db: Session = Depends(get_db)):
     try:
         caps = (
             db.query(Capability)
+            .filter(Capability.capability_id.like("mcp:%"))
             .order_by(Capability.updated_at.desc())
             .limit(50)
             .all()

@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     aiive_worker_default_max_actions: int = Field(default=24, ge=1, le=WORKER_BUDGET_LIMITS["max_actions"])
     aiive_worker_default_max_actions_per_run: int = Field(default=8, ge=1, le=WORKER_BUDGET_LIMITS["max_actions_per_run"])
     aiive_worker_default_max_total_tokens: int | None = Field(default=None, ge=1000, le=WORKER_BUDGET_LIMITS["max_total_tokens"])
-    aiive_worker_default_max_wall_time_seconds: int = Field(default=90 * 86400, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"])
+    aiive_worker_default_max_wall_time_seconds: int = Field(default=1800, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"])
     # 当前 Segment 历史量的密封阈值，实际取与全局输入上限一半的较小值。
     aiive_segment_seal_token_threshold: int = 64000
     # 内部分类/提取调用的 JSON mode。auto 遇到明确的不支持错误时回退为

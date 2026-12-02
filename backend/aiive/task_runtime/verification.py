@@ -140,23 +140,6 @@ def task_contract(task: AgentTask) -> VerificationContract:
     return VerificationContract.model_validate((task.task_brief or {}).get("verification_contract") or {})
 
 
-def deterministic_claims(db: Session, task: AgentTask, action: AgentAction) -> list[VerificationClaim]:
-    """An explicitly typed contract can be satisfied from the deterministic tool's own receipt."""
-    reader = TaskReadRepository(db)
-    claims = []
-    for criterion in task_contract(task).criteria:
-        if criterion.verification != "test" and (
-            criterion.verification != "tool_result" or criterion.capability_id != action.capability_id
-        ):
-            continue
-        for ref in action.evidence_refs or []:
-            identity = ref.get("evidence_id")
-            if identity and valid_verification_reference(reader, task.id, criterion, identity):
-                claims.append(VerificationClaim(criterion_id=criterion.id, refs=[identity]))
-                break
-    return claims
-
-
 def verification_report(task: AgentTask, claims: list[VerificationClaim]) -> list[dict[str, Any]]:
     criteria = {item.id: item for item in task_contract(task).criteria}
     return [{

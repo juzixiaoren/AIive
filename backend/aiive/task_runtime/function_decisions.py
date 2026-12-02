@@ -22,8 +22,10 @@ CONTROLS = {
     "task_search_skills": ("search_skills", ("query", "limit")),
     "task_load_skill": ("load_skill", ("skill_id",)),
     "task_unload_skill": ("unload_skill", ("skill_id",)),
+    "task_update_plan": ("update_plan", ("plan",)),
     "task_update_handoff": ("update_handoff", ("handoff_update",)),
     "task_request_workspace": ("request_workspace", ("workspace_request", "replace_workspace_id")),
+    "task_read_history": ("read_history", ("after_sequence",)),
     "task_read_handoff_message": ("read_handoff_message", ("reference_id", "offset")),
 }
 
@@ -55,7 +57,7 @@ class WorkerFunctions:
             return {key: definition for item in value.values() for key, definition in referenced_definitions(item).items()}
         for name, (_, keys) in CONTROLS.items():
             properties = {key: deepcopy(fields[key]) for key in keys}
-            required = [key for key in keys if key not in {"report_status", "risks", "unresolved", "namespace_ids", "limit", "verification_claims", "offset", "replace_workspace_id"}]
+            required = [key for key in keys if key not in {"report_status", "risks", "unresolved", "namespace_ids", "limit", "verification_claims", "offset", "replace_workspace_id", "after_sequence"}]
             definitions = referenced_definitions(properties)
             description = f"Task control: {CONTROLS[name][0]}. Produce a decision only."
             for key in ("question", "query", "capability_id", "skill_id"):
@@ -73,8 +75,12 @@ class WorkerFunctions:
                 description = "Search available Skills by topic or ID. Returns summaries."
             elif name in {"task_load_skill", "task_unload_skill"}:
                 description = "Start or stop including a Skill by ID. Skills provide instructions and recommendations."
+            elif name == "task_update_plan":
+                description = "Replace the optional working plan with a list of notes, or clear it with an empty list."
             elif name == "task_update_handoff":
                 description = "Replace Worker notes with bounded decisions and facts, citing visible source IDs."
+            elif name == "task_read_history":
+                description = "Read up to six visible events in task history after the given sequence, starting at zero."
             elif name == "task_read_handoff_message":
                 description = "Read a single declared handoff message using its reference ID and optional offset."
             elif name == "task_request_workspace":

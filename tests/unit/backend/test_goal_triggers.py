@@ -11,24 +11,14 @@ import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 
-import pytest
 
 from aiive.db.models import (
     AgentTask,
     AgentTaskEvent,
     AgentTaskWatch,
-    ContextSnapshot,
     Event,
-    LLMCall,
     OutboxJob,
     Thread,
-    TurnRecord,
-)
-from aiive.runtime.thread_state import ThreadState
-from aiive.task_runtime.goal_decision import (
-    SYSTEM_PROMPT,
-    GoalDecision,
-    GoalDecisionEngine,
 )
 from aiive.task_runtime.goal_plan import (
     GoalStepStatus,
@@ -42,8 +32,7 @@ from aiive.task_runtime.goal_service import GoalService
 from aiive.task_runtime.goal_trigger_service import GoalTriggerService
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import TaskStatus
-from aiive.worker.handlers_goal_triggers import handle_goal_trigger_decision
-from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
+from aiive.worker.outbox_dto import ClaimedJob
 from tests.support import ensure_running_claim
 
 JOB_TYPE = "goal_trigger_decision"
@@ -359,253 +348,6 @@ def test_scan_skips_running_task_without_losing_event(db_session) -> None:
 
 # ----------------------------------------------------------------------
 # 8. Handler：no_action 不改计划，但留下决策审计与完整 Trace
-# ----------------------------------------------------------------------
-def test_handler_no_action_keeps_plan_and_writes_trace(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    thread_id = _object_id(thread)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "later", "title": "稍后处理", "kind": "autonomous",
-         "trigger": {"kind": "once_at", "at": (utcnow() - timedelta(minutes=1)).isoformat()}},
-    ]))
-    GoalTriggerService(db_session).scan()
-    task_id = task.id
-    job = _jobs(db_session, task_id)[0]
-    claimed = _claimed(job)
-    trace_id = str(job.trace_id)
-    fake = _patch_llm(monkeypatch, {"action": "no_action", "reason": "时机不合适"})
-
-    result = handle_goal_trigger_decision(claimed)
-    assert result.outcome == HandlerOutcome.COMPLETED
-    assert len(fake.calls) == 1
-
-    plan = _plan_of(db_session, task_id)
-    assert plan.step("later").status == GoalStepStatus.PENDING.value
-    # confirm 时 revision 由 1 递增到 2；no_action 不得再改动计划版本。
-    assert plan.revision == 2
-    decisions = db_session.query(AgentTaskEvent).filter(
-        AgentTaskEvent.task_id == task_id,
-        AgentTaskEvent.event_type == "goal_decision",
-    ).all()
-    assert len(decisions) == 1
-
-    snapshot = db_session.query(ContextSnapshot).filter(ContextSnapshot.trace_id == trace_id).one()
-    assert snapshot.context_items[0]["role"] == "system"
-    assert SYSTEM_PROMPT[:20] in snapshot.context_items[0]["content"]
-    call = db_session.query(LLMCall).filter(LLMCall.trace_id == trace_id).one()
-    assert "长期目标守护进程" in (call.input_preview or "")
-    # 聊天时间线没有任何本轮内容：no_action 不打扰用户。
-    assert db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "llm_response",
-    ).count() == 0
-
-
-# ----------------------------------------------------------------------
-# 9. Handler：run_step 只入队一次，服务端复核依赖
-# ----------------------------------------------------------------------
-def test_handler_run_step_enqueues_single_agent_run(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "write", "title": "写总结", "kind": "autonomous",
-         "trigger": {"kind": "once_at", "at": (utcnow() - timedelta(minutes=1)).isoformat()}},
-    ]))
-    GoalTriggerService(db_session).scan()
-    task_id = task.id
-    claimed = _claimed(_jobs(db_session, task_id)[0])
-    _patch_llm(monkeypatch, {"action": "run_step", "step_id": "write", "reason": "到期"})
-
-    result = handle_goal_trigger_decision(claimed)
-    assert result.outcome == HandlerOutcome.COMPLETED
-
-    plan = _plan_of(db_session, task_id)
-    assert plan.step("write").status == GoalStepStatus.READY.value
-    assert _fresh(db_session, task_id).status == TaskStatus.QUEUED.value
-    runs = db_session.query(OutboxJob).filter(
-        OutboxJob.job_type == "agent_task_run",
-        OutboxJob.operation_id.like(f"agent_task_run:{task_id}:%"),
-    ).all()
-    assert len(runs) == 1
-
-
-# ----------------------------------------------------------------------
-# 10. Handler：modify_plan 走 GoalService.modify 的字段级校验
-# ----------------------------------------------------------------------
-def test_engine_modify_plan_applies_revision(db_session) -> None:
-    thread = _thread(db_session)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "a", "title": "A", "kind": "autonomous"},
-        {"id": "b", "title": "B", "kind": "autonomous"},
-    ]))
-    engine = GoalDecisionEngine(db_session)
-    decision = GoalDecision(
-        action="modify_plan",
-        plan_changes={"steps": [
-            {"id": "a", "title": "A2", "kind": "autonomous"},
-            {"id": "b", "title": "B", "kind": "autonomous"},
-        ]},
-        reason="调整",
-    )
-    outcome = engine.apply(
-        task_id=_object_id(task), step_id="a", trigger_key="", decision=decision,
-    )
-    assert outcome["status"] == "applied"
-    plan = _plan_of(db_session, task)
-    assert plan.revision == 3
-    assert plan.step("a").title == "A2"
-
-
-# ----------------------------------------------------------------------
-# 11. Handler：complete_goal 必须通过证据复核
-# ----------------------------------------------------------------------
-def test_complete_goal_requires_evidence(db_session) -> None:
-    thread = _thread(db_session)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "only", "title": "唯一步骤", "kind": "autonomous"},
-    ]))
-    goals = GoalService(db_session)
-    plan = goals.load_plan(_fresh(db_session, task))
-    plan.step("only").status = GoalStepStatus.DONE
-    plan.step("only").evidence_refs = []
-    goals.save_plan(_fresh(db_session, task), plan)
-    db_session.commit()
-
-    with pytest.raises(Exception) as missing:
-        goals.complete_goal(_object_id(task))
-    assert "goal_missing_evidence" in str(missing.value)
-
-    plan = goals.load_plan(_fresh(db_session, task))
-    plan.step("only").evidence_refs = ["ev-1"]
-    goals.save_plan(_fresh(db_session, task), plan)
-    db_session.commit()
-
-    detail = goals.complete_goal(_object_id(task))
-    assert detail["plan"]["status"] == "completed"
-    assert _fresh(db_session, task).status == TaskStatus.SUCCEEDED.value
-
-
-# ----------------------------------------------------------------------
-# 12. 主动消息：真实助手消息进入聊天时间线，而不是通知
-# ----------------------------------------------------------------------
-def test_ask_user_posts_real_assistant_message(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    thread_id = _object_id(thread)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "interview", "title": "模拟面试", "kind": "autonomous",
-         "trigger": {"kind": "once_at", "at": (utcnow() - timedelta(minutes=1)).isoformat()}},
-    ]))
-    GoalTriggerService(db_session).scan()
-    task_id = task.id
-    claimed = _claimed(_jobs(db_session, task_id)[0])
-    _patch_llm(monkeypatch, {
-        "action": "ask_user", "step_id": "interview",
-        "message": "今天的模拟面试到点了，现在开始吗？", "reason": "到期",
-    })
-
-    result = handle_goal_trigger_decision(claimed)
-    assert result.outcome == HandlerOutcome.COMPLETED
-
-    page = ThreadState(db_session).list_thread_messages_page(thread_id=thread_id)
-    contents = [item["content"] for item in page["messages"]]
-    assert "今天的模拟面试到点了，现在开始吗？" in contents
-    turn = db_session.query(TurnRecord).filter(TurnRecord.thread_id == thread_id).one()
-    assert turn.source == "runtime_event"
-    assert turn.status == "completed"
-    # 不是后台通知：没有 notification_created 事件。
-    assert db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "notification_created",
-    ).count() == 0
-    assert _plan_of(db_session, task_id).step("interview").status == GoalStepStatus.WAITING_USER.value
-
-
-# ----------------------------------------------------------------------
-# 13. 聊天不泄露系统提示词，Trace 保留完整输入
-# ----------------------------------------------------------------------
-def test_chat_hides_system_prompt_but_trace_keeps_it(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    thread_id = _object_id(thread)
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "msg", "title": "发消息", "kind": "autonomous",
-         "trigger": {"kind": "once_at", "at": (utcnow() - timedelta(minutes=1)).isoformat()}},
-    ]))
-    GoalTriggerService(db_session).scan()
-    job = _jobs(db_session, task.id)[0]
-    claimed = _claimed(job)
-    trace_id = str(job.trace_id)
-    _patch_llm(monkeypatch, {
-        "action": "send_message", "message": "提醒你下午三点有复盘。", "reason": "到期",
-    })
-    assert handle_goal_trigger_decision(claimed).outcome == HandlerOutcome.COMPLETED
-
-    page = ThreadState(db_session).list_thread_messages_page(thread_id=thread_id)
-    chat_text = "\n".join(item["content"] for item in page["messages"])
-    assert "提醒你下午三点有复盘。" in chat_text
-    assert "长期目标守护进程" not in chat_text
-    assert "goal_trigger_decision" not in chat_text
-
-    snapshot = db_session.query(ContextSnapshot).filter(ContextSnapshot.trace_id == trace_id).one()
-    trace_text = json.dumps(snapshot.context_items, ensure_ascii=False)
-    assert "长期目标守护进程" in trace_text
-    assert "trigger" in trace_text
-    decision_event = db_session.query(Event).filter(
-        Event.trace_id == trace_id, Event.event_type == "goal_trigger_decision",
-    ).one()
-    assert decision_event.payload["messages"][0]["role"] == "system"
-
-
-# ----------------------------------------------------------------------
-# 14. 前台 Turn 正在执行：主动消息延后，不并发写入；结束后按序补发
-# ----------------------------------------------------------------------
-def test_proactive_message_deferred_while_foreground_turn_runs(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    thread_id = _object_id(thread)
-    foreground = TurnRecord(
-        thread_id=thread_id, turn_id=str(uuid.uuid4()), turn_sequence=1,
-        status="running", source="user", request_fingerprint="fg",
-        lease_expires_at=utcnow() + timedelta(minutes=5),
-    )
-    db_session.add(foreground)
-    db_session.commit()
-    foreground_id = foreground.id
-
-    task = _confirmed(db_session, thread, _plan([
-        {"id": "push", "title": "主动提醒", "kind": "autonomous",
-         "trigger": {"kind": "once_at", "at": (utcnow() - timedelta(minutes=1)).isoformat()}},
-    ]))
-    GoalTriggerService(db_session).scan()
-    task_id = task.id
-    claimed = _claimed(_jobs(db_session, task_id)[0])
-    _patch_llm(monkeypatch, {"action": "send_message", "message": "该喝水了。", "reason": "到期"})
-
-    first = handle_goal_trigger_decision(claimed)
-    assert first.outcome == HandlerOutcome.RETRY_LATER
-    assert db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "llm_response",
-    ).count() == 0
-
-    stored = db_session.get(TurnRecord, foreground_id)
-    assert stored is not None
-    stored.status = "completed"
-    stored.lease_expires_at = None
-    db_session.commit()
-
-    second = handle_goal_trigger_decision(claimed)
-    assert second.outcome == HandlerOutcome.COMPLETED
-    replies = db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "llm_response",
-    ).all()
-    assert len(replies) == 1
-    proactive = db_session.query(TurnRecord).filter(
-        TurnRecord.thread_id == thread_id, TurnRecord.source == "runtime_event",
-    ).one()
-    assert proactive.turn_sequence == 2
-    # 重试不会重复插入同一条消息。
-    assert handle_goal_trigger_decision(claimed).outcome == HandlerOutcome.COMPLETED
-    assert db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "llm_response",
-    ).count() == 1
-
-
-# ----------------------------------------------------------------------
-# 15. 用户沉默只阻塞依赖它的步骤，独立步骤照常触发
 # ----------------------------------------------------------------------
 def test_user_silence_blocks_only_dependent_steps(db_session) -> None:
     thread = _thread(db_session)

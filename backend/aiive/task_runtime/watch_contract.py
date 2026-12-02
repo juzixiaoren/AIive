@@ -53,6 +53,21 @@ class NodeConfig(BaseModel):
     interval_seconds: int = Field(default=30, ge=5, le=3600)
 
 
+class EventConfig(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    event_type: Literal[
+        "task_completed", "task_cancelled", "knowledge_maintenance_completed", "knowledge_maintenance_failed",
+        "selfdev_repair_completed", "selfdev_repair_failed",
+    ]
+    status: Literal["succeeded", "failed", "partial", "cancelled"] | None = None
+    task_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+class EventWatch(WatchModel):
+    watch_type: Literal["event"]
+    config: EventConfig
+
+
 class TimeWatch(WatchModel):
     watch_type: Literal["time"]
     config: TimeConfig
@@ -68,4 +83,4 @@ class NodeWatch(WatchModel):
     config: NodeConfig = Field(default_factory=NodeConfig)
 
 
-WATCH_PROPOSAL = TypeAdapter(Annotated[TimeWatch | FileWatch | NodeWatch, Field(discriminator="watch_type")])
+WATCH_PROPOSAL = TypeAdapter(Annotated[TimeWatch | FileWatch | NodeWatch | EventWatch, Field(discriminator="watch_type")])

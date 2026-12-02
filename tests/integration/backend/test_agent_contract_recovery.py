@@ -1,6 +1,6 @@
 """Canonical contracts and real Outbox handler recovery (offline LLM boundary)."""
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 from datetime import timedelta
 import json
 from langchain_core.messages import AIMessage
@@ -168,11 +168,15 @@ def test_structural_exhaustion_real_handler(durable_db, monkeypatch, limit):
     task = durable_db.get(AgentTask, task_id)
     run = durable_db.get(AgentRun, task.current_run_id)
     calls = min(limit, 3)
-    assert task.status == "partial"
+    exhausted = limit <= 2
+    assert task.status == ("blocked_user" if exhausted else "partial")
     assert run.status == "completed" and run.lease_expires_at is None
-    assert task.report["stop_reason"] == ("model_call_budget_exhausted" if limit <= 2 else "agent_validation_exhausted")
+    if exhausted:
+        assert task.task_state["budget_pause"]["reason"] == "model_call_budget_exhausted"
+    else:
+        assert task.report["stop_reason"] == "agent_validation_exhausted"
     assert task.usage["model_calls"] == calls
-    assert len(model.messages) == calls + 1
+    assert len(model.messages) == calls + (0 if exhausted else 1)
     assert task.usage["prompt_tokens"] == calls * 10
     assert run.token_usage["total_tokens"] == calls * 15
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 0

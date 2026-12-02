@@ -7,7 +7,7 @@ from aiive.memory.memory_lifecycle_service import MemoryLifecycleService
 from aiive.memory.memory_write_service import MemoryWriteService
 from aiive.memory.memory_types import MemoryProposal, EvidenceItem
 from aiive.context.run_context import RunContext
-from aiive.db.models import MemoryRecord, MemoryLineage
+from aiive.db.models import MemoryLineage
 from aiive.api.routes_personal import list_personal_signals
 from aiive.forget.durable_sources import persist_sources, sources_visible
 
@@ -249,29 +249,6 @@ def test_evidence_capture_rechecks_sources_before_writing(db_session):
     assert db_session.query(TaskEvidence).count() == 0
 
 
-def test_goal_final_prompt_and_send_time_revalidation(db_session):
-    from tests.unit.backend.test_goal_event_sources import _confirmed, _plan, FakeLLM
-    from aiive.db.models import AgentTask
-    from aiive.task_runtime.goal_service import GoalService
-    from aiive.task_runtime.goal_decision import GoalDecisionEngine
-    thread, _, event = source(db_session)
-    rec = memory(db_session, event)
-    rec.content = "goal private marker"
-    task_id = _confirmed(db_session, thread.id, _plan([{"id": "next", "title": "next", "kind": "autonomous"}]))
-    task = db_session.get(AgentTask, task_id)
-    plan = GoalService(db_session).load_plan(task)
-    fake = FakeLLM()
-    engine = GoalDecisionEngine(db_session, fake)
-    context = engine.context(task, plan, plan.steps[0], {})
-    messages = engine.messages(context)
-    assert rec.content in str(messages)
-    shield(db_session, event)
-    decision, _ = engine.decide(messages, trace_id="audit")
-    assert decision.action == "no_action" and not fake.calls
-    context = engine.context(task, plan, plan.steps[0], {})
-    engine.decide(engine.messages(context), trace_id="audit2")
-    assert len(fake.calls) == 1
-    assert "goal private marker" not in str(fake.calls)
 
 
 @pytest.mark.parametrize("summary_mode", [True, False])

@@ -237,35 +237,6 @@ def test_goal_question_modify_keeps_real_input_proof_and_blocks_current_plan(
     assert db.get(Event, original.id).payload
 
 
-@pytest.mark.parametrize("forget_before_apply", [False, True])
-def test_model_decision_sources_survive_a_new_engine(db_session, forget_before_apply):
-    from aiive.task_runtime.goal_decision import GoalDecisionEngine, GoalDecision, persist_decision
-    from aiive.task_runtime.goal_service import GoalService
-    from tests.unit.backend.test_long_term_goal import _plan, _propose
-
-    db = db_session
-    thread, _, _ = source(db)
-    task = _propose(db, thread, _plan())
-    GoalService(db).confirm(task.id)
-    edit = Event(thread_id=thread.id, trace_id=uid(), event_type="user_message", payload={"text": "model input E2"})
-    db.add(edit)
-    db.flush()
-    decision = GoalDecision(action="modify_plan", plan_changes={"summary": "derived E2"})
-    decision_id = persist_decision(db, task_id=task.id, step_id="resume", trigger_key="audit",
-        decision=decision, meta={"source_references": {"source_event_ids": [edit.id]}})
-    db.commit()
-    if forget_before_apply:
-        shield(db, edit)
-    outcome = GoalDecisionEngine(db).apply(task_id=task.id, step_id="resume", trigger_key="audit",
-        decision=decision, decision_id=decision_id)
-    if forget_before_apply:
-        assert outcome["status"] == "rejected"
-    else:
-        assert outcome["status"] != "rejected"
-        assert db.query(ContentProvenanceRef).filter_by(owner_type="goal_plan", owner_id=task.id, source_id=edit.id).count()
-        db.commit()
-        shield(db, edit)
-        assert GoalService(db).load_plan(task) is None
 
 
 def test_identity_unset_is_independent_and_can_be_set_again(db_session):

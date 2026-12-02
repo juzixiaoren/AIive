@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -13,7 +13,11 @@ from aiive.task_runtime.workspace import effective_scope
 from aiive.db.models import AgentAction, AgentTask, AgentTaskWatch, DesktopNode, ThreadDesktopBinding
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import TaskStatus
-from aiive.task_runtime.watch_contract import WATCH_PROPOSAL, FileWatch, NodeWatch, TimeWatch, parse_instant
+from aiive.task_runtime.watch_contract import WATCH_PROPOSAL, EventWatch, FileWatch, NodeWatch, TimeWatch, parse_instant
+
+
+if TYPE_CHECKING:
+    from aiive.task_runtime.goal_events import GoalEvent
 
 
 SUPPORTED_WATCHES = frozenset({"time", "file", "node", "promotion"})
@@ -37,6 +41,12 @@ class WatcherService:
         parsed = WATCH_PROPOSAL.validate_python(proposal, strict=True)
         config = parsed.config.model_dump(exclude_none=True)
         next_check = _parse_time(parsed.next_check_at) or utcnow()
+        if isinstance(parsed, EventWatch) and parsed.config.task_id:
+            target = self.repo.get_task(parsed.config.task_id, for_update=True)
+            if target is None or target.id == task.id or target.thread_id != task.thread_id:
+                raise ValueError("event_watch_target_unavailable")
+            if target.completed_at is not None:
+                raise ValueError(f"event_watch_target_already_terminal:{target.status}")
         if isinstance(parsed, TimeWatch):
             next_check = parse_instant(parsed.config.at)
         if isinstance(parsed, FileWatch):
@@ -54,7 +64,7 @@ class WatcherService:
             config=config,
             cursor=self._snapshot(parsed.watch_type, config, task=task),
             status="active",
-            next_check_at=next_check,
+            next_check_at=None if isinstance(parsed, EventWatch) else next_check,
         )
         self.db.add(watch)
         self.db.flush()
@@ -125,14 +135,70 @@ class WatcherService:
             return {"exists": False}
         return {"exists": True, "modified_at": data["modified_at"], "size": data["size"]}
 
+    def deliver_event(self, event: GoalEvent) -> int:
+        from aiive.task_runtime.read_repository import inherit_sources
+        from aiive.task_runtime.goal_events import TASK_CANCELLED, TASK_COMPLETED
+        from aiive.worker.job_source_guard import task_sources_visible
+
+        watches = self.db.query(AgentTaskWatch).join(AgentTask).filter(
+            AgentTaskWatch.watch_type == "event", AgentTaskWatch.status == "active",
+            AgentTaskWatch.config["event_type"].as_string() == event.event_type,
+            AgentTaskWatch.created_at <= event.occurred_at,
+        )
+        if event.thread_id:
+            watches = watches.filter(AgentTask.thread_id == event.thread_id)
+        delivered = 0
+        identities = watches.with_entities(AgentTaskWatch.task_id, AgentTaskWatch.id).order_by(AgentTaskWatch.task_id).all()
+        for task_id, watch_id in identities:
+            task = self.repo.get_task(task_id, for_update=True)
+            watch = self.db.query(AgentTaskWatch).filter_by(id=watch_id, status="active").with_for_update().one_or_none()
+            if watch is None:
+                continue
+            if task is None or task.status != TaskStatus.BLOCKED_USER.value:
+                continue
+            source = event.payload.get("task_id")
+            if watch.config.get("task_id") and watch.config["task_id"] != source:
+                continue
+            if watch.config.get("status") and watch.config["status"] != event.payload.get("status"):
+                continue
+            parents = []
+            if event.event_type in {TASK_CANCELLED, TASK_COMPLETED}:
+                if not source or source == task.id or not task_sources_visible(self.db, source):
+                    continue
+                parents = [("agent_task", source), ("goal_plan", source)]
+            # Copy only the type and source identity. External event bodies may contain private data.
+            inherit_sources(self.db, "agent_task", task.id, parents)
+            status = event.payload.get("status")
+            self.repo.append_event(task.id, "watch_triggered", {
+                "watch_id": watch.id, "event_type": event.event_type, "source_task_id": source,
+                "source_status": status if status in ("succeeded", "failed", "partial", "cancelled") else None,
+                "domain_event_id": event.event_id, "occurred_at": event.occurred_at.isoformat(),
+            })
+            watch.status = "completed"
+            task.wake_at = None
+            self.repo.transition_task(task, TaskStatus.QUEUED.value)
+            self.repo.enqueue_run(task, trigger="watch_triggered")
+            self.repo.checkpoint(task.id, reason="event_received")
+            delivered += 1
+        return delivered
+
     def poll_due(self, *, now: datetime | None = None, limit: int = 100) -> int:
         now = now or utcnow()
-        watches = self.db.query(AgentTaskWatch).filter(
+        watches = self.db.query(AgentTaskWatch.task_id, AgentTaskWatch.id).filter(
             AgentTaskWatch.status == "active",
             AgentTaskWatch.next_check_at <= now,
-        ).order_by(AgentTaskWatch.next_check_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
+        ).order_by(AgentTaskWatch.next_check_at.asc()).limit(limit).all()
         triggered = 0
-        for watch in watches:
+        for task_id, watch_id in sorted(watches):
+            owner_task = self.repo.get_task(task_id, for_update=True)
+            watch = self.db.query(AgentTaskWatch).filter(
+                AgentTaskWatch.id == watch_id, AgentTaskWatch.status == "active", AgentTaskWatch.next_check_at <= now,
+            ).with_for_update().one_or_none()
+            if watch is None:
+                continue
+            if owner_task is None:
+                watch.status = "completed"
+                continue
             watch.last_checked_at = now
             config = watch.config or {}
             try:
@@ -145,9 +211,7 @@ class WatcherService:
                 if watch.watch_type == "file":
                     if config.get("condition", "changed") not in {"changed", "exists", "missing"}:
                         raise ValueError("watch_invalid_file_condition")
-                    owner = self.repo.get_task(watch.task_id)
-                    if owner is None:
-                        raise ValueError("watch_task_not_found")
+                    owner = owner_task
                     config = self._file_config(owner, config)
                 if watch.watch_type == "node" and config.get("status", "online") not in {"online", "offline"}:
                     raise ValueError("watch_invalid_node_status")
@@ -167,8 +231,8 @@ class WatcherService:
             if self._triggered(watch, current, now):
                 watch.status = "completed"
                 watch.cursor = current
-                task = self.repo.get_task(watch.task_id, for_update=True)
-                if task is not None and task.status not in {
+                task = owner_task
+                if task.status not in {
                     TaskStatus.SUCCEEDED.value, TaskStatus.PARTIAL.value,
                     TaskStatus.FAILED.value, TaskStatus.CANCELLED.value,
                 }:
@@ -177,14 +241,10 @@ class WatcherService:
                         {"watch_id": watch.id, "watch_type": watch.watch_type, "snapshot": current},
                     )
                     config = watch.config or {}
-                    if config.get("goal_step_id"):
-                        # 长期目标：到期事件交给目标服务结算（错过判定 / 下一次触发）。
-                        from aiive.task_runtime.goal_service import GoalService
-
-                        GoalService(self.db).on_watch_due(task, watch)
                     if not config.get("notify_only") and task.status in {
                         TaskStatus.BLOCKED_USER.value, TaskStatus.BLOCKED_NODE.value,
                     }:
+                        task.wake_at = None
                         self.repo.transition_task(task, TaskStatus.QUEUED.value)
                         self.repo.enqueue_run(task, trigger="watch_triggered")
                     self.repo.checkpoint(task.id, reason="watch_triggered")
@@ -204,6 +264,7 @@ class WatcherService:
         self.repo.append_event(task.id, "watch_failed", {
             "watch_id": watch.id, "watch_type": watch.watch_type, "reason": reason[:240],
         }, visibility="conversation")
+        task.wake_at = None
         self.repo.transition_task(task, TaskStatus.QUEUED.value)
         self.repo.enqueue_run(task, trigger="watch_failed")
         self.repo.checkpoint(task.id, reason="watch_failed")

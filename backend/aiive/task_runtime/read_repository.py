@@ -147,7 +147,7 @@ class ReadVisibilityContext:
             if not has_sources:
                 goal = (task.task_state or {}).get("goal") or {}
                 try:
-                    visible = isinstance(goal, dict) and int(goal.get("revision") or 1) <= 1
+                    visible = isinstance(goal, dict) and int((task.task_state or {}).get("legacy_goal_revision") or goal.get("revision") or 1) <= 1
                 except (TypeError, ValueError):
                     visible = False
             self.plans[task.id] = visible

@@ -216,7 +216,6 @@ class TaskRepository:
         if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network:
             raise ValueError("publish_pr_requires_network_authorization")
         budget = TaskBudget.for_new_task(budgets)
-        from aiive.task_runtime.router import select_executor_type
 
         task = AgentTask(
             id=task_id,
@@ -225,7 +224,6 @@ class TaskRepository:
             title=(title or goal.strip().splitlines()[0])[:255],
             goal=goal.strip(),
             status=TaskStatus.QUEUED.value,
-            executor_type=select_executor_type(brief.model_dump(mode="json")),
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
             task_state={"plan": [], "inputs": [], "last_decision": None},
@@ -319,6 +317,10 @@ class TaskRepository:
         if status in TERMINAL_TASK_STATES:
             task.completed_at = utcnow()
             task.wake_at = None
+            from aiive.db.models import AgentTaskWatch
+
+            for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+                watch.status = "paused"
         self.db.flush()
         queue_work_changed(self.db, task)
         if event_type:
@@ -338,11 +340,14 @@ class TaskRepository:
 
         # 用户主动取消已有同步确认，Forget 取消也无需唤醒 Main Agent。
         if status != TaskStatus.CANCELLED.value:
+            completion = {"task_version": task.version} if (task.task_state or {}).get("reopened") else {}
             self.db.add(OutboxJob(
-                operation_id=f"{MAIN_AGENT_TASK_TERMINAL}:{task.id}:{status}",
+                operation_id=f"{MAIN_AGENT_TASK_TERMINAL}:{task.id}:{status}" + (
+                    f":v{task.version}" if (task.task_state or {}).get("reopened") else ""
+                ),
                 job_type=MAIN_AGENT_TASK_TERMINAL,
                 status="pending",
-                payload={"task_id": task.id, "thread_id": task.thread_id, "status": status},
+                payload={"task_id": task.id, "thread_id": task.thread_id, "status": status, **completion},
                 max_retries=3,
             ))
             self.db.flush()
@@ -760,12 +765,51 @@ class TaskRepository:
         )
         # 用户文本只能解除明确的 user-input 阻塞。尤其不能把 unknown Action
         # 从 reconciling 提前改回 queued，否则可能与仍在 Node 执行的副作用并发。
-        if task.status == TaskStatus.BLOCKED_USER.value:
+        if task.status == TaskStatus.BLOCKED_USER.value and not (state.get("resume_requirements") or state.get("budget_pause")):
+            from aiive.db.models import AgentTaskWatch
+
+            for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+                watch.status = "paused"
+            task.wake_at = None
             self.transition_task(task, TaskStatus.QUEUED.value)
             self.enqueue_run(task, trigger="user_input")
         else:
             task.version += 1
         self.checkpoint(task.id, reason="user_input")
+        return task
+
+    def resume(self, task_id: str, version: int, confirmations: list[str],
+               budgets: dict[str, Any] | None = None) -> AgentTask:
+        task = self.get_task(task_id, for_update=True)
+        if task is None:
+            raise TaskNotFoundError("task_not_found")
+        if task.version != version:
+            raise ValueError("task_version_changed")
+        if task.status not in {"failed", "partial", "blocked_user"}:
+            raise ValueError("task_not_paused_or_failed")
+        state = dict(task.task_state or {})
+        if set(confirmations) != set(state.get("resume_requirements") or []):
+            raise ValueError("migration_confirmations_required")
+        if budgets is not None:
+            task.budgets = TaskBudget.model_validate({**(task.budgets or {}), **budgets}).model_dump(exclude_none=True)
+        from aiive.db.models import AgentTaskWatch
+        for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+            watch.status = "paused"
+        state.pop("resume_requirements", None)
+        state.pop("budget_pause", None)
+        if task.status in {"failed", "partial"}:
+            state["reopened"] = True
+            for key in ("pending_report", "validation_failures", "validation_feedback", "validation_messages"):
+                state.pop(key, None)
+            task.completed_at = None
+            task.last_error = None
+            task.report = {}
+        task.wake_at = None
+        task.task_state = state
+        self.transition_task(task, TaskStatus.QUEUED.value, event_type="task_resumed",
+                             event_payload={"confirmed": confirmations, "budgets": task.budgets}, visibility="conversation")
+        self.enqueue_run(task, trigger="user_resume")
+        self.checkpoint(task.id, reason="user_resume")
         return task
 
     def summary(self, task: AgentTask) -> dict[str, Any]:

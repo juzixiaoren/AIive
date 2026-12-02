@@ -20,6 +20,7 @@ import WorkPlanEditor from "./WorkPlanEditor";
 import { ContinuationForm } from "../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../shared/work/WorkReport";
 import { WorkPullRequest } from "../../../shared/work/WorkPullRequest";
+import { WorkResume } from "../../../shared/work/WorkResume";
 
 function AttentionCard({
   item,
@@ -159,6 +160,7 @@ export default function WorkDetail({
       )}
       {task.last_error && <p role="alert">{task.last_error}</p>}
       <WorkPullRequest pr={view.github_pr} />
+        <WorkResume task={view.task} controller={controller} busy={state.busy} />
       {view.attention_items.length > 0 && (
         <section>
           <h2>待你处理</h2>

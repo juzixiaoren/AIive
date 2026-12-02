@@ -244,7 +244,7 @@ def test_create_without_budget_via_api_and_main_agent(db_session, budget_args) -
     assert task.budgets == defaults
     task.usage = {**task.usage, "runs": defaults["max_runs"]}
     result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent()).run(task.id)
-    assert result["report"]["stop_reason"] == "run_budget_exhausted"
+    assert result["status"] == "blocked_user" and result["reason"] == "run_budget_exhausted"
     assert task.usage["runs"] == defaults["max_runs"]
 
 
@@ -404,7 +404,7 @@ def test_simple_readonly_task_runs_to_report(db_session) -> None:
     assert db_session.query(AgentRun).filter(AgentRun.task_id == task.id).count() == 1
 
 
-def test_deterministic_executor_skips_worker_llm_but_keeps_action_audit(db_session) -> None:
+def test_legacy_deterministic_input_is_context_for_the_same_agent(db_session) -> None:
     task = _task(
         db_session,
         _thread(db_session),
@@ -416,12 +416,13 @@ def test_deterministic_executor_skips_worker_llm_but_keeps_action_audit(db_sessi
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    agent = SequenceAgent(ActionProposal(decision="action", capability_id="get_runtime_identity"),
+                          ActionProposal(decision="finish", summary="identity verified"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     db_session.refresh(task)
-
     assert result["status"] == TaskStatus.SUCCEEDED.value
-    assert task.executor_type == "deterministic"
-    assert task.usage["model_calls"] == 0
+    assert task.executor_type == "agent"
+    assert task.usage["model_calls"] == 2
     assert db_session.query(AgentAction).filter(AgentAction.task_id == task.id).count() == 1
 
 
@@ -473,7 +474,9 @@ def test_simple_desktop_file_read_stays_inside_task_context(
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    action = task.task_brief["initial_input"]["deterministic_action"]
+    agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="read"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     evidence = db_session.query(TaskEvidence).filter(TaskEvidence.task_id == task.id).one()
     conversation_events = [
         item["event_type"] for item in TaskRepository(db_session).detail(task, include_events=True)["events"]
@@ -830,7 +833,8 @@ def test_unknown_desktop_action_retains_lock_until_journal_reconciliation(
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    proposal = ActionProposal(decision="action", **task.task_brief["initial_input"]["deterministic_action"])
+    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(proposal)).run(task.id)
     action = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).one()
 
     assert result["status"] == TaskStatus.RECONCILING.value
@@ -1032,12 +1036,11 @@ def test_action_budget_stops_new_action_without_losing_completed_evidence(db_ses
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     actions = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).all()
 
-    assert result["status"] == TaskStatus.PARTIAL.value
-    assert len(actions) == 1 and actions[0].status == ActionStatus.SUCCEEDED.value
-    assert result["report"]["unresolved"] == ["action_budget_exhausted"]
-    assert result["report"]["evidence_refs"]
-    assert "此前已记录的用户要求" in result["report"]["summary"]
-    assert result["report"]["summary"].endswith("预算已达上限终止")
+    assert result["status"] == "blocked_user"
+    assert result["reason"] == "action_budget_exhausted" and result["wake_at"]
+    assert len(actions) == 1 and actions[0].status == "succeeded"
+    assert db_session.query(TaskEvidence).filter_by(task_id=task.id).count() == 1
+    assert task.task_state["progress_draft"] == "此前已记录的用户要求"
 
 
 def test_selfdev_path_validation_accepts_core_code_and_rejects_invalid_paths() -> None:
@@ -1095,17 +1098,17 @@ def test_denied_action_can_recover_with_different_resource(db_session, tmp_path)
     assert [a.status for a in actions] == ["failed", "succeeded"]
 
 
-def test_missing_required_tool_is_reported_by_deterministic_executor(db_session) -> None:
+def test_missing_required_tool_allows_discovery_and_user_participation(db_session) -> None:
     task = _task(db_session, _thread(db_session), task_brief={
         "initial_input": {"deterministic_action": {"capability_id": "missing_action_probe"}},
         "required_capabilities": ["missing_action_probe"],
         "scope": {"capability_policy": "unified"},
     })
-    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent()).run(task.id)
-    assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "required_capability_unavailable"
-    assert result["report"]["unresolved"] == ["capability_unavailable:missing_action_probe"]
-    assert task.usage["model_calls"] == 0
+    agent = SequenceAgent(ActionProposal(decision="describe_capability", capability_id="missing_action_probe"),
+                          ActionProposal(decision="ask_user", question="Which source may I use?"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == "blocked_user"
+    assert task.usage["model_calls"] == 2
 
 
 def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> None:

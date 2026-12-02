@@ -75,7 +75,11 @@ class CapabilityBroker:
         发现只回答"系统里有什么"，不代表获得执行授权；实际调用仍由
         registry_for 的授权视图与 TaskPolicyEngine 判定。
         """
-        return build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
+        from aiive.tools.derived_capabilities import load_json_transforms
+
+        registry = build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
+        load_json_transforms(self.db, registry)
+        return registry
 
     def search_capabilities(
         self, task: AgentTask, query: str, *, namespace_ids: list[str] | None = None,
@@ -104,6 +108,12 @@ class CapabilityBroker:
                 "source_event_ids": refs.get("event", []),
                 "memory_ids": refs.get("memory_record", []),
             })
+        from aiive.task_runtime.read_repository import inherit_sources
+        from aiive.tools.derived_capabilities import transform_parents
+
+        inherit_sources(self.db, "agent_task", task.id, transform_parents(
+            self.db, (entry["capability_id"] for entry in result["tools"]),
+        ))
         for entry in result["tools"]:
             entry["in_scope"] = execution.get(entry["capability_id"]) is not None
         result["loaded"] = select_search_definitions(
@@ -117,9 +127,14 @@ class CapabilityBroker:
         """从执行视图读取定义，授权范围外仅返回目录摘要。"""
         available = (available if available is not None else self.available_registry(task)).snapshot()
         definition = self.registry_for(task, available=available).definition(capability_id)
+        summary = available.summary(capability_id)
+        if definition is not None or summary is not None:
+            from aiive.task_runtime.read_repository import inherit_sources
+            from aiive.tools.derived_capabilities import transform_parents
+
+            inherit_sources(self.db, "agent_task", task.id, transform_parents(self.db, [capability_id]))
         if definition is not None:
             return {**definition, "in_scope": True}
-        summary = available.summary(capability_id)
         if summary is not None:
             return {**summary, "description": summary["description"][:500], "in_scope": False}
         return None

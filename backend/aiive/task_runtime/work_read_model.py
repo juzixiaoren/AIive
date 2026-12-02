@@ -156,6 +156,8 @@ TIMELINE_TITLES = {
     "task_reconciling": "执行核对中",
     "task_cancelled": "任务已取消",
     "task_blocked_user": "等待用户回答",
+    "task_budget_paused": "额度已用尽",
+    "task_resumed": "已恢复执行",
     "task_watching": "等待事件",
     "user_input_received": "收到用户补充信息",
     "watch_triggered": "等待条件已满足",
@@ -1062,6 +1064,20 @@ class WorkReadModel:
         task_info.update(
             {
                 "goal": task.goal[:2000],
+                "resume": {
+                    "version": task.version,
+                    "confirmations": (task.task_state or {}).get("resume_requirements") or [],
+                    "legacy_steps": [
+                        {"id": step["id"], "title": step.get("title", step["id"])}
+                        for step in ((task.task_state or {}).get("plan", {}).get("steps") or [])
+                        if isinstance(step, dict) and step.get("id")
+                    ] if isinstance((task.task_state or {}).get("plan"), dict) else [],
+                    "budget_pause": (task.task_state or {}).get("budget_pause"),
+                } if task.status in {"failed", "partial"} or (
+                    task.status == "blocked_user" and (
+                        (task.task_state or {}).get("resume_requirements") or (task.task_state or {}).get("budget_pause")
+                    )
+                ) else None,
                 "report": {
                     "summary": preview["content"],
                     "next_cursor": preview["next_cursor"],

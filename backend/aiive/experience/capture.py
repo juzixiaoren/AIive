@@ -34,7 +34,7 @@ def enqueue_capture(
     else:
         assert task is not None
         refs = {"task_id": task.id}
-        key = f"task:{task.id}"
+        key = f"task:{task.id}" + (f":v{task.version}" if (task.task_state or {}).get("reopened") else "")
     db.add(OutboxJob(
         operation_id=f"{JOB_CAPTURE}:{key}", job_type=JOB_CAPTURE, status="pending",
         max_retries=3, trace_id=trace_id, payload={"schema_version": 1, **refs},
@@ -160,7 +160,10 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         return None
     identity = stable_id(kind, source_id)
     existing = db.get(ExperienceEpisode, identity)
-    if existing is not None:
+    if existing is not None and (
+        isinstance(source, TurnRecord) or source.completed_at is None
+        or utc(existing.completed_at) >= utc(source.completed_at)
+    ):
         return existing
     if isinstance(source, TurnRecord):
         episode, discoveries = _build_turn(db, source, identity, payload)
@@ -168,10 +171,16 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         episode, discoveries = _build_task(db, source, identity)
     if episode is None:
         return None
-    db.add(episode)
+    if existing is None:
+        db.add(episode)
+    else:
+        for field in ("task_type", "family", "outcome", "refs", "uses", "metrics", "completed_at"):
+            setattr(existing, field, getattr(episode, field))
+        existing.reflected_at = None
+        episode = existing
     db.flush()
     if episode.outcome != "unknown":
-        evidence = episode.refs.get("verification_event_id") or source_id
+        evidence = episode.refs.get("verification_event_id") or episode.refs.get("completion_event_id") or source_id
         add_signal(db, episode, episode.outcome, evidence, created_at=episode.completed_at)
     add_signal(db, episode, "execution_efficiency", source_id, created_at=episode.completed_at)
     for event, classification in discoveries:
@@ -257,11 +266,13 @@ def _build_task(
         return None, []
     actions = reader.actions(task.id, limit=100_000)
     events = reader.signals(task.id, ["tool_search", "tool_describe", "task_outcome_verified",
-                                      "experience_used", "task_completed"], limit=100_000)
+                                      "experience_used", "task_completed", "task_resumed"], limit=100_000)
     discoveries = [event for event in events if event.event_type in {"tool_search", "tool_describe"}]
     searches = [event for event in discoveries if event.event_type == "tool_search" and "matched" in event.payload
                 and event.payload.get("experience_classification") != "discovery_temporary_failure"]
-    proof = next((event for event in events if event.event_type == "task_outcome_verified"), None)
+    completion = next((event for event in events if event.event_type == "task_completed"), None)
+    resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
+    proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"
     runs = reader.filter_children("agent_run", db.query(AgentRun).filter_by(task_id=task.id).all())
@@ -277,6 +288,7 @@ def _build_task(
         task_type=family, family=family, outcome=outcome,
         refs={"run_ids": [run.id for run in runs], "action_ids": [action.id for action in actions],
               "task_event_ids": [event.id for event in events], "verification_event_id": proof.id if proof else None,
+              "completion_event_id": completion.id if completion else None,
               "evidence_ids": [item.id for item in reader.evidence(task.id)],
               "artifact_ids": [item.id for item in reader.artifacts(task.id, limit=100_000)]},
         uses=merge_uses(*(event.payload.get("uses") or [] for event in events

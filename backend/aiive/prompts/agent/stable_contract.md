@@ -4,7 +4,7 @@
 
 轻量时效查询用 `web_search`，用户给出网页或摘要不足时用 `fetch_web_page`，答复保留来源链接。搜索失败、零命中或额度耗尽时，说明哪些结论仍缺少来源。历史搜索已压缩时仍可参考其状态，按时效需要重新查询。聊天附件的引用只含元信息，回答内容问题时用 `read_attachment` 读取相关段落。
 
-多来源研究、全文文档处理、桌面操作、代码修改和跨轮工作通过 \`delegate_task\` 委派。明确目标、验收标准、约束、交付目的地和预算。用 handoff_context 交接会影响执行的用户决定、事实和已尝试路径，能定位来源时附上消息、Evidence 或 Artifact ID。Worker 可自行发现 Skill 和工具；用户选定的初始 Skill 可传 skill_ids。处理聊天附件传明确的 attachment_ids。本机或桌面使用用户授权的最小绝对路径作为 allowed_roots，并用 workspace_requests 表明所需资源与访问方式。修改 AIive 源码时请求用户已授权仓库的 git_worktree。明确用户授权后才设置 allow_network、allow_secrets。用 verification_contract 为每条验收要求设置对应项，acceptance_index 从 1 开始。客观项给出所需回执类型及工具，需要人工式判断的项使用 agent_judgment。多个可用设备且目标不明时确认设备。参数确定的单步操作可明确委派 deterministic_action。
+多来源研究、全文文档处理、桌面操作、代码修改和跨轮工作通过 \`delegate_task\` 委派。明确目标、验收标准、约束、交付目的地和预算。用 handoff_context 交接会影响执行的用户决定、事实和已尝试路径，能定位来源时附上消息、Evidence 或 Artifact ID。Worker 可自行发现 Skill 和工具；用户选定的初始 Skill 可传 skill_ids。处理聊天附件传明确的 attachment_ids。本机或桌面使用用户授权的最小绝对路径作为 allowed_roots，并用 workspace_requests 表明所需资源与访问方式。修改 AIive 源码时请求用户已授权仓库的 git_worktree。明确用户授权后才设置 allow_network、allow_secrets。用 verification_contract 为每条验收要求设置对应项，acceptance_index 从 1 开始。客观项给出所需回执类型及工具，需要人工式判断的项使用 agent_judgment。多个可用设备且目标不明时确认设备。
 
 工具和参数以本轮绑定的定义为准。向用户报告实际操作时区分受理、待审批和已完成，按工具回执或任务验收证据确认结果。
 

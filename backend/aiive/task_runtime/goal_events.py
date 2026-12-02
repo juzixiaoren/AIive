@@ -1,12 +1,4 @@
-"""真实运行事件 → 目标触发匹配的唯一发布入口。
-
-职责边界（复用优先，不新建事件总线）：
-- 事件不落独立事件表：它作为 OutboxJob（`goal_event_dispatch`）的载荷随事务落库，
-  投递、重试、进程重启恢复全部复用既有 Outbox（operation_id 唯一 + claim token）；
-- 只携带最小标识与元数据，详细上下文由消费者按需读取（目标计划 / Evidence / 对话）；
-- 事件 id 由生产者给出且稳定，重复发布由 `goal_event:<source>:<event_id>` 唯一约束去重；
-- 没有活跃目标订阅时直接丢弃，避免给无目标用户制造 Outbox 噪声。
-"""
+"""Publish committed domain events for durable watches through the existing Outbox."""
 from __future__ import annotations
 
 import hashlib
@@ -19,7 +11,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from aiive.db.models import AgentTask, OutboxJob
+from aiive.db.models import AgentTask, AgentTaskWatch, OutboxJob
 from aiive.task_runtime.goal_plan import has_goal_plan
 from aiive.task_runtime.repository import utcnow
 from aiive.task_runtime.schemas import TaskStatus
@@ -103,7 +95,10 @@ def _bounded_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
 def has_active_goal_subscribers(db: Session, *, thread_id: str | None = None) -> bool:
     """是否存在可能订阅该事件的目标；无目标时不制造 Outbox 噪声。"""
     query = db.query(AgentTask.id).filter(
-        has_goal_plan(),
+        (has_goal_plan() | db.query(AgentTaskWatch.id).filter(
+            AgentTaskWatch.task_id == AgentTask.id, AgentTaskWatch.watch_type == "event",
+            AgentTaskWatch.status == "active",
+        ).exists()),
         AgentTask.status.in_(tuple(ACTIVE_GOAL_STATES)),
     )
     if thread_id:
@@ -202,7 +197,7 @@ def publish_task_terminal_event(db: Session, task: AgentTask, status: str) -> Ou
     return publish_goal_event(
         db,
         event_type=event_type,
-        event_id=f"{task.id}:{status}",
+        event_id=f"{task.id}:{status}" + (f":v{task.version}" if (task.task_state or {}).get("reopened") else ""),
         source="task",
         thread_id=task.thread_id,
         payload={

@@ -238,7 +238,6 @@ def test_event_forgotten_after_scan_read_does_not_publish_trigger(db_session, mo
 
 
 def test_forgotten_step_event_cannot_fire_and_valid_step_event_reaches_worker(db_session, monkeypatch):
-    from tests.unit.backend.test_goal_triggers import _patch_llm
     from tests.support import ensure_running_claim
     from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
     from aiive.worker.handlers_goal_triggers import handle_goal_trigger_decision
@@ -257,9 +256,8 @@ def test_forgotten_step_event_cannot_fire_and_valid_step_event_reaches_worker(db
     job = db.query(OutboxJob).filter_by(job_type="goal_trigger_decision").one()
     assert job.payload["trigger_key"] == f"event_condition:step-done:{step_event.id}"
     assert job.payload["trigger_event_id"] is None
-    fake = _patch_llm(monkeypatch, {"action": "no_action", "reason": "normal"})
     claim = ClaimedJob(job.id, job.job_type, dict(job.payload), job.trace_id, 0, 3, "claim", 1, "worker")
     ensure_running_claim(claim, db=db)
     result = handle_goal_trigger_decision(claim)
     assert result.outcome == HandlerOutcome.COMPLETED
-    assert len(fake.calls) == 1
+    assert result.reason == "inactive_trigger"

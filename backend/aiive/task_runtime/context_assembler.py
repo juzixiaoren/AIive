@@ -13,7 +13,6 @@ from aiive.core.scheduling_time import user_timezone
 from aiive.db.models import AgentRun, AgentTask, TaskEvidence
 from aiive.prompts import get_prompt_registry
 from aiive.skills.catalog import SkillService, selected_skill_ids
-from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.workspace import backend_workspaces, local_workspace
 from aiive.task_runtime.evidence import EvidenceStore, FULL_OBSERVATION_TOOLS
 from aiive.task_runtime.tool_injection import build_tool_view, discovery_state
@@ -115,12 +114,11 @@ class TaskContextAssembler:
                 discovery_state(task.task_state or {}),
                 discovery_registry=available,
             )
-        checkpoint = TaskRepository(self.db).latest_checkpoint(task.id)
         actions = reader.actions(task.id)
         evidence = reader.recent_evidence(task.id, 20)
         capabilities_by_action = {a.id: a.capability_id for a in actions}
         artifacts = reader.artifacts(task.id)
-        event_types = ["user_input_received", "watch_triggered", "watch_failed", "approval_denied",
+        event_types = ["legacy_trigger_received", "user_input_received", "watch_triggered", "watch_failed", "approval_denied",
                        "task_recovered", "action_invalidated"]
         if not reporting:
             event_types.extend(("tool_search", "tool_describe", "worker_context", "verification_rejected", "action_replay_blocked"))
@@ -138,6 +136,8 @@ class TaskContextAssembler:
 
             desktop = [{**item, "node_id": task.target_node_id,
                         "online": desktop_connection_manager.is_connected(task.target_node_id)} for item in desktop]
+        from aiive.task_runtime.budget import COUNTERS, consumed
+
         return {
             **({"continuation": continuation} if continuation is not None else {}),
             "workspace": workspace or None,
@@ -159,17 +159,13 @@ class TaskContextAssembler:
                 "id": task.id,
                 "goal": task.goal,
                 "status": task.status,
-                "brief": _bounded_value({key: value for key, value in brief.items() if key not in {"handoff_context", "verification_contract"}}, 20_000),
+                "brief": _bounded_value({key: value for key, value in brief.items() if key not in {"goal", "handoff_context", "verification_contract"}}, 20_000),
                 "state": _compact_task_state(task.task_state or {}),
                 "budgets": task.budgets or {},
                 "usage": task.usage or {},
+                **({"utc_day_usage": {key: consumed(task, key) for key in COUNTERS}}
+                   if (task.budgets or {}).get("period") == "day" else {}),
             },
-            "checkpoint": {
-                "version": checkpoint.version,
-                "state": _bounded_value(checkpoint.state, 16_000),
-                "plan": _bounded_value(checkpoint.plan, 8000),
-                "reason": checkpoint.reason,
-            } if checkpoint else None,
             "actions": [
                 {
                     "id": item.id,
@@ -200,8 +196,6 @@ class TaskContextAssembler:
             "tools": tool_view,
             "skills": skills,
             "experience": experience,
-            # 长期目标：只注入当前步骤与进度，避免整份计划挤占工具定义预算。
-            "goal": self._goal_context(task),
         }
 
     def messages(
@@ -229,6 +223,9 @@ class TaskContextAssembler:
             result = action["result_summary"]
             if isinstance(result, dict) and result.get("evidence_id") in evidence_ids:
                 result.pop("summary", None)
+        for signal in prompt_snapshot["signals"]:
+            if signal["event_type"] == "user_input_received" and isinstance(signal["payload"], dict):
+                signal["payload"].pop("content", None)
         for group in ("resident", "available", "loaded"):
             for definition in prompt_snapshot["tools"].get(group, []):
                 definition.pop("parameters", None)
@@ -262,41 +259,6 @@ class TaskContextAssembler:
             available,
         )
 
-    @staticmethod
-    def _goal_context(task: AgentTask) -> dict[str, Any] | None:
-        """长期目标的聚焦视图：当前步骤 + 步骤状态清单（不含完整计划正文）。"""
-        raw = (task.task_state or {}).get("goal")
-        if not isinstance(raw, dict):
-            return None
-        steps = [item for item in (raw.get("steps") or []) if isinstance(item, dict)]
-        current_id = raw.get("current_step_id")
-        current = next((item for item in steps if item.get("id") == current_id), None)
-        return {
-            "status": raw.get("status"),
-            "deadline": raw.get("deadline"),
-            "acceptance": list(raw.get("acceptance") or []),
-            "current_step": (
-                {
-                    "id": current.get("id"),
-                    "title": current.get("title"),
-                    "kind": current.get("kind"),
-                    "acceptance": list(current.get("acceptance") or []),
-                }
-                if current
-                else None
-            ),
-            "steps": [
-                {
-                    "id": item.get("id"),
-                    "title": item.get("title"),
-                    "kind": item.get("kind"),
-                    "status": item.get("status"),
-                }
-                for item in steps
-            ],
-        }
-
-
 def _run_time(run: AgentRun, zone: str) -> dict[str, Any]:
     start, end = run.started_at, run.completed_at
     return {
@@ -325,6 +287,7 @@ def _bounded_value(value: Any, max_chars: int) -> Any:
 def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
     compact = dict(state)
     # 工具发现状态已在 snapshot.tools 中按当前注册表重建，这里不重复注入原始记录。
+    compact.pop("quota_window", None)
     compact.pop("tool_discovery", None)
     compact.pop("searched_tool_queries", None)
     compact.pop("seen_tool_definitions", None)

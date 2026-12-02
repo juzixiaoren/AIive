@@ -1,12 +1,4 @@
-"""长期目标生命周期：提案确认、步骤推进、定时触发、沉默策略与完成校验。
-
-设计约束（复用优先）：
-- 目标本身仍是一条 AgentTask，步骤存在 task_state["goal"]，
-  不新建任务引擎、不新增表；Checkpoint 继续保存 plan 快照，重启后可恢复。
-- 定时触发复用 AgentTaskWatch（time watcher）+ Outbox agent_task_run，唤醒幂等由
-  watch 状态与 operation_id 双重保证。
-- 交互步骤到期只写通知（Event.notification_created），不自动开跑、不打断前台对话。
-"""
+"""Pre-upgrade goal plans and historical task-management API compatibility."""
 from __future__ import annotations
 
 import logging
@@ -17,7 +9,7 @@ from typing import Any, ClassVar
 from sqlalchemy.orm import Session
 
 from aiive.config import settings
-from aiive.db.models import AgentRun, AgentTask, AgentTaskWatch, Event, Thread
+from aiive.db.models import AgentTask, AgentTaskWatch, Event, Thread
 from aiive.task_runtime.goal_plan import (
     FINISHED_STEP_STATES,
     has_goal_plan,
@@ -461,47 +453,6 @@ class GoalService:
         """公开的计划持久化入口：触发扫描与决策执行共用同一序列化。"""
         self._save(task, plan)
 
-    def begin_step_from_trigger(self, task_id: str, step_id: str, *, trigger: str = "goal_trigger") -> dict[str, Any]:
-        """LLM 决定执行某一步：服务端复核依赖/审批后再起跑，LLM 不能绕过。"""
-        task = self._require_task(task_id)
-        plan = self._require_plan(task)
-        if plan.status != GoalStatus.ACTIVE:
-            raise GoalError("goal_not_active")
-        step = plan.step(step_id)
-        if step is None:
-            raise GoalError("step_not_found")
-        if step.status in {GoalStepStatus.DONE, GoalStepStatus.SKIPPED}:
-            raise GoalError("step_already_finished")
-        if step.status == GoalStepStatus.RUNNING:
-            raise GoalError("step_running")
-        if not dependencies_met(plan, step):
-            raise GoalError("step_dependencies_unmet")
-        if self._needs_approval(step):
-            # 需要人工审批的步骤只能停在用户侧，触发决策不得代替审批。
-            step.status = GoalStepStatus.WAITING_USER
-            plan.current_step_id = step.id
-            self._save(task, plan)
-            raise GoalError("step_requires_approval")
-        now = utcnow()
-        step.status = GoalStepStatus.READY
-        plan.current_step_id = step.id
-        plan.last_progress_at = _iso(now)
-        self._save(task, plan)
-        self.repo.append_event(
-            task.id, "goal_step_triggered",
-            {"step_id": step.id, "trigger": trigger},
-            visibility="conversation",
-        )
-        if task.status in {
-            TaskStatus.BLOCKED_USER.value, TaskStatus.BLOCKED_NODE.value,
-            TaskStatus.BLOCKED_APPROVAL.value,
-        }:
-            self.repo.transition_task(task, TaskStatus.QUEUED.value)
-        if task.status == TaskStatus.QUEUED.value:
-            self.repo.enqueue_run(task, trigger=trigger)
-        self.repo.checkpoint(task.id, reason="goal_step_triggered", plan=plan.model_dump(mode="json"))
-        return self.detail(task)
-
     def mark_step_waiting_user(self, task_id: str, step_id: str, question: str) -> dict[str, Any]:
         """LLM 决定等待用户：只阻塞该步骤，其他独立步骤继续可执行。"""
         task = self._require_task(task_id)
@@ -637,228 +588,6 @@ class GoalService:
         )
         return {"status": "applied", "action": "answer", "step_id": step.id}
 
-    def complete_goal(self, task_id: str) -> dict[str, Any]:
-        """LLM 判定目标完成：服务端复核全部步骤与证据后才真正结束。"""
-        task = self._require_task(task_id)
-        plan = self._require_plan(task)
-        if plan.status not in {GoalStatus.ACTIVE, GoalStatus.BLOCKED}:
-            raise GoalError("goal_not_completable")
-        if task.status not in {
-            TaskStatus.BLOCKED_USER.value, TaskStatus.BLOCKED_NODE.value,
-            TaskStatus.BLOCKED_APPROVAL.value, TaskStatus.QUEUED.value,
-        }:
-            # 运行中/已终结的任务不能由决策直接收敛到 SUCCEEDED（状态机会拒绝）。
-            raise GoalError("goal_running")
-        if not plan_complete(plan):
-            raise GoalError("goal_not_complete")
-        missing = [
-            item.id for item in plan.steps
-            if item.requires_evidence and not item.evidence_refs
-        ]
-        if missing:
-            raise GoalError("goal_missing_evidence:" + ",".join(missing))
-        from aiive.task_runtime.verification import verify_finish
-
-        issues = verify_finish(self.db, task, [], succeeded=True)
-        if issues:
-            raise GoalError("goal_verification_required:" + ",".join(issues))
-        now = utcnow()
-        plan.status = GoalStatus.COMPLETED
-        plan.current_step_id = None
-        plan.last_progress_at = _iso(now)
-        self._save(task, plan)
-        self.cancel_watches(task)
-        task.wake_at = None
-        self.repo.append_event(
-            task.id, "goal_completed", summarize(plan), visibility="conversation",
-        )
-        report = {
-            "status": "succeeded",
-            "summary": plan.summary or task.title,
-            "progress": plan.progress(),
-        }
-        # 任务状态机不允许 QUEUED/BLOCKED 直接跳到 SUCCEEDED，沿既有路径收敛到 VERIFYING。
-        if task.status in {
-            TaskStatus.BLOCKED_USER.value, TaskStatus.BLOCKED_NODE.value,
-            TaskStatus.BLOCKED_APPROVAL.value, TaskStatus.QUEUED.value,
-        }:
-            if task.status != TaskStatus.QUEUED.value:
-                self.repo.transition_task(task, TaskStatus.QUEUED.value)
-            self.repo.transition_task(task, TaskStatus.DISPATCHING.value)
-            self.repo.transition_task(task, TaskStatus.RUNNING.value)
-        self.repo.transition_task(task, TaskStatus.VERIFYING.value)
-        self.repo.transition_task(
-            task, TaskStatus.SUCCEEDED.value, report=report,
-            event_type="task_completed", event_payload=report,
-            visibility="conversation",
-        )
-        self.repo.checkpoint(task.id, reason="goal_completed", plan=plan.model_dump(mode="json"))
-        from aiive.experience.capture import enqueue_capture
-
-        enqueue_capture(self.db, task=task, trace_id=task.id)
-        return self.detail(task)
-
-    # ------------------------------------------------------------------
-    # 执行钩子（由 PersistentTaskRuntime 调用）
-    # ------------------------------------------------------------------
-    def on_run_started(self, task: AgentTask, run: AgentRun) -> bool:
-        plan = self.load_plan(task)
-        if plan is None or plan.status != GoalStatus.ACTIVE:
-            return False
-        now = utcnow()
-        step = plan.current_step()
-        if (
-            step is None
-            or step.status not in {GoalStepStatus.READY, GoalStepStatus.RUNNING}
-            # 防御：任何触发路径都不能让依赖未满足的步骤抢先执行。
-            or not dependencies_met(plan, step)
-        ):
-            step = next_runnable_step(plan, now)
-        if step is None:
-            return False
-        if self._needs_approval(step):
-            # 防御：任何触发路径都不得绕过审批启动步骤。
-            return False
-        step.status = GoalStepStatus.RUNNING
-        step.attempts += 1
-        plan.current_step_id = step.id
-        plan.last_progress_at = _iso(now)
-        self._save(task, plan)
-        self.repo.append_event(
-            task.id, "goal_step_running",
-            {"step_id": step.id, "title": step.title, "attempt": step.attempts},
-            visibility="task", run_id=run.id,
-        )
-        return True
-
-    def requires_final_verification(self, task: AgentTask) -> bool:
-        plan = self.load_plan(task)
-        if plan is None:
-            return True
-        current = plan.current_step()
-        if current is not None and current.schedule is not None and current.kind != GoalStepKind.AUTONOMOUS.value:
-            if next_occurrence(current.schedule, utcnow()) is not None:
-                return False
-        return all(step is current or step.status in FINISHED_STEP_STATES for step in plan.steps)
-
-    def on_step_finished(self, task: AgentTask, run: AgentRun, report: dict[str, Any]) -> str:
-        """一次 Run 结束后的步骤结算：advance / wait / complete。"""
-        plan = self.load_plan(task)
-        if plan is None:
-            return "complete"
-        step = plan.current_step()
-        now = utcnow()
-        status = str(report.get("status") or "")
-        from aiive.task_runtime.verification import valid_verification_reference
-        from aiive.task_runtime.read_repository import TaskReadRepository
-        from aiive.task_runtime.schemas import VerificationCriterion
-
-        reader = TaskReadRepository(self.db)
-        criterion = VerificationCriterion(id="goal-step", description="Goal step receipt", verification="evidence")
-        evidence = [item for item in (report.get("evidence_refs") or [])
-                    if isinstance(item, str) and valid_verification_reference(reader, task.id, criterion, item)]
-        if step is not None:
-            step.evidence_refs = sorted({*evidence, *(ref for ref in step.evidence_refs
-                if valid_verification_reference(reader, task.id, criterion, ref))})
-            if status == "succeeded" and step.requires_evidence and not step.evidence_refs:
-                # 不允许仅凭 LLM 宣称成功就推进目标。
-                step.status = GoalStepStatus.FAILED
-                step.note = "missing_evidence"
-                step.last_result = {"status": "failed", "reason": "missing_evidence", "at": _iso(now)}
-                plan.status = GoalStatus.BLOCKED
-                plan.blocked_reason = f"step_without_evidence:{step.id}"
-                plan.current_step_id = None
-                self._save(task, plan)
-                self.repo.append_event(
-                    task.id, "goal_step_failed",
-                    {"step_id": step.id, "reason": "missing_evidence"},
-                    visibility="conversation", run_id=run.id,
-                )
-                self._notify(
-                    task, title="目标步骤缺少证据",
-                    content=f"「{step.title}」没有可验证的证据，已暂停推进，请确认结果或补充验证。",
-                    category="goal_missing_evidence", dedupe=f"{step.id}:{step.attempts}",
-                )
-                return "wait"
-            if status == "succeeded":
-                step.last_result = {"status": "succeeded", "summary": report.get("summary", ""), "at": _iso(now)}
-                nxt = next_occurrence(step.schedule, now) if step.schedule is not None else None
-                if nxt is not None and step.kind != GoalStepKind.AUTONOMOUS.value:
-                    step.status = GoalStepStatus.WAITING_TIME
-                    step.next_trigger_at = _iso(nxt)
-                    step.note = "等待下一次周期"
-                    plan.current_step_id = None
-                    self._save(task, plan)
-                    self.repo.append_event(
-                        task.id, "goal_step_completed",
-                        {"step_id": step.id, "next_trigger_at": step.next_trigger_at},
-                        visibility="conversation", run_id=run.id,
-                    )
-                    self.schedule_pending_watches(task, plan)
-                    return "wait"
-                step.status = GoalStepStatus.DONE
-                step.note = ""
-            elif status == "partial":
-                step.status = GoalStepStatus.FAILED
-                step.last_result = {"status": "partial", "summary": report.get("summary", ""), "at": _iso(now)}
-                step.note = str(report.get("summary") or "partial")[:500]
-            else:
-                step.status = GoalStepStatus.FAILED
-                step.last_result = {"status": "failed", "summary": report.get("summary", ""), "at": _iso(now)}
-                step.note = str(report.get("summary") or "failed")[:500]
-            plan.current_step_id = None
-            self.repo.append_event(
-                task.id, f"goal_step_{step.status}",
-                {"step_id": step.id, "status": step.status, "progress": plan.progress()},
-                visibility="conversation", run_id=run.id,
-            )
-        return self._advance(task, plan)
-
-    def on_step_awaiting_user(self, task: AgentTask, run: AgentRun, question: str) -> str:
-        """某一步等待用户输入：只阻塞依赖它的步骤，其他独立步骤继续。"""
-        plan = self.load_plan(task)
-        if plan is None:
-            return "wait"
-        step = plan.current_step()
-        now = utcnow()
-        if step is not None:
-            step.status = GoalStepStatus.WAITING_USER
-            step.note = question[:500]
-            plan.reminder.pop(f"wait_reminded:{step.id}", None)
-            plan.current_step_id = None
-            self._save(task, plan)
-            self.repo.append_event(
-                task.id, "goal_step_waiting_user",
-                {"step_id": step.id, "question": question},
-                visibility="conversation", run_id=run.id,
-            )
-        following = next_runnable_step(plan, now)
-        if following is not None:
-            plan.current_step_id = following.id
-            following.status = GoalStepStatus.READY
-            self._save(task, plan)
-            return "advance"
-        task.wake_at = now + timedelta(hours=max(1, settings.aiive_goal_wait_reminder_hours))
-        return "wait"
-
-    def on_goal_blocked(self, task: AgentTask, reason: str) -> None:
-        plan = self.load_plan(task)
-        if plan is None or plan.status != GoalStatus.ACTIVE:
-            return
-        plan.status = GoalStatus.BLOCKED
-        plan.blocked_reason = reason[:500]
-        self._save(task, plan)
-        self.repo.append_event(
-            task.id, "goal_blocked", {"reason": reason}, visibility="conversation",
-        )
-
-    def is_paused(self, task: AgentTask) -> bool:
-        plan = self.load_plan(task)
-        return plan is not None and plan.status == GoalStatus.PAUSED
-
-    # ------------------------------------------------------------------
-    # 定时触发
-    # ------------------------------------------------------------------
     def schedule_pending_watches(self, task: AgentTask, plan: GoalPlan) -> int:
         now = utcnow()
         created = 0
@@ -917,81 +646,6 @@ class GoalService:
         self.db.flush()
         return int(count or 0)
 
-    def on_watch_due(self, task: AgentTask, watch: AgentTaskWatch) -> None:
-        """Watcher 到期回调：结算上一场是否错过，并安排下一次触发。"""
-        config = watch.config or {}
-        step_id = str(config.get("goal_step_id") or "")
-        occurrence = str(config.get("occurrence") or "")
-        plan = self.load_plan(task)
-        if plan is None or step_id == "" or plan.status != GoalStatus.ACTIVE:
-            return
-        step = plan.step(step_id)
-        if step is None:
-            return
-        now = utcnow()
-        if step.status == GoalStepStatus.WAITING_USER:
-            # 上一场到期后用户始终没开始：记 missed（不视为完成），也不重复启动同一场。
-            step.status = GoalStepStatus.MISSED
-            step.missed_count += 1
-            plan.missed_streak += 1
-            self._save(task, plan)
-            self.repo.append_event(
-                task.id, "goal_step_missed",
-                {
-                    "step_id": step.id,
-                    "occurrence": step.last_occurrence or occurrence,
-                    "missed_count": step.missed_count,
-                },
-                visibility="conversation",
-            )
-            if step.missed_count >= max(1, settings.aiive_goal_missed_streak_threshold):
-                self._notify(
-                    task, title="目标节奏需要调整",
-                    content=f"「{step.title}」已连续错过 {step.missed_count} 次，是否调整时间或暂停计划？",
-                    category="goal_missed_streak",
-                    dedupe=f"{step.id}:{step.missed_count}",
-                )
-                self.repo.append_event(
-                    task.id, "goal_adjustment_suggested",
-                    {"step_id": step.id, "missed_count": step.missed_count},
-                    visibility="conversation",
-                )
-        step.last_occurrence = occurrence
-        step.next_trigger_at = None
-        if step.kind == GoalStepKind.AUTONOMOUS.value:
-            step.status = GoalStepStatus.READY
-            if plan.current_step() is None:
-                plan.current_step_id = step.id
-        elif self._needs_approval(step):
-            step.status = GoalStepStatus.WAITING_USER
-            self._notify(
-                task, title="步骤等待审批",
-                content=f"「{step.title}」已到计划时间，需要你审批后才会执行。",
-                category="goal_step_approval",
-                dedupe=f"{step.id}:{occurrence}",
-            )
-        else:
-            step.status = GoalStepStatus.WAITING_USER
-            self._notify(
-                task, title="到了计划时间",
-                content=f"「{step.title}」已到期，准备好后点击开始（不会自动打断当前对话）。",
-                category="goal_step_due",
-                dedupe=f"{step.id}:{occurrence}",
-            )
-        nxt = next_occurrence(step.schedule, now)
-        if nxt is not None:
-            step.next_trigger_at = _iso(nxt)
-        self._save(task, plan)
-        self.repo.append_event(
-            task.id, "goal_step_due",
-            {"step_id": step.id, "occurrence": occurrence, "next_trigger_at": step.next_trigger_at},
-            visibility="conversation",
-        )
-        self.schedule_pending_watches(task, plan)
-
-    # ------------------------------------------------------------------
-    # 沉默策略（确定性扫描，不调用 LLM）
-    # ------------------------------------------------------------------
     def scan_due_reminders(self, *, now: datetime | None = None, limit: int = 50) -> int:
         now = now or utcnow()
         tasks = self.db.query(AgentTask).filter(
@@ -1228,6 +882,8 @@ class GoalService:
         task = self.repo.get_task(task_id, for_update=True)
         if task is None:
             raise GoalError("task_not_found")
+        if task.status in {"succeeded", "partial", "failed", "cancelled"}:
+            raise GoalError("task_terminal")
         if not self.is_goal_task(task):
             raise GoalError("goal_not_found")
         return task

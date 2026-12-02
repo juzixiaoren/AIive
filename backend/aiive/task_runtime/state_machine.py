@@ -28,8 +28,8 @@ TASK_TRANSITIONS: Mapping[str, frozenset[str]] = {
     TaskStatus.RECONCILING: frozenset({TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.CANCELLED}),
     TaskStatus.VERIFYING: frozenset({TaskStatus.SUCCEEDED, TaskStatus.PARTIAL, TaskStatus.FAILED, TaskStatus.CANCELLED}),
     TaskStatus.SUCCEEDED: frozenset(),
-    TaskStatus.PARTIAL: frozenset(),
-    TaskStatus.FAILED: frozenset(),
+    TaskStatus.PARTIAL: frozenset({TaskStatus.QUEUED}),
+    TaskStatus.FAILED: frozenset({TaskStatus.QUEUED}),
     TaskStatus.CANCELLED: frozenset(),
 }
 

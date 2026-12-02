@@ -67,8 +67,8 @@ class TaskAgentExecutor:
         budget = ContextBudget.default()
         remaining = (task.budgets or {}).get("max_total_tokens")
         if remaining is not None:
-            usage = task.usage or {}
-            remaining -= int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
+            from aiive.task_runtime.budget import consumed
+            remaining -= consumed(task, "prompt_tokens") + consumed(task, "completion_tokens")
         minimum_output = min(budget.reserved_output_tokens, self.profile.min_output_tokens)
         while True:
             messages, prompt_refs = assembler.render(snapshot)
@@ -96,6 +96,8 @@ class TaskAgentExecutor:
         parents = [(kind, item["id"]) for key, kind in (
             ("actions", "agent_action"), ("evidence", "task_evidence"),
             ("artifacts", "task_artifact"), ("signals", "agent_task_event")) for item in snapshot.get(key, [])]
+        from aiive.tools.derived_capabilities import transform_parents
+        parents.extend(transform_parents(self.db, functions.capabilities.values()))
         # Subsequent model decisions/state are derived from this exact input.
         inherit_sources(self.db, "agent_task", task_id, parents + [("goal_plan", task_id)])
         if task.current_run_id:
@@ -209,7 +211,6 @@ class TaskAgentExecutor:
         assembler = TaskContextAssembler(self.db)
         snapshot = assembler.snapshot(task, [], reporting=True)
         snapshot.pop("tools")
-        snapshot.pop("checkpoint")
         snapshot["task"]["state"].pop("pending_report", None)
         snapshot["task"]["state"].pop("progress_draft", None)
         snapshot["outcome"] = outcome

@@ -335,7 +335,7 @@ export default function SelfEvolutionPage({ onOpenWork }: { onOpenWork: (id: str
         {detail.row.progress.status && <section className="space-y-2">
           <h4 className="font-medium">处理进度</h4>
           <p className="text-sm">{label(detail.row.progress.status)} {detail.row.progress.repair_status && `· ${label(detail.row.progress.repair_status)}`} {detail.row.progress.selected}</p>
-          {detail.row.progress.kind === "selfdev" && detail.row.progress.id &&
+          {["selfdev", "capability_task"].includes(detail.row.progress.kind || "") && detail.row.progress.id &&
             <button className={button} onClick={() => onOpenWork(detail.row.progress.id!)}>打开修复任务</button>}
         </section>}
         {detail.row.status === "candidate_pending" && <div className="flex gap-2">

@@ -1,43 +1,49 @@
-# 持久任务 Worker
+# 持久任务 Agent
 
-Main Agent 或 REST API 通过 TaskRepository 创建任务。服务端统一规范化 TaskBrief，验证授权根、初始 Skill、附件与交接来源，再提交 Outbox。常规任务由同一个 Worker 运行。参数已完全确定的单个操作可显式使用 deterministic_action，执行仍经相同的 Broker、审批、Evidence 和对账路径。
+普通任务、长期目标、事件或时间唤醒和代码维护共用一个持久执行入口。聊天前台负责理解请求、交接授权和呈现结果。Agent 可以直接完成简单目标，也可以创建、修订或清空工作计划。
 
-## 执行闭环
+```text
+REST / delegate_task / 已接受的改进建议
+  → TaskRepository.create_task → Outbox agent_task_run
+  → handle_agent_task_run → PersistentTaskRuntime.run
+  → TaskContextAssembler → TaskAgentExecutor.decide → 原生函数调用
+      → 搜索和读取上下文 / 更新计划 / 等待 / 提问 / 提交结果
+      → CapabilityBroker → Action / 审批 / 工具 / Evidence
+  → 继续决策、暂停当前 Run 或记录任务结论
+```
 
-| 组件 | 职责 |
+## 目标、Run 和 Action
+
+| 对象 | 职责 |
 | --- | --- |
-| Worker | 规划、发现能力、加载 Skill、根据回执调整方案，主动提交结果或等待条件 |
-| Runtime | 持久化 Run、Action、Checkpoint、Evidence，计量预算，处理取消、恢复和未知副作用 |
-| Capability Broker | 按注册定义、实际资源、Scope 和 Trust Policy 校验 Action，执行审批、租约和资源锁 |
-| Workspace Manager | 验证资源请求，创建或恢复 Backend Workspace，推导每个位置的有效访问范围，终态归档与清理 |
-| Goal Service | 使用持久化 GoalPlan 选择当前步骤并消费事件，通过同一个 Worker 执行步骤 |
+| AgentTask | 用户目标、约束、权威工作状态和长期任务身份 |
+| AgentRun | 一次唤醒后的有界执行过程，记录租约、模型、用量和结果 |
+| AgentAction | 冻结的工具参数、定义指纹、授权、执行标识和回执 |
+| TaskState | Agent 计划、工作笔记、草稿和 Harness 的恢复游标 |
+| Checkpoint | 状态与证据的历史快照，用于审计和恢复定位 |
+| TaskEvent / Evidence / Artifact | 已观察到的状态变化、执行证据与交付物 |
 
-Worker 起始能力只有任务 Evidence、Artifact 等读取入口。task_search_capabilities 返回当前目录的摘要与授权状态，并加载预算内的 Schema。task_describe_capability 单独加载或刷新定义。能力注册、停用和 Descriptor Hash 变化在后续决策中生效。搜索由模型和分段预算计量，近期结果有界，重复查询可被识别。
+Task Context 读取当前 TaskState、近期可见回执、事件和所选能力定义。计划通过 `task_update_plan` 写入同一个工作状态。模型可用 `task_read_history`、`read_task_evidence`、`read_task_artifact`、技能和能力查阅工具按需补全材料。Checkpoint 快照留在持久层。Forget 来源链对历史读取、模型输入、工具使用和派生能力继续生效。
 
-通过 task_search_skills 查阅摘要，用 task_load_skill 和 task_unload_skill 改变上下文。Task Context 按当前版本读取选中 Skill。Skill 的工具列表和联网需求用于推荐。Scope 的能力白名单、网络、密钥、路径和环境变量按独立请求验证。
+## 唤醒、预算和结果
 
-已知失败由工具、参数、定义版本、前置条件、位置及可观察资源状态标识。重复提案返回失败回执供 Worker 调整。模型输出的协议错误有纠错限制。任务可由 task_finish、task_ask_user 或 task_watch 结束当前工作段。Run 分段可再次入队；成功观察和失败次数不用于推断是否完成。已明确设置的 max_tool_failures 作为硬预算。未知副作用保留独立 Action 和资源锁，先按收据或人工确认对账。
+- `task_watch` 支持指定时间、授权文件、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
+- Run 使用有界批次和执行时间。新任务默认使用 UTC 日配额并累计记录总用量。配额用尽时保留计划、草稿和已准备的 Action，在下一周期恢复。全程费用或绝对截止时间达到限制时保留状态，用户可以通过恢复 API 更新预算。美元限制覆盖 Worker 模型决策。设有美元上限时，直接采用 Agent 的结果摘要交付。
+- `task_finish` 提交成功、部分完成或失败。Harness 核实显式验收标准、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。普通报告生成可从已提交的结果继续。失败或部分完成的任务可由用户按当前版本恢复。
+- Broker 校验 Scope、工具定义、审批、路径和前置条件。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
-## Workspace 和交接
+## 能力获取、代码修改和经验
 
-workspace_requests 描述获授权的目录、Git 仓库或桌面目录。支持共享目录、Git worktree 和 Backend 目录快照。每个任务有一个 Backend 工作区和可选桌面目录。Backend 的实际路径、来源、隔离方式和初始版本由 Workspace Manager 写入持久化状态。Scope 保存授权根并对当前 Action 推导有效路径，隔离副本的实际路径无需写回 Scope。桌面操作与文件观察使用已选节点与桌面授权根。只读桌面观察轮询通过节点校验后的 stat 请求获取状态。
+Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现当前可用工具。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用当前工作区、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前环境配置和授权约束。
 
-受保护仓库由官方源码路径和 Git 仓库身份确定。对该仓库的修改使用隔离副本。run_selfdev_repair 创建候选并保存实际验证回执。工作区 Hash 变化会使旧回执失效。发布和晋升还校验工作区、候选和提交之间的身份。GitHub PR 验收检查已发布 head 的 CI。后台部署继续由 Supervisor 观察确认。
+Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或受保护源码交付路径实现。
 
-handoff_context 含简短决定、事实、限制、排除方案、已尝试路径和来源 ID。Worker 可独立更新自己的笔记，按声明的来源读取单条消息或同线程任务产物。对话全文不进入 Task Context。来源绑定沿用 Forget 的可见性与持久化依赖。
+AIive 源码编辑使用用户授权的隔离 Git worktree。Agent 用普通文件工具修改代码，用工作区交付工具运行候选测试并记录快照 Hash。有发布或部署授权时，持同一验证 Hash 提交。Supervisor 负责确认运行版本、观察健康和执行回滚。候选测试与发布回执可以通过工具查询和 Watcher 等待。
 
-## 验收
+长期事实由 Memory 保存。Experience 从真实任务结果、失败行动、能力搜索、验证证据和用户反馈中积累记录，并在后续目标中按相关性召回。重复证据支持的程序性经验可以生成版本化 Skill。接受能力缺口建议会创建通用任务，Agent 可以选择使用现有能力、开发转换、接入 MCP 或在已有授权下修改源码。
 
-TaskBrief.verification_contract.criteria 支持 evidence、artifact、tool_result 和 test。Worker 用 task_finish.verification_claims 提交每项的证据或产物 ID。Runtime 校验当前任务归属、可见性、可读性、Action 成功记录及测试回执。必需条件未通过时写入 verification_rejected，Worker 可以补充后再次提交。文本验收标准由 Worker 判断。工具可验证部分可以进一步用 capability_id 约束。
+## 历史数据迁移
 
-## 迁移与运行验证
+升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用作为工作计划。活跃旧目标恢复时有新的 UTC 日配额。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。旧步骤 Watch 退役，Agent 读取迁入的计划并按实际需要登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
 
-Alembic 修订 4f638a2c19de 将历史工作区、已选 Skill 和目标节点迁到其资源字段，保留状态、GoalPlan、授权及历史事件，再删除 AgentTask.task_type。独立提醒及 Experience 历史分类保留。旧预算无法区分隐式默认和恰好等于旧默认的显式失败上限；迁移移除旧默认值，保留其余已存上限。回滚按实际资源重建旧字段需要的最小信息，无法恢复旧分类原文。
-
-手动 Smoke 从正常聊天入口调用实际配置的模型。先在一次性实例的授权目录中放入 worker-smoke.txt，再执行：
-
-    python scripts/smoke/smoke_persistent_worker.py --workspace /absolute/smoke
-
-可加 --mcp 测试官方目录检索、npm 隔离安装和实际调用。审批继续通过实例的审批入口处理。--protected-repository 需要一次性 AIive 源码实例。先将 worker-smoke.txt 提交到该仓库的基线。Smoke 会在隔离副本中写入报告，并在已有测试映射的源码文件末尾加入标记注释，再运行候选测试和安全门。
-
-当前 Action 协议保留每轮一个决策。Action 创建、审批、外部执行与收据持久化依赖 Run 的顺序检查点，通用工具声明也未表达操作间独立性与读写集合。未来可先定义显式只读批量协议，再逐项使用现有 Action 和资源锁。Backend Shell 依赖命令策略及服务进程权限，解释器和构建脚本的系统级隔离仍需部署环境提供。
+原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。旧触发作业按既有来源和幂等标识消费。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本、迁移确认项以及可选预算调整。升级前的执行语义可从升级前备份恢复。

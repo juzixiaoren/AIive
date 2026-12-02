@@ -123,20 +123,13 @@ class TaskApprovalService:
             approval.decided_at = now
             approval.completed_at = now
             self.repo.transition_action(action, ActionStatus.CANCELLED.value, error="user_denied")
-            if task.executor_type == "deterministic":
-                self.repo.transition_task(task, TaskStatus.FAILED.value, report={
-                    "status": "failed", "summary": "用户拒绝了此操作。",
-                    "completed_actions": 0, "evidence_refs": [], "artifact_refs": [],
-                    "risks": [], "unresolved": [action.capability_id],
-                })
-            else:
-                from aiive.task_runtime.action_failures import record_failure
+            from aiive.task_runtime.action_failures import record_failure
 
-                prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments, workspace_id=action.workspace_id)
-                record_failure(self.db, task, action, "approval_denied", "user_denied",
-                               prepared.workspace_arguments or action.arguments, None, None)
-                self.repo.transition_task(task, TaskStatus.QUEUED.value)
-                self.repo.enqueue_run(task, trigger="approval_denied")
+            prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments, workspace_id=action.workspace_id)
+            record_failure(self.db, task, action, "approval_denied", "user_denied",
+                           prepared.workspace_arguments or action.arguments, None, None)
+            self.repo.transition_task(task, TaskStatus.QUEUED.value)
+            self.repo.enqueue_run(task, trigger="approval_denied")
             self.repo.append_event(task.id, "approval_denied",
                                    {"approval_id": approval.id, "action_id": action.id,
                                     "capability_id": action.capability_id}, visibility="conversation")

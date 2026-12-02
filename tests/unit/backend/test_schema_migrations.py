@@ -378,6 +378,52 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         assert "max_tool_failures" not in rows["desktop"]["budgets"]
         desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
         assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
-        assert rows["goal"]["task_state"]["goal"] == plan
+        assert "goal" not in rows["goal"]["task_state"]
+        assert rows["goal"]["task_state"]["plan"]["steps"] == plan["steps"]
+        assert rows["goal"]["budgets"]["period"] == "day"
         assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
     engine.dispose()
+
+
+def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
+    from sqlalchemy.orm import Session
+    from aiive.db.models import AgentTask, AgentTaskWatch, Thread
+    from aiive.task_runtime.repository import TaskRepository
+
+    url = f"sqlite:///{tmp_path / 'goal-migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "21c785dab4e9")
+    engine = create_engine(url)
+    try:
+        with Session(engine) as db:
+            db.add(Thread(id="thread"))
+            db.flush()
+            task = AgentTask(id="legacy", thread_id="thread", goal="Continue recurring work", title="legacy",
+                             status="blocked_user", budgets={"max_runs": 4}, usage={"runs": 29}, task_state={
+                "goal": {"status": "paused", "revision": 1, "steps": [
+                    {"id": "done", "title": "Done", "status": "done", "evidence_refs": ["historic"]},
+                    {"id": "waiting", "title": "Publish", "status": "waiting_user", "kind": "approval_required"},
+                    {"id": "running", "title": "Draft", "status": "running"},
+                ]},
+                "progress_draft": "Preserved",
+            })
+            db.add(task)
+            db.flush()
+            db.add(AgentTaskWatch(task_id=task.id, watch_type="time", status="active", config={"goal_step_id": "waiting"}))
+            db.commit()
+
+        command.upgrade(config, "head")
+        with Session(engine) as db:
+            task = db.get(AgentTask, "legacy")
+            assert task.task_state["plan"]["steps"][0]["evidence_refs"] == ["historic"]
+            assert task.task_state["plan"]["steps"][2]["status"] == "interrupted"
+            assert task.task_state["progress_draft"] == "Preserved"
+            assert task.task_state["quota_window"]["baseline"]["runs"] == task.usage["runs"] == 29
+            assert db.query(AgentTaskWatch).one().status == "paused"
+            repo = TaskRepository(db)
+            with pytest.raises(ValueError, match="migration_confirmations_required"):
+                repo.resume(task.id, task.version, [])
+            assert repo.resume(task.id, task.version, ["goal:paused", "approval:waiting"]).status == "queued"
+    finally:
+        engine.dispose()

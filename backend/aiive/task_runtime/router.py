@@ -1,4 +1,4 @@
-"""Persistent task creation and explicit deterministic execution requests."""
+"""Persistent task creation and authorized workspace requests."""
 from __future__ import annotations
 
 from typing import Any
@@ -24,13 +24,6 @@ def protected_workspace_request() -> dict[str, str]:
 
     return {"resource": "git_repository", "root": str(source_root()),
             "isolation": "git_worktree", "access": "read_write"}
-
-
-def select_executor_type(task_brief: dict[str, Any]) -> str:
-    initial = task_brief.get("initial_input")
-    if isinstance(initial, dict) and isinstance(initial.get("deterministic_action"), dict):
-        return "deterministic"
-    return "agent"
 
 
 def enqueue_selfdev_task(

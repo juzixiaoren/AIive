@@ -553,24 +553,17 @@ def test_routed_preference_and_mcp_candidate(experience_db, api, monkeypatch):
     response = api.post(f"/api/experience/candidates/{preference['candidate_id']}/accept", json={})
     assert response.status_code == 200, response.text
     assert response.json()["progress"]["status"] == "written"
-    from aiive.db.models import CapabilityPlan, MemoryRecord
+    from aiive.db.models import AgentTask, MemoryRecord
 
     record = db.get(MemoryRecord, response.json()["progress"]["id"])
     assert record is not None and record.canonical_key == "user.preference.response_style"
 
-    def plan(session, goal):
-        row = CapabilityPlan(goal=goal, status="evaluated")
-        session.add(row)
-        session.flush()
-        return {"plan_id": row.id}
-
-    monkeypatch.setattr("aiive.tools.builtin_mcp.persist_capability_plan", plan)
-    gap = candidates["mcp"]
+    gap = candidates["capability"]
     assert gap["occurrences"] == 2 and len(gap["experience_refs"]) == 2
     response = api.post(f"/api/experience/candidates/{gap['candidate_id']}/accept", json={})
     assert response.status_code == 200, response.text
-    assert response.json()["progress"]["status"] == "evaluated"
-    assert db.get(CapabilityPlan, response.json()["progress"]["id"]) is not None
+    assert response.json()["progress"]["status"] == "queued"
+    assert db.get(AgentTask, response.json()["progress"]["id"]) is not None
 
     # The task remains visible when a source belonging only to its discovery event is forgotten.
     from aiive.forget.durable_sources import persist_sources

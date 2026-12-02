@@ -72,35 +72,36 @@ class TaskBudget(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
+    period: Literal["day", "lifetime"] = Field(default="day", description="UTC 配额周期；美元费用和绝对截止时间始终覆盖整个任务。")
     max_runs: int | None = Field(
         default=settings.aiive_worker_default_max_runs, ge=1, le=WORKER_BUDGET_LIMITS["max_runs"],
-        description="任务累计执行 Run 上限。等待后恢复或拆批可能开启新 Run；仅成稿的 Run 不计。",
+        description="配额周期内执行 Run 上限。等待后恢复或拆批可能开启新 Run；仅成稿的 Run 不计。",
     )
     max_model_calls: int | None = Field(
         default=settings.aiive_worker_default_max_model_calls, ge=1, le=WORKER_BUDGET_LIMITS["max_model_calls"],
-        description="任务累计 Worker 决策模型调用上限，包含能力发现与格式纠错调用，不含独立成稿。",
+        description="周期内 Worker 决策模型调用上限，包含能力发现与格式纠错调用，不含独立成稿。",
     )
     max_actions: int | None = Field(
         default=settings.aiive_worker_default_max_actions, ge=1, le=WORKER_BUDGET_LIMITS["max_actions"],
-        description="任务累计创建的 Action 上限，含随后被拦截或进入审批的 Action；续跑可执行已创建的 Action。",
+        description="周期内创建的 Action 上限，含随后被拦截或进入审批的 Action；续跑可执行已创建的 Action。",
     )
     max_actions_per_run: int | None = Field(
         default=settings.aiive_worker_default_max_actions_per_run, ge=1, le=WORKER_BUDGET_LIMITS["max_actions_per_run"],
-        description="单次 Run 的 Action 批大小上限；本轮能力发现也占一个批位置。任务总 Action 上限见 max_actions。",
+        description="单次 Run 的 Action 批大小上限；本轮能力发现也占一个批位置。周期内 Action 上限见 max_actions。",
     )
     max_tool_failures: int | None = Field(
         default=None, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"],
-        description="累计工具执行失败次数上限；审批等待、取消、前置条件失效和执行结果未知不计入。",
+        description="周期内工具执行失败次数上限；审批等待、取消、前置条件失效和执行结果未知不计入。",
     )
     max_total_tokens: int | None = Field(
         default=settings.aiive_worker_default_max_total_tokens or max(
             1000, min(2 * settings.aiive_llm_context_window, WORKER_BUDGET_LIMITS["max_total_tokens"]),
         ), ge=1000, le=WORKER_BUDGET_LIMITS["max_total_tokens"],
-        description="Worker 决策模型累计输入加输出 Token 上限，含纠错；独立成稿单独计量。",
+        description="Worker 决策模型周期内输入加输出 Token 上限，含纠错；独立成稿单独计量。",
     )
     max_wall_time_seconds: int | None = Field(
         default=settings.aiive_worker_default_max_wall_time_seconds, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"],
-        description="从任务创建起经过的秒数上限，含排队、等待用户或审批时间；在 Worker 执行检查点生效。",
+        description="单次 Run 的执行时间上限；在 Worker 执行检查点生效。",
     )
     max_cost_usd: float | None = Field(
         default=None, ge=0.01, le=1_000_000,
@@ -118,7 +119,7 @@ class TaskBudget(BaseModel):
     @classmethod
     def from_stored(cls, stored: dict[str, Any] | None) -> "TaskBudget":
         # Persisted budgets were validated at creation, including limits accepted by older versions.
-        values: dict[str, Any] = dict.fromkeys(cls.model_fields) | {"max_actions_per_run": 8} | (stored or {})
+        values: dict[str, Any] = dict.fromkeys(cls.model_fields) | {"max_actions_per_run": 8, "period": "lifetime"} | (stored or {})
         return cls.model_construct(**values)
 
 
@@ -286,7 +287,7 @@ class ActionProposal(BaseModel):
 
     decision: Literal[
         "action", "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
-        "search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message",
+        "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history",
     ]
     capability_id: str = ""
     descriptor_hash: str = ""
@@ -295,6 +296,7 @@ class ActionProposal(BaseModel):
     preconditions: dict[str, Any] = Field(default_factory=dict)
     effects: dict[str, Any] = Field(default_factory=dict)
     summary: str = Field(default="", description="For a capability, summarize this Action only. For task_finish, summarize the outcome.")
+    plan: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=32)
     progress_draft: str = Field(
         default="", max_length=MAX_PROGRESS_DRAFT_CHARS,
         description="Optional checkpoint fragment. The nonblank fragments in one Action batch form a single new task draft, in call order.",
@@ -312,6 +314,7 @@ class ActionProposal(BaseModel):
     skill_id: str = Field(default="", max_length=128)
     handoff_update: HandoffContext | None = None
     reference_id: str = Field(default="", max_length=36)
+    after_sequence: int = Field(default=0, ge=0)
     offset: int = Field(default=0, ge=0, le=100_000)
     workspace_request: WorkspaceRequest | None = None
     replace_workspace_id: WorkspaceId | None = None

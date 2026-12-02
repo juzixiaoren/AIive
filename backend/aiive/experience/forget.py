@@ -56,7 +56,7 @@ def scrub_experience(db: Session, scope: ContentScope) -> dict[str, int]:
         SelfDevRequest.status.startswith("candidate_"), SelfDevRequest.created_at <= scope.cutoff,
     ):
         payload = (row.plan or {}).get("candidate") or {}
-        if payload.get("route") not in {"memory", "mcp"}:
+        if payload.get("route") not in {"capability", "memory", "mcp"}:
             continue
         if any(item["episode_id"] in affected or item["source_id"] in scope.event_ids
                for item in payload.get("experience_refs", [])):

@@ -16,7 +16,7 @@ from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.schemas import TaskStatus, WorkContinuation
 
 
-CONTINUABLE_STATUSES = {TaskStatus.SUCCEEDED, TaskStatus.PARTIAL}
+CONTINUABLE_STATUSES = {TaskStatus.SUCCEEDED, TaskStatus.PARTIAL, TaskStatus.FAILED}
 
 
 def _report(task: AgentTask) -> str:

@@ -1,7 +1,7 @@
 """Electron Desktop Node 在线租约与动态工具覆盖层测试。"""
 from __future__ import annotations
 
-from tests.tool_helpers import invoke_test_tool, tool_method
+from tests.tool_helpers import tool_method
 
 import uuid
 
@@ -91,7 +91,6 @@ def test_register_heartbeat_and_explicit_binding(db_session) -> None:
 
 def test_desktop_project_pins_device_and_waits_without_server_checkout(db_session):
     from aiive.task_runtime.repository import TaskRepository
-    from aiive.task_runtime.runtime import PersistentTaskRuntime
     from aiive.task_runtime.watchers import WatcherService
     from aiive.control.capability_broker import CapabilityBroker
 
@@ -138,7 +137,11 @@ def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch
         goal="交付指定文件", target_node_id=hello.node_id, enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
         "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
                           "arguments": {"path": r"D:\报表\报告.bin"}}}})
-    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "succeeded"
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+    from aiive.task_runtime.schemas import ActionProposal
+    action = task.task_brief["initial_input"]["deterministic_action"]
+    agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="delivered"))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     artifact = db_session.query(TaskArtifact).filter_by(task_id=task.id, artifact_type="desktop_file").one()
     assert ArtifactStore.read(db_session, artifact, 0, 10) == (bytes([0, 65, 255]), False)
     assert "content_base64" not in db_session.query(TaskEvidence).filter_by(task_id=task.id).one().summary

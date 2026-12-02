@@ -245,6 +245,24 @@ def send_agent_task_input(
         raise HTTPException(status_code=status, detail=str(error)) from error
 
 
+class ResumeTaskRequest(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    version: int = Field(ge=1)
+    confirmations: list[str] = Field(default_factory=list, max_length=64)
+    budgets: dict[str, Any] | None = None
+
+
+@router.post("/{task_id}/resume")
+def resume_task(task_id: str, request: ResumeTaskRequest, db: Session = Depends(get_db)):
+    try:
+        task = TaskRepository(db).resume(task_id, request.version, request.confirmations, request.budgets)
+        db.commit()
+        return {"task_id": task.id, "status": task.status}
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(status_code=404 if str(error) == "task_not_found" else 409, detail=str(error)) from error
+
+
 class GoalRejectRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     reason: str = Field(default="", max_length=500)

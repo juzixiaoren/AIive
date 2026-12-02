@@ -12,9 +12,8 @@ from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.schemas import (
-    ActionProposal, HandoffContext, TaskBudget, VerificationContract, WorkspaceRequest,
+    HandoffContext, TaskBudget, VerificationContract, WorkspaceRequest,
 )
-from aiive.task_runtime.goal_plan import GoalPlan
 from aiive.tools.base import BaseTool
 from aiive.tools.quick_web_search import QUICK_WEB_SEARCH_TIMEOUT_SECONDS, QuickWebSearchTool
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
@@ -45,10 +44,8 @@ class DelegateTaskTool(BaseTool):
         allow_network: bool | None = None,
         allow_secrets: bool = False,
         env: dict[str, str | None] | None = None,
-        deterministic_action: dict[str, Any] | None = None,
         target_node_id: str = "",
         budgets: dict[str, Any] | None = None,
-        goal_plan: dict[str, Any] | None = None,
         attachment_ids: list[str] | None = None,
         skill_ids: list[str] | None = None,
         workspace_requests: list[dict[str, Any]] | None = None,
@@ -58,8 +55,6 @@ class DelegateTaskTool(BaseTool):
         *, publish_pr: bool = False, capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
-        if capability_gap_task_id and (goal_plan is not None or deterministic_action):
-            raise ValueError("capability_gap_requires_agent_execution")
         if publish_pr and not allow_network:
             raise ValueError("publish_pr_requires_network_authorization")
         raw_brief: dict[str, Any] = {
@@ -82,14 +77,8 @@ class DelegateTaskTool(BaseTool):
                 **({"publish_pr_requested": True} if publish_pr else {}),
                 "attachment_ids": attachment_ids or [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
-                **({"deterministic_action": deterministic_action} if deterministic_action else {}),
             },
         }
-        if goal_plan is not None:
-            if deterministic_action:
-                raise ValueError("goal_plan_requires_agent_execution")
-            return _delegate_goal(run_ctx, goal=goal, title=title, raw_plan=goal_plan, brief=raw_brief,
-                                  budgets=budgets, target_node_id=target_node_id or None)
         db = SessionLocal()
         try:
             from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
@@ -130,55 +119,6 @@ class DelegateTaskTool(BaseTool):
             db.close()
 
 
-
-def _delegate_goal(
-    run_ctx: RunContext,
-    *,
-    goal: str,
-    title: str,
-    raw_plan: dict[str, Any],
-    brief: dict[str, Any],
-    budgets: dict[str, Any] | None,
-    target_node_id: str | None,
-) -> dict[str, Any]:
-    """把结构化计划落成"待确认"的长期目标任务（不入执行队列）。"""
-    from aiive.task_runtime.goal_plan import summarize
-    from aiive.task_runtime.goal_service import GoalService
-
-    payload = dict(raw_plan)
-    if run_ctx.user_timezone:
-        payload.setdefault("timezone", run_ctx.user_timezone)
-    if brief["acceptance_criteria"] and not payload.get("acceptance"):
-        payload["acceptance"] = brief["acceptance_criteria"]
-    # 先做纯模型校验：计划非法时不落库，直接把可读错误返回给主 Agent。
-    GoalPlan.model_validate({**payload, "status": "proposed", "created_at": "1970-01-01T00:00:00+00:00"})
-    db = SessionLocal()
-    try:
-        brief["acceptance_criteria"] = list(payload.get("acceptance") or [])
-        task = TaskRepository(db).create_task(
-            thread_id=run_ctx.thread_id,
-            source_turn_record_id=run_ctx.turn_record_id or None,
-            goal=goal,
-            title=title or None,
-            target_node_id=target_node_id,
-            task_brief=brief,
-            budgets=budgets,
-            enqueue=False,
-        )
-        plan = GoalService(db).attach_plan(task, payload)
-        db.commit()
-        return {
-            "task_id": task.id,
-            "status": "proposed",
-            "title": task.title,
-            "summary": "长期目标计划已生成，等待用户确认后开始执行；确认前不会启动任何执行。",
-            "plan": summarize(plan),
-        }
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
 
 class GetTaskStatusTool(BaseTool):
     @override
@@ -413,10 +353,6 @@ class SearchWorkerCapabilitiesTool(BaseTool):
 def build_main_agent_registry() -> ToolRegistry:
     """User-facing task, attachment, reminder, memory and privacy controls."""
     registry = ToolRegistry()
-    deterministic_schema = ActionProposal.model_json_schema()
-    deterministic_schema["properties"] = {key: value for key, value in deterministic_schema["properties"].items()
-                                          if key in {"capability_id", "arguments", "preconditions", "effects", "summary", "workspace_id"}}
-    deterministic_schema["required"] = ["capability_id"]
     registry.register(_registration(
         "list_skills",
         "列出可用于持久任务的 Skill、相关能力和联网要求。",
@@ -458,7 +394,7 @@ def build_main_agent_registry() -> ToolRegistry:
             },
             "required_capabilities": {
                 "type": "list", "items": {"type": "string"},
-                "description": "可选，列出用户明确要求使用的能力 ID。确定性执行器会先校验能力是否可用。",
+                "description": "可选，列出用户明确要求使用的能力 ID。",
             },
             "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
             "allow_network": {"type": "bool", "default": False},
@@ -478,24 +414,8 @@ def build_main_agent_registry() -> ToolRegistry:
                 "description": "可验证的验收条件与所需证据类型。",
             },
             "env": {"type": "dict", "description": "当前代码任务的 Bash 环境变量覆盖，null 表示移除"},
-            "deterministic_action": {
-                "schema": deterministic_schema,
-                "type": "dict",
-                "description": "可选；目标已完全确定时直接给出 capability_id/arguments/preconditions/effects，仍经过 Broker 与审批",
-            },
             "target_node_id": {"type": "str", "description": "目标电脑的节点 ID。桌面目录请求省略节点时使用线程绑定或唯一在线设备。"},
             "budgets": {"type": "dict", "schema": TaskBudget.model_json_schema()},
-            "goal_plan": {
-                "schema": GoalPlan.model_json_schema(),
-                "type": "dict",
-                "description": (
-                    "长期目标计划（自然语言里的跨周/跨月目标用这个）："
-                    "{summary, deadline, acceptance, timezone, steps:[{id, title, "
-                    "kind(autonomous|interactive|approval_required), depends_on, acceptance, "
-                    "schedule{kind:once|weekly, at|weekday+time, until}}]}。"
-                    "提供后按提案处理，必须先经用户确认才会执行。"
-                ),
-            },
         },
         DelegateTaskTool,
     ))

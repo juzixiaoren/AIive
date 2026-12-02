@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 
 import pytest
 from pydantic import ValidationError
@@ -212,12 +212,12 @@ def test_worker_system_is_shared_across_goal_and_protected_resource(db_session):
     assembler = TaskContextAssembler(db_session)
     plain, _, refs = assembler.messages(task, [])
     task.task_state = {
-        "goal": {"current_step_id": "s1", "steps": [{"id": "s1", "title": "核对五月交付物"}]},
+        "plan": ["核对五月交付物"],
         "workspaces": {"backend": {"protected_source": True, "path": "/workspace"}},
     }
     messages, snapshot, goal_refs = assembler.messages(task, [])
     assert plain[0] == messages[0] and refs == goal_refs
-    assert json.loads(messages[1]["content"])["goal"]["current_step"] == snapshot["goal"]["current_step"]
+    assert json.loads(messages[1]["content"])["task"]["state"]["plan"] == snapshot["task"]["state"]["plan"]
     assert snapshot["workspace"]["protected_source"] is True
 
 

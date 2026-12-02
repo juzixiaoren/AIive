@@ -52,6 +52,8 @@ def _progress(db: Session, candidate: dict[str, Any]) -> dict[str, Any]:
         task = db.get(AgentTask, task_id)
         reader = TaskReadRepository(db)
         if task is not None and reader.task_visible(task):
+            if candidate.get("route") in {"capability", "mcp"}:
+                return {"kind": "capability_task", "id": task_id, "status": task.status}
             latest = next((action for action in reader.actions(task_id)
                            if action.capability_id == "run_selfdev_repair"), None)
             delivery = (task.task_state or {}).get("workspace_delivery") or {}

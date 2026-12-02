@@ -104,6 +104,12 @@ export interface WorkView {
     goal: string;
     report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[] } | null;
     last_error: string | null;
+    resume?: {
+      version: number;
+      confirmations: string[];
+      legacy_steps?: { id: string; title: string }[];
+      budget_pause?: { reason: string; wake_at: string | null } | null;
+    } | null;
   };
   bucket: Bucket;
   continuation?: {

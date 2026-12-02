@@ -331,7 +331,10 @@ def _inbox_visible(db: Session, row: TurnEventInbox) -> bool:
     task_id = data.get("task_id")
     if row.event_type == MAIN_AGENT_TASK_TERMINAL:
         task = TaskReadRepository(db).get_task(task_id) if isinstance(task_id, str) else None
-        return task is not None and task.thread_id == row.thread_id and task.status == data.get("status")
+        if task is None or task.thread_id != row.thread_id or task.status != data.get("status"):
+            return False
+        version = data.get("task_version")
+        return version == task.version if (task.task_state or {}).get("reopened") else version is None
     if task_id and (not isinstance(task_id, str) or TaskReadRepository(db).get_task(task_id) is None):
         return False
     return trigger_event_sources(db, str(data.get("trigger_event_id") or data.get("event_id") or ""),
@@ -505,7 +508,8 @@ def stage_task_terminal_event(
     if row is None:
         return enqueue_turn_event(
             db, thread_id=thread_id, dedupe_key=dedupe_key, event_type=MAIN_AGENT_TASK_TERMINAL,
-            source="task_runtime", payload={"task_id": payload["task_id"], "status": payload["status"]},
+            source="task_runtime", payload={key: payload[key] for key in ("task_id", "status", "task_version")
+                                            if key in payload},
             only_if_active=False,
         )
     if row.status != STATUS_HANDLED and not _inbox_visible(db, row):
