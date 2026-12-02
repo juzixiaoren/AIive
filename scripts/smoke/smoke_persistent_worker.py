@@ -50,8 +50,10 @@ Record the successful MCP tool call in the final report. I authorize this in the
 """
     if args.protected_repository:
         message += f"""
-Also add {marker}.smoke.md (plain documentation, no executable code) to the isolated AIive source
-workspace and run the candidate verification tool. Do not promote, deploy or publish the candidate.
+Use the isolated AIive worktree to add {marker}.smoke.md (plain documentation) and append
+only the comment '# Worker smoke marker {marker}' to backend/aiive/api/routes_agent_tasks.py.
+The source file has a mapped automated check. Run the candidate verification tool on these
+changes. Do not change behavior or promote, deploy or publish the candidate.
 """
     token = os.environ.get("AIIVE_SMOKE_ACCESS_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -109,10 +111,15 @@ workspace and run the candidate verification tool. Do not promote, deploy or pub
         checks["mcp_lifecycle"] = "install_mcp_sandbox" in successful and {"verify", "enable"} <= lifecycle
         checks["mcp_call"] = any(key.startswith("mcp_") and "everything_echo" in key for key in successful)
     if args.protected_repository:
-        checks["candidate_verified"] = ("run_selfdev_repair" in successful
+        marker_text = f"# Worker smoke marker {marker}"
+        source_edits = [item for item in actions if item["status"] == "succeeded" and item["capability_id"] in {
+            "edit_file", "write_file", "apply_patch", "apply_patch_to_inactive_slot",
+        }]
+        checks["candidate_verified"] = (
+            "run_selfdev_repair" in successful
             and task["task_state"].get("workspace_delivery", {}).get("verified") is True
-            and any(item["status"] == "succeeded" and item["capability_id"] in {"write_file", "edit_file"}
-                    and str(item["arguments"].get("path", "")).endswith(f"{marker}.smoke.md") for item in actions))
+            and any(marker_text in json.dumps(item["arguments"]) for item in source_edits)
+        )
     print(json.dumps({"task_id": identity, "status": task["status"], "checks": checks,
                       "actions": sorted(successful)}, ensure_ascii=False, indent=2))
     if not all(checks.values()):

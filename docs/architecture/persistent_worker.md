@@ -38,6 +38,6 @@ Alembic 修订 4f638a2c19de 将历史工作区、已选 Skill 和目标节点迁
 
     python scripts/smoke/smoke_persistent_worker.py --workspace /absolute/smoke
 
-可加 --mcp 测试官方目录检索、npm 隔离安装和实际调用。审批仍由实例的审批入口处理。--protected-repository 需要一次性 AIive 源码实例，在隔离副本上修改文档并运行候选验证。
+可加 --mcp 测试官方目录检索、npm 隔离安装和实际调用。审批继续通过实例的审批入口处理。--protected-repository 需要一次性 AIive 源码实例。先将 worker-smoke.txt 提交到该仓库的基线。Smoke 会在隔离副本中写入报告，并在已有测试映射的源码文件末尾加入标记注释，再运行候选测试和安全门。
 
 当前 Action 协议保留每轮一个决策。Action 创建、审批、外部执行与收据持久化依赖 Run 的顺序检查点，通用工具声明也未表达操作间独立性与读写集合。未来可先定义显式只读批量协议，再逐项使用现有 Action 和资源锁。Backend Shell 依赖命令策略及服务进程权限，解释器和构建脚本的系统级隔离仍需部署环境提供。
