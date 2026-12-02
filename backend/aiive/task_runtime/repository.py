@@ -586,6 +586,7 @@ class TaskRepository:
         effects: dict[str, Any] | None = None,
         target_node_id: str | None = None,
         workspace_id: str | None = None,
+        summary: str = "",
     ) -> AgentAction:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
@@ -625,7 +626,8 @@ class TaskRepository:
         self.append_event(
             task.id,
             "action_planned",
-            {"capability_id": capability_id, "sequence": sequence, "risk_level": risk_level},
+            {"capability_id": capability_id, "sequence": sequence, "risk_level": risk_level,
+             **({"summary": summary} if summary else {})},
             run_id=run.id,
             action_id=action.id,
         )
@@ -653,6 +655,12 @@ class TaskRepository:
             action.completed_at = utcnow()
         if error:
             action.error_message = error[:8000]
+        if status == ActionStatus.SUCCEEDED.value:
+            from aiive.task_runtime.action_failures import clear_failure_on_success
+
+            task = self.db.get(AgentTask, action.task_id)
+            if task is not None:
+                clear_failure_on_success(task, action)
         self.db.flush()
         self.append_event(
             action.task_id,

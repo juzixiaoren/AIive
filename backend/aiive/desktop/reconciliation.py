@@ -8,10 +8,11 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, DesktopActionReceipt
-from aiive.desktop.protocol import DesktopJournalEntry
+from aiive.desktop.protocol import DesktopJournalEntry, classify_pending_error
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from aiive.tools.base import UNKNOWN_OUTCOME_CODES
 
 _TERMINAL_RECEIPTS = {"committed", "failed", "cancelled"}
 
@@ -98,11 +99,17 @@ class DesktopReconciliationService:
             "received": "received", "started": "started",
             "committed": "committed", "failed": "failed", "cancelled": "cancelled",
         }.get(entry.status, "unknown")
+        error_type = classify_pending_error(entry.error, entry.error_type, entry.status, entry.result) if mapped != "committed" else ""
+        if mapped == "failed" and error_type in UNKNOWN_OUTCOME_CODES:
+            mapped = "unknown"
         if receipt.status in _TERMINAL_RECEIPTS and receipt.status != mapped:
             return False
         receipt.status = mapped
         receipt.result_hash = entry.result_hash or None
-        receipt.result_payload = entry.result if isinstance(entry.result, dict) else {"value": entry.result}
+        result_payload = entry.result if isinstance(entry.result, dict) else {"value": entry.result}
+        if mapped in {"failed", "cancelled", "unknown"}:
+            result_payload = {**result_payload, "error_type": error_type}
+        receipt.result_payload = result_payload
         receipt.error_message = entry.error or None
         if mapped in _TERMINAL_RECEIPTS:
             receipt.node_completed_at = utcnow()
@@ -135,14 +142,14 @@ class DesktopReconciliationService:
 
             error = entry.error or "desktop_action_failed"
             result = {"ok": False, "outcome_known": True, "error": error,
-                      "error_type": "desktop_action_failed", "reconciled": True}
+                      "error_type": error_type, "reconciled": True}
             record_failure(db, task, action, "execution_failed", error, action.arguments, None, result)
             evidence = EvidenceStore().capture_result(
                 db, task_id=task.id, run_id=action.execution_run_id or action.run_id,
                 action=action, result=result, kind="tool_error",
             )
             repo.transition_action(action, ActionStatus.FAILED.value, error=error,
-                                   payload={"evidence_id": evidence.id, "reconciled": True})
+                                   payload={"evidence_id": evidence.id, "error_type": error_type, "reconciled": True})
         else:
             return True
 

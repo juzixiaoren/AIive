@@ -105,8 +105,8 @@ Journal，以 result hash 对账，再恢复 Task，绝不盲目重试未知副�
 ## 恢复、并发和观察
 
 - Outbox 的 `agent_task_run` 是唯一 Worker 唤醒入口；operation id 保证入队幂等。
-- Startup/周期 scanner 回收过期 AgentRun。确定性失败按操作和资源状态拦截重放，暂时性失败可在冷却或环境变化后重试。未知 Action 完成对账后才能继续。
-- 一次模型响应可以提交多个 Action。整批先校验结构和参数，再持久化每条 Action 及其顺序。控制决策独立提交。审批和对账期间，后续 Action 保持待执行。
+- Startup/周期 scanner 回收过期 AgentRun。确定性失败按操作和资源状态拦截重放，暂时性失败可在冷却或环境变化后重试。未知 Action 完成对账后才能继续。Desktop 节点身份用于资源指纹，重试类别来自回执和执行阶段。同一操作成功后清理失败缓存，历史回执仍保留。
+- 一次模型响应可以提交多个 Action。整批先校验结构和参数，再持久化每条 Action 及其顺序。控制决策独立提交。每条 Action 的摘要写入其计划事件，批次中的非空草稿片段按调用顺序组成新的任务草稿，上限为 8000 字符。审批和对账期间，后续 Action 保持待执行。
 - 数据库资源锁以排序后的资源键获取并带租约。副作用按顺序由 Broker 派发。PostgreSQL 下互不冲突的内置文件读取可以并发。
 - 同一任务可声明多个后端工作区。Action 使用放置 ID 选择资源，独立 worktree 或 snapshot 分别创建、恢复和回收。仅创建失败且未使用的工作区可替换。Desktop 仍使用独立节点和目录授权。
 - File、time 和 node Watcher 只产生事件和 Task wake，不调用 LLM 轮询。
@@ -141,7 +141,7 @@ Main Agent 通过 `get_task_status` 查看原始目标、验收标准、报告�
 
 ## Evidence、UI 与 API
 
-验收契约使用从 1 开始的 acceptance_index 关联原始要求。客观验证追踪同一任务的成功 Action、工具回执或产物。主观要求记录 Agent 的判断依据，报告保存每项使用的验证方法。
+验收契约使用从 1 开始的 acceptance_index 关联原始要求。客观验证追踪同一任务中可见的成功 Action 及其回执。普通产物验收要求存在这样的来源 Action，工作区归档仍作为系统产物提供。主观要求记录 Agent 的判断依据，报告保存每项使用的验证方法。
 
 大型结果不进入 Prompt：超过阈值后完整字节写入内容寻址 Object Store，数据库只保存
 摘要、hash 和引用；REST 支持上限明确的 range read。Task Center 展示 Task、AgentRun、

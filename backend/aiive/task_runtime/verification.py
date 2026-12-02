@@ -108,7 +108,7 @@ def valid_verification_reference(reader: TaskReadRepository, task_id: str, crite
             artifact = reader.get_artifact(task_id, identity)
             if artifact is None:
                 return False
-            if (artifact.action_id or criterion.capability_id) and not _successful_action(
+            if not _successful_action(
                 reader, task_id, artifact.action_id, criterion.capability_id,
             ):
                 return False

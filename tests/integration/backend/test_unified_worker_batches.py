@@ -271,3 +271,42 @@ def test_worker_can_replace_failed_request_and_immediately_use_it(db_session, tm
     row, = actions(db_session, task.id)
     assert _result(db_session, row)["content"] == "replacement data"
     assert task.task_brief["workspace_requests"] == [request(good, "files")]
+
+
+
+def test_batch_keeps_each_summary_and_combines_checkpoint_fragments_in_order(db_session, tmp_path):
+    for name in ("first", "second"):
+        (tmp_path / f"{name}.txt").write_text(name, encoding="utf-8")
+    task = make_task(db_session, (tmp_path,), (request(tmp_path, "files"),))
+    first, second = [call("read_file", "files", path=f"{name}.txt") for name in ("first", "second")]
+    first[1].update(summary="Read the input", progress_draft="Beginning of draft")
+    second[1].update(summary="Read the comparison", progress_draft="Later findings")
+
+    def finish():
+        assert task.task_state["last_decision"]["summaries"] == ["Read the input", "Read the comparison"]
+        return FINISH
+
+    outcome = runtime(db_session, *describe("read_file"), [first, second], finish).run(task.id)
+    assert outcome["status"] == "succeeded"
+    rows = actions(db_session, task.id)
+    plans = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_planned").all()
+    assert {plan.action_id: plan.payload["summary"] for plan in plans} == {
+        rows[0].id: "Read the input", rows[1].id: "Read the comparison",
+    }
+    assert task.task_state["progress_draft"] == "Beginning of draft\n\nLater findings"
+
+
+def test_oversized_combined_draft_rejects_batch_with_feedback_before_dispatch(db_session, tmp_path):
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    task = make_task(db_session, (tmp_path,), (request(tmp_path, "files"),))
+    first, second = [call("write_file", "files", path=name, content=name) for name in ("first", "second")]
+    for item in (first, second):
+        item[1]["progress_draft"] = "a" * 4000
+
+    def finish():
+        assert task.task_state["validation_feedback"]["issues"][0]["code"] == "action_batch_progress_draft_too_long"
+        return FINISH
+
+    assert runtime(db_session, *describe("write_file"), [first, second], finish).run(task.id)["status"] == "succeeded"
+    assert not actions(db_session, task.id)
+    assert list(tmp_path.iterdir()) == []

@@ -85,17 +85,16 @@ def desktop_dispatch_result(error: Any) -> ToolResult:
     SUBMITTED：请求已发出或无法确认，保留 UNKNOWN，等待 Journal 对账。
     TERMINAL：Node 已给出明确原因，按错误码判定。
     """
-    from aiive.desktop.connection_manager import classify_pending_error
-    from aiive.desktop.protocol import DesktopDispatchPhase
+    from aiive.desktop.protocol import DesktopDispatchPhase, classify_pending_error
 
     phase = getattr(error, "phase", DesktopDispatchPhase.SUBMITTED)
     details = {"dispatch_phase": getattr(phase, "value", str(phase))}
     if phase == DesktopDispatchPhase.NOT_SUBMITTED:
-        return ToolResult(
-            error=ToolError("execution_failed", str(error), details=details),
-        )
+        code = classify_pending_error(str(error), getattr(error, "error_type", ""))
+        return ToolResult(error=ToolError("execution_failed" if code in UNKNOWN_OUTCOME_CODES else code,
+                                          str(error), details=details))
     if phase == DesktopDispatchPhase.TERMINAL:
-        code = classify_pending_error(str(error))
+        code = classify_pending_error(str(error), getattr(error, "error_type", ""))
         unknown = code in UNKNOWN_OUTCOME_CODES
         return ToolResult(
             error=ToolError(

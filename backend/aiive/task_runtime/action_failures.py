@@ -16,16 +16,26 @@ from sqlalchemy.orm import Session
 from aiive.control.scope import PATH_ARGUMENTS
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentTask, DesktopNode, TaskEvidence
+from aiive.desktop.protocol import classify_pending_error
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.repository import sha256_json, utcnow
 from aiive.task_runtime.workspace import inventory, local_workspace, read_metadata, snapshot_hash, workspace_stamp
+from aiive.tools.base import outcome_is_unknown
 from aiive.tools.shell_policy import shell_path_violations
 
 _TRANSIENT_TYPES = frozenset({
     "resource_busy", "desktop_node_offline", "timeout", "timed_out", "connection_error",
-    "network_error", "http_error", "read_receipt_unavailable", "rate_limited", "service_unavailable", "temporarily_unavailable",
+    "network_error", "network_timeout", "read_receipt_unavailable", "rate_limited", "service_unavailable",
+    "temporarily_unavailable", "main_loop_unavailable", "etimedout", "econnreset",
+    "econnrefused", "econnaborted", "ehostunreach", "enetunreach", "eai_again",
+    "connection_timeout", "connection_reset", "connection_refused",
 })
+_DETERMINISTIC_PATH_TYPES = frozenset({
+    "enoent", "enotdir", "eacces", "eperm", "einval", "err_invalid_arg_type", "file_not_found",
+    "path_not_found", "permission_denied", "access_denied", "invalid_arguments", "invalid_tool_arguments",
+})
+_GENERIC_ERROR_TYPES = {"", "execution_failed", "desktop_action_failed", "desktop_operation_failed", "http_error"}
 _TRANSIENT_MARKERS = (
     "timeout", "timed out", "connecterror", "connection refused", "connection reset", "connection aborted",
     "temporary failure", "temporarily unavailable", "econnreset", "econnrefused", "etimedout", "rate limit",
@@ -136,20 +146,93 @@ def _environment(
     return sha256_json(signature)
 
 
+def _action_key(action: AgentAction) -> str:
+    return operation_key(action.capability_id, action.arguments, action.descriptor_hash,
+                         action.preconditions or {}, action.target_node_id, action.workspace_id)
+
+
+def clear_failure_on_success(task: AgentTask, action: AgentAction) -> None:
+    history = (task.task_state or {}).get("action_failures") or []
+    if history:
+        key = _action_key(action)
+        remaining = [row for row in history if row.get("operation_key") != key]
+        if len(remaining) != len(history):
+            task.task_state = {**task.task_state, "action_failures": remaining}
+
+
+def _superseded_by_success(db: Session, task: AgentTask, failed_id: str, key: str) -> bool:
+    failed = db.get(AgentAction, failed_id)
+    if failed is None or failed.task_id != task.id:
+        return True
+    successes = db.scalars(select(AgentAction).filter_by(
+        task_id=task.id, status="succeeded", capability_id=failed.capability_id, descriptor_hash=failed.descriptor_hash,
+        arguments_hash=failed.arguments_hash, target_node_id=failed.target_node_id, workspace_id=failed.workspace_id,
+    ).where(AgentAction.sequence >= failed.sequence))
+    return any(_action_key(action) == key for action in successes)
+
+
+def _known_deterministic(code: str) -> bool:
+    return code in _DETERMINISTIC_PATH_TYPES or code.startswith(("precondition_", "scope_", "invalid_", "protected_"))
+
+
 def previous_failure(
     db: Session, task: AgentTask, key: str, args: dict[str, Any], block_reason: str | None,
     *, trust: ToolTrustPolicy | None = None,
 ) -> dict[str, Any] | None:
-    for row in reversed((task.task_state or {}).get("action_failures") or []):
-        if row.get("operation_key") != key:
+    history: list[dict[str, Any]] = (task.task_state or {}).get("action_failures") or []
+    for row in reversed(history):
+        failed_id = row.get("action_id")
+        if row.get("operation_key") != key or not isinstance(failed_id, str):
             continue
-        if row.get("classification") == "transient" and utcnow().timestamp() >= row.get("retry_at", 0):
+        if row.get("classification") == "unknown":
+            action = db.get(AgentAction, failed_id)
+            if action is not None and action.task_id == task.id and action.status == "unknown":
+                return row
             continue
-        if row["fingerprint"] == _environment(
-            db, task, key, row["capability"], args, row.get("node_id"), row.get("workspace_id"), block_reason, trust,
+        # Some old failures with a generic error type still carry an errno in the message.
+        if row.get("classification") == "transient":
+            legacy_type = str(row.get("error_type") or "")
+            if legacy_type.casefold() in _GENERIC_ERROR_TYPES:
+                legacy_type = classify_pending_error(row.get("reason", ""))
+            if _known_deterministic(legacy_type.casefold()):
+                updated: dict[str, Any] = {**row, "classification": "deterministic", "error_type": legacy_type,
+                                           "retry_at": None, "retry_after": None}
+                row = updated
+        retry_at = row.get("retry_at")
+        if row.get("classification") == "transient" and (
+            not isinstance(retry_at, (int, float)) or utcnow().timestamp() >= retry_at
         ):
+            continue
+        if (row["fingerprint"] == _environment(
+            db, task, key, row["capability"], args, row.get("node_id"), row.get("workspace_id"), block_reason, trust,
+        ) and not _superseded_by_success(db, task, failed_id, key)):
             return row
     return None
+
+
+def _failure_classification(
+    outcome: str, reason: str, block_reason: str | None, result: dict[str, Any],
+) -> str:
+    if outcome_is_unknown(result) or outcome == "execution_unknown":
+        return "unknown"
+    code = str(result.get("error_type") or "").casefold()
+    if block_reason == "workspace_shell_session_active" or code in _TRANSIENT_TYPES:
+        return "transient"
+    if outcome == "execution_failed" and code in _GENERIC_ERROR_TYPES:
+        legacy_code = classify_pending_error(reason).casefold()
+        if _known_deterministic(legacy_code):
+            return "deterministic"
+        if legacy_code in _TRANSIENT_TYPES:
+            return "transient"
+        details = result.get("details")
+        exception = details.get("exception_type") if isinstance(details, dict) else None
+        status = details.get("status_code") if isinstance(details, dict) else None
+        if type(status) is int and (status == 429 or 500 <= status < 600):
+            return "transient"
+        if (exception in _TRANSIENT_EXCEPTIONS or any(marker in reason.casefold() for marker in _TRANSIENT_MARKERS)
+                or re.search(r"(?:http[\s_:]+(?:(?:error|status)[:_ ]+)?)(?:429|5\d\d)\b", reason, re.I)):
+            return "transient"
+    return "deterministic"
 
 
 def record_failure(
@@ -157,24 +240,9 @@ def record_failure(
     block_reason: str | None, result: dict[str, Any] | None, *, trust: ToolTrustPolicy | None = None,
 ) -> None:
     result = result or {}
-    error_type = result.get("error_type")
-    details = result.get("details")
-    exception = details.get("exception_type") if isinstance(details, dict) else None
-    if result.get("outcome_known") is False or outcome == "execution_unknown":
-        classification = "unknown"
-    elif block_reason == "workspace_shell_session_active" or error_type in _TRANSIENT_TYPES or (
-        outcome == "execution_failed" and (
-            action.target_node_id or exception in _TRANSIENT_EXCEPTIONS
-            or any(marker in reason.casefold() for marker in _TRANSIENT_MARKERS)
-            or re.search(r"(?:http[\s_:]+(?:(?:error|status)[:_ ]+)?)(?:429|5\d\d)\b", reason, re.I)
-        )
-    ):
-        classification = "transient"
-    else:
-        classification = "deterministic"
+    classification = _failure_classification(outcome, reason, block_reason, result)
     state = dict(task.task_state or {})
-    key = operation_key(action.capability_id, action.arguments, action.descriptor_hash,
-                        action.preconditions or {}, action.target_node_id, action.workspace_id)
+    key = _action_key(action)
     fingerprint = _environment(
         db, task, key, action.capability_id, args, action.target_node_id, action.workspace_id, block_reason, trust,
     )
@@ -183,7 +251,7 @@ def record_failure(
     record = {
         "operation_key": key, "fingerprint": fingerprint, "capability": action.capability_id,
         "classification": classification, "outcome": outcome, "reason": reason[:600], "action_id": action.id,
-        "node_id": action.target_node_id, "workspace_id": action.workspace_id, "error_type": error_type,
+        "node_id": action.target_node_id, "workspace_id": action.workspace_id, "error_type": result.get("error_type"),
         **({"retry_at": retry.timestamp(), "retry_after": retry.isoformat()} if retry else {}),
     }
     state["action_failures"] = [*(row for row in history if row.get("operation_key") != key), record][-256:]

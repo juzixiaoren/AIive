@@ -31,6 +31,8 @@ from aiive.task_runtime.schemas import ActionProposal
 
 @dataclass(frozen=True)
 class AgentDecision:
+    """One model response, with proposals in provider order."""
+
     proposal: ActionProposal
     model: str
     token_usage: dict[str, int]

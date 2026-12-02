@@ -198,6 +198,25 @@ class DesktopActionAck(BaseModel):
     status: Literal["received", "started"]
 
 
+def classify_pending_error(error: str, error_type: str = "", status: str = "", result: Any = None) -> str:
+    """Preserve a Node error code, with a fallback for message-only v2 receipts."""
+    if not error_type and isinstance(result, dict) and isinstance(result.get("error_type"), str):
+        error_type = result["error_type"][:128]
+    tag = error.partition(":")[0]
+    if (status == "unknown" or tag.startswith("execution_unknown") or error_type.startswith("execution_unknown")
+            or "desktop_node_disconnected" in {tag, error_type}):
+        return "execution_unknown"
+    if status == "cancelled" or "cancelled_before_start" in {tag, error_type}:
+        return "cancelled"
+    if error_type:
+        return error_type
+    if tag.startswith("precondition_"):
+        return "precondition_failed"
+    if tag.isascii() and tag and (tag.isupper() or "_" in tag) and tag.replace("_", "").isalnum():
+        return tag
+    return "execution_failed"
+
+
 class DesktopJournalEntry(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore")
 
@@ -208,6 +227,7 @@ class DesktopJournalEntry(BaseModel):
     result_hash: str = ""
     result: Any = None
     error: str = ""
+    error_type: str = Field(default="", max_length=128)
 
     @model_validator(mode="after")
     def validate_terminal_receipt(self) -> "DesktopJournalEntry":

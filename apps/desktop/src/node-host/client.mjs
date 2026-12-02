@@ -629,6 +629,16 @@ function sendJson(socket, payload) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
+function operationError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const tag = message.split(":", 1)[0];
+  const code = error?.code || tag;
+  const errorType = /^([A-Z][A-Z0-9_]+|[a-z]+[a-z0-9_]*_[a-z0-9_]+)$/.test(code) ? code : "execution_failed";
+  const status = errorType === "cancelled_before_start" ? "cancelled"
+    : errorType.startsWith("execution_unknown") ? "unknown" : "failed";
+  return { error: message, error_type: errorType, status };
+}
+
 function resultEnvelope(request, entry, replay = false) {
   return {
     request_id: request.request_id,
@@ -638,7 +648,7 @@ function resultEnvelope(request, entry, replay = false) {
     status: entry.status,
     result_hash: entry.result_hash || "",
     ok: entry.status === "committed",
-    result: entry.result,
+    result: entry.error_type ? { error_type: entry.error_type } : entry.result,
     error: entry.error || "",
     idempotent_replay: replay,
   };
@@ -709,9 +719,9 @@ async function handleOperation(socket, request) {
         });
         return { entry, replay: false };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const entry = await journal.record(identity, message === "cancelled_before_start" ? "cancelled" : message.includes("unknown") ? "unknown" : "failed", {
-          error: message, completed_at: new Date().toISOString(),
+        const { status, ...failure } = operationError(error);
+        const entry = await journal.record(identity, status, {
+          ...failure, completed_at: new Date().toISOString(),
         });
         return { entry, replay: false };
       }
@@ -799,7 +809,7 @@ function connect() {
     try {
       await handleOperation(socket, request);
     } catch (error) {
-      const messageText = error instanceof Error ? error.message : String(error);
+      const failure = operationError(error);
       sendJson(socket, {
         type: "operation.result", protocol_version: protocolVersion,
         data: {
@@ -807,9 +817,10 @@ function connect() {
           action_id: request.action_id || "",
           idempotency_key: request.idempotency_key || "",
           arguments_hash: request.arguments_hash || "",
-          status: messageText.includes("unknown") ? "unknown" : "failed",
           ok: false,
-          error: messageText,
+          status: failure.status,
+          error: failure.error,
+          result: { error_type: failure.error_type },
         },
       });
     }

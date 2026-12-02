@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from aiive.config import settings
-from aiive.desktop.protocol import DesktopDispatchPhase
+from aiive.desktop.protocol import DesktopDispatchPhase, classify_pending_error
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +27,11 @@ class DesktopDispatchError(RuntimeError):
     """
 
     def __init__(
-        self, message: str, phase: DesktopDispatchPhase = DesktopDispatchPhase.SUBMITTED,
+        self, message: str, phase: DesktopDispatchPhase = DesktopDispatchPhase.SUBMITTED, *, error_type: str = "",
     ) -> None:
         super().__init__(message)
         self.phase: DesktopDispatchPhase = phase
+        self.error_type: str = error_type
 
 
 @dataclass
@@ -42,21 +43,7 @@ class _PendingDispatch:
     idempotent_replay: bool = False
     payload: dict[str, Any] | None = None
     error: str = ""
-
-
-def classify_pending_error(error: str) -> str:
-    """把 Node 回报的失败原因映射为工具执行错误码。
-
-    取消与前置条件失败是确定性结论；断连以及任何标注 "unknown" 的原因都
-    代表外部副作用真实结果未知，不能降级成普通失败或成功。
-    """
-    if error == "cancelled_before_start":
-        return "cancelled"
-    if error.startswith("precondition_"):
-        return "precondition_failed"
-    if error == "desktop_node_disconnected" or "unknown" in error:
-        return "execution_unknown"
-    return "execution_failed"
+    error_type: str = ""
 
 
 class DesktopConnectionManager:
@@ -181,7 +168,7 @@ class DesktopConnectionManager:
             if pending.error:
                 # Node 已经返回明确终态：按回执处理。
                 raise DesktopDispatchError(
-                    pending.error, phase=DesktopDispatchPhase.TERMINAL,
+                    pending.error, phase=DesktopDispatchPhase.TERMINAL, error_type=pending.error_type,
                 )
             return pending.payload
         except DesktopDispatchError:
@@ -287,7 +274,7 @@ class DesktopConnectionManager:
                 return {
                     "ok": False,
                     "error": pending.error,
-                    "error_type": classify_pending_error(str(pending.error)),
+                    "error_type": pending.error_type or classify_pending_error(pending.error),
                 }
             return {
                 "ok": True,
@@ -335,6 +322,8 @@ class DesktopConnectionManager:
         ok: bool,
         result: Any = None,
         error: str = "",
+        error_type: str = "",
+        status: str = "",
         idempotent_replay: bool = False,
     ) -> bool:
         with self._lock:
@@ -352,6 +341,7 @@ class DesktopConnectionManager:
                 pending.idempotent_replay = idempotent_replay
             else:
                 pending.error = error or "desktop_operation_failed"
+                pending.error_type = classify_pending_error(pending.error, error_type, status, result)
             pending.event.set()
             return True
 

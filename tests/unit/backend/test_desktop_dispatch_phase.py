@@ -208,7 +208,7 @@ def _authorization() -> dict:
     }
 
 
-def test_adapter_maps_not_submitted_to_deterministic_failure(monkeypatch):
+def test_adapter_preserves_known_offline_failure(monkeypatch):
     monkeypatch.setattr(
         desktop_connection_manager,
         "dispatch_action_sync",
@@ -222,7 +222,7 @@ def test_adapter_maps_not_submitted_to_deterministic_failure(monkeypatch):
     )
 
     assert payload["ok"] is False
-    assert payload["error_type"] == "execution_failed"
+    assert payload["error_type"] == "desktop_node_offline"
     assert payload["outcome_known"] is True
     assert payload["side_effect_started"] is False
     assert payload["details"]["dispatch_phase"] == "not_submitted"
@@ -260,7 +260,7 @@ def test_chat_path_keeps_phase_semantics(monkeypatch):
     payload = ToolExecutor.execute_direct(_desktop_tool(), ToolExecutionContext("desktop_fs_write_text"), {}, 5)
 
     assert payload["ok"] is False
-    assert payload["error_type"] == "execution_failed"
+    assert payload["error_type"] == "desktop_node_offline"
     assert payload["outcome_known"] is True
 
 
@@ -377,3 +377,21 @@ def test_stale_cleanup_never_removes_newer_pending():
     assert manager._pending["action-1"] is newer
     manager._discard_pending("action-1", newer)
     assert "action-1" not in manager._pending
+
+
+
+@pytest.mark.parametrize(("status", "typed", "expected"), [
+    ("failed", "ENOENT", "ENOENT"), ("failed", "network_timeout", "network_timeout"),
+    ("failed", "precondition_missing_path", "precondition_missing_path"),
+    ("unknown", "rate_limited", "execution_unknown"),
+])
+def test_dispatch_keeps_typed_desktop_receipt(loop_thread, status, typed, expected):
+    manager = _manager(loop_thread)
+
+    def on_send(payload):
+        data = payload["data"]
+        manager.resolve_result(data["request_id"], node_id=NODE_ID, action_id=data["action_id"],
+                               ok=False, status=status, result={"error_type": typed}, error="diagnostic")
+
+    manager.attach(NODE_ID, FakeSocket(on_send=on_send))
+    assert _dispatch(manager)["error_type"] == expected

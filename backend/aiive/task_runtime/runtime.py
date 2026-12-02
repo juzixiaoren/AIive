@@ -25,6 +25,7 @@ from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.goal_service import GoalService
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import (
+    MAX_PROGRESS_DRAFT_CHARS,
     ActionProposal,
     ActionStatus,
     RunStatus,
@@ -62,7 +63,7 @@ def action_outcome(result: dict[str, Any]) -> str:
     error_type = str(result.get("error_type") or "")
     if error_type == "cancelled":
         return "cancelled"
-    if error_type == "precondition_failed":
+    if error_type.startswith("precondition_"):
         return "invalidated"
     return "failed"
 
@@ -318,11 +319,7 @@ class PersistentTaskRuntime:
                 }
                 proposals = decision.proposals
                 proposal = proposals[0]
-                if proposal.progress_draft.strip():
-                    task.task_state = {**(task.task_state or {}), "progress_draft": proposal.progress_draft}
-                budget_issue = self._budget_issue(task, budget, before_model=False)
-                if budget_issue:
-                    return self._stop_for_budget(task, run, budget_issue)
+            progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
             if len(proposals) > 1 or proposal.decision == "action":
                 allowance = (budget.max_actions_per_run or 8) - completed_this_run
                 if budget.max_actions is not None:
@@ -331,6 +328,10 @@ class PersistentTaskRuntime:
                 if any(item.decision != "action" for item in proposals) or len(proposals) > allowance:
                     errors = {index: output_error("action_batch_limit_or_mixed_control", expected=f"at most {allowance} actions without a control call")
                               for index in range(len(proposals))}
+                elif len(progress_draft) > MAX_PROGRESS_DRAFT_CHARS:
+                    errors = {index: output_error("action_batch_progress_draft_too_long", path="progress_draft",
+                                                  expected=f"at most {MAX_PROGRESS_DRAFT_CHARS} characters across the batch")
+                              for index, item in enumerate(proposals) if item.progress_draft.strip()}
                 else:
                     for index, item in enumerate(proposals):
                         registration = available.get(item.capability_id)
@@ -342,6 +343,9 @@ class PersistentTaskRuntime:
                         else:
                             errors[index] = validation.error_payload(item.capability_id)
                 if errors:
+                    budget_issue = self._budget_issue(task, budget, before_model=False)
+                    if budget_issue:
+                        return self._stop_for_budget(task, run, budget_issue)
                     correction_failures += 1
                     payload = next(iter(errors.values()))
                     from langchain_core.messages import HumanMessage, message_to_dict
@@ -360,6 +364,12 @@ class PersistentTaskRuntime:
                         return self._validation_failed(task, run, run_tokens, last_model)
                     self.db.commit()
                     return None
+            if progress_draft:
+                task.task_state = {**(task.task_state or {}), "progress_draft": progress_draft}
+            if decision is not None:
+                budget_issue = self._budget_issue(task, budget, before_model=False)
+                if budget_issue:
+                    return self._stop_for_budget(task, run, budget_issue)
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
 
@@ -386,14 +396,18 @@ class PersistentTaskRuntime:
             state.pop("validation_feedback", None)
             state.pop("validation_failures", None)
             state.pop("validation_messages", None)
-            state["last_decision"] = proposal.model_dump(mode="json", exclude={"progress_draft"})
+            decision_event: dict[str, Any] = {"decision": proposal.decision}
+            if proposal.decision == "action":
+                decision_event["action_count"] = len(proposals)
+                decision_event["summaries"] = [item.summary for item in proposals]
+                if len(proposals) == 1:
+                    decision_event["summary"] = proposal.summary
+            else:
+                decision_event["summary"] = proposal.summary
+            state["last_decision"] = (proposal.model_dump(mode="json", exclude={"progress_draft"})
+                                      if len(proposals) == 1 else decision_event)
             task.task_state = state
-            self.repo.append_event(
-                task.id, "agent_decision",
-                {"decision": proposal.decision, "summary": proposal.summary,
-                 **({"action_count": len(proposals)} if proposal.decision == "action" else {})},
-                visibility="internal", run_id=run.id,
-            )
+            self.repo.append_event(task.id, "agent_decision", decision_event, visibility="internal", run_id=run.id)
 
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 self._record_discovery(task, run, proposal, broker, available, resident)
@@ -550,7 +564,7 @@ class PersistentTaskRuntime:
                 descriptor_hash=descriptor, risk_level=registration.safety.risk_level if registration else "critical",
                 requires_approval=not (stale or duplicate or failure) and prepared.decision.outcome == "approval",
                 preconditions=proposal.preconditions, effects=proposal.effects, target_node_id=node,
-                workspace_id=workspace_id,
+                workspace_id=workspace_id, summary=proposal.summary,
             )
             self.repo.transition_action(action, ActionStatus.VALIDATED.value)
             if duplicate or failure:
@@ -1103,7 +1117,7 @@ class PersistentTaskRuntime:
             )
         elif outcome == "invalidated":
             self._record_action_failure(task, action, "precondition_failed", str(result.get("error", "")),
-                                        arguments=prepared.workspace_arguments)
+                                        arguments=prepared.workspace_arguments, result=result)
             self.repo.transition_action(
                 action, ActionStatus.INVALIDATED.value,
                 error=str(result.get("error", "precondition_failed")),
@@ -1115,7 +1129,7 @@ class PersistentTaskRuntime:
                 "policy_denied": "policy_denied", "access_denied": "policy_denied",
                 "invalid_tool_arguments": "invalid_tool_arguments", "precondition_failed": "precondition_failed",
                 "descriptor_changed": "definition_changed",
-            }.get(error_type, "execution_failed")
+            }.get(error_type, "precondition_failed" if error_type.startswith("precondition_") else "execution_failed")
             self._record_action_failure(
                 task, action, category, str(result.get("error", error_type)),
                 arguments=prepared.workspace_arguments, result=result,

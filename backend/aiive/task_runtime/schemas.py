@@ -276,6 +276,9 @@ class WorkContinuation(BaseModel):
         return cls.model_validate(value) if value is not None else None
 
 
+MAX_PROGRESS_DRAFT_CHARS = 8000
+
+
 class ActionProposal(BaseModel):
     """服务端内部标准化决策 DTO；由已校验 Function Calling 转换，不直接暴露给模型。"""
 
@@ -291,8 +294,11 @@ class ActionProposal(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     preconditions: dict[str, Any] = Field(default_factory=dict)
     effects: dict[str, Any] = Field(default_factory=dict)
-    summary: str = ""
-    progress_draft: str = Field(default="", max_length=8000)
+    summary: str = Field(default="", description="For a capability, summarize this Action only. For task_finish, summarize the outcome.")
+    progress_draft: str = Field(
+        default="", max_length=MAX_PROGRESS_DRAFT_CHARS,
+        description="Optional checkpoint fragment. The nonblank fragments in one Action batch form a single new task draft, in call order.",
+    )
     # search_capabilities 的检索关键词；发现类决策只读，不产生 Action。
     query: str = Field(default="", max_length=MAX_QUERY_CHARS)
     namespace_ids: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(
