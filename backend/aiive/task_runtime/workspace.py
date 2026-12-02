@@ -480,7 +480,7 @@ def reap_workspaces(db: Session) -> None:
                     db.commit()
                 continue
             if task is not None and db.query(AgentAction.id).filter(
-                AgentAction.task_id == task.id, AgentAction.status.in_(["dispatched", "running"]),
+                AgentAction.task_id == task.id, AgentAction.status.in_(["dispatched", "running", "unknown"]),
             ).first():
                 continue
             if cancel_task_sessions(workspace.name):
@@ -499,5 +499,12 @@ def reap_workspaces(db: Session) -> None:
             else:
                 shutil.rmtree(workspace)
             metadata_path(workspace).unlink(missing_ok=True)
+            if task is not None:
+                current = local_workspace(task)
+                if current.get("path") == str(workspace):
+                    task.task_state = {**(task.task_state or {}), "workspaces": {
+                        "backend": {**current, "status": "released"},
+                    }}
+                    db.commit()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             logging.getLogger(__name__).exception("Workspace cleanup failed: %s", workspace)

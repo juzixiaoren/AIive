@@ -38,6 +38,12 @@ def _valid_reference(reader: TaskReadRepository, task_id: str, criterion: Verifi
             artifact = reader.get_artifact(task_id, identity)
             if artifact is None:
                 return False
+            if criterion.capability_id:
+                action = reader.db.get(AgentAction, artifact.action_id) if artifact.action_id else None
+                if (action is None or action.task_id != task_id or action.status != "succeeded"
+                        or action.capability_id != criterion.capability_id
+                        or not reader.visible_child("agent_action", action)):
+                    return False
             ArtifactStore.read(reader.db, artifact, 0, 1)
             return True
         evidence = reader.get_evidence(task_id, identity)
@@ -48,7 +54,8 @@ def _valid_reference(reader: TaskReadRepository, task_id: str, criterion: Verifi
             return True
         action = reader.db.get(AgentAction, evidence.action_id) if evidence.action_id else None
         if (action is None or action.task_id != task_id or action.status != "succeeded"
-                or (criterion.capability_id and criterion.capability_id != action.capability_id)):
+                or (criterion.capability_id and criterion.capability_id != action.capability_id)
+                or not reader.visible_child("agent_action", action)):
             return False
         if criterion.verification == "test" and evidence.content_size > 1_048_576:
             return False

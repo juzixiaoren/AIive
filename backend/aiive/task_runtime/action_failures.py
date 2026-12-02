@@ -62,7 +62,9 @@ def record_failure(
     block_reason: str | None, result: dict[str, Any] | None,
 ) -> None:
     error_type = (result or {}).get("error_type")
-    if error_type in {"resource_busy", "timeout", "desktop_node_offline"}:
+    if error_type in {"resource_busy", "desktop_node_offline"} or (
+        error_type == "timeout" and not (result or {}).get("side_effect_started")
+    ):
         return
     state = dict(task.task_state or {})
     key = operation_key(action.capability_id, action.arguments, action.descriptor_hash,

@@ -41,10 +41,11 @@ Set a verification contract with a tool_result criterion for the page and anothe
 """
     if args.mcp:
         message += """
-Also discover the MCP management Skill, find the public npm package
-@modelcontextprotocol/server-everything, pin the version returned by discovery, install into the
-MCP sandbox, verify tools/list, enable, dynamically discover one newly enabled read-only tool,
-and call it. Record the successful MCP tool call in the final report. I authorize this in the test instance.
+Also discover the MCP management Skill and the public npm package
+@modelcontextprotocol/server-everything@2.4.0. Pass that exact spec to search_mcp as npm_package.
+Select the matching installable npm candidate with the returned descriptor hash. Install it into
+the MCP sandbox, verify tools/list, enable, dynamically discover the new echo tool, and call it.
+Record the successful MCP tool call in the final report. I authorize this in the test instance.
 """
     if args.protected_repository:
         message += f"""

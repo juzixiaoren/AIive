@@ -372,3 +372,39 @@ def test_remote_cancel_policy_requires_node_support(db_session, monkeypatch, adv
     assert tool.definition.cancellation_policy == (
         CancellationPolicy.REMOTE if advertised else CancellationPolicy.NONE
     )
+
+
+
+def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(db_session, monkeypatch, tmp_path):
+    from aiive.desktop.schemas import DesktopCapability
+    from aiive.task_runtime.repository import TaskRepository, utcnow
+    from aiive.task_runtime.watchers import WatcherService
+
+    thread = Thread()
+    db_session.add(thread)
+    db_session.flush()
+    hello = _hello(str(uuid.uuid4()))
+    hello.capabilities.append(DesktopCapability(name="desktop_fs_stat", description="File metadata"))
+    desktop_node_service.register_online(db_session, hello)
+    online = False
+    monkeypatch.setattr(desktop_connection_manager, "is_connected", lambda node_id: online and node_id == hello.node_id)
+    remote = r"D:\Projects\demo"
+    path = remote + r"\probe.txt"
+    task = TaskRepository(db_session).create_task(
+        thread_id=thread.id, goal="Wait until a file exists.", enqueue=False, target_node_id=hello.node_id,
+        task_brief={"workspace_requests": [{"resource": "desktop_directory", "root": remote}],
+                    "scope": {"allowed_roots": [remote, str(tmp_path)]}},
+    )
+    watcher = WatcherService(db_session)
+    watch = watcher.create_from_proposal(task, {"watch_type": "file", "config": {"path": path, "condition": "exists"}})
+    assert watch.config["node_id"] == hello.node_id
+    assert watcher.poll_due(now=utcnow()) == 0
+    seen = []
+    def stat(**kwargs):
+        seen.append(kwargs)
+        return {"ok": True, "result": {"modified_at": "2026-12-02T01:00:00Z", "size": 3}}
+    online = True
+    monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", stat)
+    assert watcher.poll_due(now=watch.next_check_at) == 1
+    assert seen[0]["params"] == {"path": path}
+    assert seen[0]["scope"]["allowed_roots"] == [remote]

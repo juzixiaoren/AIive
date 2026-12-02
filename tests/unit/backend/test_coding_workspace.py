@@ -262,4 +262,5 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     assert "".join(stdout) == ("begin" if cancel else "beginend")
     assert "".join(stderr) == ("" if cancel else "err")
     assert stdout[0] == "begin"
-    assert model.decisions <= 6 and time.monotonic() - before < 30
+    assert task.usage["discovery_steps"] == 2
+    assert model.decisions - task.usage["discovery_steps"] <= 6 and time.monotonic() - before < 30

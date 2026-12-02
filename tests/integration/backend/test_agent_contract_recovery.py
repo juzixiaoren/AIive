@@ -88,7 +88,7 @@ def test_explicit_nested_contract_is_authoritative(source):
     assert registry.get("nested").safety.descriptor_hash != old
 
 
-def setup_job(db):
+def setup_job(db, *, seed_clock=True):
     thread = Thread(id=str(uuid.uuid4()), title="contract recovery")
     db.add(thread)
     db.flush()
@@ -96,11 +96,12 @@ def setup_job(db):
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}})
     claimed = ClaimedJob(str(uuid.uuid4()), "agent_task_run", {"task_id": task.id}, None, 0, 3, "claim", 1, "test")
     ensure_running_claim(claimed, db=db)
-    from aiive.task_runtime.tool_injection import merge_state, record_definition
-    from aiive.tools.registry import get_tool_registry
+    if seed_clock:
+        from aiive.task_runtime.tool_injection import merge_state, record_definition
+        from aiive.tools.registry import get_tool_registry
 
-    definition = get_tool_registry().definition("get_runtime_identity")
-    task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
+        definition = get_tool_registry().definition("get_runtime_identity")
+        task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
     db.commit()
     return task.id, claimed
 
@@ -477,7 +478,7 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
                 discovery=DiscoveryMetadata(namespace_id=namespace),
             )))
         _wait_for_discovery(worker_discovery[0], registry, "ready")
-        task_id, claimed = setup_job(durable_db)
+        task_id, claimed = setup_job(durable_db, seed_clock=False)
         task = durable_db.get(AgentTask, task_id)
         task.task_brief = {"scope": {"capability_policy": "unified"}}
         durable_db.commit()

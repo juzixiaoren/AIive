@@ -20,8 +20,15 @@ tasks = sa.table(
 )
 
 
+actions = sa.table(
+    "agent_actions", sa.column("task_id", sa.String), sa.column("target_node_id", sa.String),
+    sa.column("sequence", sa.Integer), sa.column("arguments", sa.JSON),
+)
+
+
 def upgrade():
     from aiive.project_paths import source_root
+    from aiive.control.scope import PATH_ARGUMENTS, path_within
 
     conn = op.get_bind()
     canonical = source_root()
@@ -55,9 +62,24 @@ def upgrade():
                         "status": "ready", "path": worktree, "source_repository": source,
                         "isolation": "git_worktree", "protected_source": protected,
                     }}
-            if row["target_node_id"] and (kind == "desktop_project" or not requests):
+            target_node = row["target_node_id"]
+            remote = conn.execute(sa.select(actions.c.target_node_id, actions.c.arguments).where(
+                actions.c.task_id == row["id"], actions.c.target_node_id.is_not(None),
+                *([actions.c.target_node_id == target_node] if target_node else []),
+            ).order_by(actions.c.sequence.desc()).limit(1)).mappings().first()
+            if remote:
+                target_node = target_node or remote["target_node_id"]
+            if target_node:
+                if kind == "desktop_project" or not requests:
+                    remote_roots = roots
+                else:
+                    arguments = (remote["arguments"] or {}) if remote else {}
+                    remote_roots = [root for root in roots if any(
+                        key in PATH_ARGUMENTS and isinstance(value, str) and path_within(value, root)
+                        for key, value in arguments.items()
+                    )]
                 requests.extend({"resource": "desktop_directory", "root": root,
-                                 "isolation": "shared", "access": "read_write"} for root in roots)
+                                 "isolation": "shared", "access": "read_write"} for root in remote_roots)
             # Older releases materialized these defaults in every row. Distinct configured
             # limits remain in effect. The old storage cannot distinguish an explicit value
             # equal to a materialized default.
@@ -68,7 +90,7 @@ def upgrade():
                 state.pop(key, None)
             brief.update(scope=scope, initial_input=initial, workspace_requests=requests)
             conn.execute(tasks.update().where(tasks.c.id == row["id"]).values(
-                task_brief=brief, task_state=state, budgets=budgets,
+                task_brief=brief, task_state=state, budgets=budgets, target_node_id=target_node,
             ))
             cursor = row["id"]
     indexes = sa.inspect(conn).get_indexes("agent_tasks")

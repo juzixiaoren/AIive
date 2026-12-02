@@ -215,7 +215,7 @@ class TaskBrief(BaseModel):
     required_capabilities: list[str] = Field(default_factory=list, max_length=128)
     scope: TaskScopeModel = Field(default_factory=TaskScopeModel)
     initial_input: dict[str, Any] = Field(default_factory=dict)
-    workspace_requests: list[WorkspaceRequest] = Field(default_factory=list, max_length=8)
+    workspace_requests: list[WorkspaceRequest] = Field(default_factory=list, max_length=64)
     skill_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=6)
     handoff_context: HandoffContext = Field(default_factory=HandoffContext)
     verification_contract: VerificationContract = Field(default_factory=VerificationContract)
