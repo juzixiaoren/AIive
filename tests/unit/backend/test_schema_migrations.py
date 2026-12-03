@@ -406,7 +406,8 @@ def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
     finally:
         engine.dispose()
 
-def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("read_only", [True, False])
+def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp_path, read_only):
     from datetime import UTC, datetime
     from sqlalchemy.orm import Session
     from aiive.db.models import Event, ExperienceEpisode, OutboxJob, Thread, TurnRecord
@@ -432,7 +433,7 @@ def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp
             for batch, status in enumerate(("failed", "completed")):
                 args = {"name": "catalog", "tool_call_id": f"call-{batch}", "batch_index": batch}
                 events.extend([
-                    (f"call-{batch}", "tool_call", {**args, "params": {"query": "catalog"}}),
+                    (f"call-{batch}", "tool_call", {**args, "params": {"query": "catalog"}, "read_only": read_only}),
                     (f"result-{batch}", "tool_result", {**args, "status": status,
                       "result": {"ok": False, "error": "Catalog temporarily unavailable", "error_type": "catalog_busy"}
                       if status == "failed" else {"result_count": 2}}),
@@ -454,6 +455,9 @@ def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp
             assert row.id == key and row.outcome == "unknown"
             failure, recovery = row.trajectory["attempts"]
             assert failure["error"] == "Catalog temporarily unavailable"
-            assert recovery["recovery_method"] == "retry" and recovery["recovered_from"] == "result-0"
+            if read_only:
+                assert recovery["recovery_method"] == "retry" and recovery["recovered_from"] == "result-0"
+            else:
+                assert "recovered_from" not in recovery
     finally:
         engine.dispose()

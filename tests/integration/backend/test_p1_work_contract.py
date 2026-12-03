@@ -47,11 +47,12 @@ def test_safe_editor_preserves_hidden_trigger_fields(db_session, intent):
     thread = _thread(db_session)
     task_id = _goal(db_session, thread, [{"id": "s", "title": "old", "kind": "autonomous", "trigger": {
         "kind": "event_condition", "event_types": ["user_message"], "match": {"private_filter": "PRESERVE_ME"},
-    }}])
+    }}, {"id": "independent", "title": "independent", "kind": "autonomous"}])
     client = client_for(db_session)
     question = _ask(db_session, task_id, "s", "question")["question_id"]
     safe = client.get(f"/api/agent-tasks/{task_id}/work-view").json()
     assert "PRESERVE_ME" not in str(safe)
+    assert safe["goal"]["steps"][0]["legacy_trigger_pending_migration"]
     changes = {"summary": "edited", "steps": [{"id": "s", "title": "new"}]}
     if intent == "modify":
         response = client.post(f"/api/agent-tasks/{task_id}/goal/modify", json=changes)
