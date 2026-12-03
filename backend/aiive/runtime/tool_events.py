@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json as _json
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from aiive.core.redaction import redact_credentials
 
 
 @dataclass
@@ -73,6 +76,7 @@ def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
     execution_status = ""
     operation_id = ""
     error_type = ""
+    unknown = False
     if not is_error and content.startswith("{"):
         try:
             parsed = _json.loads(content)
@@ -80,20 +84,74 @@ def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
                 execution_status = str(parsed.get("execution_status", "") or "")
                 operation_id = str(parsed.get("operation_id", "") or "")
                 error_type = str(parsed.get("error_type", "") or "")
+                unknown = parsed.get("outcome_known") is False
                 if not parsed.get("ok", True):
                     is_error = True
         except (ValueError, TypeError):
             pass
     status = (
         "execution_unknown"
-        if execution_status in ("queued", "running", "execution_unknown")
+        if unknown or error_type == "execution_unknown" or execution_status in ("queued", "running", "execution_unknown")
         else ("failed" if is_error else "completed")
     )
     return ToolExecutionReceipt(
         content=content,
-        ok=not is_error,
+        ok=status == "completed",
         status=status,
         execution_status=execution_status,
         operation_id=operation_id,
         error_type=error_type,
     )
+
+
+def _receipt_json(content: str) -> dict[str, Any]:
+    if content.startswith("{"):
+        try:
+            value = _json.loads(content)
+        except ValueError:
+            return {}
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+_PRIVATE_FRAGMENT = re.compile(
+    r"""
+    [a-z][a-z0-9+.-]{1,20}://[^\s"'<>]+
+    | (?:[a-z]:[\\/]|(?<!\w)/)[^\s"',;<>]+
+    | [\w.+-]+@[\w.-]+\.[a-z]{2,}
+    | (?:sk|gh[pousr]|xox[baprs])[-_][\w-]+
+    | [a-z0-9_+/=-]{28,}
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def summarize_tool_receipt(receipt: ToolExecutionReceipt) -> dict[str, Any]:
+    """Bound the reusable portion of a receipt before output normalization."""
+    payload = _receipt_json(receipt.content)
+    view: dict[str, Any] = {}
+    if receipt.execution_status in {"cancelled", "blocked", "denied", "validation_failed"}:
+        return {"status": "not_executed"}
+    if receipt.status in {"failed", "execution_unknown"}:
+        code = receipt.error_type
+        if re.fullmatch(r"[a-z][a-z0-9_]{0,47}", code):
+            view["error_type"] = code
+        else:
+            view["error_type"] = "execution_unknown" if receipt.status == "execution_unknown" else "execution_failed"
+        reason = payload.get("error") or payload.get("first_error")
+        if not isinstance(reason, str) and receipt.content.startswith("Error:"):
+            reason = receipt.content.removeprefix("Error:").strip()
+        if isinstance(reason, str):
+            text = next(iter(reason.splitlines()), "")[:2000]
+            # Free-form output can contain logs or request bodies. Keep a short reason line only.
+            masked = _PRIVATE_FRAGMENT.sub("[redacted]", redact_credentials(text) or "")
+            view["error"] = " ".join(masked.split())[:180]
+        return view
+    # Describe the receipt shape or an explicit count. The underlying output remains in the Event/Artifact.
+    view["summary"] = "Tool returned a successful receipt"
+    counts = {field: payload[field] for field in ("result_count", "item_count", "row_count", "exit_code")
+              if type(payload.get(field)) is int and abs(payload[field]) <= 1_000_000}
+    if counts:
+        view["summary"] += " (" + ", ".join(f"{key}={count}" for key, count in counts.items()) + ")"
+    return view

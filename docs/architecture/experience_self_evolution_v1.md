@@ -5,7 +5,7 @@
 1. Main 的 `TurnExecutionService._finalize_turn` 与 Worker 的 `PersistentTaskRuntime._complete` 在原完成事务内写入 `experience_capture`。长期目标经协调器完成时也入队。取消、执行未知、内部唤醒等路径不会产生普通用户 Turn 经历。
 2. 现有 Outbox 根据来源锁构建经历。每个物理 TurnRecord 或 AgentTask 对应一个稳定 ID。任务按 `source_turn_record_id` 计算父经历 ID，子任务先完成时也能随后关联。经历保存 Event、ContextSnapshot、AgentRun、AgentAction、AgentTaskEvent、TaskEvidence、TaskArtifact 引用及少量指标。较旧的 ContextSnapshot 仍按现有轮转策略淘汰。
 3. 六小时 `improvement_discovery` 作业先沿用原运行证据分析，再批处理反馈、发现重复能力缺口和工具别名，最后在有足够同族轨迹时调用一次 Reflector。模型批次读取短摘要和引用，服务端重新检查证据可见性、归属、结果和独立来源。用户可在自进化中心审阅增量操作。
-4. 启用的 Playbook 和 Skill 在 Main / Worker 上下文组装时统一检索。匹配要求任务族及至少两个具体词一致。通过 `delegate_task.skill_id` 明确指定的同族 Skill 可免关键词匹配，优先占用一个经验名额。Worker 压缩上下文时先移除排名靠后的经验。Worker 根据工具目录和网络 Scope 过滤能力，Main 可为待委派任务参考经验。模型输入硬预算仍可淘汰经验。Main ContextSnapshot 和 Worker AgentRun 记录 ID 与版本，Worker 同时追加实际模型调用使用事件。
+4. Main 和 Worker 共用 `recall_experience`，自动检索可见的原始经历及启用的工作方法。原始经历复用全文 posting 和可选向量检索。工作方法按适用词、任务族和能力可用性排序。明确指定的 Skill 优先。Main ContextSnapshot 和 Worker AgentRun 记录使用的经历或方法版本。
 5. Tool Hint 将被批准的精确别名合并到当前工具目录的检索元数据。Overlay 不改全局注册表或执行定义。搜索结果位置确实变化时才记录该提示版本。原执行授权、风险和审批由 CapabilityBroker 保持。
 6. 用户反馈更新经历评价。效果和 helpful / harmful 在读取时从实际使用版本及可见经历计算，反馈修订和 Forget 后可重算。
 
@@ -24,6 +24,16 @@
 Curator 接受 `ADD`、`EDIT`、`UPVOTE`、`DOWNVOTE`、`DEPRECATE`。工作流需要至少两个独立的明确正向或客观验证经历，Playbook 另外需要反例。由同一个 Turn 委派的多个任务按一个独立来源计。版本计数由实际证据生成，编辑和投票保留旧版本。接受候选后启用对应版本，审阅过的版本也可停用。原反馈变化时，版本保留在历史中并标为待复核，后续检索暂停使用该版本。工具提示需要两个独立的搜索无结果、随后 Describe 并成功执行同一工具的轨迹。目录中找不到、超出 Scope 和已知能力暂不可用分别记录。反复请求同一未注册精确能力会生成待审阅 MCP 候选。
 
 审阅接受、拒绝、启用、停用时会重新确认来源仍然可见。仅评价发生变化时仍可拒绝或停用；来源被屏蔽时，详情及审阅接口均返回 404。任务经历的结果、指标和引用来自采集时的子记录。任一引用已不可见时，整条派生经历会随之隐藏，原任务仍由工作中心按自身来源判断。MCP 候选同时核对具体工具发现事件的可见性。Forget 读侧检查 Turn、Task 及反馈来源可见性，清理事务屏蔽相应投影并擦除失去来源的学习正文。注入经历的来源写入现有 `ContentProvenanceRef`，与下一次执行已有来源校验一起生效。
+
+## 工具失败与恢复
+
+前台工具结果通过 `ToolExecutionReceipt` 写入 Turn Event。捕获作业依据原始调用和回执读取批次、顺序、已知失败、成功或未知状态。每段经历保存有界轨迹，优先保留失败及相应重试和恢复。详细回执引用由 `read_experience_episode` 返回。工具错误只保留脱敏后的简短原因，成功摘要提取有限的计数和状态。
+
+恢复要求后续模型决策发起已知成功的调用，并与先前失败具有相同的可验证操作目标。能够核对的目标包括一致的查询、URL、文件或资源标识，也包括同一工具的等参重试。跨工具恢复需要两次调用都有只读元数据。缺少这项元数据的历史调用仍可识别同工具重试。并行同批成功与未知副作用各自记录。缺少匹配依据的成功仍可查阅。Turn 整体结果继续使用 `unknown` 和独立用户反馈。
+
+Reflector 使用 `tool_recovery` 与 `tool_failure` 比较相同失败类型下的恢复方法。工具工作流至少需要两个独立经历支持同一种恢复路径，Playbook 还需要相符的反例。服务端核对引用归属、当前可见性、失败及成功回执和批次顺序。生成的提案经既有审核及版本流程生效。工具级支持只证明该次调用成功，任务级客观验收继续使用 `verified_success`。
+
+Forget 来源覆盖原始调用与回执、工具信号、经历摘要及使用这些引用的 Insight。屏蔽生效后立即停止召回和使用，清理阶段删除经历的向量并移除全文索引内容。迁移 `ef31b581a402` 使用现有 Outbox 回填仍保留回执的历史 Turn。
 
 ## 自进化中心
 

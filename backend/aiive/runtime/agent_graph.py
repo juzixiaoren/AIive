@@ -67,6 +67,7 @@ from aiive.runtime.tool_events import (
     StreamToolCallMatcher as _StreamToolCallMatcher,
     ToolExecutionReceipt as ToolExecutionReceipt,
     parse_tool_execution_receipt as parse_tool_execution_receipt,
+    summarize_tool_receipt,
 )
 from aiive.tools.langchain_adapter import build_langchain_tools
 from aiive.tools.registry import ToolRegistry
@@ -238,6 +239,8 @@ class ToolRecord:
     reason: str = ""              # blocked 等状态的原因说明
     provider_metadata: dict[str, str] = field(default_factory=dict, repr=False)
     assistant_content: str = ""
+    observation: dict[str, Any] = field(default_factory=dict)
+    read_only: bool | None = None
     protocol_only: bool = False
     batch_position: int = 0
     called_at: datetime | None = None
@@ -1024,6 +1027,7 @@ class AgentGraph:
                     raw_content = load_discovery_receipt(raw_content)
                     tm.content = raw_content
                 receipt = parse_tool_execution_receipt(raw_content)
+                registration = registry.get(tool_name) if registry is not None else None
                 is_error = not receipt.ok
                 record_status = receipt.status
                 args = tc.get("args", {})
@@ -1067,6 +1071,8 @@ class AgentGraph:
                         "error_type": receipt.error_type,
                     },
                     "status": record_status,
+                    "observation": summarize_tool_receipt(receipt) if tm is not None else {"status": "not_executed"},
+                    "read_only": not registration.safety.writes_external_world if registration else None,
                     "trace_id": trace_id,
                     "tool_call_id": str(tc.get("id", "") or ""),
                     "batch_position": pos,
@@ -1646,6 +1652,7 @@ class AgentGraph:
                             "error_type": receipt.error_type,
                         },
                         status=result_status,
+                        observation=summarize_tool_receipt(receipt),
                         order_index=len(completed_stream_records),
                     ))
                     yield {
@@ -1781,6 +1788,8 @@ class AgentGraph:
                 reason=str(record.get("reason", "") or ""),
                 provider_metadata=record.get(PROVIDER_METADATA, {}),
                 assistant_content=record.get("assistant_content", ""),
+                observation=record.get("observation") or {},
+                read_only=record.get("read_only"),
                 protocol_only=bool(record.get("protocol_only")),
                 batch_position=int(record.get("batch_position", 0)),
                 called_at=record.get("called_at"),

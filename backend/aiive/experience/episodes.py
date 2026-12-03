@@ -29,11 +29,20 @@ def _trajectory(db: Session, row: ExperienceEpisode) -> dict[str, Any]:
     if row.kind == "turn":
         request = db.get(Event, row.refs.get("request_event_id"))
         goal = str(request.payload.get("content") or "") if request else ""
-        actions = db.query(Event).filter(Event.id.in_(row.refs.get("event_ids", [])),
-                                         Event.event_type == "tool_result").order_by(Event.turn_event_index.desc()).limit(8)
-        attempts = [{"source": event.id, "tool": str(event.payload.get("name") or "")[:128],
-                     "result": str(event.payload.get("status") or "")[:40]}
-                    for event in reversed(actions.all()) if not event.payload.get("protocol_only")]
+        from aiive.experience.capture import add_signal
+        from aiive.experience.tool_trajectory import turn_tool_trace
+        from aiive.forget.durable_sources import persist_sources
+
+        identities = set(row.refs.get("event_ids", []))
+        turn_id = request.turn_id if request else None
+        actions = db.query(Event).filter_by(thread_id=row.thread_id, turn_id=turn_id).filter(
+            Event.event_type.in_(("tool_call", "tool_result")),
+        ).order_by(Event.turn_event_index, Event.id)
+        trace = turn_tool_trace([event for event in actions if event.id in identities]) if turn_id else turn_tool_trace([])
+        attempts = trace.attempts
+        for event, kind, details in trace.signals:
+            signal = add_signal(db, row, kind, event.id, details, created_at=event.created_at)
+            persist_sources(db, "experience_signal", signal.id, details)
         reply = db.get(Event, row.refs.get("assistant_event_id"))
         outcome = str(reply.payload.get("content") or "")[:240] if reply else ""
     else:
@@ -62,7 +71,8 @@ def _trajectory(db: Session, row: ExperienceEpisode) -> dict[str, Any]:
         attempts = [{"source": e.id, "tool": e.event_type, "result": e.payload.get("experience_classification"),
                      "error": str(e.payload.get("capability_id") or e.payload.get("query") or "")[:128]}
                     for e in reversed(discoveries.all())] + attempts
-    return {"goal": goal[:280], "attempts": attempts, "result": outcome}
+    return {"goal": goal[:280], "attempts": attempts, "result": outcome,
+            **({"tool_trace_version": 1} if row.kind == "turn" else {})}
 
 
 def project(db: Session, row: ExperienceEpisode) -> None:
@@ -76,6 +86,7 @@ def project(db: Session, row: ExperienceEpisode) -> None:
     from aiive.forget.durable_sources import persist_sources
     from aiive.forget.source_policy import turn_source_events
 
+    row.trajectory = _trajectory(db, row)
     refs = source_payload(db, [{"kind": "episode", "id": row.id, "version": episode_version(row)}])
     events = set(refs.get("event", []))
     for resolved in turn_source_events(db, set(refs.get("turn_record", []))).values():
@@ -85,7 +96,6 @@ def project(db: Session, row: ExperienceEpisode) -> None:
         "source_event_ids": sorted(events),
         "memory_ids": refs.get("memory_record", []),
     })
-    row.trajectory = _trajectory(db, row)
     row.embedding = None
     row.embedding_model = None
     if settings.aiive_memory_vector_enabled and db.get_bind().dialect.name == "postgresql":
@@ -100,7 +110,7 @@ def project(db: Session, row: ExperienceEpisode) -> None:
 def search_text(row: ExperienceEpisode) -> str:
     data = row.trajectory or {}
     return " ".join([str(data.get("goal") or ""), row.outcome, str(data.get("result") or ""),
-                     *(" ".join(str(a.get(k) or "") for k in ("tool", "result", "error"))
+                     *(" ".join(str(a.get(k) or "") for k in ("tool", "result", "error_type", "error", "summary", "recovery_method"))
                        for a in data.get("attempts", []))])
 
 

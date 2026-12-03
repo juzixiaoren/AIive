@@ -7,7 +7,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from aiive.db.models import ExperienceEpisode, ExperienceInsight, ExperienceSignal
+from aiive.db.models import Event, ExperienceEpisode, ExperienceInsight, ExperienceSignal
 from aiive.experience.capture import NEGATIVE, POSITIVE, episode_visible, result_for, visible_signals
 from aiive.experience.families import match_terms, stable_id
 from aiive.forget.durable_sources import references_visible
@@ -25,6 +25,43 @@ def independent_key(episode: ExperienceEpisode) -> str:
     return episode.parent_id or episode.id
 
 
+def tool_proof(db: Session, episode: ExperienceEpisode, signal: ExperienceSignal) -> dict[str, Any] | None:
+    """Validate the captured pair from current Events. A naked success is never support."""
+    from aiive.experience.tool_trajectory import paired, recovery_link, summarize_attempt
+
+    details = signal.details
+    if (episode.kind != "turn" or signal.episode_id != episode.id
+            or signal.kind not in {"tool_failure", "tool_recovery"} or details.get("source_type") != "event"):
+        return None
+    sources = details.get("source_event_ids") or []
+    if not set(sources) <= set(episode.refs.get("event_ids", [])) or not references_visible(db, {"event": sources}):
+        return None
+    event = db.get(Event, signal.source_id)
+    call_id = details.get("call_source")
+    call = db.get(Event, call_id) if call_id else None
+    attempt = summarize_attempt(event) if event is not None else None
+    if event is None or call is None or attempt is None or not paired(call, event):
+        return None
+    proof = {"basis": "tool", "episode_id": episode.id, "source_id": event.id, "trace_source_id": event.id,
+             "signal_id": signal.id, "outcome": signal.kind, "independent_key": independent_key(episode)}
+    if signal.kind == "tool_failure":
+        if attempt["result"] != "failed" or details.get("recovered") or set(sources) != {event.id, call.id}:
+            return None
+        return {**proof, "role": "refute", "signature": [attempt["tool"], attempt.get("error_type") or "execution_failed"],
+                "source_event_ids": sources}
+    failure_id, original_id = details.get("failure_source"), details.get("failure_call_source")
+    failure = db.get(Event, failure_id) if failure_id else None
+    original = db.get(Event, original_id) if original_id else None
+    earlier = summarize_attempt(failure) if failure is not None else None
+    if (failure is None or original is None or earlier is None or earlier["result"] != "failed"
+            or attempt["result"] not in {"completed", "succeeded"}
+            or set(sources) != {event.id, call.id, failure.id, original.id}
+            or not recovery_link(failure, original, call, event)):
+        return None
+    return {**proof, "role": "support", "source_event_ids": sources,
+            "signature": [earlier["tool"], earlier.get("error_type") or "execution_failed", attempt["tool"]]}
+
+
 def evidence_visible(db: Session, insight: ExperienceInsight, *, confirm_outcome: bool = True) -> bool:
     if not insight.evidence:
         return False
@@ -32,7 +69,11 @@ def evidence_visible(db: Session, insight: ExperienceInsight, *, confirm_outcome
         episode = db.get(ExperienceEpisode, ref["episode_id"])
         if episode is None or not episode_visible(db, episode):
             return False
-        if ref["role"] == "discovery":
+        if ref.get("basis") == "tool":
+            signal = db.get(ExperienceSignal, ref["signal_id"])
+            if signal is None or tool_proof(db, episode, signal) != ref:
+                return False
+        elif ref["role"] == "discovery":
             from aiive.db.models import AgentAction, AgentTaskEvent
             from aiive.task_runtime.read_repository import TaskReadRepository
 
@@ -76,14 +117,16 @@ def source_payload(db: Session, uses: list[dict[str, Any]]) -> dict[str, list[st
             if raw is None or episode_version(raw) != use["version"] or not episode_visible(db, raw):
                 raise ValueError("experience_source_unavailable")
             evidence = [{"episode_id": raw.id}]
-            sources["event"].update(s.source_id for s in visible_signals(db, raw.id)
-                                    if s.details.get("source_type") == "event")
+            for signal in visible_signals(db, raw.id):
+                if signal.details.get("source_type") == "event":
+                    sources["event"].update([signal.source_id, *signal.details.get("source_event_ids", [])])
         else:
             row = db.query(ExperienceInsight).filter_by(insight_id=use["id"], version=use["version"]).one_or_none()
             if row is None or not evidence_visible(db, row):
                 raise ValueError("experience_source_unavailable")
             evidence = row.evidence
         for ref in evidence:
+            sources["event"].update(ref.get("source_event_ids", []))
             episode = db.get(ExperienceEpisode, ref["episode_id"])
             assert episode is not None
             if episode.kind == "turn":
@@ -185,6 +228,15 @@ def _find_evidence(db: Session, refs: Any, allowed: dict[str, dict[str, Any]], f
         if not isinstance(source_id, str) or source_id not in observed["source_ids"]:
             return []
         signals = visible_signals(db, episode.id)
+        if ref.get("basis") == "tool":
+            proof = next((item for item in observed.get("tool_evidence", []) if item["source_id"] == source_id), None)
+            signal = next((item for item in signals if proof and item.id == proof["signal_id"]), None)
+            if signal is None or tool_proof(db, episode, signal) != proof or episode_id in result:
+                return []
+            result[episode_id] = proof
+            continue
+        if episode_id in result or ref.get("basis") not in (None, "episode"):
+            return []
         outcome = result_for(episode, signals)
         if outcome != observed["outcome"]:
             return []
@@ -264,6 +316,19 @@ def curate(db: Session, raw: Any, allowed: dict[str, dict[str, Any]]) -> Experie
             return None
         if kind == "playbook" and not refuting:
             return None
+        tool_refs = [item for item in evidence if item.get("basis") == "tool"]
+        if tool_refs:
+            support = [item for item in tool_refs if item["role"] == "support"]
+            routes = {tuple(item["signature"]) for item in support}
+            # A single unrelated recovery or a duplicate source cannot raise this to a reusable method.
+            if len(routes) != 1 or len({item["independent_key"] for item in support} - refuting) < 2:
+                return None
+            route = next(iter(routes))
+            counterexamples = [item for item in tool_refs if item["role"] == "refute"]
+            if any(tuple(item["signature"]) != route[:2] for item in counterexamples):
+                return None
+            if kind == "playbook" and not counterexamples:
+                return None
         positive_terms = [set(allowed[item["episode_id"]]["terms"]) for item in evidence
                           if item["role"] == "support" and item["independent_key"] not in refuting]
         phrases = {frozenset(match_terms(term)) for term in body["match_terms"]} - {frozenset()}
@@ -279,8 +344,10 @@ def curate(db: Session, raw: Any, allowed: dict[str, dict[str, Any]]) -> Experie
             if any(row.body.get("steps") == body["steps"] and
                    row.body.get("verification") == body["verification"] for row in candidates):
                 return None
-        confirmed_capabilities = set().union(*(set(allowed[e["episode_id"]]["capabilities"])
-                                              for e in evidence if e["role"] == "support"))
+        confirmed_capabilities = set().union(*(
+            {e["signature"][-1]} if e.get("basis") == "tool" else set(allowed[e["episode_id"]]["capabilities"])
+            for e in evidence if e["role"] == "support"
+        ))
         if not set(body["required_capabilities"]) <= confirmed_capabilities:
             return None
     else:

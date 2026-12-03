@@ -297,6 +297,8 @@ Main Agent 通过 `runtime/turn_tool_surface.py::build_turn_tool_registry` 绑�
 | `agent_graph.py` | 对话节点适配、动态工具绑定、ToolNode、Turn 审批与同步和流式输出。 |
 | `task_runtime/runtime.py` | 共用图的持久适配器，负责租约、预算、Action、Evidence、审批、等待和恢复。 |
 | `experience/episodes.py` | 可见经历的有界轨迹、全文和可选向量召回、按需读取。 |
+| `experience/tool_trajectory.py` | 从 Main Turn Event 提取结构化工具轨迹，按调用批次和可验证目标关联失败、重试与恢复。 |
+| `experience/reflector.py` / `experience/insights.py` | 工具级与整体结果证据进入既有提炼、引用核验、Skill 审核和版本流程。 |
 | `context_assembler.py` | `ContextAssembler.assemble`：一次收集可见候选 → ContextOverflowPacker → 完整输入真实 Token 门禁 → 最终 Memory touch / Snapshot；无分区配额或 Prompt 软阈值密封 |
 | `context_overflow.py` | `ContextCandidates` / `HistoryTurn` / `ContextOverflowPacker.pack`：纯逻辑，完整 Turn→统一 RetrievalHit→Graph→旧摘要→WorkingState 可选项→Core Block；每次淘汰重计数 |
 | `context_budget.py` | `ContextBudget`：model_context_window / reserved_output_tokens；hard_input_limit 为两者之差；default 为唯一入口，启动期一次性提示废弃的 AIIVE_CONTEXT_BUDGET_JSON |

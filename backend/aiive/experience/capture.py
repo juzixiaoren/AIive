@@ -123,11 +123,15 @@ def signals_by_episode(db: Session, ids: Sequence[str]) -> dict[str, list[Experi
         rows = db.query(ExperienceSignal).filter(ExperienceSignal.episode_id.in_(ids)).order_by(
             ExperienceSignal.created_at, ExperienceSignal.id,
         ).all()
-        blocked = blocked_durable_references(db, {"event": [
-            row.source_id for row in rows if row.details.get("source_type") == "event"
-        ]})
+        def event_sources(row: ExperienceSignal) -> set[str]:
+            if row.details.get("source_type") != "event":
+                return set()
+            return {row.source_id, *row.details.get("source_event_ids", [])}
+
+        sources = {row.id: event_sources(row) for row in rows}
+        blocked = blocked_durable_references(db, {"event": set().union(*sources.values())})
         for row in rows:
-            if row.details.get("source_type") != "event" or ("event", row.source_id) not in blocked:
+            if not any(("event", identity) in blocked for identity in sources[row.id]):
                 grouped[row.episode_id].append(row)
     return grouped
 
@@ -148,6 +152,9 @@ def result_for(episode: ExperienceEpisode, signals: list[ExperienceSignal]) -> s
 
 def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | None:
     """The source lock serializes capture retries without duplicating signals."""
+    from aiive.forget.concurrency import acquire_forget_shared_lock
+
+    acquire_forget_shared_lock(db)
     turn_id, task_id = payload.get("turn_record_id"), payload.get("task_id")
     if bool(turn_id) == bool(task_id):
         raise ValueError("one_experience_source_required")
@@ -164,9 +171,14 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         isinstance(source, TurnRecord) or source.completed_at is None
         or utc(existing.completed_at) >= utc(source.completed_at)
     ):
-        if existing.trajectory is None:
+        refresh_trace = existing.kind == "turn" and not (existing.trajectory or {}).get("tool_trace_version")
+        if existing.trajectory is None or refresh_trace:
             from aiive.experience.episodes import project
             project(db, existing)
+            if refresh_trace and existing.trajectory and any(
+                attempt.get("result") == "failed" for attempt in existing.trajectory.get("attempts", [])
+            ):
+                existing.reflected_at = None
         return existing
     if isinstance(source, TurnRecord):
         episode, discoveries = _build_turn(db, source, identity, payload)
@@ -212,12 +224,13 @@ def _build_turn(
         return None, []
     close = next((event for event in reversed(events) if event.event_type == "chat_ended"), None)
     usage = (close.payload.get("llm_usage") or {}) if close is not None else {}
-    tools = [event for event in events if event.event_type == "tool_result"
-             and not event.payload.get("protocol_only") and event.payload.get("status") in TOOL_EXECUTED]
+    from aiive.experience.tool_trajectory import summarize_attempt
+
+    tools = [(event, attempt) for event in events if (attempt := summarize_attempt(event)) is not None]
     searches = misses = 0
     discovery_uses = []
     discoveries = []
-    for event in tools:
+    for event, attempt in tools:
         if event.payload.get("name") != "search_worker_capabilities":
             continue
         result = event.payload.get("result") or {}
@@ -238,7 +251,7 @@ def _build_turn(
                 "found": result["available"], "in_scope": result["available"],
                 "capability_id": result["capability_id"],
             })
-        elif event.payload.get("status") == "failed":
+        elif attempt["result"] == "failed":
             classification = "discovery_temporary_failure"
         else:
             continue
@@ -252,7 +265,7 @@ def _build_turn(
               "experience_context": bool(uses)},
         uses=uses,
         metrics={"actions": len(tools), "tool_calls": len(tools),
-                 "tool_failures": sum(event.payload.get("status") == "failed" for event in tools),
+                 "tool_failures": sum(attempt["result"] == "failed" for _, attempt in tools),
                  "searches": searches, "search_misses": misses,
                  "tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
                  if usage.get("calls_reported") else None,

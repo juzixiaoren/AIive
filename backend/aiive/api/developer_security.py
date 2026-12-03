@@ -1,11 +1,11 @@
 """本地开发者诊断接口的统一访问守卫与响应脱敏。"""
 import ipaddress
-import re
 from typing import Any
 
 from fastapi import HTTPException, Request, status
 
 from aiive.config import settings
+from aiive.core.redaction import redact_credentials as redact_diagnostic_text
 
 _REDACTED = "[已脱敏]"
 _SENSITIVE_KEYS = {
@@ -30,10 +30,6 @@ _SENSITIVE_KEYS = {
     "content_preview",
     "full_content",
 }
-_SECRET_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\s,;]+"),
-)
 
 
 def _is_loopback(value: str) -> bool:
@@ -74,14 +70,6 @@ def require_local_developer(request: Request) -> None:
         )
 
 
-def redact_diagnostic_text(value: str | None) -> str | None:
-    """对诊断文本中的常见凭据进行服务端遮蔽。"""
-    if value is None:
-        return None
-    redacted = value
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub(lambda match: f"{match.group(1)}{_REDACTED}", redacted)
-    return redacted
 
 
 def redact_diagnostic_payload(value: Any, key: str | None = None) -> Any:

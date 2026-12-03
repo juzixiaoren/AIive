@@ -15,10 +15,10 @@ from aiive.db.base import SessionLocal
 from aiive.db.models import (
     AgentAction, AgentTask, AgentTaskEvent, Event, ExperienceEpisode, ExperienceInsight, ExperienceSignal, TaskEvidence,
 )
-from aiive.experience.capture import NEGATIVE, POSITIVE, result_for, signals_by_episode, visible_episodes, visible_signals
+from aiive.experience.capture import NEGATIVE, POSITIVE, episode_visible, result_for, signals_by_episode, visible_episodes, visible_signals
 from aiive.experience.families import match_terms
 from aiive.experience.feedback import analyze_follow_ups
-from aiive.experience.insights import CAPABILITY, curate, evidence_visible, independent_key, propose_tool_hint
+from aiive.experience.insights import CAPABILITY, curate, evidence_visible, independent_key, propose_tool_hint, tool_proof
 
 _HISTORY = timedelta(days=30)
 _BATCH_LIMIT = 80
@@ -57,10 +57,9 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
         # Bounded excerpts are sent only in the authorized batch. Persisted insights hold general procedures.
         if reply:
             trace.append({"id": reply.id, "answer_excerpt": str(reply.payload.get("content") or "")[:300]})
-        for event in db.query(Event).filter(Event.id.in_(refs["event_ids"]), Event.event_type == "tool_result").limit(12):
-            if not event.payload.get("protocol_only"):
-                trace.append({"id": event.id, "capability": event.payload.get("name"),
-                              "status": event.payload.get("status")})
+        trace.extend({"id": item["source"], "capability": item["tool"], "status": item["result"],
+                      **{key: value for key, value in item.items() if key not in {"source", "tool", "result"}}}
+                     for item in (episode.trajectory or {}).get("attempts", []))
     for attempt in (episode.trajectory or {}).get("attempts", []):
         if attempt.get("tool") in {"tool_search", "tool_describe"}:
             trace.append({"id": attempt["source"], "operation": attempt["tool"],
@@ -79,10 +78,38 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
         "independent_key": independent_key(episode), "goal_excerpt": goal[:300],
         "trace": trace, "uses": episode.uses, "metrics": episode.metrics,
         "source_ids": sorted({episode.source_id, *(item["id"] for item in trace)}),
+        "tool_evidence": [proof for signal in signals if (proof := tool_proof(db, episode, signal)) is not None],
         "terms": sorted(match_terms(goal[:300])),
         "capabilities": sorted({item["capability"] for item in trace if item.get("capability")
                                 and item.get("status") in {"succeeded", "completed"}}),
     }
+
+
+def _recovery_cohort(
+    episodes: list[ExperienceEpisode], observations: dict[str, list[ExperienceSignal]],
+) -> list[tuple[ExperienceEpisode, list[ExperienceSignal], str]]:
+    successes: dict[tuple[str, str, str], dict[str, ExperienceEpisode]] = defaultdict(dict)
+    failures: dict[tuple[str, str], dict[str, ExperienceEpisode]] = defaultdict(dict)
+    for episode in episodes:
+        for signal in observations[episode.id]:
+            details = signal.details
+            if signal.kind == "tool_recovery":
+                route = (details["failed_tool"], details.get("failure_error_type") or "execution_failed", details["tool"])
+                successes[route].setdefault(independent_key(episode), episode)
+            elif signal.kind == "tool_failure" and details.get("call_source") and not details.get("recovered"):
+                key = (details["tool"], details.get("error_type") or "execution_failed")
+                failures[key].setdefault(independent_key(episode), episode)
+
+    selected: dict[str, ExperienceEpisode] = {}
+    for route, group in successes.items():
+        if len(group) < 2:
+            continue
+        selected.update(list(group.items())[:4])
+        counterexamples = failures[route[:2]]
+        selected.update([(key, episode) for key, episode in counterexamples.items() if key not in group][:3])
+        if len(selected) >= 8:
+            break
+    return [(e, observations[e.id], result_for(e, observations[e.id])) for e in selected.values()]
 
 
 def _discovery_candidates(db: Session, episodes: list[ExperienceEpisode]) -> list[str]:
@@ -191,8 +218,10 @@ class Reflector:
                         if len(positive) == limit:
                             break
                 reported = groups["agent_reported_success"][:3]
-                if len(positive) >= 2 or (bad and (positive or reported)):
-                    batch[family] = [_prompt_episode(db, *item) for item in [*positive, *bad, *reported]]
+                recoveries = _recovery_cohort(visible, observations)
+                if recoveries or len(positive) >= 2 or (bad and (positive or reported)):
+                    items = {item[0].id: item for item in [*positive, *bad, *reported, *recoveries]}
+                    batch[family] = [_prompt_episode(db, *item) for item in items.values()]
                     updated.update({episode.id: result_for(episode, observations[episode.id])
                                     for episode in visible if episode.reflected_at is None})
                     if len(batch) >= 5:
@@ -217,8 +246,10 @@ class Reflector:
             "每项字段 op (ADD/EDIT/UPVOTE/DOWNVOTE/DEPRECATE), kind (playbook/skill), family, "
             "insight_id（更新时）, title, conditions, match_terms（至少两个可在成功目标中找到的具体词）, "
             "steps, required_capabilities, expected_result, verification, recovery, root_cause, "
-            "evidence: [{episode_id, source_id}]。"
-            "工作流至少引用两个独立的 verified_success 或 explicit_positive，Playbook 还应引用反例。"
+            "evidence: [{episode_id, source_id, basis}]。整体证据可省略 basis。"
+            "工作流至少引用两个独立的 verified_success 或 explicit_positive。"
+            "工具恢复工作流使用 basis=tool，并从 tool_evidence 引用至少两个同类恢复成功的 source_id。"
+            "工具回执证明该次调用，不代表整个任务通过验收。Playbook 需引用与失败方法相符的反例。"
             "agent_reported_success 只供比较。无法验证时返回空数组。"
         )
         response = self.llm.chat(
@@ -233,7 +264,10 @@ class Reflector:
         if not isinstance(operations, list):
             raise ValueError("experience_operations_not_list")
         allowed = {episode["episode_id"]: episode for group in batch.values() for episode in group}
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+
         with self.session_factory() as db:
+            acquire_forget_shared_lock(db)
             for operation in operations[:6]:
                 try:
                     with db.begin_nested():
@@ -244,7 +278,8 @@ class Reflector:
                     continue
             for identity, outcome in updated.items():
                 episode = db.query(ExperienceEpisode).filter_by(id=identity).with_for_update().one_or_none()
-                if episode is not None and result_for(episode, visible_signals(db, identity)) == outcome:
+                if (episode is not None and episode_visible(db, episode)
+                        and result_for(episode, visible_signals(db, identity)) == outcome):
                     episode.reflected_at = now
             db.commit()
         return {"follow_ups": follow_ups, "proposals": created, "llm_called": True}

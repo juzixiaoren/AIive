@@ -523,3 +523,47 @@ def test_episode_semantics_use_pgvector_and_forget_removes_projection(pg_session
     db.commit()
     assert db.get(ExperienceEpisode, identity) is None
     assert db.get(AgentTask, task.id) is not None
+
+
+@pytest.fixture
+def experience_db(pg_session, pg_sessionmaker):
+    pg_session.info["session_factory"] = pg_sessionmaker
+    return pg_session
+
+
+# Share the real Turn, Finalize and Outbox fixture with the SQLite flow.
+from tests.flow.test_experience_end_to_end import _catalog_recovery, foreground_tool_experience  # noqa: E402, F401
+
+
+def test_main_recovery_indexes_and_forgets_all_real_receipt_dependencies(experience_db, foreground_tool_experience):
+    from aiive.db.models import ExperienceEpisode, ExperienceSignal, RetrievalIndexEntry, RetrievalIndexToken
+    from aiive.experience.episodes import recall
+    from aiive.experience.forget import scrub_experience
+    from aiive.forget.content_scope import load_scope
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.retrieval.retrieval_index import RetrievalIndexManager
+
+    db = experience_db
+    index = RetrievalIndexManager()
+    index.create_generation(db, 1, status="active")
+    db.commit()
+    query = "Research catalog inventory for silver maple"
+    episode = foreground_tool_experience(query, _catalog_recovery("silver maple"))
+    key = episode.id
+    assert episode.embedding is not None
+    assert recall(db, "Catalog shard throttled silver maple", "general")[0]["id"] == key
+
+    entry = db.query(RetrievalIndexEntry).filter_by(source_type="experience_episode", source_id=key).one()
+    assert "catalog_throttled" in entry.search_text
+    failure = next(a for a in episode.trajectory["attempts"] if a["result"] == "failed")
+    # Forget either side of the causal proof, including the original call before the failure receipt.
+    shield = execute_phase_a_shield(db, mode="history_only", event_ids=[failure["call_source"]], requested_by="owner")
+    db.commit()
+    assert recall(db, query, "general") == []
+    scrub_experience(db, load_scope(db, shield["operation_id"], "history_only"))
+    db.commit()
+    assert db.get(ExperienceEpisode, key) is None
+    assert not db.query(ExperienceSignal.id).filter_by(episode_id=key).first()
+    db.refresh(entry)
+    assert not entry.is_searchable and entry.search_text == ""
+    assert not db.query(RetrievalIndexToken.id).filter_by(entry_id=entry.id).first()

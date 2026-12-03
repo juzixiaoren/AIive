@@ -429,3 +429,55 @@ def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
             assert repo.resume(task.id, task.version, ["goal:paused", "approval:waiting"]).status == "queued"
     finally:
         engine.dispose()
+
+def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+    from sqlalchemy.orm import Session
+    from aiive.db.models import Event, ExperienceEpisode, OutboxJob, Thread, TurnRecord
+    from aiive.experience.capture import build_episode
+    from aiive.experience.families import stable_id
+
+    url = f"sqlite:///{tmp_path / 'tool-trace-migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "c21ad63984b1")
+    engine = create_engine(url)
+    now = datetime.now(UTC)
+    key = stable_id("turn", "history-turn")
+    try:
+        with Session(engine) as db:
+            db.add(Thread(id="history-thread"))
+            db.flush()
+            db.add(TurnRecord(id="history-turn", turn_id="logical-turn", thread_id="history-thread",
+                              turn_sequence=1, status="completed", request_event_id="request",
+                              response_payload={"event_id": "answer"}, created_at=now, updated_at=now))
+            db.flush()
+            events = [("request", "user_message", {"content": "Check a catalog"})]
+            for batch, status in enumerate(("failed", "completed")):
+                args = {"name": "catalog", "tool_call_id": f"call-{batch}", "batch_index": batch}
+                events.extend([
+                    (f"call-{batch}", "tool_call", {**args, "params": {"query": "catalog"}}),
+                    (f"result-{batch}", "tool_result", {**args, "status": status,
+                      "result": {"ok": False, "error": "Catalog temporarily unavailable", "error_type": "catalog_busy"}
+                      if status == "failed" else {"result_count": 2}}),
+                ])
+            events.append(("answer", "llm_response", {"content": "Catalog checked"}))
+            for position, (identity, kind, payload) in enumerate(events):
+                db.add(Event(id=identity, thread_id="history-thread", trace_id="trace", turn_id="logical-turn",
+                             turn_event_index=position, event_type=kind, payload=payload, created_at=now))
+            db.add(ExperienceEpisode(id=key, kind="turn", source_id="history-turn", thread_id="history-thread",
+                                     task_type="chat", family="general", outcome="unknown", completed_at=now,
+                                     refs={"event_ids": [e[0] for e in events], "request_event_id": "request",
+                                           "assistant_event_id": "answer"}, trajectory={"attempts": []}))
+            db.commit()
+        command.upgrade(config, "head")
+        with Session(engine) as db:
+            job = db.query(OutboxJob).filter_by(operation_id="experience_reindex_tool_trace:" + key).one()
+            assert job.status == "pending"
+            row = build_episode(db, job.payload)
+            assert row.id == key and row.outcome == "unknown"
+            failure, recovery = row.trajectory["attempts"]
+            assert failure["error"] == "Catalog temporarily unavailable"
+            assert recovery["recovery_method"] == "retry" and recovery["recovered_from"] == "result-0"
+    finally:
+        engine.dispose()

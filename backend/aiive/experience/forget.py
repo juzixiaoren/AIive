@@ -33,8 +33,11 @@ def scrub_experience(db: Session, scope: ContentScope) -> dict[str, int]:
         ),
     ).all()
     affected = {episode.id for episode in episodes}
+    derived_signals = (db.query(ref.owner_id).filter(ref.owner_type == "experience_signal", or_(*conditions))
+                       if conditions else ())
     observations = db.query(ExperienceSignal).filter(
-        or_(ExperienceSignal.episode_id.in_(affected), ExperienceSignal.source_id.in_(scope.event_ids)),
+        or_(ExperienceSignal.episode_id.in_(affected), ExperienceSignal.source_id.in_(scope.event_ids),
+            ExperienceSignal.id.in_(derived_signals)),
     ).all()
     signal_ids = {signal.source_id for signal in observations}
     # A standalone feedback message does not remove its target Episode.
@@ -57,7 +60,8 @@ def scrub_experience(db: Session, scope: ContentScope) -> dict[str, int]:
     for insight in db.query(ExperienceInsight).filter(
         ExperienceInsight.created_at <= scope.cutoff, ExperienceInsight.status != "redacted",
     ):
-        if not any(item["episode_id"] in affected or item["source_id"] in signal_ids for item in insight.evidence):
+        if not any(item["episode_id"] in affected or item["source_id"] in signal_ids
+                   or bool(scope.event_ids.intersection(item.get("source_event_ids", []))) for item in insight.evidence):
             continue
         insight.title, insight.body, insight.evidence = "", {}, []
         insight.support_count, insight.refute_count = 0, 0

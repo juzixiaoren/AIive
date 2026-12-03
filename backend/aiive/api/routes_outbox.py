@@ -8,7 +8,8 @@ import logging
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from aiive.api.developer_security import redact_diagnostic_text, require_local_developer
+from aiive.api.developer_security import require_local_developer
+from aiive.core.redaction import redact_credentials
 from aiive.db.base import get_db
 from aiive.db.models import OutboxJob
 
@@ -49,7 +50,7 @@ def list_jobs(
                 "status": j.status,
                 "trace_id": j.trace_id,
                 "retry_count": j.retry_count,
-                "error_message": redact_diagnostic_text(j.error_message),
+                "error_message": redact_credentials(j.error_message),
                 "created_at": j.created_at.isoformat(),
             }
             for j in jobs
