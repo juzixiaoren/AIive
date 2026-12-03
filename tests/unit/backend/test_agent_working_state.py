@@ -118,16 +118,22 @@ def test_agent_creates_and_reuses_verified_runtime_capability(database_tools):
         bound = {item["function"]["name"] for item in kwargs["tools"]}
         step = len(received)
         received.append(messages[1].content)
+        view = json.loads(messages[1].content)
         if step == 0:
-            name, args = "task_describe_capability", {"capability_id": "register_json_transform"}
+            name, args = "task_search_capabilities", {"query": "register_json_transform"}
         elif step == 1:
-            name = proposal_function_name("register_json_transform")
-            args = {"arguments": arguments}
-        elif step in {2, 5}:
-            identity = db_session.query(Capability.capability_id).one()[0]
-            name, args = "task_describe_capability", {"capability_id": identity}
+            assert "register_json_transform" in messages[1].content
+            name, args = "task_describe_capability", {"capability_id": "register_json_transform"}
+        elif step == 2:
+            schema = next(item["function"]["parameters"] for item in kwargs["tools"]
+                          if item["function"]["name"] == proposal_function_name("register_json_transform"))
+            assert "expression" in schema["properties"]["arguments"]["properties"]
+            name, args = proposal_function_name("register_json_transform"), {"arguments": arguments}
         elif step in {3, 6}:
-            identity = db_session.query(Capability.capability_id).one()[0]
+            name, args = "task_search_capabilities", {"query": "count_orders"}
+        elif step in {4, 7}:
+            identity = next(tool["capability_id"] for tool in view["tools"]["loaded"]
+                            if "count_orders" in tool["capability_id"])
             name, args = proposal_function_name(identity), {"arguments": {"data": {"orders": [1, 2, 3]}}}
         else:
             name, args = "task_finish", {"summary": "verified"}
@@ -150,4 +156,4 @@ def test_agent_creates_and_reuses_verified_runtime_capability(database_tools):
         evidence = TaskReadRepository(db_session).get_evidence(task.id, action.evidence_refs[0]["evidence_id"])
         data, more = EvidenceStore.read(db_session, evidence, 0, 4096)
         assert not more and json.loads(data)["result"]["value"] == 3
-    assert db_session.query(AgentTaskEvent).filter_by(task_id=later.id, event_type="tool_describe").count() == 1
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=later.id, event_type="tool_search").count() == 1

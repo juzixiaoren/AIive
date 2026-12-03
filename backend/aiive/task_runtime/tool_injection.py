@@ -10,6 +10,7 @@ from aiive.tools.registry import ToolRegistry
 
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
     "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
+    "read_experience_episode",
 )
 FULL_INJECTION_MAX_CHARS = 24_000
 MAX_LOADED_DEFINITIONS = 6

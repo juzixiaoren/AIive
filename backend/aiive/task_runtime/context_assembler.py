@@ -100,11 +100,11 @@ class TaskContextAssembler:
 
             get_discovery_service().warm(available)
             from aiive.control.scope import TaskScope
-            from aiive.experience.families import family_for
-            from aiive.experience.retrieval import ExperienceInsightRetriever
+            from aiive.runtime.agent_core import recall_experience
 
-            experience = ExperienceInsightRetriever(self.db).context(
-                task.goal, family_for(task.goal), execution,
+            experience = recall_experience(
+                self.db, task.goal, execution, exclude_task=task.id,
+                observations=str((task.task_state or {}).get("action_failures") or "")[-640:],
                 allow_network=TaskScope.from_brief(task.task_brief or {}).allow_network,
                 skill_id=skill_ids[-1] if skill_ids else None,
             )
@@ -123,7 +123,17 @@ class TaskContextAssembler:
         if not reporting:
             event_types.extend(("tool_search", "tool_describe", "worker_context", "verification_rejected", "action_replay_blocked"))
         events = reader.signals(task.id, event_types)
-        state = task.task_state or {}
+        # At the first decision after a wake, include new external observations after the saved cursor.
+        # Pending/unknown actions, artifacts and receipts are always read from their authoritative tables.
+        run_context = (current_run.input_snapshot or {}) if current_run else {}
+        if "after_event_sequence" in run_context and "prompt_refs" not in run_context:
+            after = run_context["after_event_sequence"]
+            missed = reader.signals(task.id, event_types, limit=12, after_sequence=after)
+            by_sequence = {e.sequence: e for e in [*events, *missed] if e.event_type in event_types}
+            events = sorted(by_sequence.values(), key=lambda e: -e.sequence)[:12]
+        state = dict(task.task_state or {})
+        if state.get("imported_goal") and not reader.plan_visible(task):
+            state.pop("imported_goal")
         brief = dict(task.task_brief or {})
         if brief.get("scope"):
             scope = dict(brief["scope"])
@@ -160,7 +170,7 @@ class TaskContextAssembler:
                 "goal": task.goal,
                 "status": task.status,
                 "brief": _bounded_value({key: value for key, value in brief.items() if key not in {"goal", "handoff_context", "verification_contract"}}, 20_000),
-                "state": _compact_task_state(task.task_state or {}),
+                "state": _compact_task_state(state),
                 "budgets": task.budgets or {},
                 "usage": task.usage or {},
                 **({"utc_day_usage": {key: consumed(task, key) for key in COUNTERS}}
@@ -304,7 +314,7 @@ def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
         ]
         if len(inputs) > 10:
             compact["older_input_count"] = len(inputs) - 10
-    for key in ("plan", "last_decision"):
+    for key in ("plan", "last_decision", "imported_goal"):
         if key in compact:
             compact[key] = _bounded_value(compact[key], 6000)
     # Progress cursors are recovery state, never hide them inside a JSON preview.

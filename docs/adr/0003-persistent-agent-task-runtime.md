@@ -8,7 +8,7 @@
 
 ## 决策
 
-AIive 将长期对话与具体执行拆成彼此独立的两个运行世界：
+当前实现采用同一个认知 Runtime，分别适配前台 Turn 与持久 Task。初始设计中的生命周期及审计对象如下。
 
 ```text
 Conversation Plane                Task Plane
@@ -47,7 +47,7 @@ any non-terminal -> cancelled
 ```
 
 每次 wake 都创建新的 AgentRun。审批或用户输入只把 Task 重新入队，不恢复旧 LLM
-session。Worker 从 TaskBrief、TaskState、Checkpoint、关键事件、Evidence 摘要、Artifact
+session。Worker 从 TaskBrief、TaskState、游标后的事件、Evidence 摘要、Artifact
 引用和当前 Task-scoped capability schema 重新组装上下文。
 
 ## 控制面和审批

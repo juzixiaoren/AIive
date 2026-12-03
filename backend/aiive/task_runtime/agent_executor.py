@@ -7,17 +7,19 @@ from collections.abc import Callable
 
 from dataclasses import dataclass
 from typing import Any
+from typing_extensions import TypedDict
 
 from pydantic import ValidationError
 from langchain_core.messages import AIMessage, convert_to_messages, convert_to_openai_messages, messages_from_dict
 from langchain_core.runnables import Runnable
 from aiive.core.assistant_protocol import LEGACY_FALLBACK, PROVIDER_METADATA, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
-from aiive.core.function_calling import build_chat_model, normalize_calls, validate_calls, response_usage
+from aiive.core.function_calling import build_chat_model, validate_calls, response_usage
 from aiive.task_runtime.function_decisions import WorkerFunctions
 
 logger = logging.getLogger(__name__)
 from aiive.task_runtime.errors import AgentOutputValidationError, TaskModelBudgetError
+from aiive.runtime.agent_core import model_decision
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile
@@ -27,6 +29,11 @@ from aiive.core.llm_client import LLMClient, default_llm_client, normalize_llm_e
 from aiive.db.models import AgentTask
 from aiive.task_runtime.context_assembler import TaskContextAssembler
 from aiive.task_runtime.schemas import ActionProposal
+
+
+class DurableCycleState(TypedDict, total=False):
+    next_node: str
+    outcome: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -130,8 +137,9 @@ class TaskAgentExecutor:
             output_limit["legacy_thinking_fallback"] = True
         try:
             # Use the provider's native tool_calls array. Control exclusivity is decided locally.
-            response = model.bind_tools(definitions, tool_choice="auto", parallel_tool_calls=True, **output_limit).invoke(
-                call_messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
+            bound = model.bind_tools(definitions, tool_choice="auto", parallel_tool_calls=True, **output_limit)
+            response = model_decision(
+                bound, call_messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
             )
         except TaskContentUnavailable:
             raise
@@ -148,7 +156,6 @@ class TaskAgentExecutor:
             )
         snapshot.pop("experience", None)
         snapshot["experience_uses"] = uses
-        response = normalize_calls(response)
         usage = response_usage(response)
         _settle_model_cost(task, reservation, usage)
         if remaining is not None and not usage.get("total_tokens"):

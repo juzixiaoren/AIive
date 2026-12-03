@@ -164,6 +164,9 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         isinstance(source, TurnRecord) or source.completed_at is None
         or utc(existing.completed_at) >= utc(source.completed_at)
     ):
+        if existing.trajectory is None:
+            from aiive.experience.episodes import project
+            project(db, existing)
         return existing
     if isinstance(source, TurnRecord):
         episode, discoveries = _build_turn(db, source, identity, payload)
@@ -190,6 +193,8 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
                 {"source_type": "event" if isinstance(event, Event) else "agent_task_event"},
                 created_at=event.created_at,
             )
+    from aiive.experience.episodes import project
+    project(db, episode)
     return episode
 
 
@@ -270,8 +275,8 @@ def _build_task(
     discoveries = [event for event in events if event.event_type in {"tool_search", "tool_describe"}]
     searches = [event for event in discoveries if event.event_type == "tool_search" and "matched" in event.payload
                 and event.payload.get("experience_classification") != "discovery_temporary_failure"]
-    completion = next((event for event in events if event.event_type == "task_completed"), None)
     resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
+    completion = next((event for event in events if event.event_type == "task_completed" and event.sequence > resume), None)
     proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"

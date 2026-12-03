@@ -163,6 +163,9 @@ def build_entry_fields(
 
     返回 None 表示该源不可索引（如类型未知）。
     """
+    if source_type == "experience_episode":
+        from aiive.experience.episodes import index_fields
+        return index_fields(db, orm)
     if source_type == "memory_record":
         return _build_memory(orm)
     if source_type == "segment_summary":

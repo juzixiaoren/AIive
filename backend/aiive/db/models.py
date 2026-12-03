@@ -1676,7 +1676,7 @@ class RetrievalIndexEntry(Base):
         Index("ix_retrieval_entry_scope", "scope_type", "scope_id"),
         Index("ix_retrieval_entry_tier", "retrieval_tier"),
         CheckConstraint(
-            "source_type IN ('memory_record','segment_summary','epoch_checkpoint')",
+            "source_type IN ('memory_record','segment_summary','epoch_checkpoint','experience_episode')",
             name="ck_retrieval_entry_src",
         ),
         CheckConstraint(
@@ -1952,6 +1952,7 @@ class TaskEvidence(Base):
 
     __tablename__: str = "task_evidence"
 
+    checkpoint_version: Mapped[int | None] = mapped_column(nullable=True)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
     task_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False
@@ -1973,6 +1974,7 @@ class TaskEvidence(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     __table_args__: tuple[Index, ...] = (
+        Index("ix_evidence_task_checkpoint", "task_id", "checkpoint_version"),
         Index("ix_task_evidence_task_action", "task_id", "action_id"),
         Index("ix_task_evidence_hash", "content_hash"),
     )
@@ -2302,6 +2304,9 @@ class ExperienceEpisode(Base):
     metrics: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     reflected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    trajectory: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    embedding_model: Mapped[str | None] = mapped_column(String(128))
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(512).with_variant(JSON(), "sqlite"), deferred=True)
 
 
 class ExperienceSignal(Base):

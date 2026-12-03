@@ -305,10 +305,11 @@ class TaskReadRepository:
         return self._recent_visible("task_artifact", query, limit)
 
     def signals(
-        self, task_id: str, event_types: list[str], limit: int = 10
+        self, task_id: str, event_types: list[str], limit: int = 10, *, after_sequence: int = 0
     ) -> list[AgentTaskEvent]:
         query = select(AgentTaskEvent).filter(
             AgentTaskEvent.task_id == task_id, AgentTaskEvent.event_type.in_(event_types),
+            AgentTaskEvent.sequence > after_sequence,
         ).order_by(AgentTaskEvent.sequence.desc())
         return self._recent_visible("agent_task_event", query, limit)
 

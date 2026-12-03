@@ -40,7 +40,7 @@ from langchain_core.messages import convert_to_openai_messages
 from langchain_core.runnables import Runnable
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
-from langgraph.graph import END, START, StateGraph
+from aiive.runtime.agent_core import compile_agent, model_decision
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from sqlalchemy.orm import Session
@@ -51,7 +51,7 @@ from aiive.core.action_planner import ActionPlanner, MemorySignalDecision
 from aiive.core.assistant_protocol import PROVIDER_METADATA, assistant_message_kwargs, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
 from aiive.core.llm_client import normalize_llm_error
-from aiive.core.function_calling import build_chat_model, normalize_calls, validate_calls, correction_allowed
+from aiive.core.function_calling import build_chat_model, validate_calls, correction_allowed
 from aiive.core.llm_client import LLMClient
 from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalAction
 from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextSnapshotData, ContextSnapshotItem
@@ -481,6 +481,8 @@ class AgentGraph:
         input_snapshot: ContextSnapshotData | None = None,
         tools_schema: list[dict[str, Any]] | None = None,
         input_limit: int | None = None,
+        bind_discovered: Callable[[list[StructuredTool]], Any] | None = None,
+        run_context: RunContext | None = None,
     ) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
         """构建并返回编译后的 StateGraph、工具记录引用列表和待审批列表。
 
@@ -493,6 +495,59 @@ class AgentGraph:
         zone = self._user_timezone or "UTC"
         counter = LiteLLMTokenCounter()
         model_requests = 0
+        loaded_aliases: list[str] = []
+
+        def load_discovery_receipt(raw: str) -> str:
+            nonlocal llm_with_tools, tools_schema
+            if bind_discovered is None or registry is None or run_context is None:
+                return raw
+            from dataclasses import replace
+            from aiive.core.function_calling import function_definitions
+            from aiive.desktop.registry_overlay import build_registry_for_thread
+            from aiive.forget.concurrency import acquire_forget_shared_lock
+            from aiive.task_runtime.read_repository import inherit_sources
+            from aiive.tools.derived_capabilities import JsonTransformTool
+            try:
+                receipt = _json.loads(raw)
+            except ValueError:
+                return raw
+            if not isinstance(receipt, dict):
+                return raw
+            identities = [item.get("capability_id") for item in receipt.get("tools", []) if isinstance(item, dict)]
+            if receipt.get("available"):
+                identities.append(receipt.get("capability_id"))
+            if not identities:
+                return raw
+            acquire_forget_shared_lock(self._db)
+            catalog = build_registry_for_thread(self._db, thread_id)
+            bindings = {}
+            for identity in identities:
+                if not isinstance(identity, str):
+                    continue
+                capability = catalog.get(identity)
+                # Foreground execution carries no filesystem, device or network grants.
+                if not isinstance(capability, JsonTransformTool) or not turn_record_id:
+                    continue
+                alias = "transform_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+                bindings[identity] = alias
+                if alias in loaded_aliases:
+                    continue
+                if len(loaded_aliases) == 5:
+                    registry.unregister(loaded_aliases.pop(0))
+                registry.register(capability.with_definition(replace(
+                    capability.definition, safety=replace(capability.safety, capability_id=alias),
+                )))
+                loaded_aliases.append(alias)
+                inherit_sources(self._db, "experience_turn_context", turn_record_id, [("capability", capability.source_id)])
+            self._db.commit()
+            if loaded_aliases:
+                tools[:] = build_langchain_tools(registry, run_context=run_context)
+                tools_schema = function_definitions(registry)
+                llm_with_tools = bind_discovered(tools)
+            if bindings:
+                receipt["bound_tools"] = {identity: alias for identity, alias in bindings.items() if alias in loaded_aliases}
+                return _json.dumps(receipt, ensure_ascii=False)
+            return raw
 
         def _model_input(
             msgs: list[BaseMessage], injection: str | None, injected: list[dict[str, Any]],
@@ -523,7 +578,7 @@ class AgentGraph:
             if injection:
                 call_messages.append(SystemMessage(content=injection))
 
-            if input_snapshot is not None and (timings or injection):
+            if input_snapshot is not None and (timings or injection or loaded_aliases):
                 wire = convert_to_openai_messages(call_messages)
                 for msg, record in zip(call_messages, wire, strict=True):
                     if isinstance(msg, AIMessage):
@@ -660,7 +715,7 @@ class AgentGraph:
             if context_forget_revision is not None and forget_revision(self._db) != context_forget_revision:
                 return {"messages": [AIMessage(content="上下文因遗忘操作失效，本轮已停止。请重新发送消息。",
                                                response_metadata={"provider": "aiive"})]}
-            resp = normalize_calls(llm_with_tools.invoke(_model_input(msgs, injection_text, injected)))
+            resp = model_decision(llm_with_tools, _model_input(msgs, injection_text, injected))
             if resp.tool_calls:
                 resp.response_metadata[_RECORDED_AT] = datetime.now(timezone.utc)
             tc_count = len(getattr(resp, "tool_calls", None) or [])
@@ -965,6 +1020,9 @@ class AgentGraph:
                 raw_content = str(tm.content) if tm else ""
                 tool_name = str(tc.get("name") or "")
 
+                if tool_name == "search_worker_capabilities" and tm is not None and tm.status == "success":
+                    raw_content = load_discovery_receipt(raw_content)
+                    tm.content = raw_content
                 receipt = parse_tool_execution_receipt(raw_content)
                 is_error = not receipt.ok
                 record_status = receipt.status
@@ -1055,32 +1113,10 @@ class AgentGraph:
                 "tool_records": tool_records[-len(tc_list):] if tc_list else [],
             }
 
-        graph = StateGraph(_AgentState)
-        graph.add_node("assistant", _assistant)
-        graph.add_node("confirm", _confirm_node)
-        graph.add_node("validate_tools", _validate_tools)
-        graph.add_node("validation_abort", _validation_abort)
-        graph.add_node("tools", _tools_node)
-        graph.add_edge(START, "assistant")
-        graph.add_conditional_edges(
-            "assistant",
-            _policy_check,
-            {"continue": "validate_tools", "confirm": "confirm", "finalize": END},
+        compiled = compile_agent(
+            _AgentState, assistant=_assistant, authorize=_policy_check, validate=_validate_tools,
+            after_validation=_route_after_validation, tools=_tools_node, confirm=_confirm_node, abort=_validation_abort,
         )
-        graph.add_conditional_edges(
-            "validate_tools",
-            _route_after_validation,
-            {
-                "tools": "tools",
-                "assistant": "assistant",
-                "validation_abort": "validation_abort",
-            },
-        )
-        graph.add_edge("confirm", END)
-        graph.add_edge("validation_abort", END)
-        graph.add_edge("tools", "assistant")
-        compiled = graph.compile()
-
         return compiled, tool_records, _pending_approval_list
 
     # ------------------------------------------------------------------
@@ -1154,6 +1190,7 @@ class AgentGraph:
             input_snapshot=context_snapshot,
             tools_schema=getattr(assembled_ctx, "tools_schema", None),
             input_limit=getattr(assembled_ctx, "hard_input_limit", None),
+            bind_discovered=langchain_llm.bind_tools, run_context=run_ctx_exec,
         )
         return {
             "trace": trace,

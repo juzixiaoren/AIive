@@ -61,6 +61,10 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
             if not event.payload.get("protocol_only"):
                 trace.append({"id": event.id, "capability": event.payload.get("name"),
                               "status": event.payload.get("status")})
+    for attempt in (episode.trajectory or {}).get("attempts", []):
+        if attempt.get("tool") in {"tool_search", "tool_describe"}:
+            trace.append({"id": attempt["source"], "operation": attempt["tool"],
+                          "observation": attempt["result"], "query": attempt.get("error", "")})
     for signal in signals:
         if signal.kind not in NEGATIVE | POSITIVE and signal.kind != "explicit_negative":
             continue

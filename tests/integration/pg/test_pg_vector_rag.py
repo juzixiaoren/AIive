@@ -19,7 +19,7 @@ from pathlib import Path
 import httpx
 import pytest
 from aiive.config import settings
-from aiive.db.models import Chunk, Document, KnowledgeChunkVector, MemoryRecord
+from aiive.db.models import Chunk, Document, KnowledgeChunkVector, MemoryRecord, OutboxJob
 from aiive.knowledge.chunk_vectors import ChunkVectorService
 from aiive.knowledge.ingestor import KnowledgeIngestor, search_chunks
 from aiive.knowledge.maintenance import (
@@ -35,7 +35,7 @@ from aiive.memory.vector_projection import (
 )
 from aiive.retrieval.retrieval_types import RetrievalMode, RetrievalRequest
 from aiive.retrieval.unified_retriever import UnifiedRetriever
-from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
+from aiive.worker.outbox_dto import HandlerOutcome
 from aiive.worker.outbox_handlers import handle_memory_vector_refresh
 from sqlalchemy import func, text
 
@@ -323,8 +323,12 @@ def test_maintenance_reports_missing_vectors_and_backfills(pg_session, tmp_path)
 
 def _new_memory(db, content: str, *, scope_type: str = "global", scope_id: str | None = None,
                 lifecycle: str = "active", key: str | None = None) -> MemoryRecord:
+    from tests.support import create_memory_source_event
+
+    source = create_memory_source_event(db, scope_id if scope_type == "thread" else None, text=content)
     record = MemoryRecord(
         id=str(uuid.uuid4()),
+        source_event_id=source.id,
         memory_type="preference",
         canonical_key=key or f"test.{uuid.uuid4().hex[:8]}",
         scope_type=scope_type,
@@ -343,22 +347,30 @@ def _new_memory(db, content: str, *, scope_type: str = "global", scope_id: str |
     )
     db.add(record)
     db.flush()
+    from aiive.forget.durable_sources import persist_sources
+
+    persist_sources(db, "memory_record", record.id, {"source_event_id": source.id})
     return record
 
 
-def _refresh_projection(memory_id: str, version: int = 1) -> str:
-    """走真实 Outbox handler 生成/删除投影（与生产同一条调用链）。"""
-    job = ClaimedJob(
-        id=str(uuid.uuid4()),
-        job_type="memory_vector_refresh",
-        payload={"memory_id": memory_id, "record_version": version},
-        trace_id=memory_id,
-        retry_count=0,
-        max_retries=3,
-        claim_token="test-claim",
-        schema_version=1,
-        worker_id="worker-test",
+def _claim_memory_projection():
+    from aiive.worker.handler_registry import HandlerRegistry
+    from aiive.worker.outbox_heartbeat import ActiveClaimRegistry
+    from aiive.worker.outbox_worker import OutboxWorker
+
+    job = OutboxWorker("worker-test", HandlerRegistry(), ActiveClaimRegistry()).claim_one(
+        frozenset({"memory_vector_refresh"}),
     )
+    assert job is not None
+    return job
+
+
+def _refresh_projection(db, memory_id: str, version: int = 1) -> str:
+    db.add(OutboxJob(operation_id=f"memory:test:{uuid.uuid4()}", job_type="memory_vector_refresh",
+                     trace_id=memory_id, payload={"memory_id": memory_id, "record_version": version}))
+    db.commit()
+    job = _claim_memory_projection()
+    assert job.payload["memory_id"] == memory_id
     result = handle_memory_vector_refresh(job)
     assert result.outcome == HandlerOutcome.COMPLETED, result.reason
     return result.reason
@@ -371,8 +383,8 @@ def test_memory_vector_recall_reaches_agent_context(pg_session):
     infra = _new_memory(db, "用户偏好：生产环境使用 PostgreSQL 16 与 pgvector 扩展。")
     db.commit()
 
-    assert _refresh_projection(coffee.id) == "upserted"
-    assert _refresh_projection(infra.id) == "upserted"
+    assert _refresh_projection(db, coffee.id) == "upserted"
+    assert _refresh_projection(db, infra.id) == "upserted"
     db.commit()
 
     engine = AutomaticRecallEngine(db, RecallConfig())
@@ -403,14 +415,14 @@ def test_memory_archive_and_forget_remove_derived_vectors(pg_session):
     db = pg_session
     record = _new_memory(db, "用户偏好：周末徒步时带足饮水。")
     db.commit()
-    assert _refresh_projection(record.id) == "upserted"
+    assert _refresh_projection(db, record.id) == "upserted"
     db.commit()
 
     record.lifecycle_state = "archived"
     record.record_version = 2
     db.flush()
     db.commit()
-    assert _refresh_projection(record.id, 2) == "inactive_deleted"
+    assert _refresh_projection(db, record.id, 2) == "inactive_deleted"
     db.commit()
 
     engine = AutomaticRecallEngine(db, RecallConfig())
@@ -423,7 +435,8 @@ def test_memory_archive_and_forget_remove_derived_vectors(pg_session):
     record.record_version = 3
     db.flush()
     db.commit()
-    assert _refresh_projection(record.id, 3) == "already_absent"
+    assert _refresh_projection(db, record.id, 3) == "already_absent"
+    assert _memory_projection_count(db) == 0
 
 
 def test_memory_backfill_bootstraps_only_missing_projections(pg_session):
@@ -433,7 +446,7 @@ def test_memory_backfill_bootstraps_only_missing_projections(pg_session):
     second = _new_memory(db, "用户偏好：终端使用 zsh + tmux。")
     archived = _new_memory(db, "用户偏好：旧笔记本已退役。", lifecycle="archived")
     db.commit()
-    assert _refresh_projection(second.id) == "upserted"
+    assert _refresh_projection(db, second.id) == "upserted"
     db.commit()
 
     from aiive.db.models import OutboxJob
@@ -448,11 +461,9 @@ def test_memory_backfill_bootstraps_only_missing_projections(pg_session):
     assert ensure_memory_vector_backfill() == 0
 
     job = pending[0]
-    result = handle_memory_vector_refresh(ClaimedJob(
-        id=job.id, job_type="memory_vector_refresh", payload=job.payload,
-        trace_id=job.trace_id, retry_count=0, max_retries=3,
-        claim_token="test-claim", schema_version=1, worker_id="worker-test",
-    ))
+    claim = _claim_memory_projection()
+    assert claim.id == job.id
+    result = handle_memory_vector_refresh(claim)
     assert result.outcome == HandlerOutcome.COMPLETED
     db.expire_all()
     assert db.query(KnowledgeChunkVector).count() == 0
@@ -473,7 +484,7 @@ def test_memory_vector_query_respects_scope(pg_session):
         scope_type="thread", scope_id=str(uuid.uuid4()),
     )
     db.commit()
-    assert _refresh_projection(other.id) == "upserted"
+    assert _refresh_projection(db, other.id) == "upserted"
     db.commit()
 
     engine = AutomaticRecallEngine(db, RecallConfig())
@@ -481,3 +492,34 @@ def test_memory_vector_query_respects_scope(pg_session):
         query="用英文回复", scope_context=ScopeContext(thread_id=str(uuid.uuid4())),
     ))
     assert other.id not in [item.memory_id for item in pack.items]
+
+def test_episode_semantics_use_pgvector_and_forget_removes_projection(pg_session):
+    from aiive.db.models import AgentTask, Event, ExperienceEpisode
+    from aiive.experience.capture import build_episode
+    from aiive.experience.episodes import recall
+    from aiive.experience.forget import scrub_experience
+    from aiive.forget.content_scope import load_scope
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.task_runtime.repository import TaskRepository
+    from tests.unit.backend.test_persistent_task_runtime import _thread
+
+    db = pg_session
+    repo = TaskRepository(db)
+    task = repo.create_task(thread_id=_thread(db).id, goal="手冲咖啡饮品风味比较", enqueue=False)
+    task.status = "failed"
+    task.completed_at = datetime.now(UTC)
+    task.report = {"summary": "手冲咖啡饮品风味比较，缺少足够的结论"}
+    db.flush()
+    episode = build_episode(db, {"task_id": task.id})
+    assert episode is not None and episode.embedding is not None
+    identity = episode.id
+    # This fixture has no active lexical generation. The hit requires real vectors.
+    assert {item["id"] for item in recall(db, "手冲咖啡饮品风味比较", "document")} == {identity}
+    event = db.query(Event).filter_by(thread_id=task.thread_id, event_type="task_input").one()
+    shield = execute_phase_a_shield(db, mode="history_only", event_ids=[event.id], requested_by="owner")
+    db.commit()
+    assert recall(db, "手冲咖啡饮品风味比较", "general") == []
+    scrub_experience(db, load_scope(db, shield["operation_id"], "history_only"))
+    db.commit()
+    assert db.get(ExperienceEpisode, identity) is None
+    assert db.get(AgentTask, task.id) is not None

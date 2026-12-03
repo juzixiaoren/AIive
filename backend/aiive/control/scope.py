@@ -12,6 +12,7 @@ PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path",
 URL_ARGUMENTS = frozenset({"url"})
 TASK_READ_CAPABILITIES = frozenset({
     "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
+    "read_experience_episode",
 })
 
 

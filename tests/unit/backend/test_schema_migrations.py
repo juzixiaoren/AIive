@@ -379,7 +379,7 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
         assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
         assert "goal" not in rows["goal"]["task_state"]
-        assert rows["goal"]["task_state"]["plan"]["steps"] == plan["steps"]
+        assert rows["goal"]["task_state"]["imported_goal"]["steps"] == plan["steps"]
         assert rows["goal"]["budgets"]["period"] == "day"
         assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
     engine.dispose()
@@ -416,8 +416,10 @@ def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
         command.upgrade(config, "head")
         with Session(engine) as db:
             task = db.get(AgentTask, "legacy")
-            assert task.task_state["plan"]["steps"][0]["evidence_refs"] == ["historic"]
-            assert task.task_state["plan"]["steps"][2]["status"] == "interrupted"
+            assert task.task_state["imported_goal"]["steps"][0]["evidence_refs"] == ["historic"]
+            assert task.task_state["imported_goal"]["steps"][2]["status"] == "running"
+            assert task.task_state["interrupted_goal_steps"] == ["running"]
+            assert all(isinstance(note, str) for note in task.task_state["plan"])
             assert task.task_state["progress_draft"] == "Preserved"
             assert task.task_state["quota_window"]["baseline"]["runs"] == task.usage["runs"] == 29
             assert db.query(AgentTaskWatch).one().status == "paused"

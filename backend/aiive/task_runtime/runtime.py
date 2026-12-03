@@ -138,45 +138,38 @@ class PersistentTaskRuntime:
         last_model: str | None = None
         run_tokens: dict[str, int] = {}
 
-        def run_step() -> dict[str, Any] | None:
-            nonlocal correction_failures, completed_this_run, last_model, run_tokens
+        from aiive.runtime.agent_core import compile_agent
+        from aiive.task_runtime.agent_executor import DurableCycleState
 
+        def prepare(_: DurableCycleState) -> dict[str, Any]:
+            nonlocal ready
+            if completed_this_run >= (budget.max_actions_per_run or 8):
+                return {"next_node": "end"}
             from aiive.worker.outbox_execution_auth import require_execution_authorization
             from aiive.worker.job_source_guard import task_sources_visible
 
             require_execution_authorization()
             if not task_sources_visible(self.db, task.id):
-                return self._complete(
+                return {"next_node": "end", "outcome": self._complete(
                     task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
                     unresolved=["forget_source_blocked"],
-                )
+                )}
             self.db.refresh(task)
             if task.status == TaskStatus.CANCELLED.value:
                 self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled")
                 self.db.commit()
-                return {"status": task.status, "task_id": task.id}
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
             open_window(task, utcnow())
             ready = self.repo.ready_action(task.id)
             if ready is not None and ready.target_node_id and self._wait_for_desktop(task, run, ready.target_node_id):
-                return {"status": task.status, "task_id": task.id}
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
             budget_issue = self._budget_issue(task, budget, before_model=ready is None, started_at=run.started_at)
             if budget_issue:
-                return self._stop_for_budget(task, run, budget_issue)
-            if ready is not None:
-                capacity = (budget.max_actions_per_run or 8) - completed_this_run
-                if capacity >= 2 and ready.capability_id == "read_file":
-                    parallel = self._dispatch_independent_reads(task, run)
-                    if parallel:
-                        completed_this_run += parallel
-                        return None
-                outcome = self._dispatch_ready(task, run, ready, token_usage=run_tokens, model=last_model)
-                completed_this_run += 1
-                if isinstance(outcome, dict):
-                    return outcome
-                if outcome in {"blocked", "terminal"}:
-                    return {"status": task.status, "task_id": task.id, "action_id": ready.id}
-                return None
+                return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
+            return {"next_node": "tools" if ready is not None else "assistant"}
 
+        def assistant(_: DurableCycleState) -> dict[str, Any]:
+            nonlocal decision, last_model, run_tokens, correction_failures, available, resident, broker
             broker = CapabilityBroker(self.db)
             available = broker.available_registry(task)
             catalog = available.catalog()
@@ -195,7 +188,7 @@ class PersistentTaskRuntime:
                 decision = self.agent.decide(task, resident)
             except TaskModelBudgetError as error:
                 task.usage = {**(task.usage or {}), "model_calls": max(0, usage["model_calls"] - 1)}
-                return self._stop_for_budget(task, run, str(error))
+                return {"next_node": "end", "outcome": self._stop_for_budget(task, run, str(error))}
             except AgentOutputValidationError as error:
                 last_model = error.model
                 run_tokens = self._merge_usage(run_tokens, error.token_usage)
@@ -208,12 +201,12 @@ class PersistentTaskRuntime:
                 task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
                                    "validation_failures": correction_failures, "validation_messages": error.feedback}
                 if not correction_allowed(correction_failures):
-                    return self._validation_failed(task, run, run_tokens, last_model)
+                    return {"next_node": "end", "outcome": self._validation_failed(task, run, run_tokens, last_model)}
                 budget_issue = self._budget_issue(task, budget, before_model=True)
                 if budget_issue:
-                    return self._stop_for_budget(task, run, budget_issue)
+                    return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
                 self.db.commit()
-                return None
+                return {"next_node": "retry"}
             self.repo.renew_run(run, lease_seconds=180)
             last_model = decision.model
             run_tokens = self._merge_usage(run_tokens, decision.token_usage)
@@ -223,17 +216,22 @@ class PersistentTaskRuntime:
             self.db.commit()
             require_execution_authorization()
             if not task_sources_visible(self.db, task.id):
-                return self._complete(task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
-                                      unresolved=["forget_source_blocked"])
+                return {"next_node": "end", "outcome": self._complete(task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
+                                      unresolved=["forget_source_blocked"])}
             self.db.refresh(task)
             if task.status == TaskStatus.CANCELLED.value:
                 self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled")
                 self.db.commit()
-                return {"status": task.status, "task_id": task.id}
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
+            recovery = {k: run.input_snapshot[k] for k in ("checkpoint_id", "after_event_sequence") if k in run.input_snapshot}
             run.input_snapshot = {
-                **decision.input_snapshot,
+                **recovery, **decision.input_snapshot,
                 "prompt_refs": decision.prompt_refs,
             }
+            return {"next_node": "continue"}
+
+        def validate(_: DurableCycleState) -> dict[str, Any]:
+            nonlocal correction_failures
             proposals = decision.proposals
             proposal = proposals[0]
             progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
@@ -262,7 +260,7 @@ class PersistentTaskRuntime:
                 if errors:
                     budget_issue = self._budget_issue(task, budget, before_model=False)
                     if budget_issue:
-                        return self._stop_for_budget(task, run, budget_issue)
+                        return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
                     correction_failures += 1
                     payload = next(iter(errors.values()))
                     from langchain_core.messages import HumanMessage, message_to_dict
@@ -278,15 +276,37 @@ class PersistentTaskRuntime:
                     task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
                                        "validation_failures": correction_failures, "validation_messages": repair}
                     if not correction_allowed(correction_failures):
-                        return self._validation_failed(task, run, run_tokens, last_model)
+                        return {"next_node": "end", "outcome": self._validation_failed(task, run, run_tokens, last_model)}
                     self.db.commit()
-                    return None
+                    return {"next_node": "retry"}
+            return {"next_node": "tools"}
+
+        def dispatch(_: DurableCycleState) -> dict[str, Any]:
+            nonlocal completed_this_run, correction_failures
+            if ready is not None:
+                capacity = (budget.max_actions_per_run or 8) - completed_this_run
+                if capacity >= 2 and ready.capability_id == "read_file":
+                    parallel = self._dispatch_independent_reads(task, run)
+                    if parallel:
+                        completed_this_run += parallel
+                        return {"next_node": "prepare"}
+                outcome = self._dispatch_ready(task, run, ready, token_usage=run_tokens, model=last_model)
+                completed_this_run += 1
+                if isinstance(outcome, dict):
+                    return {"next_node": "end", "outcome": outcome}
+                if outcome in {"blocked", "terminal"}:
+                    return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id, "action_id": ready.id}}
+                return {"next_node": "prepare"}
+
+            proposals = decision.proposals
+            proposal = proposals[0]
+            progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
             if progress_draft:
                 task.task_state = {**(task.task_state or {}), "progress_draft": progress_draft}
             if decision is not None:
                 budget_issue = self._budget_issue(task, budget, before_model=False)
                 if budget_issue:
-                    return self._stop_for_budget(task, run, budget_issue)
+                    return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
 
@@ -297,7 +317,7 @@ class PersistentTaskRuntime:
                     correction_failures += 1
                     budget_issue = self._budget_issue(task, budget, before_model=True)
                     if budget_issue:
-                        return self._stop_for_budget(task, run, budget_issue)
+                        return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
                     payload = output_error("invalid_watch", path="watch", expected="valid watch and authorized target")
                     payload["issues"][0]["message"] = str(error)[:500]
                     from langchain_core.messages import HumanMessage, message_to_dict
@@ -308,7 +328,7 @@ class PersistentTaskRuntime:
                     task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
                                        "validation_failures": correction_failures, "validation_messages": repair}
                     self.db.commit()
-                    return None
+                    return {"next_node": "prepare"}
             correction_failures = 0
             state = dict(task.task_state or {})
             state.pop("validation_feedback", None)
@@ -330,12 +350,12 @@ class PersistentTaskRuntime:
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 self._record_discovery(task, run, proposal, broker, available, resident)
                 completed_this_run += 1
-                return None
+                return {"next_node": "prepare"}
 
             if proposal.decision in {"search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message", "update_plan", "read_history"}:
                 self._context_decision(task, run, proposal)
                 completed_this_run += 1
-                return None
+                return {"next_node": "prepare"}
 
             if proposal.decision == "finish":
                 from aiive.task_runtime.verification import verify_finish
@@ -347,18 +367,18 @@ class PersistentTaskRuntime:
                                            visibility="internal", run_id=run.id)
                     self.db.commit()
                     completed_this_run += 1
-                    return None
+                    return {"next_node": "prepare"}
                 self.repo.append_event(task.id, "verification_submitted", {
                     "claims": [item.model_dump(mode="json") for item in proposal.verification_claims],
                     "status": proposal.report_status,
                 }, visibility="internal", run_id=run.id)
-                return self._finish_report(task, run, {
+                return {"next_node": "end", "outcome": self._finish_report(task, run, {
                     "status": proposal.report_status,
                     "summary": proposal.summary or "任务已完成。",
                     "risks": proposal.risks,
                     "unresolved": proposal.unresolved,
                     "verification_claims": [item.model_dump(mode="json") for item in proposal.verification_claims],
-                })
+                })}
             if proposal.decision == "ask_user":
                 self.repo.transition_task(
                     task, TaskStatus.BLOCKED_USER.value,
@@ -372,7 +392,7 @@ class PersistentTaskRuntime:
                 )
                 self.repo.checkpoint(task.id, reason="blocked_user")
                 self.db.commit()
-                return {"status": task.status, "task_id": task.id, "question": proposal.question}
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id, "question": proposal.question}}
             if proposal.decision == "watch":
                 self.repo.transition_task(
                     task, TaskStatus.BLOCKED_USER.value,
@@ -383,15 +403,33 @@ class PersistentTaskRuntime:
                 self.repo.finish_run(run, summary={"watching": proposal.watch}, token_usage=run_tokens, model=last_model)
                 self.repo.checkpoint(task.id, reason="watching")
                 self.db.commit()
-                return {"status": task.status, "task_id": task.id}
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
 
             completed_this_run += self._plan_batch(task, run, proposals, broker)
-            return None
+            return {"next_node": "prepare"}
 
-        while completed_this_run < (budget.max_actions_per_run or 8):
-            result = run_step()
-            if result is not None:
-                return result
+        ready: AgentAction | None = None
+        from aiive.task_runtime.agent_executor import AgentDecision
+        decision: AgentDecision
+        available: ToolRegistry
+        resident: list[dict[str, Any]]
+        broker: CapabilityBroker
+
+        def boundary(state: DurableCycleState) -> dict[str, Any]:
+            if state.get("next_node") == "end":
+                return {"next_node": "end"}
+            return prepare(state)
+
+        graph = compile_agent(
+            DurableCycleState, prepare=boundary, assistant=assistant,
+            authorize=lambda state: "finalize" if state["next_node"] == "end" else state["next_node"],
+            validate=validate, after_validation=lambda state: {
+                "retry": "assistant", "end": "validation_abort", "tools": "tools",
+            }[state["next_node"]], tools=dispatch, abort=lambda _: {}, confirm=lambda _: {},
+        )
+        result = graph.invoke({"next_node": "prepare"}, config={"recursion_limit": 2**31 - 1})
+        if result.get("outcome") is not None:
+            return result["outcome"]
 
         # 单 Run 的推理/执行步数耗尽，checkpoint 后以新 Run 继续。
         self.db.refresh(task)
@@ -1195,6 +1233,15 @@ class PersistentTaskRuntime:
                 model=model,
                 error=summary if status == "failed" or failed_run else None,
             )
+        if status == "succeeded" and verification:
+            from aiive.task_runtime.verification import task_contract
+
+            required = {c.id for c in task_contract(task).criteria if c.required}
+            objective = {c["criterion_id"] for c in verification if c.get("refs") and c["method"] != "agent_judgment"}
+            if required and required <= objective:
+                self.repo.append_event(task.id, "task_outcome_verified", {
+                    "method": "objective_acceptance", "criteria": sorted(required),
+                }, run_id=run.id if run else None, visibility="internal")
         if status == "succeeded" and verified_promotion is not None:
             self.repo.append_event(
                 task.id, "task_outcome_verified", {"method": "confirmed_promotion"},

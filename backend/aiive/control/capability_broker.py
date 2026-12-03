@@ -26,7 +26,7 @@ from aiive.tools.base import BaseTool, outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
 from aiive.tools.tool_validation import validate_tool_params
 from aiive.tool_discovery import DEFAULT_LIMIT
-from aiive.tool_discovery.service import get_discovery_service
+from aiive.runtime.agent_core import discover_capabilities
 
 logger = logging.getLogger(__name__)
 SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
@@ -75,11 +75,7 @@ class CapabilityBroker:
         发现只回答"系统里有什么"，不代表获得执行授权；实际调用仍由
         registry_for 的授权视图与 TaskPolicyEngine 判定。
         """
-        from aiive.tools.derived_capabilities import load_json_transforms
-
-        registry = build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
-        load_json_transforms(self.db, registry)
-        return registry
+        return build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
 
     def search_capabilities(
         self, task: AgentTask, query: str, *, namespace_ids: list[str] | None = None,
@@ -92,11 +88,8 @@ class CapabilityBroker:
         available = (available if available is not None else self.available_registry(task)).snapshot()
         execution = self.registry_for(task, available=available)
         from aiive.experience.families import family_for
-        from aiive.experience.retrieval import ExperienceInsightRetriever
-
-        hints = ExperienceInsightRetriever(self.db).tool_hints(family_for(task.goal), query, execution)
-        result = get_discovery_service().search(
-            available, query, namespace_ids=namespace_ids, limit=limit, experience_hints=hints,
+        result = discover_capabilities(
+            self.db, available, execution, query, family_for(task.goal), namespace_ids=namespace_ids, limit=limit,
         )
         if result.get("experience_uses"):
             from aiive.experience.insights import source_payload

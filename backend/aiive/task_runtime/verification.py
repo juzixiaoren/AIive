@@ -178,7 +178,8 @@ def verified_delivery(db: Session, task: AgentTask, digest: str) -> bool:
                     and isinstance(result, dict) and result.get("workspace_hash") == digest
                     and result.get("status") == "tests_passed"
                     and isinstance(result.get("gate"), dict) and result["gate"].get("ok") is True
-                    and isinstance(result.get("targeted_test_report"), dict) and result["targeted_test_report"].get("ok") is True):
+                    and isinstance(result.get("targeted_test_report"), dict) and result["targeted_test_report"].get("ok") is True
+                    and result["targeted_test_report"].get("workspace_hash", digest) == digest):
                 return True
         except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
             continue

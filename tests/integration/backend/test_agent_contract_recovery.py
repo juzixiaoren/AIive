@@ -441,7 +441,7 @@ def worker_discovery(monkeypatch):
     index = DenseIndex(ModelIdentity("local", "http://embedding/v1", "mock", "r1", 2, ""),
                        lambda: provider, batch_size=4)
     service = DiscoveryService(index)
-    monkeypatch.setattr("aiive.control.capability_broker.get_discovery_service", lambda: service)
+    monkeypatch.setattr("aiive.runtime.agent_core.get_discovery_service", lambda: service)
     monkeypatch.setattr("aiive.tool_discovery.service.get_discovery_service", lambda: service)
     try:
         yield service, provider

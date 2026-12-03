@@ -96,10 +96,12 @@ class _Finish:
 def experience_db(tmp_path, monkeypatch):
     from aiive.runtime import turn_execution
     from aiive.worker import handlers_experience, outbox_worker
+    from tests import support
 
     engine = create_engine(f"sqlite:///{tmp_path / 'experience.db'}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(support, "_real_session_local", factory)
     # A lazy handler import would retain a temporary base.SessionLocal after teardown.
     for module in (turn_execution, handlers_experience, outbox_worker):
         monkeypatch.setattr(module, "SessionLocal", factory)
@@ -633,3 +635,112 @@ def test_forget_scrubs_experience_text_and_evidence(experience_db, api):
     assert api.get(f"/api/experience/insights/{revision}").status_code == 404
     row = db.get(ExperienceInsight, revision)
     assert row.status == "redacted" and row.body == {} and row.evidence == []
+
+
+def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, monkeypatch, tmp_path):
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.core.llm_client import FakeLLMClient
+    from aiive.db.models import AgentAction, ExperienceInsight, RetrievalIndexEntry
+    from aiive.experience.episodes import recall
+    from aiive.experience.forget import scrub_experience
+    from aiive.forget.content_scope import load_scope
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.retrieval.retrieval_index import RetrievalIndexManager
+    from aiive.runtime.agent_graph import AgentGraph
+    from aiive.task_runtime.function_decisions import proposal_function_name
+    from tests.unit.backend.test_agent_working_state import chat_model
+
+    db = experience_db
+    RetrievalIndexManager().create_generation(db, 1, status="active")
+    ToolTrustPolicy.save(db, "full_trust", None)
+    thread = _thread(db)
+    source = _turn(db, thread, 1, "Establish the heliotrope runtime identity")
+    repo = TaskRepository(db)
+    origin = repo.create_task(
+        thread_id=thread.id, goal="Establish the heliotrope runtime identity", source_turn_record_id=source.id,
+        task_brief={"scope": {"allowed_roots": [str(tmp_path)]},
+                    "workspace_requests": [{"root": str(tmp_path), "resource": "directory",
+                                            "isolation": "shared", "access": "read_only"}],
+                    "acceptance_criteria": ["Obtain the runtime identity receipt"],
+                    "verification_contract": {"criteria": [{"id": "identity", "acceptance_index": 1,
+                        "description": "Obtain the runtime identity receipt", "verification": "tool_result",
+                        "capability_id": "get_runtime_identity"}]}}, enqueue=False)
+    steps = iter([
+        ("task_describe_capability", {"capability_id": "read_nonexistent_heliotrope_identity"}),
+        ("task_describe_capability", {"capability_id": "read_file"}),
+        (proposal_function_name("read_file"), {"arguments": {"path": "missing.txt"}}),
+        ("task_describe_capability", {"capability_id": "get_runtime_identity"}),
+        (proposal_function_name("get_runtime_identity"), {"arguments": {}}),
+        ("task_finish", {}),
+    ])
+
+    def verified(messages, tools=None, **_):
+        if tools is None:
+            return AIMessage(content="Runtime identity checked")
+        view = json.loads(messages[1].content)
+        name, arguments = next(steps)
+        if name == proposal_function_name("read_file"):
+            assert any(event["payload"].get("experience_classification") == "capability_missing_from_catalog"
+                       for event in view["signals"] if event["event_type"] == "tool_describe")
+        if name == "task_finish":
+            assert any(action["status"] == "failed" for action in view["actions"])
+            arguments = {"summary": "Runtime identity checked", "verification_claims": [
+                {"criterion_id": "identity", "refs": [view["evidence"][-1]["id"]]}]}
+        return AIMessage(content="", tool_calls=[{"name": name, "args": arguments, "id": name}])
+
+    runtime = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(verified)))
+    assert runtime.run(origin.id)["status"] == "succeeded"
+    actions = db.query(AgentAction).filter_by(task_id=origin.id).order_by(AgentAction.sequence).all()
+    assert [(a.capability_id, a.status) for a in actions] == [("read_file", "failed"), ("get_runtime_identity", "succeeded")]
+    _poll()
+    key = stable_id("task", origin.id)
+    assert db.get(ExperienceEpisode, key).outcome == "verified_success"
+    assert "verified_success" in {s.kind for s in visible_signals(db, key)}
+    assert db.query(ExperienceInsight).count() == 0
+
+    later = repo.create_task(thread_id=thread.id, goal="Check heliotrope identity", enqueue=False)
+
+    def learned(messages, tools=None, **_):
+        if tools is None:
+            return AIMessage(content="Used the earlier receipt")
+        item = next(item for item in json.loads(messages[1].content)["experience"] if item["id"] == key)
+        trace = json.loads(item["text"])
+        assert any(a["tool"] == "read_file" and a["result"] == "failed" for a in trace["attempts"])
+        assert any(a["tool"] == "get_runtime_identity" and a["result"] == "succeeded" for a in trace["attempts"])
+        if proposal_function_name("get_runtime_identity") not in {tool["function"]["name"] for tool in tools}:
+            return AIMessage(content="", tool_calls=[{"name": "task_describe_capability",
+                             "args": {"capability_id": "get_runtime_identity"}, "id": "reuse"}])
+        return AIMessage(content="", tool_calls=[
+            {"name": proposal_function_name("get_runtime_identity"), "args": {"arguments": {}}, "id": "immediate"},
+        ]) if not json.loads(messages[1].content)["evidence"] else AIMessage(content="", tool_calls=[
+            {"name": "task_finish", "args": {"summary": "Done using earlier method"}, "id": "finish"},
+        ])
+
+    assert PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(learned))).run(later.id)["status"] == "succeeded"
+    assert db.query(AgentAction).filter_by(task_id=later.id).one().capability_id == "get_runtime_identity"
+
+    def foreground(messages, **_):
+        assert any(key in str(message.content) and "verified_success" in str(message.content) for message in messages)
+        return AIMessage(content="The previous run obtained a verified identity receipt.")
+
+    monkeypatch.setattr(AgentGraph, "_build_langchain_llm", lambda self: chat_model(foreground))
+    foreground_thread = _thread(db)
+    from aiive.db.models import ConversationState
+
+    current = db.get(ConversationState, "default")
+    if current is None:
+        db.add(ConversationState(id="default", current_thread_id=foreground_thread.id))
+    else:
+        current.current_thread_id = foreground_thread.id
+    db.commit()
+    response = TurnExecutionService(FakeLLMClient()).execute_turn("Check heliotrope identity", thread_id=foreground_thread.id)
+    assert "verified identity receipt" in str(response)
+
+    shield = execute_phase_a_shield(db, mode="history_only", event_ids=[source.request_event_id], requested_by="owner")
+    db.commit()
+    assert key not in {item["id"] for item in recall(db, "heliotrope identity", "general")}
+    scrub_experience(db, load_scope(db, shield["operation_id"], "history_only"))
+    db.commit()
+    assert db.get(ExperienceEpisode, key) is None
+    entry = db.query(RetrievalIndexEntry).filter_by(source_type="experience_episode", source_id=key).one()
+    assert entry.search_text == "" and not entry.is_searchable

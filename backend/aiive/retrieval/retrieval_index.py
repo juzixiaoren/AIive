@@ -22,7 +22,7 @@ from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from aiive.db.models import (
-    EpochCheckpoint,
+    EpochCheckpoint, ExperienceEpisode,
     MemoryRecord,
     RetrievalIndexEntry,
     RetrievalIndexGeneration,
@@ -297,12 +297,12 @@ class RetrievalIndexManager:
         db.flush()
 
     def query_tokens(
-        self, db: Session, index_version: int, tokens: list[str], top_k: int,
+        self, db: Session, index_version: int, tokens: list[str], top_k: int, *, source_types: list[str] | None = None,
     ) -> list[tuple[str, int]]:
         """倒排 posting 聚合：返回 (entry_id, 命中数) 降序。"""
         if not tokens:
             return []
-        rows = (
+        query = (
             db.query(
                 RetrievalIndexToken.entry_id,
                 func.count(RetrievalIndexToken.id).label("hits"),
@@ -311,7 +311,13 @@ class RetrievalIndexManager:
                 RetrievalIndexToken.index_version == index_version,
                 RetrievalIndexToken.token.in_(tokens),
             )
-            .group_by(RetrievalIndexToken.entry_id)
+        )
+        if source_types:
+            query = query.join(RetrievalIndexEntry, RetrievalIndexEntry.id == RetrievalIndexToken.entry_id).filter(
+                RetrievalIndexEntry.source_type.in_(source_types), RetrievalIndexEntry.is_current.is_(True),
+                RetrievalIndexEntry.is_searchable.is_(True),
+            )
+        rows = (query.group_by(RetrievalIndexToken.entry_id)
             .order_by(desc("hits"))
             .limit(top_k)
             .all()
@@ -364,6 +370,7 @@ class RetrievalIndexManager:
     # ── rebuild 分批游标 ──
 
     _SOURCE_TABLES: dict[str, type] = {
+        "experience_episode": ExperienceEpisode,
         "memory_record": MemoryRecord,
         "segment_summary": SegmentSummary,
         "epoch_checkpoint": EpochCheckpoint,

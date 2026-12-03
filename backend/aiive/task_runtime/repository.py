@@ -443,13 +443,23 @@ class TaskRepository:
         event_sequence = int(self.db.query(func.max(AgentTaskEvent.sequence)).filter(
             AgentTaskEvent.task_id == task_id,
         ).scalar() or 0)
-        from aiive.task_runtime.read_repository import TaskReadRepository
-        evidence_refs = [row.id for row in TaskReadRepository(self.db).evidence(task_id)]
-        from aiive.task_runtime.read_repository import inherit_sources
-        inherit_sources(self.db, "agent_task", task_id, [("task_evidence", i) for i in evidence_refs])
+        # The task row lock serializes checkpoint writers. Receipts written after
+        # this query stay unassigned until the next boundary (including legacy rows).
+        from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
+        receipts = self.db.query(TaskEvidence).filter_by(task_id=task_id, checkpoint_version=None).all()
+        visible = TaskReadRepository(self.db).filter_children("task_evidence", receipts)
+        inherit_sources(self.db, "agent_task", task_id, [("task_evidence", e.id) for e in visible])
+        for receipt in receipts:
+            receipt.checkpoint_version = version
+        state = task.task_state or {}
+        # Audit only the working state needed to identify and resume this boundary.
+        # The Task owns the edit, discovery, validation and attachment history.
+        resume_state = {key: state[key] for key in ("attachment_processing", "resume_requirements", "budget_pause")
+                        if key in state}
         snapshot = {
+            "format_version": 2,
             "task_status": task.status,
-            "task_state": task.task_state or {},
+            "task_state": resume_state,
             "usage": task.usage or {},
             "current_run_id": task.current_run_id,
             "event_sequence": event_sequence,
@@ -464,15 +474,14 @@ class TaskRepository:
             state=snapshot,
             plan=saved_plan,
             pending_action_refs=pending_action_refs or [],
-            evidence_refs=evidence_refs,
+            evidence_refs=[],
             reason=reason[:128],
             snapshot_hash=sha256_json(snapshot),
         )
         self.db.add(checkpoint)
         self.db.flush()
-        from aiive.task_runtime.read_repository import inherit_sources
         inherit_sources(self.db, "agent_task_checkpoint", checkpoint.id,
-                        [("agent_task", task_id), ("goal_plan", task_id)] + [("task_evidence", i) for i in evidence_refs])
+                        [("agent_task", task_id), ("goal_plan", task_id)])
         self.db.flush()
         return checkpoint
 
@@ -521,6 +530,7 @@ class TaskRepository:
                 "task_id": task.id,
                 "task_version": task.version,
                 "checkpoint_id": checkpoint.id if checkpoint else None,
+                "after_event_sequence": checkpoint.event_sequence if checkpoint else 0,
                 "usage": task.usage or {},
             },
         )

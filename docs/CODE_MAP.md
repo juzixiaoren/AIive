@@ -293,7 +293,10 @@ Main Agent 通过 `runtime/turn_tool_surface.py::build_turn_tool_registry` 绑�
 | 文件 | 职责 / 关键符号 |
 |---|---|
 | `turn_execution.py` | **回合统一入口**：`TurnExecutionService` L195（`execute_turn` L222 / `execute_turn_stream` L228 / `_execute_turn_impl` L977）；`TurnHeartbeat` L100（30s 续租）；`_resolve_and_preempt` L451（Thread 行锁+epoch 归属+幂等）；`_load_context` L1090；`_finalize_turn` L705（Event+ApprovalRequest+memory_extraction Outbox 入队+LLMCall）；`_rotate_snapshot` L907。V57：`_resolve_and_preempt` 在把 Turn 置 running 前抢占 `thread_execution_leases`（后台决策持有时前台等待 `FOREGROUND_WAIT_SECONDS=35s`，仍失败返回 `turn_in_progress`——用户消息已在上一个短事务落库，前端按既有 202 契约重试同一 turn_id 续跑）；`TurnHeartbeat` 同步续租线程占用，续租失败即 `lease_lost`；`_finalize_turn` / `_mark_interrupted` / `_persist_interrupted_tool_facts` 在各自事务内释放占用 |
-| `agent_graph.py` | LangGraph `AgentGraph` L324；`_build_graph` L521 六节点：`_assistant` L546（bind_tools）→`_policy_check` L569→`_validate_tools` L619→`_tools_node` L766⇄assistant / `_confirm_node` L733；编译 L911；同步 `_execute_graph` L1110 / 流式 `_execute_graph_stream` L1178（`astream_events(v2)`）。第一轮重构后，同步与流式共享四个提取方法：上下文与图装配 `_prepare_execution` L919、`_extract_reply` L995（最终回复提取）、`_classify_memory_signal` L1012（记忆信号分类，流式经 `asyncio.to_thread` 包裹）、`_assemble_agent_result` L1036（统一 ToolRecord 转换 + blocked 合并 + approval 卡片 + 上下文快照）；纯数据 DTO `AgentGraphResult` L304、`ToolRecord` L262 契约不变。 |
+| `agent_core.py` | 共用 LangGraph 拓扑、调用与归一化、能力发现和经验召回入口。 |
+| `agent_graph.py` | 对话节点适配、动态工具绑定、ToolNode、Turn 审批与同步和流式输出。 |
+| `task_runtime/runtime.py` | 共用图的持久适配器，负责租约、预算、Action、Evidence、审批、等待和恢复。 |
+| `experience/episodes.py` | 可见经历的有界轨迹、全文和可选向量召回、按需读取。 |
 | `context_assembler.py` | `ContextAssembler.assemble`：一次收集可见候选 → ContextOverflowPacker → 完整输入真实 Token 门禁 → 最终 Memory touch / Snapshot；无分区配额或 Prompt 软阈值密封 |
 | `context_overflow.py` | `ContextCandidates` / `HistoryTurn` / `ContextOverflowPacker.pack`：纯逻辑，完整 Turn→统一 RetrievalHit→Graph→旧摘要→WorkingState 可选项→Core Block；每次淘汰重计数 |
 | `context_budget.py` | `ContextBudget`：model_context_window / reserved_output_tokens；hard_input_limit 为两者之差；default 为唯一入口，启动期一次性提示废弃的 AIIVE_CONTEXT_BUDGET_JSON |
@@ -664,6 +667,8 @@ forget 工具 (tools/forget_tool.py) → MemoryWriteService.forget (L534)
 ```
 
 ### 7.4 持久 Agent 任务
+
+当前运行链路见 [持久任务 Agent](architecture/persistent_worker.md)。`PersistentTaskRuntime` 接入 `runtime/agent_core.py` 编译的同一认知图。以下旧 Goal 图和步骤调度描述保留为历史迁移参考。
 
 ```
 api/routes_agent_tasks.py 创建任务 → task_runtime/repository.py::create_task (L121)

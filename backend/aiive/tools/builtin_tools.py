@@ -141,6 +141,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         registry: 目标 ToolRegistry 实例
     """
     from aiive.tools.attachment_tools import register_attachment_tools
+    from aiive.experience.episodes import ReadExperienceEpisodeTool
     from aiive.tool_discovery.builtins import builtin_discovery
     from aiive.tools.builtin_knowledge import ReadKnowledgeChunkTool
     from aiive.memory.recall_config import RecallConfig
@@ -158,6 +159,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "cursor": {"type": "str", "maxLength": 512}, "limit": {"type": "int", "minimum": 1, "maximum": 10}}, "low", False, False),
         ("read_continuation_report", ReadContinuationReportTool, "按游标续读本次续作的原工作报告。",
          {"cursor": {"type": "str", "minLength": 1, "maxLength": 100, "required": True}}, "low", False, False),
+        ("read_experience_episode", ReadExperienceEpisodeTool, "按召回的经历 ID 查看有界结果和原始证据引用。",
+         {"episode_id": {"type": "str", "required": True, "maxLength": 36}}, "low", False, False),
         ("read_task_evidence", ReadTaskEvidenceTool, "按 ID 分段读取当前任务的持久证据。",
          {"evidence_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
         ("read_task_artifact", ReadTaskArtifactTool, "按 ID 分段读取当前任务的文本产物、Shell 日志或用户选中的续作产物。",

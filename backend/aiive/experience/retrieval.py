@@ -28,7 +28,7 @@ def render_experience(items: list[dict[str, Any]]) -> str:
     if not items:
         return ""
     return (
-        "## 历史经验\n这些建议只在当前请求满足适用条件时参考。"
+        "## 历史经验\n历次执行的摘要包含不同证据等级。仅在适用时参考；通过 read_experience_episode 可读取更详细的回执来源。"
         + "现有用户要求、权限、审批和安全规则始终优先。\n"
         + "\n\n".join(f"{item['title']}\n{item['text']}" for item in items)
     )
@@ -51,11 +51,11 @@ class ExperienceInsightRetriever:
 
     def context(
         self, text: str, family: str, registry: ToolRegistry, *, allow_network: bool = True,
-        main: bool = False, skill_id: str | None = None,
+        main: bool = False, skill_id: str | None = None, exclude_task: str | None = None,
     ) -> list[dict[str, Any]]:
         query = match_terms(text)
         workflows = self.db.query(ExperienceInsight).filter(
-            ExperienceInsight.status == "active", ExperienceInsight.family == family,
+            ExperienceInsight.status == "active",
             ExperienceInsight.kind.in_(("skill", "playbook")),
         )
         candidates: list[tuple[bool, int, ExperienceInsight]] = []
@@ -72,7 +72,7 @@ class ExperienceInsightRetriever:
                         continue
                     break
             else:
-                candidates.append((selected, len(hits), row))
+                candidates.append((selected, len(hits) + int(row.family == family), row))
 
         candidates.sort(key=lambda item: (not item[0], -item[1], -item[2].support_count, item[2].insight_id))
         result = []
@@ -81,7 +81,8 @@ class ExperienceInsightRetriever:
                 result.append({**usage_ref(row), "title": row.title, "text": workflow_text(row.body)})
                 if len(result) == MAX_CONTEXT_INSIGHTS:
                     break
-        return result
+        from aiive.experience.episodes import recall
+        return result + recall(self.db, text, family, exclude_task=exclude_task)
 
     def tool_hints(self, family: str, query: str, registry: ToolRegistry) -> list[dict[str, Any]]:
         normalized = " ".join(query.casefold().split())

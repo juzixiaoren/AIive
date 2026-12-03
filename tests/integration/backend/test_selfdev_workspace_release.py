@@ -144,7 +144,13 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         assert not (root / "logs").exists()
         assert (root / ".env.example").is_file()
 
-    assert staged["gate"]["ok"]
+    from aiive.task_runtime.workspace import inventory, snapshot_hash
+
+    digest = snapshot_hash(inventory(workspace, git=True))
+    assert digest == staged["targeted_test_report"]["workspace_hash"] == staged["workspace_hash"]
+    assert digest == task.task_state["workspace_delivery"]["hash"] == deploy.read_manifest(candidate.parent)["workspace_hash"]
+    assert task.task_state["workspace_delivery"]["action_id"] == actions[-1].id
+    assert staged["targeted_test_report"]["ok"] and staged["gate"]["ok"]
     assert any("test:node-host" in check["file"] for check in staged["targeted_test_report"]["results"])
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
     assert deploy.get_active_slot() == "A"

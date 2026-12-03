@@ -19,9 +19,12 @@ def scrub_experience(db: Session, scope: ContentScope) -> dict[str, int]:
     conditions = [and_(ref.source_type == kind, ref.source_id.in_(ids)) for kind, ids in sources.items() if ids]
     derived_turns = (db.query(ref.owner_id).filter(ref.owner_type == "experience_turn_context", or_(*conditions))
                      if conditions else ())
+    derived_episodes = (db.query(ref.owner_id).filter(ref.owner_type == "experience_episode", or_(*conditions))
+                        if conditions else ())
     episodes = db.query(ExperienceEpisode).filter(
         ExperienceEpisode.completed_at <= scope.cutoff,
         or_(
+            ExperienceEpisode.id.in_(derived_episodes),
             and_(ExperienceEpisode.kind == "turn",
                  or_(ExperienceEpisode.source_id.in_(scope.turn_tokens),
                      ExperienceEpisode.source_id.in_(derived_turns))),
@@ -40,6 +43,14 @@ def scrub_experience(db: Session, scope: ContentScope) -> dict[str, int]:
         if row is not None and row.id not in affected:
             row.reflected_at = None
         db.delete(signal)
+    from aiive.db.models import RetrievalIndexEntry
+    from aiive.retrieval.retrieval_index import RetrievalIndexManager
+
+    index = RetrievalIndexManager()
+    for (identity,) in db.query(RetrievalIndexEntry.id).filter(
+        RetrievalIndexEntry.source_type == "experience_episode", RetrievalIndexEntry.source_id.in_(affected),
+    ):
+        index.tombstone_entry(db, identity)
     for episode in episodes:
         db.delete(episode)
     removed = 0

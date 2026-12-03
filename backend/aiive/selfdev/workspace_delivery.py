@@ -76,6 +76,7 @@ def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict
                 shutil.rmtree(target)
             staged.replace(target)
         report = TargetedTestRunner(repo_root=target).run_for_changed_files(verification_files)
+        report = {**report, "workspace_hash": workspace_hash}
         output: dict[str, Any] = {"candidate_root": str(target), "candidate_slot": candidate.name, "run_id": run_id,
                   "changed_files": changed, "workspace_hash": workspace_hash, "targeted_test_report": report}
         if not report.get("ok"):

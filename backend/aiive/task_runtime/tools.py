@@ -311,11 +311,10 @@ class SearchWorkerCapabilitiesTool(BaseTool):
         ctx: RunContext | None = None,
     ) -> dict[str, Any]:
         from aiive.desktop.registry_overlay import build_registry_for_thread
-        from aiive.tool_discovery.service import get_discovery_service
+        from aiive.runtime.agent_core import discover_capabilities
         from aiive.db.models import Event
         from aiive.experience.families import family_for
         from aiive.experience.insights import source_payload
-        from aiive.experience.retrieval import ExperienceInsightRetriever
         from aiive.forget.concurrency import acquire_forget_shared_lock
         from aiive.forget.durable_sources import persist_sources
 
@@ -329,10 +328,8 @@ class SearchWorkerCapabilitiesTool(BaseTool):
                 request = db.get(Event, run_ctx.source_event_ids[0]) if run_ctx.source_event_ids else None
                 family = family_for(str(request.payload.get("content") or "")) if request else "general"
                 acquire_forget_shared_lock(db)
-                hints = (ExperienceInsightRetriever(db).tool_hints(family, query, registry)
-                         if run_ctx.turn_record_id else [])
-                result = get_discovery_service().search(registry, query, experience_hints=hints)
-                if result.get("experience_uses"):
+                result = discover_capabilities(db, registry, registry, query, family)
+                if result.get("experience_uses") and run_ctx.turn_record_id:
                     refs = source_payload(db, result["experience_uses"])
                     persist_sources(db, "experience_turn_context", run_ctx.turn_record_id, {
                         "source_turn_record_id": refs.get("turn_record", []),
@@ -365,7 +362,7 @@ def build_main_agent_registry() -> ToolRegistry:
     registry.register(_registration(
         "search_worker_capabilities",
         "空参数列出已登记电脑的名称、节点 ID、在线状态和工具命名空间。按关键词搜索能力或按 capability_id 查看完整参数。"
-        + "包含内置工具、在线桌面与已启用的 MCP。结果可用于 delegate_task，实际执行受任务范围约束。",
+        + "包含内置工具、在线桌面与已启用的 MCP。本轮可绑定已验证的 JSON 转换。需要工作区、网络或设备授权的能力可用于持久任务。",
         {
             "query": {"type": "str", "description": "工具关键词、用途或命名空间名称"},
             "capability_id": {"type": "str", "description": "精确能力 ID，返回完整定义"},
@@ -375,7 +372,7 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "delegate_task",
-        "创建可跨会话、审批和重启持续执行的任务。复杂、全文文档或跨轮工作委托为任务；普通聊天附件问题可直接使用 read_attachment。",
+        "创建可跨会话、审批和重启持续执行的任务。需要持久化、后台执行、隔离资源或等待唤醒时可使用。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1},
             "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},
@@ -475,7 +472,7 @@ def build_main_agent_registry() -> ToolRegistry:
     for name in (
         "get_runtime_identity", "fetch_web_page", "schedule_reminder", "list_reminders", "cancel_reminder",
         "confirm_reminder", "snooze_reminder", "memory_search", "memory_timeline", "remember_or_update",
-        "history_search", "forget", "forget_status",
+        "history_search", "read_experience_episode", "forget", "forget_status",
     ):
         tool = builtin.get(name)
         if tool is not None:

@@ -13,7 +13,7 @@ import logging
 
 from sqlalchemy.orm import Session
 
-from aiive.db.models import EpochCheckpoint, MemoryRecord, SegmentSummary
+from aiive.db.models import ExperienceEpisode, EpochCheckpoint, MemoryRecord, SegmentSummary
 from aiive.retrieval.retrieval_index import RetrievalIndexManager
 from aiive.retrieval.retrieval_store import build_entry_fields
 
@@ -109,6 +109,8 @@ def refresh_source(
 
 
 def _load_source(db: Session, source_type: str, source_id: str):
+    if source_type == "experience_episode":
+        return db.get(ExperienceEpisode, source_id)
     if source_type == "memory_record":
         return db.get(MemoryRecord, source_id)
     if source_type == "segment_summary":

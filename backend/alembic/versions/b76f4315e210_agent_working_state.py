@@ -1,4 +1,6 @@
 """Import unfinished goal plans into agent working memory and preserve consent boundaries."""
+from copy import deepcopy
+
 import sqlalchemy as sa
 from alembic import op
 from datetime import datetime, timezone
@@ -43,7 +45,10 @@ def upgrade():
                     key: (row["usage"] or {}).get(key, 0)
                     for key in ("runs", "actions", "model_calls", "tool_failures", "prompt_tokens", "completion_tokens")
                 }}
-                state["plan"] = {k: plan[k] for k in ("summary", "deadline", "acceptance", "timezone", "steps") if k in plan}
+                # Preserve the complete original schedule as migration input. Agent notes remain editable.
+                state["imported_goal"] = deepcopy(plan)
+                if not isinstance(state.get("plan"), list):
+                    state["plan"] = []
                 holds = []
                 if plan.get("status") != "active":
                     holds.append("goal:" + str(plan.get("status")))
@@ -55,7 +60,7 @@ def upgrade():
                     elif step.get("status") == "waiting_user":
                         holds.append("input:" + step["id"])
                     if step.get("status") == "running":
-                        step["status"] = "interrupted"
+                        state.setdefault("interrupted_goal_steps", []).append(step["id"])
                 if holds:
                     state["resume_requirements"] = holds
                 if row["status"] in {"queued", "blocked_user"}:

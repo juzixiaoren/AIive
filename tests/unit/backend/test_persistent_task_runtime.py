@@ -93,7 +93,7 @@ def test_main_agent_has_task_reminder_memory_and_privacy_entrypoints() -> None:
         "list_thread_attachments", "read_attachment",
         "get_runtime_identity", "schedule_reminder", "list_reminders", "cancel_reminder",
         "confirm_reminder", "snooze_reminder", "memory_search", "memory_timeline", "remember_or_update",
-        "history_search", "get_tool_operation_status", "forget", "forget_status",
+        "history_search", "read_experience_episode", "get_tool_operation_status", "forget", "forget_status",
         "web_search", "fetch_web_page",
     }
     assert registry.get("desktop_fs_read_text") is None

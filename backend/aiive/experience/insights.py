@@ -70,10 +70,20 @@ def source_payload(db: Session, uses: list[dict[str, Any]]) -> dict[str, list[st
     for use in uses:
         if use.get("builtin"):
             continue
-        row = db.query(ExperienceInsight).filter_by(insight_id=use["id"], version=use["version"]).one_or_none()
-        if row is None or not evidence_visible(db, row):
-            raise ValueError("experience_source_unavailable")
-        for ref in row.evidence:
+        if use.get("kind") == "episode":
+            from aiive.experience.episodes import episode_version
+            raw = db.get(ExperienceEpisode, use["id"])
+            if raw is None or episode_version(raw) != use["version"] or not episode_visible(db, raw):
+                raise ValueError("experience_source_unavailable")
+            evidence = [{"episode_id": raw.id}]
+            sources["event"].update(s.source_id for s in visible_signals(db, raw.id)
+                                    if s.details.get("source_type") == "event")
+        else:
+            row = db.query(ExperienceInsight).filter_by(insight_id=use["id"], version=use["version"]).one_or_none()
+            if row is None or not evidence_visible(db, row):
+                raise ValueError("experience_source_unavailable")
+            evidence = row.evidence
+        for ref in evidence:
             episode = db.get(ExperienceEpisode, ref["episode_id"])
             assert episode is not None
             if episode.kind == "turn":
@@ -81,7 +91,20 @@ def source_payload(db: Session, uses: list[dict[str, Any]]) -> dict[str, list[st
                 owner = "experience_turn_context"
             else:
                 owner = "agent_task"
-            for source in db.query(ContentProvenanceRef).filter_by(owner_type=owner, owner_id=episode.source_id):
+            from sqlalchemy import tuple_
+            from itertools import batched
+
+            owners = [(owner, episode.source_id)]
+            if use.get("kind") == "episode" and episode.kind == "task":
+                for field, child_type in (
+                    ("action_ids", "agent_action"), ("evidence_ids", "task_evidence"),
+                    ("task_event_ids", "agent_task_event"), ("artifact_ids", "task_artifact"),
+                ):
+                    owners.extend((child_type, key) for key in episode.refs.get(field, []))
+            columns = (ContentProvenanceRef.owner_type, ContentProvenanceRef.owner_id)
+            dependencies = (source for group in batched(owners, 350)
+                            for source in db.query(ContentProvenanceRef).filter(tuple_(*columns).in_(group)))
+            for source in dependencies:
                 if source.source_type not in sources:
                     raise ValueError("experience_source_unavailable")
                 sources[source.source_type].add(source.source_id)
@@ -136,6 +159,9 @@ def _trace_reference_visible(
     if source_id in episode.refs.get("action_ids", []):
         action = db.get(AgentAction, source_id)
         return bool(action and action.task_id == episode.source_id and reader.visible_child("agent_action", action))
+    if source_id in episode.refs.get("task_event_ids", []):
+        event = reader.get_event(source_id)
+        return bool(event and event.task_id == episode.source_id)
     if source_id in episode.refs.get("evidence_ids", []):
         return reader.get_evidence(episode.source_id, source_id) is not None
     return False
