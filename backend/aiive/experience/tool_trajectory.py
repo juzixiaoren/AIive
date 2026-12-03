@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Any
 
@@ -36,8 +36,6 @@ def summarize_attempt(event: Event) -> dict[str, Any] | None:
     observed = payload.get("tool_observation")
     if not isinstance(observed, dict):
         # Old records preserve the outer status even when their raw result was referenced or truncated.
-        from dataclasses import replace
-
         status = receipt.status if receipt.status != "completed" else str(payload["status"])
         if payload["status"] == "execution_unknown":
             status = "execution_unknown"
@@ -50,6 +48,11 @@ def summarize_attempt(event: Event) -> dict[str, Any] | None:
     attempt = {"source": event.id, "tool": name, "result": status, "sequence": event.turn_event_index,
                "batch_index": _batch(event), "batch_position": payload.get("batch_position")}
     attempt.update({key: observed[key] for key in ("error_type", "error", "summary") if key in observed})
+    observed_started = observed.get("side_effect_started")
+    if receipt.side_effect_started is True or observed_started is True:
+        attempt["side_effect_started"] = True
+    elif receipt.side_effect_started is False or observed_started is False:
+        attempt["side_effect_started"] = False
     return attempt
 
 
@@ -78,10 +81,20 @@ def _same_subject(one: Event, other: Event) -> bool:
     return bool(known) and known == subject(second)
 
 
+def clean_failure(attempt: dict[str, Any], call: Event) -> bool:
+    if attempt["result"] != "failed":
+        return False
+    started = attempt.get("side_effect_started")
+    # Older records may lack the flag. Read-only registration is independent evidence.
+    return started is False or (started is None and call.payload.get("read_only") is True)
+
+
 def recovery_link(failure: Event, failure_call: Event, replacement_call: Event, replacement: Event) -> bool:
     """The next model request can only observe the preceding completed batch."""
     first, second = _batch(failure), _batch(replacement)
-    return (first is not None and second is not None and first < second
+    earlier = summarize_attempt(failure)
+    return (earlier is not None and clean_failure(earlier, failure_call)
+            and first is not None and second is not None and first < second
             and failure.turn_event_index is not None and replacement_call.turn_event_index is not None
             and failure.turn_event_index < replacement_call.turn_event_index
             and paired(failure_call, failure) and paired(replacement_call, replacement)
@@ -109,8 +122,10 @@ def turn_tool_trace(events: Sequence[Event]) -> ToolTrace:
             attempt["call_source"] = call.id
             related = [(failed, original) for failed, original in prior_failures
                        if recovery_link(failed, original, call, event)]
-            if attempt["result"] == "execution_unknown":
-                # A still-uncertain side effect cannot establish the result of a retry chain.
+            if attempt["result"] == "execution_unknown" or (
+                attempt["result"] == "failed" and not clean_failure(attempt, call)
+            ):
+                # A possibly started side effect breaks the chain for this subject.
                 prior_failures = [item for item in prior_failures if item not in related]
                 continue
             if related:

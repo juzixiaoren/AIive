@@ -314,6 +314,10 @@ def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
         ]
         if len(inputs) > 10:
             compact["older_input_count"] = len(inputs) - 10
+    imported_goal = compact.get("imported_goal")
+    legacy_steps = imported_goal.get("steps") if isinstance(imported_goal, dict) else None
+    if isinstance(legacy_steps, list) and any(isinstance(step, dict) and step.get("trigger") for step in legacy_steps):
+        compact["legacy_goal_trigger_status"] = "Historical rules are inactive. Use task_watch to register a new watch."
     for key in ("plan", "last_decision", "imported_goal"):
         if key in compact:
             compact[key] = _bounded_value(compact[key], 6000)

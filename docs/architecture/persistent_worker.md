@@ -47,7 +47,7 @@ AIive 源码编辑使用用户授权的隔离 Git worktree。Agent 用普通文�
 
 ## 历史数据迁移
 
-升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。活跃旧目标恢复时有新的 UTC 日配额。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。旧步骤 Watch 退役，Agent 读取迁入的计划并按实际需要登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
+升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。活跃旧目标恢复时有新的 UTC 日配额。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。迁移前的步骤 Watch 停用。显式 GoalPlan 触发规则仅保留历史，工作中心标为待迁移。旧 Goal API 拒绝新增或更改显式触发规则。Agent 从迁入计划确定所需唤醒条件，使用 task_watch 登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
 
 原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。迁移前已入队的旧触发作业按原来源和幂等标识作为唤醒信号消费。新工作使用 Task Watch。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本、迁移确认项以及可选预算调整。升级前的执行语义可从升级前备份恢复。
 

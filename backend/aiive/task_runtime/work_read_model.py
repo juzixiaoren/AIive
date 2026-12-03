@@ -1003,6 +1003,8 @@ class WorkReadModel:
                     step.pop("last_result", None)
                     if step.get("trigger"):
                         step["trigger"].pop("match", None)
+                        step["next_trigger_at"] = None
+                        step["legacy_trigger_pending_migration"] = step["status"] not in {"done", "skipped"}
             except ValueError:
                 pass
         history = self._project_history(history_rows)

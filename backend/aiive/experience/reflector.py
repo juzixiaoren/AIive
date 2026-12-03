@@ -18,6 +18,7 @@ from aiive.db.models import (
 from aiive.experience.capture import NEGATIVE, POSITIVE, episode_visible, result_for, signals_by_episode, visible_episodes, visible_signals
 from aiive.experience.families import match_terms
 from aiive.experience.feedback import analyze_follow_ups
+from aiive.experience.episodes import episode_attempts
 from aiive.experience.insights import CAPABILITY, curate, evidence_visible, independent_key, propose_tool_hint, tool_proof
 
 _HISTORY = timedelta(days=30)
@@ -59,7 +60,7 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
             trace.append({"id": reply.id, "answer_excerpt": str(reply.payload.get("content") or "")[:300]})
         trace.extend({"id": item["source"], "capability": item["tool"], "status": item["result"],
                       **{key: value for key, value in item.items() if key not in {"source", "tool", "result"}}}
-                     for item in (episode.trajectory or {}).get("attempts", []))
+                     for item in episode_attempts(episode))
     for attempt in (episode.trajectory or {}).get("attempts", []):
         if attempt.get("tool") in {"tool_search", "tool_describe"}:
             trace.append({"id": attempt["source"], "operation": attempt["tool"],
@@ -86,26 +87,24 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
 
 
 def _recovery_cohort(
-    episodes: list[ExperienceEpisode], observations: dict[str, list[ExperienceSignal]],
+    db: Session, episodes: list[ExperienceEpisode], observations: dict[str, list[ExperienceSignal]],
 ) -> list[tuple[ExperienceEpisode, list[ExperienceSignal], str]]:
-    successes: dict[tuple[str, str, str], dict[str, ExperienceEpisode]] = defaultdict(dict)
-    failures: dict[tuple[str, str], dict[str, ExperienceEpisode]] = defaultdict(dict)
+    successes: dict[tuple[str, ...], dict[str, ExperienceEpisode]] = defaultdict(dict)
+    failures: dict[tuple[str, ...], dict[str, ExperienceEpisode]] = defaultdict(dict)
     for episode in episodes:
         for signal in observations[episode.id]:
-            details = signal.details
-            if signal.kind == "tool_recovery":
-                route = (details["failed_tool"], details.get("failure_error_type") or "execution_failed", details["tool"])
-                successes[route].setdefault(independent_key(episode), episode)
-            elif signal.kind == "tool_failure" and details.get("call_source") and not details.get("recovered"):
-                key = (details["tool"], details.get("error_type") or "execution_failed")
-                failures[key].setdefault(independent_key(episode), episode)
+            proof = tool_proof(db, episode, signal)
+            if proof is None:
+                continue
+            group = successes if proof["role"] == "support" else failures
+            group[tuple(proof["signature"])].setdefault(independent_key(episode), episode)
 
     selected: dict[str, ExperienceEpisode] = {}
     for route, group in successes.items():
         if len(group) < 2:
             continue
         selected.update(list(group.items())[:4])
-        counterexamples = failures[route[:2]]
+        counterexamples = failures[route]
         selected.update([(key, episode) for key, episode in counterexamples.items() if key not in group][:3])
         if len(selected) >= 8:
             break
@@ -218,7 +217,7 @@ class Reflector:
                         if len(positive) == limit:
                             break
                 reported = groups["agent_reported_success"][:3]
-                recoveries = _recovery_cohort(visible, observations)
+                recoveries = _recovery_cohort(db, visible, observations)
                 if recoveries or len(positive) >= 2 or (bad and (positive or reported)):
                     items = {item[0].id: item for item in [*positive, *bad, *reported, *recoveries]}
                     batch[family] = [_prompt_episode(db, *item) for item in items.values()]
@@ -249,7 +248,7 @@ class Reflector:
             "evidence: [{episode_id, source_id, basis}]。整体证据可省略 basis。"
             "工作流至少引用两个独立的 verified_success 或 explicit_positive。"
             "工具恢复工作流使用 basis=tool，并从 tool_evidence 引用至少两个同类恢复成功的 source_id。"
-            "工具回执证明该次调用，不代表整个任务通过验收。Playbook 需引用与失败方法相符的反例。"
+            "工具回执证明该次调用，不代表整个任务通过验收。工具恢复 Playbook 的反例必须是针对同一目标实际尝试同一替代工具并失败的回执。"
             "agent_reported_success 只供比较。无法验证时返回空数组。"
         )
         response = self.llm.chat(

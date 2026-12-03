@@ -20,7 +20,6 @@ from aiive.task_runtime.goal_plan import (
     GoalStepStatus,
     dependencies_met,
     next_occurrence,
-    trigger_of,
     next_runnable_step,
     parse_datetime,
     plan_complete,
@@ -261,7 +260,18 @@ class GoalService:
             raise GoalError("goal_running")
         previous = {step.id: step for step in plan.steps}
         payload = plan.model_dump(mode="json")
-        for key in ("summary", "deadline", "timezone", "acceptance", "steps"):
+        if (steps := changes.get("steps")) is not None:
+            originals = {step["id"]: step for step in payload["steps"]}
+            if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
+                raise GoalError("plan_changes_invalid")
+            edited = []
+            for step in steps:
+                original = originals.get(str(step.get("id", "")), {})
+                if "trigger" in step and step["trigger"] != original.get("trigger"):
+                    raise GoalError("legacy_goal_trigger_pending_migration")
+                edited.append({**original, **step})
+            payload["steps"] = edited
+        for key in ("summary", "deadline", "timezone", "acceptance"):
             if key in changes and changes[key] is not None:
                 payload[key] = changes[key]
         from aiive.task_runtime.goal_plan import normalize_plan_times
@@ -336,7 +346,9 @@ class GoalService:
             },
             visibility="conversation",
         )
-        if candidate.status == GoalStatus.ACTIVE:
+        if candidate.status == GoalStatus.ACTIVE or (
+            candidate.status == GoalStatus.BLOCKED and candidate.blocked_reason == "legacy_goal_trigger_pending_migration"
+        ):
             if task.status == TaskStatus.BLOCKED_USER.value:
                 self.repo.transition_task(task, TaskStatus.QUEUED.value)
                 if self._advance(task, candidate) == "advance":
@@ -592,8 +604,6 @@ class GoalService:
         now = utcnow()
         created = 0
         for step in plan.steps:
-            # 历史显式触发规则不生成 time watch，
-            # 否则同一规则会出现"watch 到点 + 扫描器命中"两条启动路径。
             if step.schedule is None or step.trigger is not None:
                 continue
             # WAITING_USER 也要排下一次：周期交互步骤本次已通知，但下一场仍需触发。
@@ -677,8 +687,7 @@ class GoalService:
             plan.blocked_reason = ""
             self._save(task, plan)
             return "advance"
-        # 只有旧版 schedule 步骤需要 wake_at 定时唤醒；显式触发规则由扫描器轮询。
-        upcoming = [item for item in upcoming_steps(plan) if item.trigger is None]
+        upcoming = upcoming_steps(plan)
         if upcoming:
             plan.current_step_id = None
             plan.last_progress_at = _iso(now)
@@ -711,18 +720,6 @@ class GoalService:
                 now + timedelta(hours=settings.aiive_goal_wait_reminder_hours)
             )
             return "wait"
-        triggered = [
-            item for item in plan.steps
-            if trigger_of(item) is not None
-            and item.status not in FINISHED_STEP_STATES
-        ]
-        if triggered:
-            # 还有等待规则触发的步骤：保持 active，由触发扫描器唤醒，不误判为受阻。
-            plan.current_step_id = None
-            plan.last_progress_at = _iso(now)
-            self._save(task, plan)
-            task.wake_at = None
-            return "wait"
         waiting = [item for item in plan.steps if item.status == GoalStepStatus.WAITING_USER]
         if waiting:
             # 有步骤在等用户输入：目标保持 active，其他步骤已完成也不误判为受阻。
@@ -730,6 +727,13 @@ class GoalService:
             plan.last_progress_at = _iso(now)
             self._save(task, plan)
             task.wake_at = task.wake_at or (now + timedelta(hours=settings.aiive_goal_wait_reminder_hours))
+            return "wait"
+        if any(item.trigger is not None and item.status not in FINISHED_STEP_STATES for item in plan.steps):
+            plan.status = GoalStatus.BLOCKED
+            plan.blocked_reason = "legacy_goal_trigger_pending_migration"
+            plan.current_step_id = None
+            task.wake_at = None
+            self._save(task, plan)
             return "wait"
         if plan_complete(plan):
             missing = [item.id for item in plan.steps if item.requires_evidence and not item.evidence_refs]

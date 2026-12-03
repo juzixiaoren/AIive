@@ -8,7 +8,7 @@
 | HTTP 与持久对象 | [接口与数据契约](architecture/interfaces.md) |
 | 工具协议和能力生命周期 | [Agent 工具契约](architecture/agent_tool_contract.md) · [能力生命周期](architecture/capability_生命周期.md) |
 | 经历、反馈、工作方法和恢复轨迹 | [Experience](architecture/experience_self_evolution_v1.md) |
-| Memory、知识库、Forget 与保留 | [记忆与 Forget](architecture/memory_and_forget.md) · [Forget 内容矩阵](architecture/forget_content_matrix.md) · [BM25 召回](architecture/memory_retrieval_bm25.md) |
+| Memory、知识库、Forget 与保留 | [记忆与 Forget](architecture/memory_and_forget.md) · [Knowledge 架构](architecture/knowledge.md) · [Forget 内容矩阵](architecture/forget_content_matrix.md) · [BM25 召回](architecture/memory_retrieval_bm25.md) |
 | 候选验证、PR 与提交部署 | [SelfDev GitHub 发布](architecture/selfdev-github.md) |
 | 运行与恢复 | [部署与运维](operations/deployment.md) · [备份与恢复](operations/local-backup.md) |
 | 客户端 | [Android](guides/ANDROID_APP.md) · [Desktop](guides/DESKTOP_APP.md) |

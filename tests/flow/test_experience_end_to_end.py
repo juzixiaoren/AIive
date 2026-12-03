@@ -760,7 +760,9 @@ def foreground_tool_experience(experience_db, monkeypatch):
             if name == "primary_catalog":
                 return ToolError("catalog_throttled",
                                  "Catalog shard throttled; api_key=do-not-copy-this-secret",
-                                 details={"stdout": "private output"})
+                                 details={"stdout": "private output"}, side_effect_started=strategy == "partial")
+            if name == "cached_catalog" and strategy == "unavailable":
+                return ToolError("cache_unavailable", "Cache unavailable")
             if name == "pending_catalog":
                 return ToolError("execution_unknown", "Catalog operation may still be running",
                                  outcome_known=False, side_effect_started=True)
@@ -812,20 +814,22 @@ def _catalog_call(name, query, call_id, **kwargs):
     return {"name": name, "id": call_id, "args": {"query": query, **kwargs}}
 
 
-def _catalog_recovery(query, *, retry=False, noise=False):
+def _catalog_recovery(query, *, retry=False, noise=False, partial=False, replacement_fails=False):
     from langchain_core.messages import ToolMessage
 
     def respond(messages):
         results = [m for m in messages if isinstance(m, ToolMessage)]
         if not results:
-            return AIMessage(content="", tool_calls=[_catalog_call("primary_catalog", query, "first")])
+            return AIMessage(content="", tool_calls=[_catalog_call(
+                "primary_catalog", query, "first", **({"strategy": "partial"} if partial else {}))])
         if len(results) == 1 and retry:
             assert "Catalog shard throttled" in results[-1].content
             return AIMessage(content="", tool_calls=[_catalog_call("primary_catalog", query, "retry", strategy="other")])
         if len(results) == (2 if retry else 1):
             assert "Catalog shard throttled" in results[-1].content
-            return AIMessage(content="", tool_calls=[_catalog_call("cached_catalog", query, "recovery")])
-        assert "result_count" in results[-1].content
+            return AIMessage(content="", tool_calls=[_catalog_call(
+                "cached_catalog", query, "recovery", **({"strategy": "unavailable"} if replacement_fails else {}))])
+        assert ("Cache unavailable" if replacement_fails else "result_count") in results[-1].content
         if noise and len(results) == (3 if retry else 2):
             return AIMessage(content="", tool_calls=[
                 _catalog_call("cached_catalog", f"unrelated-{i}", f"noise-{i}") for i in range(12)])
@@ -858,6 +862,18 @@ def test_parallel_receipts_and_unknown_are_not_recovery(experience_db, foregroun
     assert not any("failure_source" in a for a in attempts)
     assert {s.kind for s in visible_signals(db, episode.id)} == {"execution_efficiency", "tool_failure", "tool_unknown"}
 
+    partial = foreground_tool_experience("Research catalog for reed inventory", _catalog_recovery("reed", partial=True))
+    first, second = partial.trajectory["attempts"]
+    assert first["result"] == "failed" and first["side_effect_started"] is True
+    assert second["result"] == "completed" and "recovered_from" not in second
+    assert "tool_recovery" not in {s.kind for s in visible_signals(db, partial.id)}
+    receipt = db.get(Event, first["source"])
+    assert receipt.payload["tool_observation"]["side_effect_started"] is True
+    from aiive.experience.tool_trajectory import summarize_attempt
+
+    compact = Event(id=receipt.id, event_type="tool_result", payload={**receipt.payload, "result": None})
+    assert summarize_attempt(compact)["side_effect_started"] is True
+
     recovered = foreground_tool_experience("Research catalog for willow inventory", _catalog_recovery("willow"))
     assert "tool_recovery" in {s.kind for s in visible_signals(db, recovered.id)}
     class NoReflect:
@@ -885,14 +901,19 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
         "heliotrope", retry=True, noise=True))
     second = foreground_tool_experience("Research catalog inventory for yarrow", _catalog_recovery("yarrow"))
     counterexample = foreground_tool_experience(
-        "Research catalog inventory for juniper", lambda messages: AIMessage(content="Catalog run complete.")
+        "Research catalog inventory for juniper", _catalog_recovery("juniper", replacement_fails=True))
+    unrelated_failure = foreground_tool_experience(
+        "Research catalog inventory for cedar", lambda messages: AIMessage(content="Catalog run complete.")
         if any(isinstance(m, ToolMessage) for m in messages) else AIMessage(content="", tool_calls=[
-            _catalog_call("primary_catalog", "juniper", "bad"),
-            _catalog_call("cached_catalog", "unrelated sample", "unrelated"),
+            _catalog_call("primary_catalog", "cedar", "bad"),
+            _catalog_call("cached_catalog", "unrelated sample", "unrelated", strategy="unavailable"),
         ]),
     )
-    for episode in (first, second, counterexample):
+    for episode in (first, second, counterexample, unrelated_failure):
         assert episode.outcome == "unknown"
+    from aiive.experience.insights import tool_proof
+
+    assert not any(tool_proof(db, unrelated_failure, signal) for signal in visible_signals(db, unrelated_failure.id))
     attempts = first.trajectory["attempts"]
     assert len(attempts) <= 10
     failure = next(a for a in attempts if a.get("error_type") == "catalog_throttled")
@@ -911,6 +932,7 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
         def chat(self, messages, **_):
             data = json.loads(messages[-1]["content"])
             rows = {r["episode_id"]: r for r in data["cohorts"]["web_research"]}
+            assert unrelated_failure.id not in rows
             good = []
             for episode in (first, second, counterexample):
                 row = rows[episode.id]
@@ -919,8 +941,8 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
                 proof = next(item for item in row["tool_evidence"] if item["role"] == expected)
                 good.append({"episode_id": episode.id, "source_id": proof["source_id"], "basis": "tool"})
                 assert any("Catalog shard throttled" in entry.get("error", "") for entry in row["trace"])
-            unrelated = next(a["id"] for a in rows[counterexample.id]["trace"]
-                             if a.get("capability") == "cached_catalog")
+            original_failure = next(a["id"] for a in rows[counterexample.id]["trace"]
+                                    if a.get("capability") == "primary_catalog")
             base = {"op": "ADD", "kind": "playbook", "family": "web_research",
                     "title": "Recover from catalog throttling", "conditions": "When catalog inventory is throttled",
                     "match_terms": ["catalog", "inventory"], "steps": ["Check the catalog error", "Query the cache"],
@@ -928,7 +950,7 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
                     "verification": "Check for a successful catalog receipt", "recovery": "Use the cache for the same query",
                     "root_cause": "The primary catalog shard is throttled", "evidence": good}
             forged = {**base, "evidence": [*good[:2], {**good[2], "source_id": "forged"}]}
-            wrong_receipt = {**base, "evidence": [*good[:2], {**good[2], "source_id": unrelated}]}
+            wrong_receipt = {**base, "evidence": [*good[:2], {**good[2], "source_id": original_failure}]}
             return SimpleNamespace(content=json.dumps({"operations": [
                 forged, wrong_receipt, {**base, "evidence": good[:2]}, base, {**base, "kind": "skill", "evidence": good[:2]},
             ]}))

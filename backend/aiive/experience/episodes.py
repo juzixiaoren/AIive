@@ -19,6 +19,7 @@ from aiive.retrieval.index_tokenizer import tokenize_for_index
 from aiive.retrieval.retrieval_index import RetrievalIndexManager
 
 logger = logging.getLogger(__name__)
+TOOL_TRACE_VERSION = 2
 
 
 def episode_version(row: ExperienceEpisode) -> int:
@@ -72,7 +73,7 @@ def _trajectory(db: Session, row: ExperienceEpisode) -> dict[str, Any]:
                      "error": str(e.payload.get("capability_id") or e.payload.get("query") or "")[:128]}
                     for e in reversed(discoveries.all())] + attempts
     return {"goal": goal[:280], "attempts": attempts, "result": outcome,
-            **({"tool_trace_version": 1} if row.kind == "turn" else {})}
+            **({"tool_trace_version": TOOL_TRACE_VERSION} if row.kind == "turn" else {})}
 
 
 def project(db: Session, row: ExperienceEpisode) -> None:
@@ -107,11 +108,21 @@ def project(db: Session, row: ExperienceEpisode) -> None:
     refresh_source(db, "experience_episode", row.id, "experience.captured")
 
 
+def episode_attempts(row: ExperienceEpisode) -> list[dict[str, Any]]:
+    data = row.trajectory or {}
+    attempts = data.get("attempts", [])
+    if row.kind != "turn" or data.get("tool_trace_version") == TOOL_TRACE_VERSION:
+        return attempts
+    # Historical projections lacked side-effect checks. Keep observations and suppress old links.
+    links = {"failure_source", "failure_call_source", "recovery_method", "recovered_from"}
+    return [{key: value for key, value in attempt.items() if key not in links} for attempt in attempts]
+
+
 def search_text(row: ExperienceEpisode) -> str:
     data = row.trajectory or {}
     return " ".join([str(data.get("goal") or ""), row.outcome, str(data.get("result") or ""),
                      *(" ".join(str(a.get(k) or "") for k in ("tool", "result", "error_type", "error", "summary", "recovery_method"))
-                       for a in data.get("attempts", []))])
+                       for a in episode_attempts(row))])
 
 
 def index_fields(db: Session, row: ExperienceEpisode) -> dict[str, Any] | None:
@@ -163,7 +174,7 @@ def recall(db: Session, query: str, family: str, *, exclude_task: str | None = N
         score = scores[row.id] * (1 + 0.12 * (row.family == family) + 0.12 * (outcome == "verified_success"))
         items.append((score, row.id, {
             "kind": "episode", "id": row.id, "version": episode_version(row), "title": trace["goal"],
-            "text": json.dumps({"episode_id": row.id, "outcome": outcome, "attempts": trace["attempts"],
+            "text": json.dumps({"episode_id": row.id, "outcome": outcome, "attempts": episode_attempts(row),
                                 "result": trace["result"]}, ensure_ascii=False),
         }))
     return [item for _, _, item in sorted(items, key=lambda x: (-x[0], x[1]))[:2]]
@@ -193,6 +204,6 @@ class ReadExperienceEpisodeTool(DatabaseTool):
             })
         detail = episode_detail(db, row)
         return {key: detail[key] for key in ("id", "source_id", "kind", "outcome", "result_preview", "result_truncated")} | {
-            "attempts": (row.trajectory or {}).get("attempts", []),
+            "attempts": episode_attempts(row),
             "verification_event_id": row.refs.get("verification_event_id"),
         }

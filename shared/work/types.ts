@@ -79,6 +79,7 @@ export interface GoalStep {
   schedule?: Record<string, unknown> | null;
   trigger?: Record<string, unknown> | null;
   next_trigger_at?: string | null;
+  legacy_trigger_pending_migration?: boolean;
 }
 export interface Goal {
   summary: string;

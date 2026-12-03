@@ -32,18 +32,16 @@ def normalize_plan_times(
         if not isinstance(step, dict):
             continue
         old_step = old_steps.get(step.get("id"), {})
-        for key, fields in (("schedule", ("at",)), ("trigger", ("at", "start", "end"))):
-            rule = step.get(key)
-            if not isinstance(rule, dict) or rule == old_step.get(key):
-                continue
-            rule_zone = rule.setdefault("timezone", zone)
-            try:
-                ZoneInfo(rule_zone)
-            except (TypeError, ValueError, ZoneInfoNotFoundError) as error:
-                raise ValueError("invalid_goal_timezone") from error
-            for field in fields:
-                if rule.get(field):
-                    rule[field] = schedule_instant(rule[field], rule_zone).isoformat()
+        rule = step.get("schedule")
+        if not isinstance(rule, dict) or rule == old_step.get("schedule"):
+            continue
+        rule_zone = rule.setdefault("timezone", zone)
+        try:
+            ZoneInfo(rule_zone)
+        except (TypeError, ValueError, ZoneInfoNotFoundError) as error:
+            raise ValueError("invalid_goal_timezone") from error
+        if rule.get("at"):
+            rule["at"] = schedule_instant(rule["at"], rule_zone).isoformat()
     return result
 
 
@@ -147,22 +145,27 @@ class GoalSchedule(BaseModel):
 
 
 def next_occurrence(schedule: GoalSchedule | None, after: datetime) -> datetime | None:
-    """旧版 schedule 的下一次触发时间；统一委托给 TriggerRule 的排期实现。
-
-    日历计算只保留 next_time_trigger 一处，避免 once/weekly 两套实现漂移。
-    """
+    """Return the next occurrence of a legacy schedule backed by a time Watch."""
     if schedule is None:
         return None
+    zone = timezone_for(schedule.timezone)
+    moment = after.astimezone(zone)
     if schedule.kind == "once":
-        if parse_datetime(schedule.at) is None:
-            return None
-    elif schedule.weekday is None or not schedule.time:
+        target = parse_datetime(schedule.at)
+        return target if target is not None and target > moment else None
+    if schedule.weekday is None or not schedule.time:
         return None
-    return next_time_trigger(trigger_from_schedule(schedule), after)
+    clock = dtime.fromisoformat(schedule.time)
+    candidate = datetime.combine(moment.date(), clock, tzinfo=zone)
+    candidate += timedelta(days=(schedule.weekday - moment.weekday()) % 7)
+    if candidate <= moment:
+        candidate += timedelta(days=7)
+    until = parse_date(schedule.until)
+    return candidate if until is None or candidate.date() <= until else None
 
 
 class TriggerKind(StrEnum):
-    """步骤触发规则的五种形态（与 GoalSchedule 并存，schedule 视为旧写法）。"""
+    """Persisted kinds from the retired explicit GoalPlan trigger contract."""
 
     ONCE_AT = "once_at"
     RECURRING = "recurring"
@@ -176,7 +179,7 @@ class TriggerRule(BaseModel):
 
     与 GoalSchedule 的区别：schedule 只表达"一次性/每周"的时间点，
     TriggerRule 额外支持窗口条件、事件条件与受冷却约束的不定期跟进。
-    schedule 保留用于向后兼容，读取时由 trigger_of 统一转换。
+    显式规则只用于读取历史计划，旧 schedule 仍可创建定时 Watch。
     """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
@@ -234,58 +237,6 @@ class TriggerRule(BaseModel):
         return self
 
 
-def trigger_from_schedule(schedule: GoalSchedule | None) -> TriggerRule | None:
-    """把旧版 GoalSchedule 归一化成 TriggerRule；无计划返回 None。"""
-    if schedule is None:
-        return None
-    if schedule.kind == "once":
-        return TriggerRule(kind=TriggerKind.ONCE_AT, at=schedule.at, timezone=schedule.timezone)
-    return TriggerRule(
-        kind=TriggerKind.RECURRING,
-        frequency="weekly",
-        weekday=schedule.weekday,
-        time=schedule.time,
-        timezone=schedule.timezone,
-        until=schedule.until,
-    )
-
-
-def trigger_of(step: GoalStep) -> TriggerRule | None:
-    """返回步骤的生效触发规则：显式 trigger 优先，其次兼容旧 schedule。"""
-    return step.trigger if step.trigger is not None else trigger_from_schedule(step.schedule)
-
-
-def next_time_trigger(rule: TriggerRule | None, after: datetime) -> datetime | None:
-    """计算时间型规则在 after 之后的下一次触发；事件型规则返回 None。"""
-    if rule is None:
-        return None
-    zone = timezone_for(rule.timezone)
-    moment = after.astimezone(zone)
-    if rule.kind == TriggerKind.ONCE_AT:
-        target = parse_datetime(rule.at)
-        return target if target is not None and target > moment else None
-    if rule.kind == TriggerKind.WINDOW_ONCE:
-        start = parse_datetime(rule.start)
-        end = parse_datetime(rule.end)
-        if start is None or end is None:
-            return None
-        # 窗口内由扫描器按"条件是否满足"决定，不产生固定时间点。
-        return start if moment < start else None
-    if rule.kind == TriggerKind.RECURRING:
-        clock = dtime.fromisoformat(rule.time or "00:00")
-        candidate = datetime.combine(moment.date(), clock, tzinfo=zone)
-        if rule.frequency == "weekly":
-            delta = ((rule.weekday if rule.weekday is not None else 0) - moment.weekday()) % 7
-            candidate = candidate + timedelta(days=delta)
-        if candidate <= moment:
-            candidate = candidate + timedelta(days=7 if rule.frequency == "weekly" else 1)
-        until = parse_date(rule.until)
-        if until is not None and candidate.date() > until:
-            return None
-        return candidate
-    return None
-
-
 class GoalStep(BaseModel):
     """目标的一个可独立推进步骤；id 在目标内稳定，状态与证据随执行更新。"""
 
@@ -309,7 +260,7 @@ class GoalStep(BaseModel):
     # approval_required 步骤的人工审批时间；为空表示尚未审批。
     approved_at: str | None = None
 
-    # 触发规则（V50）：显式 trigger 优先，schedule 仅作旧写法兼容。
+    # trigger 仅保留历史。schedule 仍可登记定时 Watch。
     trigger: TriggerRule | None = None
     # 触发状态：幂等键、次数、冷却与频率窗口，全部随计划持久化，重启可恢复。
     trigger_count: int = Field(default=0, ge=0, le=10000)
@@ -450,7 +401,7 @@ def upcoming_steps(plan: GoalPlan) -> list[GoalStep]:
     return [
         step for step in plan.steps
         if step.status in {GoalStepStatus.PENDING.value, GoalStepStatus.WAITING_TIME.value}
-        and trigger_of(step) is not None
+        and step.trigger is None and step.schedule is not None
         and step.next_trigger_at is not None
     ]
 
@@ -488,7 +439,8 @@ def _step_brief(step: GoalStep) -> dict[str, Any]:
         "status": step.status.value if hasattr(step.status, "value") else step.status,
         "depends_on": list(step.depends_on),
         "acceptance": list(step.acceptance),
-        "next_trigger_at": step.next_trigger_at,
+        "next_trigger_at": step.next_trigger_at if step.trigger is None else None,
+        "legacy_trigger_pending_migration": step.trigger is not None and step.status not in FINISHED_STEP_STATES,
         "trigger": (
             step.trigger.kind.value if step.trigger is not None else None
         ),

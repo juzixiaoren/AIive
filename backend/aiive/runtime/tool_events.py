@@ -68,6 +68,7 @@ class ToolExecutionReceipt:
     execution_status: str = ""
     operation_id: str = ""
     error_type: str = ""
+    side_effect_started: bool | None = None
 
 
 def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
@@ -77,6 +78,7 @@ def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
     operation_id = ""
     error_type = ""
     unknown = False
+    side_effect_started = None
     if not is_error and content.startswith("{"):
         try:
             parsed = _json.loads(content)
@@ -85,6 +87,9 @@ def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
                 operation_id = str(parsed.get("operation_id", "") or "")
                 error_type = str(parsed.get("error_type", "") or "")
                 unknown = parsed.get("outcome_known") is False
+                started = parsed.get("side_effect_started")
+                if isinstance(started, bool):
+                    side_effect_started = started
                 if not parsed.get("ok", True):
                     is_error = True
         except (ValueError, TypeError):
@@ -101,6 +106,7 @@ def parse_tool_execution_receipt(content: str) -> ToolExecutionReceipt:
         execution_status=execution_status,
         operation_id=operation_id,
         error_type=error_type,
+        side_effect_started=side_effect_started,
     )
 
 
@@ -131,8 +137,10 @@ def summarize_tool_receipt(receipt: ToolExecutionReceipt) -> dict[str, Any]:
     """Bound the reusable portion of a receipt before output normalization."""
     payload = _receipt_json(receipt.content)
     view: dict[str, Any] = {}
+    if receipt.side_effect_started is not None:
+        view["side_effect_started"] = receipt.side_effect_started
     if receipt.execution_status in {"cancelled", "blocked", "denied", "validation_failed"}:
-        return {"status": "not_executed"}
+        return {"status": "not_executed", **view}
     if receipt.status in {"failed", "execution_unknown"}:
         code = receipt.error_type
         if re.fullmatch(r"[a-z][a-z0-9_]{0,47}", code):

@@ -27,11 +27,11 @@ def independent_key(episode: ExperienceEpisode) -> str:
 
 def tool_proof(db: Session, episode: ExperienceEpisode, signal: ExperienceSignal) -> dict[str, Any] | None:
     """Validate the captured pair from current Events. A naked success is never support."""
-    from aiive.experience.tool_trajectory import paired, recovery_link, summarize_attempt
+    from aiive.experience.tool_trajectory import clean_failure, paired, recovery_link, summarize_attempt
 
     details = signal.details
     if (episode.kind != "turn" or signal.episode_id != episode.id
-            or signal.kind not in {"tool_failure", "tool_recovery"} or details.get("source_type") != "event"):
+            or signal.kind not in {"tool_retry", "tool_recovery"} or details.get("source_type") != "event"):
         return None
     sources = details.get("source_event_ids") or []
     if not set(sources) <= set(episode.refs.get("event_ids", [])) or not references_visible(db, {"event": sources}):
@@ -44,21 +44,23 @@ def tool_proof(db: Session, episode: ExperienceEpisode, signal: ExperienceSignal
         return None
     proof = {"basis": "tool", "episode_id": episode.id, "source_id": event.id, "trace_source_id": event.id,
              "signal_id": signal.id, "outcome": signal.kind, "independent_key": independent_key(episode)}
-    if signal.kind == "tool_failure":
-        if attempt["result"] != "failed" or details.get("recovered") or set(sources) != {event.id, call.id}:
-            return None
-        return {**proof, "role": "refute", "signature": [attempt["tool"], attempt.get("error_type") or "execution_failed"],
-                "source_event_ids": sources}
     failure_id, original_id = details.get("failure_source"), details.get("failure_call_source")
     failure = db.get(Event, failure_id) if failure_id else None
     original = db.get(Event, original_id) if original_id else None
     earlier = summarize_attempt(failure) if failure is not None else None
     if (failure is None or original is None or earlier is None or earlier["result"] != "failed"
-            or attempt["result"] not in {"completed", "succeeded"}
             or set(sources) != {event.id, call.id, failure.id, original.id}
             or not recovery_link(failure, original, call, event)):
         return None
-    return {**proof, "role": "support", "source_event_ids": sources,
+    if signal.kind == "tool_recovery":
+        if attempt["result"] not in {"completed", "succeeded"}:
+            return None
+        role = "support"
+    else:
+        if not clean_failure(attempt, call):
+            return None
+        role = "refute"
+    return {**proof, "role": role, "source_event_ids": sources,
             "signature": [earlier["tool"], earlier.get("error_type") or "execution_failed", attempt["tool"]]}
 
 
@@ -325,7 +327,7 @@ def curate(db: Session, raw: Any, allowed: dict[str, dict[str, Any]]) -> Experie
                 return None
             route = next(iter(routes))
             counterexamples = [item for item in tool_refs if item["role"] == "refute"]
-            if any(tuple(item["signature"]) != route[:2] for item in counterexamples):
+            if any(tuple(item["signature"]) != route for item in counterexamples):
                 return None
             if kind == "playbook" and not counterexamples:
                 return None

@@ -216,6 +216,7 @@ export default function WorkDetail({
                   }
                 </p>
                 {step.note && <p>{step.note}</p>}
+                {step.legacy_trigger_pending_migration && <small>历史触发规则待迁移</small>}
                 {step.next_trigger_at && (
                   <small>
                     下次触发 {new Date(step.next_trigger_at).toLocaleString()}

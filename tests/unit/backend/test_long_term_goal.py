@@ -574,3 +574,34 @@ def test_modify_rejected_while_step_is_running(db_session) -> None:
     plan_after = GoalService(db_session).load_plan(stored)
     assert plan_after.revision == before_revision
     assert plan_after.step("resume").status == GoalStepStatus.READY.value
+
+
+def test_goal_api_preserves_retired_triggers_without_scheduling_them(db_session):
+    rule = {"kind": "event_condition", "event_types": ["task_completed"], "match": {"key": "value"}}
+    task = _propose(db_session, _thread(db_session), _plan(steps=[{
+        "id": "legacy", "title": "历史步骤", "trigger": rule,
+    }]))
+    client = _client(db_session)
+    url = f"/api/agent-tasks/{task.id}"
+    confirmed = client.post(f"{url}/goal/confirm")
+    assert confirmed.status_code == 200
+    assert confirmed.json()["plan"]["blocked_reason"] == "legacy_goal_trigger_pending_migration"
+    get = client.get(f"{url}/work-view").json()["goal"]["steps"][0]
+    assert get["legacy_trigger_pending_migration"] and get["next_trigger_at"] is None
+
+    for change in ({"id": "legacy", "trigger": {**rule, "event_types": ["task_cancelled"]}},
+                   {"id": "legacy", "trigger": None},
+                   {"id": "new", "title": "New step", "trigger": rule}):
+        response = client.post(f"{url}/goal/modify", json={"steps": [change]})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "legacy_goal_trigger_pending_migration"
+    modified = client.post(f"{url}/goal/modify", json={"steps": [{"id": "legacy", "title": "保留历史规则"}]})
+    assert modified.status_code == 200
+    assert modified.json()["plan"]["steps"][0]["trigger"]["match"] == rule["match"]
+    assert not _active_watches(db_session, task.id)
+    assert not _jobs(db_session, task.id)
+
+    replaced = client.post(f"{url}/goal/modify", json={"steps": [{"id": "manual", "title": "用户重新安排"}]})
+    assert replaced.status_code == 200
+    assert replaced.json()["plan"]["blocked_reason"] == ""
+    assert replaced.json()["plan"]["current_step_id"] == "manual"
