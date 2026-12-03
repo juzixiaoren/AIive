@@ -37,7 +37,7 @@ class TaskPolicyEngine:
     ) -> ActionPolicyDecision:
         if registration is None:
             return ActionPolicyDecision("block", "unknown_capability")
-        issues = scope.validate_arguments(capability_id, arguments)
+        issues = scope.validate_arguments(capability_id, arguments, path_parameters=registration.definition.path_parameters)
         if issues:
             return ActionPolicyDecision("block", ";".join(issues))
         safety = registration.safety

@@ -90,7 +90,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
                     "scope": {"allowed_roots": [str(source)], "allow_network": not deps.is_dir()},
                     "workspace_requests": [{"resource": "git_repository", "root": str(source),
                                             "isolation": "git_worktree", "access": "read_write"}]},
-        budgets={"max_actions_per_run": 24}, enqueue=False,
+        enqueue=False,
     )
     steps = [
         _call("run_shell", command="git grep -l 'def build_stable_contract' -- backend/aiive/runtime"),
@@ -122,7 +122,12 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
             return super().invoke(messages, **kwargs)
 
     worker = TaskAgentExecutor(db_session, chat_model=UseInstalledDependencies(steps))
-    result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
+    runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
+    result = runtime.run(task.id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
     assert result["status"] == "succeeded", (result, [
         (row.capability_id, row.status, row.error_message) for row in actions

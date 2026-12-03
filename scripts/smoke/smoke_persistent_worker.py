@@ -30,7 +30,7 @@ def main() -> None:
 Use a normal LLM Worker. Do not select any initial Skill or run the work in chat.
 I authorize public network access and access to {workspace}; no secrets.
 Set allowed_roots to [{workspace}] and allow_network to true.
-Set budgets to max_model_calls=80, max_actions=48, max_actions_per_run=16, max_runs=16, max_total_tokens={max_tokens}.
+Set budgets to max_model_calls=80, max_actions=48, max_total_tokens={max_tokens}.
 Include this workspace request: resource={resource}, root={workspace}, isolation={isolation}, access={scope}.
 Worker acceptance criteria:
 1. Discover and load the web research Skill at runtime, then discover a search or web fetch tool.

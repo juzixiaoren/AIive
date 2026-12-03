@@ -1,7 +1,6 @@
 import path from "node:path";
 
 
-const PATH_FIELDS = new Set(["path", "source", "destination", "cwd", "file_path", "target_file"]);
 const READ_ONLY_CAPABILITIES = new Set([
   "desktop_system_info", "desktop_fs_stat", "desktop_fs_list", "desktop_fs_search",
   "desktop_fs_read_text", "desktop_fs_read_binary",
@@ -17,13 +16,20 @@ function within(candidate, root) {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
+function pathOperands(request) {
+  if (!Array.isArray(request.path_parameters)) throw new Error("scope_path_definition_required");
+  return request.path_parameters.flatMap((name) => {
+    const value = request.params?.[name];
+    return typeof value === "string" && value ? [[name, value]] : [];
+  });
+}
+
 export function assertTaskScope(request) {
   const scope = request.scope && typeof request.scope === "object" ? request.scope : {};
   const capabilities = new Set(Array.isArray(scope.allowed_capabilities) ? scope.allowed_capabilities : []);
   if (scope.capability_policy !== "unified" && !capabilities.has(request.capability_id)) throw new Error("scope_capability_denied");
   const roots = (Array.isArray(scope.allowed_roots) ? scope.allowed_roots : []).map(normalized);
-  for (const [name, value] of Object.entries(request.params || {})) {
-    if (!PATH_FIELDS.has(name) || typeof value !== "string" || !value) continue;
+  for (const [name, value] of pathOperands(request)) {
     const candidate = normalized(value);
     if (roots.length === 0 || !roots.some((root) => within(candidate, root))) {
       throw new Error(`scope_path_denied:${name}`);
@@ -43,8 +49,7 @@ export async function assertResolvedPathScope(request, fs) {
     try { roots.push(normalized(await fs.realpath(lexical))); }
     catch { roots.push(lexical); }
   }
-  for (const [name, value] of Object.entries(request.params || {})) {
-    if (!PATH_FIELDS.has(name) || typeof value !== "string" || !value) continue;
+  for (const [name, value] of pathOperands(request)) {
     const lexical = normalized(value);
     let resolved;
     try { resolved = normalized(await fs.realpath(lexical)); }
@@ -71,9 +76,8 @@ export async function assertResolvedPathScope(request, fs) {
 export async function assertPreconditions(request, fs, crypto) {
   const preconditions = request.preconditions && typeof request.preconditions === "object"
     ? request.preconditions : {};
-  const rawTarget = typeof request.params?.path === "string"
-    ? request.params.path
-    : typeof request.params?.source === "string" ? request.params.source : null;
+  if (!Object.keys(preconditions).length && !request.params?.expected_sha256) return;
+  const rawTarget = pathOperands(request)[0]?.[1];
   const target = rawTarget ? path.resolve(rawTarget) : null;
   if (!target) {
     if (Object.keys(preconditions).length) throw new Error("precondition_path_required");
@@ -130,9 +134,7 @@ export class NodeResourceLeaseManager {
   keys(request) {
     const keys = [];
     if (!READ_ONLY_CAPABILITIES.has(request.capability_id)) {
-      for (const [name, value] of Object.entries(request.params || {})) {
-        if (PATH_FIELDS.has(name) && typeof value === "string" && value) keys.push(`path:${normalized(value)}`);
-      }
+      for (const [, value] of pathOperands(request)) keys.push(`path:${normalized(value)}`);
     }
     if (/(gui|foreground|screen|keyboard|mouse)/.test(request.capability_id)) keys.push("gui:foreground");
     return [...new Set(keys)].sort();

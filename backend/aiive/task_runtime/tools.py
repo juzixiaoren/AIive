@@ -372,7 +372,8 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "delegate_task",
-        "创建可跨会话、审批和重启持续执行的任务。需要持久化、后台执行、隔离资源或等待唤醒时可使用。",
+        "创建可跨会话、审批和重启持续执行的任务。需要持久化、后台执行、隔离资源或等待唤醒时可使用。"
+        "仅在任务创建者明确要求时传入 budgets。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1},
             "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},

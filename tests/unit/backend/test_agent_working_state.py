@@ -68,24 +68,24 @@ def test_agent_changes_optional_plan_and_resumes_after_timed_wait(db_session):
 
 def test_periodic_quota_rollover_and_failed_task_can_resume(db_session, monkeypatch):
     now = utcnow()
-    task = _task(db_session, _thread(db_session), budgets={"max_runs": 1})
-    task.usage = {**task.usage, "runs": 1}
+    task = _task(db_session, _thread(db_session), budgets={"max_model_calls": 1, "period": "day"})
+    task.usage = {**task.usage, "model_calls": 1}
     runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent())
-    assert runtime.run(task.id)["reason"] == "run_budget_exhausted"
+    assert runtime.run(task.id)["reason"] == "model_call_budget_exhausted"
     wake = now + timedelta(days=1)
     monkeypatch.setattr("aiive.task_runtime.runtime.utcnow", lambda: wake)
     monkeypatch.setattr("aiive.task_runtime.repository.utcnow", lambda: wake)
     assert WatcherService(db_session).poll_due(now=wake) == 1
     model = SequenceAgent(ActionProposal(decision="finish", report_status="failed", summary="attempt failed"))
     assert PersistentTaskRuntime(db_session, agent_executor=model).run(task.id)["status"] == "failed"
-    assert task.usage["runs"] == 2
+    assert task.usage["model_calls"] == 2
     repo = TaskRepository(db_session)
     with pytest.raises(ValueError, match="task_version_changed"):
         repo.resume(task.id, task.version - 1, [])
-    repo.resume(task.id, task.version, [], {"max_runs": 2})
+    repo.resume(task.id, task.version, [], {"max_model_calls": 3})
     model = SequenceAgent(ActionProposal(decision="finish", summary="second attempt worked"))
     assert PersistentTaskRuntime(db_session, agent_executor=model).run(task.id)["status"] == "succeeded"
-    assert task.usage["runs"] == 3
+    assert task.usage["model_calls"] == 3
 
 
 @pytest.fixture

@@ -143,7 +143,7 @@ class TaskApprovalService:
 
         expected_hash = _approval_hash(action, expires or now, str(approval.checkpoint_id or ""))
         prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments or {}, workspace_id=action.workspace_id)
-        precondition_issues = CapabilityBroker.validate_preconditions(action)
+        precondition_issues = CapabilityBroker.validate_preconditions(action, prepared)
         integrity_ok = (
             action.arguments_hash == approval.tool_args_hash
             and hashlib.sha256(canonical_json(action.arguments or {}).encode("utf-8")).hexdigest()

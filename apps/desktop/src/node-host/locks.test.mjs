@@ -5,7 +5,7 @@ import { assertTaskScope } from "./locks.mjs";
 
 test("unified capability policy retains path and environment restrictions", () => {
   const root = path.resolve("workspace");
-  const request = { capability_id: "desktop_exec", scope: { capability_policy: "unified", allowed_capabilities: [], allowed_roots: [root] }, params: { cwd: root } };
+  const request = { capability_id: "desktop_exec", path_parameters: ["cwd"], scope: { capability_policy: "unified", allowed_capabilities: [], allowed_roots: [root] }, params: { cwd: root } };
   assert.doesNotThrow(() => assertTaskScope(request));
   assert.throws(() => assertTaskScope({ ...request, params: { cwd: path.dirname(root) } }), /scope_path_denied/);
   assert.throws(() => assertTaskScope({ ...request, params: { cwd: root, env: { TOKEN: "x" } } }), /scope_secret_environment_denied/);

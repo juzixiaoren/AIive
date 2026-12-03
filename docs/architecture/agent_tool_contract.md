@@ -18,7 +18,7 @@ DeepSeek 在带工具的请求中遇到缺失推理字段的 Thinking 历史、�
 
 ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包括 MCP/Desktop 原始定义）优先；否则从已有 Pydantic 参数模型、handler 类型注解和 parameters 元数据派生 Canonical JSON Schema。领域模型的 `model_json_schema()` 可作为嵌套字段来源，本地 `$defs` 引用随包装提升到根节点。
 
-`delegate_task.budgets` 复用 TaskBudget，保留额外字段禁止、类型、默认值和约束；没有 `max_steps` 别名。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性与执行节点。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
+`delegate_task.budgets` 复用 TaskBudget，校验创建者明确提供的上限，省略预算时允许任务按需执行。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性、可信路径参数与执行节点。MCP 的第三方 Schema 仅提供参数校验契约。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
 
 统一 `validate_tool_params` 使用 Draft 2020-12；整数严格检查，不转换字符串，也不把 bool/float 当成整数。错误只返回路径、期望约束和实际值类型。default 是 Schema 注释，handler 与领域模型继续应用原有默认值。
 

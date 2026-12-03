@@ -335,3 +335,55 @@ def test_lock_rejects_tampered_artifact_and_non_registry_dependencies(tmp_path):
     entries["node_modules/clock"]["integrity"] = "sha512-" + "B" * 86 + "=="
     with pytest.raises(ValueError, match="integrity changed"):
         check()
+
+
+@pytest.mark.parametrize("fail_ci", [False, True])
+def test_install_reports_npm_phases_even_when_ci_fails(db_session, monkeypatch, tmp_path, resolved_npm, fail_ci):
+    import json
+    import os
+    from subprocess import CompletedProcess
+
+    npm = tmp_path / "npm"
+    cli = tmp_path / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(installer_mod.shutil, "which", lambda tool: str(tmp_path / "node") if tool == "node" else str(npm))
+    tarball = "https://registry.npmjs.org/test-server/-/test-server-1.0.0.tgz"
+    import base64
+
+    integrity = "sha512-" + base64.b64encode(bytes(64)).decode()
+    import dataclasses
+
+    resolve = installer_mod.community.npm_candidate
+    monkeypatch.setattr(installer_mod.community, "npm_candidate", lambda name, version: dataclasses.replace(
+        resolve(name, version), integrity=integrity, artifact_url=tarball, bin_name="test-server",
+    ))
+
+    def run(argv, **kwargs):
+        sandbox = installer_mod.Path(kwargs["cwd"])
+        action = argv[2] if os.name == "nt" else argv[1]
+        if action == "install":
+            (sandbox / "package-lock.json").write_text(json.dumps({
+                "packages": {"node_modules/test-server": {
+                    "version": "1.0.0", "integrity": integrity, "resolved": tarball,
+                }},
+            }), encoding="utf-8")
+        elif fail_ci:
+            return CompletedProcess(argv, 1, "", "install failed")
+        else:
+            package = sandbox / "node_modules" / "test-server"
+            package.mkdir(parents=True)
+            (package / "package.json").write_text(json.dumps({
+                "name": "test-server", "version": "1.0.0", "bin": {"test-server": "index.js"},
+            }), encoding="utf-8")
+            (package / "index.js").touch()
+        return CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(installer_mod.subprocess, "run", run)
+    result = install_sandbox(db_session, "test-server", "npm:test-server", "1.0.0", "stdio", ["echo"], {})
+    assert result["ok"] is not fail_ci
+    expected = {"npm_metadata", "lock_resolution", "lock_validation", "npm_ci", "total"}
+    if not fail_ci:
+        expected.add("bin_resolution")
+    assert result["timings_ms"].keys() == expected
+    assert all(0 <= elapsed <= result["timings_ms"]["total"] for elapsed in result["timings_ms"].values())

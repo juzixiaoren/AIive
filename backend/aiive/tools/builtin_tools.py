@@ -415,7 +415,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "launch_args": {"type": "list", "description": "例如 filesystem MCP 的允许根目录"},
              "env_keys": {"type": "list", "description": "只传 required_env 中已获授权的环境变量名"},
          }, "high", True, False),
-        ("manage_mcp_capability", ManageMcpCapabilityTool, "按 capability_id 验证、启用或停用已安装的 MCP。",
+        ("manage_mcp_capability", ManageMcpCapabilityTool, "按 capability_id 验证 MCP 协议启动和工具发现，或启用、停用已安装的 MCP。业务结果通过正常工具调用核验。",
          {"capability_id": {"type": "str", "required": True}, "action": {"type": "str", "enum": ["verify", "enable", "disable"], "required": True}}, "high", True, False),
         ("plan_capability", PlanCapabilityTool, "搜索 MCP 候选并生成风险与安装计划。",
          {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
@@ -493,6 +493,11 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "publish_task_pr": "externally_reconcilable",
     }
     network_capabilities = {"web_search", "fetch_web_page", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
+    path_parameters = {
+        **dict.fromkeys(("read_file", "edit_file", "write_file", "read_text_file", "safe_delete"), ("path",)),
+        **dict.fromkeys(("read_document", "ingest_document"), ("file_path",)),
+        "run_shell": ("cwd",),
+    }
     for cap_id, tool_type, desc, params, risk, writes_ext, can_del in tools:
         safety = _build_safety(
             cap_id, risk_level=risk,
@@ -515,6 +520,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             safety = replace(safety, timeout_seconds=MAX_WAIT_SECONDS + 10)
         tool = tool_type(ToolDefinition(
             safety=safety, description=desc, parameters=params, discovery=builtin_discovery(cap_id),
+            path_parameters=path_parameters.get(cap_id, ()),
             cancellation_policy=CancellationPolicy.TRANSACTIONAL if issubclass(tool_type, DatabaseTool)
             else CancellationPolicy.COOPERATIVE if cap_id in {"run_shell", "shell_session"} else CancellationPolicy.NONE,
         ))

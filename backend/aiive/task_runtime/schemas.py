@@ -1,12 +1,12 @@
 """Persistent Task 的稳定 API、事件和 Agent 输出契约。"""
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from aiive.config import WORKER_BUDGET_LIMITS, settings
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
 
 ReportNote = Annotated[str, Field(min_length=1, max_length=500)]
@@ -68,59 +68,53 @@ class ActionStatus(StrEnum):
 
 
 class TaskBudget(BaseModel):
-    """新任务的 Worker 预算。省略预算、空对象或字段为 null 时使用服务器默认值。"""
+    """任务创建者明确提供的资源上限。省略或传空对象表示无任务级预算。"""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
-    period: Literal["day", "lifetime"] = Field(default="day", description="UTC 配额周期；美元费用和绝对截止时间始终覆盖整个任务。")
-    max_runs: int | None = Field(
-        default=settings.aiive_worker_default_max_runs, ge=1, le=WORKER_BUDGET_LIMITS["max_runs"],
-        description="配额周期内执行 Run 上限。等待后恢复或拆批可能开启新 Run；仅成稿的 Run 不计。",
+    period: Literal["day", "lifetime"] | None = Field(
+        default=None, description="计数预算省略周期时累计整个任务；day 使用 UTC 日窗口。",
     )
     max_model_calls: int | None = Field(
-        default=settings.aiive_worker_default_max_model_calls, ge=1, le=WORKER_BUDGET_LIMITS["max_model_calls"],
-        description="周期内 Worker 决策模型调用上限，包含能力发现与格式纠错调用，不含独立成稿。",
-    )
-    max_actions: int | None = Field(
-        default=settings.aiive_worker_default_max_actions, ge=1, le=WORKER_BUDGET_LIMITS["max_actions"],
-        description="周期内创建的 Action 上限，含随后被拦截或进入审批的 Action；续跑可执行已创建的 Action。",
-    )
-    max_actions_per_run: int | None = Field(
-        default=settings.aiive_worker_default_max_actions_per_run, ge=1, le=WORKER_BUDGET_LIMITS["max_actions_per_run"],
-        description="单次 Run 的 Action 批大小上限；本轮能力发现也占一个批位置。周期内 Action 上限见 max_actions。",
-    )
-    max_tool_failures: int | None = Field(
-        default=None, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"],
-        description="周期内工具执行失败次数上限；审批等待、取消、前置条件失效和执行结果未知不计入。",
+        default=None, ge=0, description="模型调用上限，含决策、格式纠错及最终报告。",
     )
     max_total_tokens: int | None = Field(
-        default=settings.aiive_worker_default_max_total_tokens or max(
-            1000, min(2 * settings.aiive_llm_context_window, WORKER_BUDGET_LIMITS["max_total_tokens"]),
-        ), ge=1000, le=WORKER_BUDGET_LIMITS["max_total_tokens"],
-        description="Worker 决策模型周期内输入加输出 Token 上限，含纠错；独立成稿单独计量。",
+        default=None, ge=0, description="模型输入及输出 Token 上限，含最终报告。",
     )
-    max_wall_time_seconds: int | None = Field(
-        default=settings.aiive_worker_default_max_wall_time_seconds, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"],
-        description="单次 Run 的执行时间上限；在 Worker 执行检查点生效。",
+    max_actions: int | None = Field(
+        default=None, ge=0, description="新建 Action 上限，含随后被拦截或进入审批的 Action。",
+    )
+    max_tool_failures: int | None = Field(
+        default=None, ge=0, description="工具执行失败次数上限，拦截、取消和结果未知不计入。",
     )
     max_cost_usd: float | None = Field(
-        default=None, ge=0.01, le=1_000_000,
-        description="Worker 决策模型的估算美元费用上限，须配置输入与输出 Token 单价；不含第三方工具及独立成稿的费用。省略时不设美元上限。",
+        default=None, ge=0, allow_inf_nan=False, description="任务累计模型费用上限，含报告。须配置模型单价。",
     )
     deadline_at: str | None = Field(
-        default=None, description="可选的 ISO 8601 绝对截止时间，无时区按 UTC；与经过秒数上限同时生效，省略时不设绝对截止时间。",
+        default=None, description="ISO 8601 绝对截止时间，无时区按 UTC。",
     )
+
+    @model_validator(mode="after")
+    def validate_period_and_deadline(self) -> Self:
+        if self.period is not None and all(value is None for value in (
+            self.max_model_calls, self.max_total_tokens, self.max_actions, self.max_tool_failures,
+        )):
+            raise ValueError("budget_period_requires_counter")
+        if self.deadline_at is not None:
+            datetime.fromisoformat(self.deadline_at.replace("Z", "+00:00"))
+        return self
 
     @classmethod
     def for_new_task(cls, supplied: dict[str, Any] | None) -> "TaskBudget":
-        return cls.model_validate({key: value for key, value in (supplied or {}).items()
-                                   if value is not None or key not in cls.model_fields})
+        return cls.model_validate(supplied or {})
+
+    def to_stored(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude_none=True)
 
     @classmethod
     def from_stored(cls, stored: dict[str, Any] | None) -> "TaskBudget":
-        # Persisted budgets were validated at creation, including limits accepted by older versions.
-        values: dict[str, Any] = dict.fromkeys(cls.model_fields) | {"max_actions_per_run": 8, "period": "lifetime"} | (stored or {})
-        return cls.model_construct(**values)
+        # Keep historical records intact and interpret only the current fields.
+        return cls.model_construct(**{key: val for key, val in (stored or {}).items() if key in cls.model_fields})
 
 
 class TaskScopeModel(BaseModel):

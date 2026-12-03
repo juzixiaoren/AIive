@@ -94,6 +94,7 @@ class ToolDefinition:
     input_schema: dict[str, Any] | None = None
     # local 为后端进程内 handler；desktop_node 为绑定到单个在线 Electron 节点的
     # 远端 handler。后者由 Desktop WebSocket 调度，不进入服务端 Outbox 执行器。
+    path_parameters: tuple[str, ...] = ()
     executor_kind: str = "local"
     executor_node_id: str = ""
     cancellation_policy: CancellationPolicy = CancellationPolicy.NONE
@@ -158,6 +159,8 @@ class ToolRegistry:
             "idempotent": reg.definition.idempotent,
             "supports_reconciliation": reg.definition.supports_reconciliation,
         }
+        if reg.definition.path_parameters:
+            safety_payload["path_parameters"] = list(reg.definition.path_parameters)
         reg = reg.with_definition(replace(
             reg.definition,
             input_schema=effective_schema,

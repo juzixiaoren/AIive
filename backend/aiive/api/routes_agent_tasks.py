@@ -35,7 +35,7 @@ class CreateAgentTaskRequest(BaseModel):
     source_turn_record_id: str | None = None
     target_node_id: str | None = None
     task_brief: dict[str, Any] = Field(default_factory=dict)
-    budgets: dict[str, Any] | None = None
+    budgets: dict[str, Any] | None = Field(default=None, description="省略、null 或 {} 表示不设任务预算。")
     priority: int = Field(default=50, ge=0, le=100)
 
 
@@ -249,7 +249,7 @@ class ResumeTaskRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     version: int = Field(ge=1)
     confirmations: list[str] = Field(default_factory=list, max_length=64)
-    budgets: dict[str, Any] | None = None
+    budgets: dict[str, Any] | None = Field(default=None, description="省略或 null 保留预算，{} 清除预算，非空对象完整替换。")
 
 
 @router.post("/{task_id}/resume")

@@ -71,6 +71,20 @@ test("timeline requests fit the server pagination contract", async () => {
   });
   await client.timeline("task", 42);
 });
+test("resuming with an empty budget sends an explicit clear", async () => {
+  const bodies = [];
+  const api = new WorkClient(async (path, init) => {
+    assert.equal(path, "agent-tasks/a%2Fb/resume");
+    bodies.push(JSON.parse(init.body));
+    return json({});
+  });
+  await api.resume("a/b", 7, []);
+  await api.resume("a/b", 7, [], {});
+  assert.deepEqual(bodies, [
+    { version: 7, confirmations: [] },
+    { version: 7, confirmations: [], budgets: {} },
+  ]);
+});
 const view = (id) => ({
   task: { task_id: id },
   timeline: [{ id: "1", sequence: 1, title: "old" }],

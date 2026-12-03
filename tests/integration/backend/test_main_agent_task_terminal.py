@@ -75,7 +75,7 @@ class ReportReviewer:
         for view in selected:
             assert view["goal"].startswith("原始目标")
             assert view["acceptance_criteria"] == ["报告清楚说明交付结果"]
-            assert view["usage"]["model_calls"] == 1 and view["budgets"]["max_runs"] > 0
+            assert view["usage"]["model_calls"] == 1 and view["budgets"] == {}
         self.reports.append(selected)
         return AIMessage(content="\n".join(
             f"{view['status']} | {view['report']['summary']} | {view['report']['unresolved']}" for view in selected

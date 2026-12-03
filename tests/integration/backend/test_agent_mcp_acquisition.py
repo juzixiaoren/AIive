@@ -108,7 +108,7 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
 
     def run(steps):
         task = _task(db, thread, goal="Acquire a stdio echo capability",
-                     task_brief={"scope": {"allow_network": True}}, budgets={"max_actions_per_run": 30})
+                     task_brief={"scope": {"allow_network": True}})
         cursor = 0
 
         def decide(messages, tools=None, **kwargs):
@@ -140,9 +140,12 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
 
         worker = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(decide)))
         result = worker.run(task.id)
-        while result["status"] == "blocked_approval":
-            assert TaskApprovalService(db).decide(result["approval_id"], "approve")["ok"]
-            db.commit()
+        for _ in range(8):
+            if not result.get("continued") and result["status"] != "blocked_approval":
+                break
+            if result["status"] == "blocked_approval":
+                assert TaskApprovalService(db).decide(result["approval_id"], "approve")["ok"]
+                db.commit()
             result = worker.run(task.id)
         assert result["status"] == "succeeded", result
         return task
@@ -154,6 +157,10 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
     assert Path(cap.definition["launch"]["entry_js"]).is_file()
     assert Path(cap.definition["launch"]["entry_js"]).is_relative_to(installer.SANDBOX_ROOT)
     assert [a.status for a in db.query(AgentAction).filter_by(task_id=task.id)] == ["succeeded"] * 4
+    install = db.query(AgentAction).filter_by(task_id=task.id, capability_id="install_mcp_sandbox").one()
+    assert _result(db, install)["timings_ms"].keys() == {
+        "npm_metadata", "lock_resolution", "lock_validation", "npm_ci", "bin_resolution", "total",
+    }
     tool = bootstrap.registered_tool_ids(cap)[0]
     registry._registry = None
     runtime_client._runtime_client = None

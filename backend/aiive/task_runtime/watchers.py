@@ -103,6 +103,8 @@ class WatcherService:
 
         from aiive.control.capability_broker import CapabilityBroker
         from aiive.desktop.connection_manager import DesktopDispatchError, desktop_connection_manager
+        from aiive.task_runtime.budget import deadline_exceeded
+        from aiive.task_runtime.schemas import TaskBudget
         from aiive.worker.job_source_guard import task_sources_visible
 
         node_id = config["node_id"]
@@ -116,6 +118,8 @@ class WatcherService:
             raise ValueError(prepared.decision.reason)
         if prepared.registration.executor_node_id != node_id:
             raise ValueError("desktop_watch_node_changed")
+        if deadline_exceeded(TaskBudget.from_stored(task.budgets), utcnow()):
+            raise ValueError("deadline_exceeded")
         identity = str(uuid.uuid4())
         try:
             result = desktop_connection_manager.dispatch_action_sync(

@@ -95,7 +95,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
         task_brief={"scope": {"allowed_roots": [str(source)], "env": {"AIIVE_TEST_WORKSPACE": "active"}},
                     "workspace_requests": [{"resource": "git_repository" if git else "directory", "root": str(source),
                                             "isolation": "git_worktree" if git else "snapshot", "access": "read_write"}]},
-        budgets={"max_actions_per_run": 16}, enqueue=False,
+        enqueue=False,
     )
     steps = [
         _call("run_shell", command="python -m pytest -q test_probe.py"),
@@ -107,7 +107,12 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
         ("task_finish", {"summary": "Tests passed."}),
     ]
     worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps))
-    result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
+    runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
+    result = runtime.run(task.id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task.id)
     assert result["status"] == "succeeded", result
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
     assert [row.status for row in actions] == ["failed", *["succeeded"] * 5], [
@@ -189,7 +194,7 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
-    assert model.decisions == (4 if recovers else 3) and model.reports == 1
+    assert model.decisions == (4 if recovers else 3) and model.reports == (1 if recovers else 0)
     assert result["status"] == ("succeeded" if recovers else "partial"), result
     if recovers:
         assert [action.capability_id for action in actions] == ["read_file"]
@@ -213,7 +218,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
         thread_id=thread.id, goal="Wait for shell output",
         task_brief={"scope": {"allowed_roots": [str(source)]},
                     "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}]},
-        budgets={"max_actions_per_run": 24}, enqueue=False,
+        enqueue=False,
     )
     command = "printf begin; sleep 2; printf end; printf err >&2; sleep 1; exit 7"
     if cancel:
@@ -257,10 +262,42 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
                           ("task_finish", {"summary": "Observed exit."})])
     before = time.monotonic()
     worker = TaskAgentExecutor(db_session, chat_model=model)
-    result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
+    runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
+    result = runtime.run(task.id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task.id)
     assert result["status"] == "succeeded", result
     assert "".join(stdout) == ("begin" if cancel else "beginend")
     assert "".join(stderr) == ("" if cancel else "err")
     assert stdout[0] == "begin"
     assert task.usage["discovery_steps"] == 2
     assert model.decisions - task.usage["discovery_steps"] <= 6 and time.monotonic() - before < 30
+
+
+def test_workspace_reaper_keeps_blocked_task_without_deadline_and_reaps_terminal(db_session, tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from aiive.config import settings
+    from aiive.db.models import Thread
+    from aiive.task_runtime import workspace
+    from aiive.task_runtime.repository import TaskRepository, utcnow
+
+    db_session.add(thread := Thread(title="Workspace retention"))
+    db_session.flush()
+    repo = TaskRepository(db_session)
+    blocked = repo.create_task(thread_id=thread.id, goal="Await user response", enqueue=False)
+    repo.transition_task(blocked, "blocked_user")
+    blocked.budgets = {"max_wall_time_seconds": 1800}
+    blocked.created_at = utcnow() - timedelta(days=10)
+    terminal = repo.create_task(thread_id=thread.id, goal="Already completed", enqueue=False)
+    repo.cancel_task(terminal.id)
+    terminal.completed_at = utcnow() - timedelta(days=settings.aiive_coding_workspace_retention_days + 1)
+    for task in (blocked, terminal):
+        (tmp_path / task.id).mkdir()
+    monkeypatch.setattr(workspace, "data_path", lambda *_: tmp_path)
+    monkeypatch.setattr(workspace, "_last_scan", 0)
+    workspace.reap_workspaces(db_session)
+    assert blocked.status == "blocked_user" and (tmp_path / blocked.id).is_dir()
+    assert not (tmp_path / terminal.id).exists()

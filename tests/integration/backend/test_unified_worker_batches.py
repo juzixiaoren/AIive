@@ -176,10 +176,13 @@ def test_invalid_or_over_budget_batch_never_dispatches_any_members(db_session, t
     first = call("write_file", path="never.txt", content="never")
     second = call("write_file", path="also-never.txt", content="never")
     mixed = [first, *FINISH]
-    result = runtime(db_session, *describe("write_file"), mixed, [first, second], FINISH).run(task.id)
-    assert result["status"] == "succeeded"
+    worker = runtime(db_session, *describe("write_file"), mixed, [first, second], FINISH)
+    result = worker.run(task.id)
+    assert result["status"] == "blocked_user" and result["reason"] == "action_budget_exhausted"
     assert not actions(db_session, task.id)
     assert list(tmp_path.iterdir()) == []
+    TaskRepository(db_session).resume(task.id, task.version, [], {})
+    assert worker.run(task.id)["status"] == "succeeded"
 
 
 def test_late_invalid_arguments_do_not_allow_earlier_write(db_session, tmp_path):

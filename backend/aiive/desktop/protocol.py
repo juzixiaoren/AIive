@@ -28,6 +28,7 @@ class DesktopDispatchPhase(StrEnum):
 class DesktopCapabilityDefinition:
     description: str = ""
     input_schema: dict[str, Any] | None = None
+    path_parameters: tuple[str, ...] = ()
     risk_level: str = "low"
     requires_confirmation: bool = False
     writes_external_world: bool = False
@@ -56,12 +57,14 @@ _HASH = {"type": "string"}
 # Node 只声明“支持哪些能力及参数 schema”；安全属性由服务器决定。
 DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
     "desktop_fs_search": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="递归查找文件名，或用 mode=content 按字面量搜索各语言 UTF-8 文本，返回文件、行号和片段。注意 skipped、unreadable 和 truncated。",
         input_schema=_object({"path": _PATH, "query": {"type": "string", "minLength": 1},
                               "mode": {"type": "string", "enum": ["name", "content"], "default": "name"},
                               "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 80}}, ("path", "query")),
     ),
     "desktop_fs_deliver": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="将目标电脑指定的单个文件交付到当前任务的工作中心，可供用户下载，最大 1 MiB。",
         input_schema=_object({"path": _PATH}, ("path",)), writes_external_world=True,
         requires_confirmation=True, risk_level="high",
@@ -70,10 +73,12 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         description="读取目标电脑的系统信息。", input_schema=_object(), resource_kind="system",
     ),
     "desktop_fs_stat": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="读取目标电脑文件或目录的元数据。",
         input_schema=_object({"path": _PATH}, ("path",)),
     ),
     "desktop_fs_list": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="有界列出目标电脑目录。",
         input_schema=_object({
             "path": _PATH,
@@ -81,6 +86,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         }, ("path",)),
     ),
     "desktop_fs_read_text": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="按偏移有界读取目标电脑 UTF-8 文本。",
         input_schema=_object({
             "path": _PATH,
@@ -89,6 +95,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         }, ("path",)),
     ),
     "desktop_fs_read_binary": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="按偏移有界读取目标电脑二进制文件并返回 Base64。",
         input_schema=_object({
             "path": _PATH,
@@ -97,6 +104,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         }, ("path",)),
     ),
     "desktop_fs_write_text": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="在目标电脑原子写入 UTF-8 文本。",
         input_schema=_object({
             "path": _PATH, "content": {"type": "string"}, "expected_sha256": _HASH,
@@ -105,6 +113,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_write_binary": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="在目标电脑原子写入 Base64 二进制内容。",
         input_schema=_object({
             "path": _PATH, "content_base64": {"type": "string"}, "expected_sha256": _HASH,
@@ -113,6 +122,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_edit_text": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="在目标电脑文本文件中执行精确替换。",
         input_schema=_object({
             "path": _PATH, "old_text": {"type": "string", "minLength": 1},
@@ -122,6 +132,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_mkdir": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="在目标电脑创建目录。",
         input_schema=_object({
             "path": _PATH, "recursive": {"type": "boolean", "default": True},
@@ -129,6 +140,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_copy": DesktopCapabilityDefinition(
+        path_parameters=("source", "destination"),
         description="在目标电脑复制文件或目录。",
         input_schema=_object({
             "source": _PATH, "destination": _PATH,
@@ -137,11 +149,13 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_move": DesktopCapabilityDefinition(
+        path_parameters=("source", "destination"),
         description="在目标电脑移动或重命名文件、目录。",
         input_schema=_object({"source": _PATH, "destination": _PATH}, ("source", "destination")),
         risk_level="medium", writes_external_world=True,
     ),
     "desktop_fs_delete": DesktopCapabilityDefinition(
+        path_parameters=("path",),
         description="删除目标电脑文件或目录。",
         input_schema=_object({
             "path": _PATH,
@@ -151,6 +165,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         effect_mode="non_repeatable_external",
     ),
     "desktop_exec": DesktopCapabilityDefinition(
+        path_parameters=("cwd",),
         description=(
             '在目标电脑指定工作目录运行 Shell 命令。Windows cmd 查符号引用示例：python "%AIIVE_CODE_NAVIGATOR%" '
             'references src/main.go 12 5。查定义用 definition。行和 UTF-16 列均从 1 开始。'
@@ -183,6 +198,7 @@ class DesktopActionEnvelope(BaseModel):
     idempotency_key: str
     arguments_hash: str
     capability_id: str
+    path_parameters: tuple[str, ...]
     params: dict[str, Any] = Field(default_factory=dict)
     preconditions: dict[str, Any] = Field(default_factory=dict)
     scope: dict[str, Any] = Field(default_factory=dict)

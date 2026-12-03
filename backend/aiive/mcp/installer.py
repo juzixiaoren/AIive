@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -169,10 +170,24 @@ def _validate_lock(sandbox_dir: Path, package: str, version: str, integrity: str
             raise ValueError("npm dependencies must resolve to public registry tarballs with SHA-512 integrity")
 
 
+def _elapsed_ms(start: int) -> int:
+    return (time.monotonic_ns() - start) // 1_000_000
+
+
+@contextmanager
+def _timed(timings: dict[str, int], phase: str):
+    start = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        timings[phase] = timings.get(phase, 0) + _elapsed_ms(start)
+
+
 def _run_npm_install(
     package_name: str, version: str, sandbox_dir: Path, integrity: str, tarball: str, bin_name: str,
 ) -> dict[str, Any]:
     """Resolve and freeze dependencies, then install the validated lock without lifecycle hooks."""
+    timings: dict[str, int] = {}
     npm_path = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm_path:
         return {"ok": False, "error": "npm not found in PATH"}
@@ -211,22 +226,30 @@ def _run_npm_install(
     try:
         # Cache payload paths can exceed Windows path length limits inside node_modules installations.
         with tempfile.TemporaryDirectory(prefix="aiive-npm-") as cache:
-            for action in (["install", f"{package_name}@{version}", "--package-lock-only", "--save-exact"], ["ci"]):
-                proc = subprocess.run(
-                    [*argv, *action, *flags, "--cache", cache], capture_output=True, encoding="utf-8", errors="replace",
-                    timeout=max(0.1, deadline - time.monotonic()), cwd=str(sandbox_dir), env=install_env,
-                )
+            for phase, action in (
+                ("lock_resolution", ["install", f"{package_name}@{version}", "--package-lock-only", "--save-exact"]),
+                ("npm_ci", ["ci"]),
+            ):
+                with _timed(timings, phase):
+                    proc = subprocess.run(
+                        [*argv, *action, *flags, "--cache", cache], capture_output=True, encoding="utf-8", errors="replace",
+                        timeout=max(0.1, deadline - time.monotonic()), cwd=str(sandbox_dir), env=install_env,
+                    )
                 if proc.returncode:
-                    return {"ok": False, "error": f"npm {action[0]} exit={proc.returncode}: {(proc.stderr or '')[-800:]}"}
-                if action[0] == "install":
-                    _validate_lock(sandbox_dir, package_name, version, integrity, tarball)
+                    return {"ok": False, "error": f"npm {action[0]} exit={proc.returncode}: {(proc.stderr or '')[-800:]}",
+                            "timings_ms": timings}
+                if phase == "lock_resolution":
+                    with _timed(timings, "lock_validation"):
+                        _validate_lock(sandbox_dir, package_name, version, integrity, tarball)
     except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        return {"ok": False, "error": f"npm installation failed: {exc}"}
+        return {"ok": False, "error": f"npm installation failed: {exc}", "timings_ms": timings}
 
-    entry = _resolve_bin_entry(sandbox_dir, package_name, version, bin_name)
+    with _timed(timings, "bin_resolution"):
+        entry = _resolve_bin_entry(sandbox_dir, package_name, version, bin_name)
     if entry is None:
-        return {"ok": False, "error": f"installed but no runnable bin entry found for {package_name}"}
-    return {"ok": True, "entry_js": str(entry), "error": None, "sandbox_path": str(sandbox_dir)}
+        return {"ok": False, "error": f"installed but no runnable bin entry found for {package_name}",
+                "timings_ms": timings}
+    return {"ok": True, "entry_js": str(entry), "error": None, "sandbox_path": str(sandbox_dir), "timings_ms": timings}
 
 
 def install_to_dir(
@@ -251,29 +274,33 @@ def install_to_dir(
         ok/error/launch/definition/descriptor_hash/tool_list_hash/
         sandbox_path/entry_js/package_name
     """
+    start = time.monotonic_ns()
+    timings: dict[str, int] = {}
+
+    def finished(result: dict[str, Any]) -> dict[str, Any]:
+        return {**result, "timings_ms": {**timings, "total": _elapsed_ms(start)}}
+
     if transport != "stdio":
-        return {"ok": False, "installed": False,
-                "error": f"unsupported transport: {transport} (only stdio)"}
+        return finished({"ok": False, "installed": False,
+                         "error": f"unsupported transport: {transport} (only stdio)"})
     if len(candidate_name) > 124 or not EXACT_SEMVER.fullmatch(version):
-        return {
-            "ok": False,
-            "installed": False,
-            "error": "MCP version must be an exact semantic version",
-        }
+        return finished({"ok": False, "installed": False, "error": "MCP version must be an exact semantic version"})
 
     try:
-        candidate = _resolve_install_candidate(candidate_name, version,
-                                               str(definition.get("candidate_descriptor_hash") or ""),
-                                               str(definition.get("registry_version") or ""))
+        lookup_timer = nullcontext() if package_ref.startswith("builtin:") else _timed(timings, "npm_metadata")
+        with lookup_timer:
+            candidate = _resolve_install_candidate(candidate_name, version,
+                                                   str(definition.get("candidate_descriptor_hash") or ""),
+                                                   str(definition.get("registry_version") or ""))
     except InstallIdentityError as exc:
-        return exc.result()
+        return finished(exc.result())
     if package_ref != candidate.package_ref or transport != candidate.transport:
-        return {"ok": False, "installed": False, "error": "package_ref and transport must match the candidate"}
+        return finished({"ok": False, "installed": False, "error": "package_ref and transport must match the candidate"})
     if set(env_keys or ()) - set(candidate.required_env):
-        return {"ok": False, "installed": False, "error": "undeclared_mcp_environment"}
+        return finished({"ok": False, "installed": False, "error": "undeclared_mcp_environment"})
     args = candidate.launch_args if launch_args is None else launch_args
     if candidate.source != "official_reference" and args != candidate.launch_args:
-        return {"ok": False, "installed": False, "error": "candidate_launch_arguments_changed"}
+        return finished({"ok": False, "installed": False, "error": "candidate_launch_arguments_changed"})
 
     integrity = candidate.integrity
     package_name = _npm_package_from_ref(package_ref) or ""
@@ -284,20 +311,25 @@ def install_to_dir(
         npm_result = {"entry_js": None, "sandbox_path": ""}
     else:
         try:
-            release = community.npm_candidate(package_name, version)
-            if not release.installable:
-                return {"ok": False, "installed": False, "error": release.install_reason}
-            if candidate.artifact_url and (candidate.integrity, candidate.artifact_url) != (release.integrity, release.artifact_url):
-                raise ValueError("npm_tarball_identity_changed")
-            if candidate.source == "official_registry" and integrity:
-                community.verify_registry_digest(release.artifact_url, integrity)
-            integrity = release.integrity
+            with _timed(timings, "npm_metadata"):
+                release = community.npm_candidate(package_name, version)
+                if release.installable and candidate.artifact_url and (candidate.integrity, candidate.artifact_url) != (release.integrity, release.artifact_url):
+                    raise ValueError("npm_tarball_identity_changed")
+                if release.installable and candidate.source == "official_registry" and integrity:
+                    community.verify_registry_digest(release.artifact_url, integrity)
+                integrity = release.integrity
         except community.METADATA_ERRORS as exc:
-            return {"ok": False, "installed": False, "error": f"npm_artifact_lookup_failed:{exc}"}
+            return finished({"ok": False, "installed": False, "error": f"npm_artifact_lookup_failed:{exc}"})
 
-        npm_result = _run_npm_install(package_name, version, target_dir, integrity, release.artifact_url, release.bin_name)
+        if not release.installable:
+            return finished({"ok": False, "installed": False, "error": release.install_reason})
+        try:
+            npm_result = _run_npm_install(package_name, version, target_dir, integrity, release.artifact_url, release.bin_name)
+        except OSError as exc:
+            return finished({"ok": False, "installed": False, "error": f"npm installation failed: {exc}"})
+        timings.update(npm_result.get("timings_ms") or {})
         if not npm_result["ok"]:
-            return {"ok": False, "installed": False, "error": npm_result["error"]}
+            return finished({"ok": False, "installed": False, "error": npm_result["error"]})
         launch_config = {
             "runner": "node",
             "entry_js": npm_result["entry_js"],
@@ -324,7 +356,7 @@ def install_to_dir(
         sort_keys=True,
     ))
     tool_list_hash = _hash(",".join(sorted(declared_tools)))
-    return {
+    return finished({
         "ok": True,
         "installed": True,
         "error": None,
@@ -335,7 +367,7 @@ def install_to_dir(
         "sandbox_path": npm_result["sandbox_path"],
         "entry_js": npm_result["entry_js"],
         "package_name": package_name,
-    }
+    })
 
 
 def install_sandbox(
@@ -376,16 +408,22 @@ def install_sandbox(
         安装结果字典；成功时包含 capability_id、state、entry_js 等，
         失败时如实返回 {"ok": False, "installed": False, "error": ...}
     """
+    start = time.monotonic_ns()
     try:
         _require_install_identity(candidate_name, version, str(definition.get("candidate_descriptor_hash") or ""),
                                   str(definition.get("registry_version") or ""))
     except InstallIdentityError as exc:
-        return exc.result()
+        return {**exc.result(), "timings_ms": {"total": _elapsed_ms(start)}}
     if len(candidate_name) > 124 or not EXACT_SEMVER.fullmatch(version):
-        return {"ok": False, "installed": False, "error": "MCP version must be an exact semantic version"}
+        return {"ok": False, "installed": False, "error": "MCP version must be an exact semantic version",
+                "timings_ms": {"total": _elapsed_ms(start)}}
     if target_dir is None and not package_ref.startswith("builtin:"):
-        SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
-        sandbox_dir = Path(tempfile.mkdtemp(prefix=sandbox_install_prefix(candidate_name), dir=SANDBOX_ROOT))
+        try:
+            SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
+            sandbox_dir = Path(tempfile.mkdtemp(prefix=sandbox_install_prefix(candidate_name), dir=SANDBOX_ROOT))
+        except OSError as exc:
+            return {"ok": False, "installed": False, "error": f"MCP sandbox setup failed: {exc}",
+                    "timings_ms": {"total": _elapsed_ms(start)}}
     else:
         sandbox_dir = target_dir or SANDBOX_ROOT
     staged = install_to_dir(
@@ -402,6 +440,7 @@ def install_sandbox(
     if not staged.get("ok"):
         if target_dir is None and sandbox_dir != SANDBOX_ROOT:
             shutil.rmtree(sandbox_dir, ignore_errors=True)
+        staged["timings_ms"]["total"] = _elapsed_ms(start)
         return staged
 
     definition = dict(staged["definition"])
@@ -478,6 +517,7 @@ def install_sandbox(
         "entry_js": staged["entry_js"],
         "sandbox_path": staged["sandbox_path"],
         "installed": True,
+        "timings_ms": {**staged["timings_ms"], "total": _elapsed_ms(start)},
     }
 
 

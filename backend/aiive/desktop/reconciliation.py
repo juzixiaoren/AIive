@@ -143,7 +143,11 @@ class DesktopReconciliationService:
             error = entry.error or "desktop_action_failed"
             result = {"ok": False, "outcome_known": True, "error": error,
                       "error_type": error_type, "reconciled": True}
-            record_failure(db, task, action, "execution_failed", error, action.arguments, None, result)
+            from aiive.desktop.protocol import definition_for
+
+            definition = definition_for(action.capability_id)
+            record_failure(db, task, action, "execution_failed", error, action.arguments, None, result,
+                           path_parameters=definition.path_parameters if definition else ())
             evidence = EvidenceStore().capture_result(
                 db, task_id=task.id, run_id=action.execution_run_id or action.run_id,
                 action=action, result=result, kind="tool_error",

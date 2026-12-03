@@ -149,6 +149,7 @@ TIMELINE_TITLES = {
     "task_cancelled": "任务已取消",
     "task_blocked_user": "等待用户回答",
     "task_budget_paused": "额度已用尽",
+    "task_execution_paused": "模型执行已暂停",
     "task_resumed": "已恢复执行",
     "task_watching": "等待事件",
     "user_input_received": "收到用户补充信息",
@@ -1065,6 +1066,7 @@ class WorkReadModel:
                 } if task.status in {"failed", "partial"} or (
                     task.status == "blocked_user" and (
                         (task.task_state or {}).get("resume_requirements") or (task.task_state or {}).get("budget_pause")
+                        or (task.task_state or {}).get("execution_pause")
                     )
                 ) else None,
                 "report": {

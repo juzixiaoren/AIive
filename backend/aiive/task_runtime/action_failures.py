@@ -13,7 +13,6 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aiive.control.scope import PATH_ARGUMENTS
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentTask, DesktopNode, TaskEvidence
 from aiive.desktop.protocol import classify_pending_error
@@ -60,7 +59,7 @@ def _remote_path(value: str, platform: str) -> str:
     return ntpath.normcase(ntpath.normpath(value)) if platform == "win32" else posixpath.normpath(value)
 
 
-def _remote_observations(db: Session, task: AgentTask, node: str, args: dict[str, Any]) -> list[Any]:
+def _remote_observations(db: Session, task: AgentTask, node: str, paths: list[str]) -> list[Any]:
     desktop = db.get(DesktopNode, node, populate_existing=True)
     if desktop is None:
         return ["missing_node"]
@@ -68,10 +67,9 @@ def _remote_observations(db: Session, task: AgentTask, node: str, args: dict[str
     if lease is not None and lease.tzinfo is None:
         lease = lease.replace(tzinfo=timezone.utc)
     online = desktop.status == "online" and bool(lease and lease > utcnow())
-    paths = {_remote_path(args[name], desktop.platform) for name in PATH_ARGUMENTS & args.keys()
-             if isinstance(args[name], str) and args[name]}
+    normalized_paths = {_remote_path(raw, desktop.platform) for raw in paths}
     signature: list[Any] = [desktop.platform, desktop.arch, desktop.app_version, online, desktop.capabilities]
-    if not paths:
+    if not normalized_paths:
         return signature
     reader = TaskReadRepository(db)
     rows = db.execute(select(AgentAction, TaskEvidence).join(
@@ -84,7 +82,7 @@ def _remote_observations(db: Session, task: AgentTask, node: str, args: dict[str
     observations = {}
     for action, evidence in rows:
         path = _remote_path(str(action.arguments.get("path") or ""), desktop.platform)
-        if path not in paths or not reader.visible_child("agent_action", action) or not reader.get_evidence(task.id, evidence.id):
+        if path not in normalized_paths or not reader.visible_child("agent_action", action) or not reader.get_evidence(task.id, evidence.id):
             continue
         try:
             data, more = EvidenceStore.read(db, evidence, 0, 16384)
@@ -96,8 +94,8 @@ def _remote_observations(db: Session, task: AgentTask, node: str, args: dict[str
             observations[path] = {key: result[key] for key in (
                 "path", "exists", "real_path", "size", "type", "mode", "modified_at", "created_at", "mtime_ns", "file_id",
             ) if key in result}
-            paths.remove(path)
-            if not paths:
+            normalized_paths.remove(path)
+            if not normalized_paths:
                 break
     return [*signature, observations]
 
@@ -119,6 +117,7 @@ def _file_state(raw: str) -> list[Any]:
 def _environment(
     db: Session, task: AgentTask, key: str, capability: str, args: dict[str, Any], node: str | None,
     workspace_id: str | None, block_reason: str | None, trust: ToolTrustPolicy | None,
+    path_parameters: tuple[str, ...],
 ) -> str:
     workspace = local_workspace(task, workspace_id)
     signature: list[Any] = [key, (task.task_brief or {}).get("scope"), workspace, block_reason]
@@ -126,8 +125,10 @@ def _environment(
         signature.append([trust.mode, sorted(sha256_json(item.model_dump()) for item in trust.approval_exempt_capabilities)])
     if block_reason:
         return sha256_json(signature)
+    paths = [args[name] for name in sorted(path_parameters)
+             if isinstance(args.get(name), str) and args[name]]
     if node:
-        return sha256_json([*signature, _remote_observations(db, task, node, args)])
+        return sha256_json([*signature, _remote_observations(db, task, node, paths)])
     root = workspace.get("path")
     if root and capability in {"run_shell", "run_selfdev_repair", "apply_patch"}:
         path = Path(root)
@@ -138,8 +139,7 @@ def _environment(
                 signature.append(workspace_stamp(path))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             signature.append("workspace_unavailable")
-    paths = [args[name] for name in sorted(PATH_ARGUMENTS & args.keys())
-             if isinstance(args[name], str) and args[name] and Path(args[name]).is_absolute()]
+    paths = [raw for raw in paths if Path(raw).is_absolute()]
     if capability == "run_shell" and (cwd := args.get("cwd") or root):
         shell_path_violations(str(args.get("command") or ""), cwd=cwd, allowed_roots=None, observed_paths=paths)
     signature.extend(_file_state(raw) for raw in dict.fromkeys(paths))
@@ -177,7 +177,7 @@ def _known_deterministic(code: str) -> bool:
 
 def previous_failure(
     db: Session, task: AgentTask, key: str, args: dict[str, Any], block_reason: str | None,
-    *, trust: ToolTrustPolicy | None = None,
+    *, trust: ToolTrustPolicy | None = None, path_parameters: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     history: list[dict[str, Any]] = (task.task_state or {}).get("action_failures") or []
     for row in reversed(history):
@@ -204,7 +204,7 @@ def previous_failure(
         ):
             continue
         if (row["fingerprint"] == _environment(
-            db, task, key, row["capability"], args, row.get("node_id"), row.get("workspace_id"), block_reason, trust,
+            db, task, key, row["capability"], args, row.get("node_id"), row.get("workspace_id"), block_reason, trust, path_parameters,
         ) and not _superseded_by_success(db, task, failed_id, key)):
             return row
     return None
@@ -237,14 +237,14 @@ def _failure_classification(
 
 def record_failure(
     db: Session, task: AgentTask, action: AgentAction, outcome: str, reason: str, args: dict[str, Any],
-    block_reason: str | None, result: dict[str, Any] | None, *, trust: ToolTrustPolicy | None = None,
+    block_reason: str | None, result: dict[str, Any] | None, *, trust: ToolTrustPolicy | None = None, path_parameters: tuple[str, ...] = (),
 ) -> None:
     result = result or {}
     classification = _failure_classification(outcome, reason, block_reason, result)
     state = dict(task.task_state or {})
     key = _action_key(action)
     fingerprint = _environment(
-        db, task, key, action.capability_id, args, action.target_node_id, action.workspace_id, block_reason, trust,
+        db, task, key, action.capability_id, args, action.target_node_id, action.workspace_id, block_reason, trust, path_parameters,
     )
     history = list(state.get("action_failures") or [])
     retry = utcnow() + _RETRY_DELAY if classification == "transient" else None

@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.context.run_context import RunContext
-from aiive.control.scope import PATH_ARGUMENTS, TASK_READ_CAPABILITIES, TaskScope, action_resource_keys, path_within
+from aiive.control.scope import TASK_READ_CAPABILITIES, TaskScope, action_resource_keys, path_within
 from aiive.control.task_policy import ActionPolicyDecision, TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
@@ -173,7 +173,7 @@ class CapabilityBroker:
                 workspace_id = next(iter(workspaces), None)
             else:
                 operands = [Path(value).expanduser().resolve() for name, value in arguments.items()
-                            if name in PATH_ARGUMENTS and isinstance(value, str) and Path(value).expanduser().is_absolute()]
+                            if name in registration.definition.path_parameters and isinstance(value, str) and Path(value).expanduser().is_absolute()]
                 matches = []
                 for identity, item in workspaces.items():
                     root = item.get("path") or (item.get("request_root") if item.get("isolation") == "shared" else None)
@@ -246,9 +246,9 @@ class CapabilityBroker:
 
             return {**arguments, "cwd": scoped_shell_cwd(workspace, arguments.get("cwd") or ".", scope.allowed_roots)}
         if workspace and capability_id in WORKSPACE_TOOLS:
-            return self.workspace_arguments(workspace, capability_id, arguments)
+            return self.workspace_arguments(workspace, registration.definition.path_parameters, arguments)
         return {
-            key: str(Path(value).expanduser().resolve()) if key in PATH_ARGUMENTS and isinstance(value, str) and value
+            key: str(Path(value).expanduser().resolve()) if key in registration.definition.path_parameters and isinstance(value, str) and value
             else value for key, value in arguments.items()
         }
 
@@ -285,17 +285,18 @@ class CapabilityBroker:
                     return True
             return False
         return (selected_read_only and capability_id in (WORKSPACE_TOOLS - {"read_file"}) | PROTECTED_SOURCE_TOOLS
-                or any(key in PATH_ARGUMENTS and isinstance(value, str)
+                or any(key in registration.definition.path_parameters and isinstance(value, str)
                        and any(path_within(value, root) or path_within(root, value) for root in restricted)
                        for key, value in arguments.items()))
 
     @staticmethod
-    def workspace_arguments(workspace: str, capability_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def workspace_arguments(workspace: str, path_parameters: tuple[str, ...], arguments: dict[str, Any]) -> dict[str, Any]:
         root = Path(workspace).resolve()
         resolved = dict(arguments)
-        key = "cwd" if capability_id == "run_shell" else "path"
-        if key in arguments or key == "cwd":
-            target = (root / (arguments.get(key) or ".")).resolve()
+        for key in path_parameters:
+            if key not in arguments:
+                continue
+            target = (root / (arguments[key] or ".")).resolve()
             if not target.is_relative_to(root):
                 raise ValueError("path_outside_task_workspace")
             resolved[key] = str(target)
@@ -325,7 +326,7 @@ class CapabilityBroker:
                         return "protected_source_requires_candidate_tools"
         if not remote and registration.safety.writes_external_world and capability_id not in SHELL_CAPABILITIES:
             for name, value in arguments.items():
-                if name not in PATH_ARGUMENTS or not isinstance(value, str) or not value:
+                if name not in registration.definition.path_parameters or not isinstance(value, str) or not value:
                     continue
                 path = Path(value).resolve()
                 if workspace.get("protected_source") and workspace.get("isolation") == "git_worktree" and (
@@ -373,20 +374,24 @@ class CapabilityBroker:
         ).first() is not None
 
     @staticmethod
-    def validate_preconditions(action: AgentAction) -> list[str]:
+    def validate_preconditions(action: AgentAction, prepared: PreparedCapability) -> list[str]:
         """对服务端可观察的文件 preconditions 做 TOCTOU 前置校验。
 
         Desktop 文件仍会在 Node 紧邻副作用前重验同一 preconditions。
         """
-        if action.capability_id in {"read_file", "edit_file", "write_file"}:
-            return []  # Workspace file tools verify their own versions at execution.
+        if prepared.registration is None or prepared.decision.outcome == "block":
+            return []
         issues: list[str] = []
         pre = action.preconditions or {}
+        if not pre:
+            return []
         if set(pre) - {"exists", "sha256", "size", "mtime_ns", "file_id"}:
             return ["precondition_unsupported_field"]
-        path_value = action.arguments.get("path") or action.arguments.get("source") or action.arguments.get("file_path")
-        if not isinstance(path_value, str):
-            return ["precondition_path_required"] if pre else []
+        arguments = prepared.workspace_arguments or action.arguments
+        path_value = next((arguments[name] for name in prepared.registration.definition.path_parameters
+                           if isinstance(arguments.get(name), str) and arguments[name]), None)
+        if path_value is None:
+            return ["precondition_path_required"]
         if action.target_node_id:
             return issues
         path = Path(path_value).expanduser()
@@ -394,7 +399,7 @@ class CapabilityBroker:
             issues.append("precondition_missing_path")
         if pre.get("exists") is False and path.exists():
             issues.append("precondition_path_already_exists")
-        expected = pre.get("sha256") or action.arguments.get("expected_sha256")
+        expected = pre.get("sha256")
         if expected and not path.is_file():
             issues.append("precondition_sha256_requires_file")
         elif expected:
@@ -465,7 +470,7 @@ class CapabilityBroker:
         if prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source") and action.capability_id == "run_shell":
             workspace["workspace_env"] = {}
         resource_arguments = prepared.workspace_arguments if prepared.workspace_arguments is not None else arguments
-        issues = self.validate_preconditions(action)
+        issues = self.validate_preconditions(action, prepared)
         if issues:
             return {"ok": False, "error": ";".join(issues), "error_type": "precondition_failed"}
 
@@ -474,6 +479,7 @@ class CapabilityBroker:
             resource_arguments,
             action.target_node_id,
             mutates_resources=registration.safety.writes_external_world,
+            path_parameters=registration.definition.path_parameters,
         )
         if workspace["task_workspace"] and registration.safety.writes_external_world:
             resources = sorted(set(resources) | {f"server:workspace:{workspace['task_workspace']}"})

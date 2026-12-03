@@ -74,6 +74,7 @@ test("concurrent duplicate action deliveries share exactly one execution", async
 test("node repeats path and capability scope enforcement", () => {
   assert.doesNotThrow(() => assertTaskScope({
     capability_id: "desktop_fs_read_text",
+    path_parameters: ["path"],
     params: { path: path.join(os.tmpdir(), "allowed", "note.txt") },
     scope: {
       allowed_capabilities: ["desktop_fs_read_text"],
@@ -82,6 +83,7 @@ test("node repeats path and capability scope enforcement", () => {
   }));
   assert.throws(() => assertTaskScope({
     capability_id: "desktop_fs_read_text",
+    path_parameters: ["path"],
     params: { path: path.join(os.tmpdir(), "outside.txt") },
     scope: {
       allowed_capabilities: ["desktop_fs_read_text"],
@@ -101,6 +103,7 @@ test("resolved scope rejects a symlink escape", async () => {
   await fs.symlink(outside, path.join(allowed, "link"));
   const request = {
     capability_id: "desktop_fs_read_text",
+    path_parameters: ["path"],
     params: { path: path.join(allowed, "link", "secret.txt") },
     scope: { allowed_capabilities: ["desktop_fs_read_text"], allowed_roots: [allowed] },
   };
@@ -122,6 +125,7 @@ test("move source preconditions validate stable file identity and metadata", asy
   await fs.writeFile(source, "source");
   const stat = await fs.stat(source, { bigint: true });
   const request = {
+    path_parameters: ["source", "destination"],
     params: { source },
     preconditions: {
       exists: true,
@@ -146,6 +150,7 @@ test("foreground/path lease prevents concurrent conflicting actions", async () =
   const leases = new NodeResourceLeaseManager();
   const request = {
     action_id: "action-1", capability_id: "desktop_fs_write_text",
+    path_parameters: ["path"],
     params: { path: path.join(os.tmpdir(), "shared.txt") },
   };
   let release;
@@ -164,6 +169,7 @@ test("readonly actions do not take exclusive path leases", async () => {
   const leases = new NodeResourceLeaseManager();
   const request = {
     action_id: "read-1", capability_id: "desktop_fs_read_text",
+    path_parameters: ["path"],
     params: { path: path.join(os.tmpdir(), "shared-read.txt") },
   };
   let release;

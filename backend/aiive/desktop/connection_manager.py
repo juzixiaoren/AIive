@@ -208,11 +208,14 @@ class DesktopConnectionManager:
                 "desktop_node_offline", phase=DesktopDispatchPhase.NOT_SUBMITTED,
             )
         timeout = timeout_seconds or settings.aiive_desktop_dispatch_timeout_seconds
-        from aiive.desktop.protocol import DESKTOP_PROTOCOL_VERSION, DesktopActionEnvelope
+        from aiive.desktop.protocol import DESKTOP_PROTOCOL_VERSION, DesktopActionEnvelope, definition_for
 
         request_id = action_id
         try:
             # 发送前完成信封校验：本地参数/身份不合法时请求一定不会发出。
+            definition = definition_for(capability_id)
+            if definition is None:
+                raise ValueError("unknown_desktop_capability")
             envelope = DesktopActionEnvelope(
                 request_id=request_id,
                 action_id=action_id,
@@ -222,6 +225,7 @@ class DesktopConnectionManager:
                 arguments_hash=arguments_hash,
                 capability_id=capability_id,
                 params=params,
+                path_parameters=definition.path_parameters,
                 preconditions=preconditions,
                 scope=scope,
                 timeout_seconds=timeout,

@@ -127,11 +127,11 @@ def test_unified_policy_keeps_real_constraints() -> None:
     """统一策略放开能力白名单，但路径/网络/密钥约束保持不变。"""
     unified = TaskScope.from_brief({"scope": {"capability_policy": "unified"}})
     assert unified.allows_capability("safe_delete")
-    assert unified.validate_arguments("safe_delete", {"path": "/tmp/x"}) == ["path_scope_missing:path"]
+    assert unified.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == ["path_scope_missing:path"]
     restricted = TaskScope.from_brief({"scope": {"allowed_capabilities": ["echo"]}})
     assert restricted.allows_capability("echo")
     assert not restricted.allows_capability("safe_delete")
-    assert restricted.validate_arguments("safe_delete", {"path": "/tmp/x"}) == [
+    assert restricted.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == [
         "capability_not_in_task_scope:safe_delete",
         "path_scope_missing:path",
     ]
@@ -268,14 +268,13 @@ def test_duplicate_discovery_does_not_spend_search_or_end_task(db_session):
 
 
 def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session):
-    task = _task(db_session, {}, budgets={"max_actions_per_run": 3})
+    task = _task(db_session, {})
     agent = _ScriptedAgent(
         *(ActionProposal(decision="search_capabilities", query=f"unfindableqx{s}") for s in "abcdefghij"),
         ActionProposal(decision="finish", report_status="partial", summary="Checked alternatives."),
     )
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    for _ in range(3):
-        assert runtime.run(task.id)["status"] == "queued"
+    assert runtime.run(task.id)["continued"]
     result = runtime.run(task.id)
     assert result["status"] == "partial" and not result["report"].get("stop_reason")
     assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 11
@@ -427,7 +426,7 @@ def test_worker_loads_two_skills_and_repairs_finish_evidence(db_session):
             "id": "probe", "description": "Runtime identity receipt", "verification": "tool_result",
             "capability_id": "get_runtime_identity",
         }]}},
-        budgets={"max_actions_per_run": 24}, enqueue=False)
+        enqueue=False)
     other = repo.create_task(thread_id=thread.id, goal="Different task", enqueue=False)
     assert PersistentTaskRuntime(db_session, agent_executor=_ScriptedAgent(
         ActionProposal(decision="action", capability_id="get_runtime_identity"),

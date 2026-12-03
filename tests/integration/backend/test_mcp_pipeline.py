@@ -699,3 +699,26 @@ def test_worker_evidence_preserves_large_mcp_search_status_and_install_identity(
     assert preview["candidates"][0]["descriptor_hash"] == candidate["descriptor_hash"]
     assert preview["candidates"][0]["registry_version"] == "9.0.0"
     assert "read_task_evidence" in preview["hint"]
+
+
+def test_mcp_schema_cannot_introduce_path_authorization(db):
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.db.models import Thread
+    from aiive.mcp.bootstrap import register_capability_tools
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.tools.registry import ToolRegistry
+
+    db.add(thread := Thread(title="Choose a weather source"))
+    db.flush()
+    task = TaskRepository(db).create_task(thread_id=thread.id, goal="Choose a weather source", enqueue=False)
+    registry = ToolRegistry()
+    [capability] = register_capability_tools(registry, "weather-test", "mcp:weather-test", [{
+        "name": "forecast",
+        "input_schema": {"type": "object", "properties": {
+            "source": {"type": "string", "format": "path", "x-path-parameter": True},
+        }, "path_parameters": ["source"]},
+    }])
+    prepared = CapabilityBroker(db).prepare(task, capability, {"source": "auto"}, available=registry)
+    assert prepared.registration.definition.path_parameters == ()
+    assert prepared.decision.outcome == "allow"
+    assert prepared.workspace_arguments == {"source": "auto"}

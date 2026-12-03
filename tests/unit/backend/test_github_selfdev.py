@@ -310,7 +310,7 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
                     "workspace_requests": [{"resource": "git_repository", "root": str(repo),
                                             "isolation": "git_worktree", "access": "read_write"}],
                     "initial_input": {"publish_pr_requested": True}},
-        budgets={"max_actions_per_run": 24, "max_model_calls": 28}, enqueue=False)
+        budgets={"max_model_calls": 28}, enqueue=False)
     task_id = task.id
     trees = []
     def request(method, url, **kwargs):
@@ -341,6 +341,10 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
 
     runtime = PersistentTaskRuntime(db_session, agent_executor=TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps())))
     result = runtime.run(task_id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task_id)
     assert result["status"] == "succeeded", result
     assert len(set(trees)) == 2
     assert db_session.query(TaskArtifact).filter_by(task_id=task_id, artifact_type="workspace_patch").count() == 2

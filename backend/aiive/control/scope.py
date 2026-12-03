@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 
+# Historical Alembic migration 4f638a2c19de only.
 PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path", "target_file"})
 URL_ARGUMENTS = frozenset({"url"})
 TASK_READ_CAPABILITIES = frozenset({
@@ -71,12 +72,14 @@ class TaskScope:
             return True
         return capability_id in self.allowed_capabilities
 
-    def validate_arguments(self, capability_id: str, arguments: dict[str, Any]) -> list[str]:
+    def validate_arguments(
+        self, capability_id: str, arguments: dict[str, Any], *, path_parameters: tuple[str, ...] = (),
+    ) -> list[str]:
         issues: list[str] = []
         if not self.allows_capability(capability_id):
             issues.append(f"capability_not_in_task_scope:{capability_id}")
         for name, value in arguments.items():
-            if name not in PATH_ARGUMENTS or not isinstance(value, str) or not value:
+            if name not in path_parameters or not isinstance(value, str) or not value:
                 continue
             if not self.allowed_roots:
                 issues.append(f"path_scope_missing:{name}")
@@ -123,6 +126,7 @@ def action_resource_keys(
     node_id: str | None,
     *,
     mutates_resources: bool = False,
+    path_parameters: tuple[str, ...] = (),
 ) -> list[str]:
     prefix = f"node:{node_id}:" if node_id else "server:"
     keys: set[str] = set()
@@ -130,7 +134,7 @@ def action_resource_keys(
         keys.update({
             prefix + "path:" + _normalize_remote_path(str(value))
             for name, value in arguments.items()
-            if name in PATH_ARGUMENTS and isinstance(value, str) and value
+            if name in path_parameters and isinstance(value, str) and value
         })
     if any(marker in capability_id for marker in ("gui", "foreground", "screen", "keyboard", "mouse")):
         keys.add(prefix + "gui:foreground")

@@ -598,8 +598,6 @@ def reap_workspaces(db: Session) -> None:
     _last_scan = now
     from aiive.config import settings
     from aiive.db.models import AgentAction, AgentTask
-    from aiive.task_runtime.repository import TaskRepository
-    from aiive.task_runtime.schemas import TaskBudget
     from aiive.tools.shell_sessions import cancel_task_sessions, prune_sessions
 
     prune_sessions()
@@ -614,12 +612,6 @@ def reap_workspaces(db: Session) -> None:
         task_id = task.id if task is not None else owner
         try:
             if task is not None and task.status not in TERMINAL:
-                budget = TaskBudget.from_stored(task.budgets)
-                lifetime = budget.max_wall_time_seconds
-                blocked = task.status in {"blocked_user", "blocked_approval", "blocked_node"}
-                if blocked and lifetime and _timestamp(task.created_at) + lifetime < now:
-                    TaskRepository(db).cancel_task(task.id, reason="workspace_budget_expired")
-                    db.commit()
                 continue
             if task is not None and db.query(AgentAction.id).filter(
                 AgentAction.task_id == task.id, AgentAction.status.in_(["dispatched", "running", "unknown"]),

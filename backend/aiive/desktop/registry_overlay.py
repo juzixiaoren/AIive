@@ -116,6 +116,7 @@ def register_desktop_tools(registry: ToolRegistry, node: DesktopNode) -> None:
             description=f"[桌面:{node.name}] {definition.description}",
             parameters=_schema_parameters(definition.input_schema or {}),
             input_schema=definition.input_schema or {},
+            path_parameters=definition.path_parameters,
             executor_kind="desktop_node",
             executor_node_id=node.id,
             cancellation_policy=CancellationPolicy.REMOTE if capability.name == "desktop_exec" and capability.cancellation_policy == "remote" else CancellationPolicy.NONE,

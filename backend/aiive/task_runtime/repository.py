@@ -227,7 +227,7 @@ class TaskRepository:
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
             task_state={"plan": [], "inputs": [], "last_decision": None},
-            budgets=budget.model_dump(mode="json", exclude_none=True),
+            budgets=budget.to_stored(),
             usage={
                 "runs": 0,
                 "model_calls": 0,
@@ -505,7 +505,7 @@ class TaskRepository:
         return job
 
     def start_run(
-        self, task_id: str, *, trigger: str, lease_seconds: int = 120, count_toward_budget: bool = True,
+        self, task_id: str, *, trigger: str, lease_seconds: int = 120,
     ) -> tuple[AgentTask, AgentRun]:
         task = self.get_task(task_id, for_update=True)
         if task is None:
@@ -546,7 +546,7 @@ class TaskRepository:
             event_type="run_started",
             event_payload={"run_id": run.id, "run_index": run_index, "trigger": trigger},
         )
-        if count_toward_budget:
+        if trigger != "report":
             usage = dict(task.usage or {})
             usage["runs"] = int(usage.get("runs", 0)) + 1
             task.usage = usage
@@ -775,7 +775,7 @@ class TaskRepository:
         )
         # 用户文本只能解除明确的 user-input 阻塞。尤其不能把 unknown Action
         # 从 reconciling 提前改回 queued，否则可能与仍在 Node 执行的副作用并发。
-        if task.status == TaskStatus.BLOCKED_USER.value and not (state.get("resume_requirements") or state.get("budget_pause")):
+        if task.status == TaskStatus.BLOCKED_USER.value and not (state.get("resume_requirements") or state.get("budget_pause") or state.get("execution_pause")):
             from aiive.db.models import AgentTaskWatch
 
             for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
@@ -801,12 +801,23 @@ class TaskRepository:
         if set(confirmations) != set(state.get("resume_requirements") or []):
             raise ValueError("migration_confirmations_required")
         if budgets is not None:
-            task.budgets = TaskBudget.model_validate({**(task.budgets or {}), **budgets}).model_dump(exclude_none=True)
+            previous_period = (task.budgets or {}).get("period")
+            task.budgets = TaskBudget.for_new_task(budgets).to_stored()
+            if task.budgets.get("period") != "day":
+                state.pop("quota_window", None)
+            elif previous_period != "day":
+                from aiive.task_runtime.budget import COUNTERS
+
+                state["quota_window"] = {
+                    "day": utcnow().date().isoformat(),
+                    "baseline": {key: (task.usage or {}).get(key, 0) for key in COUNTERS},
+                }
         from aiive.db.models import AgentTaskWatch
         for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
             watch.status = "paused"
         state.pop("resume_requirements", None)
         state.pop("budget_pause", None)
+        state.pop("execution_pause", None)
         if task.status in {"failed", "partial"}:
             state["reopened"] = True
             for key in ("pending_report", "validation_failures", "validation_feedback", "validation_messages"):

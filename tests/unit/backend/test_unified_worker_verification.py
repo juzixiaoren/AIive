@@ -154,20 +154,21 @@ def test_replay_distinguishes_transient_resources_and_changed_parameters(db_sess
     args = {"path": str(path)}
     action = settled(repo, task, run, "read_file", args, "failed")
     key = action_failures.operation_key("read_file", args, "v1", {}, None)
-    action_failures.record_failure(db, task, action, "execution_failed", "file missing", args, None, {})
-    assert action_failures.previous_failure(db, task, key, args, None)["classification"] == "deterministic"
+    action_failures.record_failure(db, task, action, "execution_failed", "file missing", args, None, {}, path_parameters=("path",))
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))["classification"] == "deterministic"
     path.write_text("changed", encoding="utf-8")
-    assert action_failures.previous_failure(db, task, key, args, None) is None
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",)) is None
     action_failures.record_failure(db, task, action, "execution_failed", "transport failed", args, None,
-                                   {"error_type": "execution_failed", "details": {"exception_type": "ConnectError"}})
+                                   {"error_type": "execution_failed", "details": {"exception_type": "ConnectError"}},
+                                   path_parameters=("path",))
     for changed in (action_failures.operation_key("read_file", args, "v2", {}, None),
                     action_failures.operation_key("read_file", {**args, "offset": 1}, "v1", {}, None)):
-        assert action_failures.previous_failure(db, task, changed, args, None) is None
-    blocked = action_failures.previous_failure(db, task, key, args, None)
+        assert action_failures.previous_failure(db, task, changed, args, None, path_parameters=("path",)) is None
+    blocked = action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     assert blocked["classification"] == "transient" and blocked["retry_after"]
     later = utcnow() + timedelta(minutes=1)
     monkeypatch.setattr(action_failures, "utcnow", lambda: later)
-    assert action_failures.previous_failure(db, task, key, args, None) is None
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",)) is None
 
 
 def test_replay_reconsiders_desktop_file_and_node_changes(db_session, monkeypatch):
@@ -187,9 +188,9 @@ def test_replay_reconsiders_desktop_file_and_node_changes(db_session, monkeypatc
     observe("1")
     failed = settled(repo, task, run, "desktop_fs_write_text", args, "failed", node=node.id)
     action_failures.record_failure(db, task, failed, "execution_failed", "permission denied", args, None,
-                                   {"error_type": "EACCES"})
+                                   {"error_type": "EACCES"}, path_parameters=("path",))
     key = action_failures.operation_key(failed.capability_id, args, failed.descriptor_hash, {}, node.id)
-    cached = action_failures.previous_failure(db, task, key, args, None)
+    cached = action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     assert cached["classification"] == "deterministic"
     task.task_state = {**task.task_state, "action_failures": [{
         **cached, "classification": "transient", "error_type": "desktop_action_failed",
@@ -197,17 +198,17 @@ def test_replay_reconsiders_desktop_file_and_node_changes(db_session, monkeypatc
     }]}
     later = utcnow() + timedelta(minutes=10)
     monkeypatch.setattr(action_failures, "utcnow", lambda: later)
-    reclassified = action_failures.previous_failure(db, task, key, args, None)
+    reclassified = action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     assert reclassified["classification"] == "deterministic" and reclassified["error_type"] == "EACCES"
     node.app_version = "2"
     db.flush()
-    assert action_failures.previous_failure(db, task, key, args, None) is None
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",)) is None
     node.app_version = "1"
     db.flush()
     observe("1")
-    assert action_failures.previous_failure(db, task, key, args, None)
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     observe("2")
-    assert action_failures.previous_failure(db, task, key, args, None) is None
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",)) is None
 
 
 
@@ -246,11 +247,11 @@ def test_reconciled_desktop_failure_uses_the_receipt_not_node_identity(
     data, _ = EvidenceStore.read(db, evidence, 0, 4096)
     assert json.loads(data)["error_type"] == expected_code
     key = action_failures.operation_key(action.capability_id, args, action.descriptor_hash, {}, node.id)
-    cached = action_failures.previous_failure(db, task, key, args, None)
+    cached = action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     assert cached["classification"] == classification
     later = utcnow() + timedelta(minutes=1)
     monkeypatch.setattr(action_failures, "utcnow", lambda: later)
-    retry = action_failures.previous_failure(db, task, key, args, None)
+    retry = action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",))
     assert (retry is None) == (classification == "transient")
 
 
@@ -261,12 +262,12 @@ def test_success_clears_same_operation_and_supersedes_stale_legacy_history(db_se
     other_args = {"path": str(tmp_path / "two.txt")}
     for parameters in (args, other_args):
         failed = settled(repo, task, run, "read_file", parameters, "failed")
-        action_failures.record_failure(db, task, failed, "execution_failed", "missing", parameters, None, {})
+        action_failures.record_failure(db, task, failed, "execution_failed", "missing", parameters, None, {}, path_parameters=("path",))
     legacy_state = task.task_state
     settled(repo, task, run, "read_file", args, "succeeded")
     key = action_failures.operation_key("read_file", args, "v1", {}, None)
     other_key = action_failures.operation_key("read_file", other_args, "v1", {}, None)
     assert [row["operation_key"] for row in task.task_state["action_failures"]] == [other_key]
     task.task_state = legacy_state
-    assert action_failures.previous_failure(db, task, key, args, None) is None
-    assert action_failures.previous_failure(db, task, other_key, other_args, None)
+    assert action_failures.previous_failure(db, task, key, args, None, path_parameters=("path",)) is None
+    assert action_failures.previous_failure(db, task, other_key, other_args, None, path_parameters=("path",))

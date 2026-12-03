@@ -63,7 +63,7 @@ def test_long_report_keeps_draft_citations_without_loading_all_payloads(
     monkeypatch.setattr(
         executor.counter,
         "count_messages",
-        lambda _model, messages, _tools: TokenCount(len(messages[0]["content"]), 0),
+        lambda _model, messages, _tools=None: TokenCount(len(messages[0]["content"]), 0),
     )
     conn = db.connection()
     queries = rows = volume = 0

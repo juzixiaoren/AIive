@@ -47,8 +47,12 @@ MCP 进程仍以服务账户运行。第三方网络行为在缺少可靠的离�
 生命周期登记，在固定的第一方 stdio 服务中从 Open-Meteo 读取城市天气，连接失败时可使用 wttr.in。调用只需
 `allow_network=true`，可使用 `allow_secrets=false` 和 `env_keys=[]`。
 
-安装完成后，Worker 用 `manage_mcp_capability` 依次执行 `verify` 和 `enable`。验证使用真实
-`tools/list` 取得工具定义。需要审批的 Action 进入现有等待流程。启用后，主 Agent 可通过
+npm 安装在结果和 Action Evidence 中记录 `timings_ms`。阶段包括 `npm_metadata`、`lock_resolution`、
+`lock_validation`、`npm_ci`、`bin_resolution` 和 `total`，失败时保留已进入阶段的耗时。
+`total` 在安装返回时结束，数据库事务随后由调用方提交。
+
+安装完成后，Worker 用 `manage_mcp_capability` 依次执行 `verify` 和 `enable`。验证执行
+`initialize` 和 `tools/list`，确认协议启动与工具发现。业务结果通过启用后的正常 Action 调用和 Evidence 核验。需要审批的 Action 进入现有等待流程。启用后，主 Agent 可通过
 `search_worker_capabilities` 发现并委派，Worker 按任务权限调用。各进程从数据库同步已启用的
 工具定义，服务重启后可恢复注册。停用可通过同一入口执行 `disable`。
 

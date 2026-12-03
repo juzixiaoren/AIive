@@ -58,6 +58,8 @@ test("desktop project edits, searches and delivers a Go source file", async () =
       request_id: id, action_id: id, run_id: "run", task_id: "project", idempotency_key: id,
       arguments_hash: crypto.createHash("sha256").update(stableStringify(params)).digest("hex"),
       fencing_token: id, capability_id, params, preconditions: {},
+      path_parameters: ["desktop_fs_copy", "desktop_fs_move"].includes(capability_id)
+        ? ["source", "destination"] : capability_id === "desktop_exec" ? ["cwd"] : ["path"],
       scope: { capability_policy: "unified", allowed_roots: [project] },
     } });
     const receipt = await node.wait("operation.result", value => value.action_id === id);
@@ -89,6 +91,16 @@ test("desktop project edits, searches and delivers a Go source file", async () =
     const references = await run("desktop_fs_search", { path: project, query: "println", mode: "content" });
     assert.equal(references.matches.length, 1);
     assert.match(references.matches[0].preview, /println/);
+    const copied = path.join(project, "copied.go");
+    const moved = path.join(project, "moved.go");
+    await run("desktop_fs_copy", { source: file, destination: copied });
+    await run("desktop_fs_move", { source: copied, destination: moved });
+    assert.equal(await fs.readFile(moved, "utf8"), await fs.readFile(file, "utf8"));
+    await assert.rejects(fs.stat(copied), { code: "ENOENT" });
+    await run("desktop_fs_copy", { source: moved, destination: path.join(directory, "denied.go") },
+      "scope_path_denied");
+    await run("desktop_fs_move", { source: path.join(directory, "outside.go"), destination: copied },
+      "scope_path_denied");
     const delivery = await run("desktop_fs_deliver", { path: found.matches[0] });
     assert.deepEqual(Buffer.from(delivery.artifacts[0].content_base64, "base64"), await fs.readFile(file));
     assert.match(await fs.readFile(file, "utf8"), /\$& world/);
@@ -107,7 +119,7 @@ test("real Node host stops a running process and preserves UNKNOWN across restar
     const request = {
       action_id: "action", request_id: "action", task_id: "task", run_id: "run",
       idempotency_key: "idem", arguments_hash: crypto.createHash("sha256").update(stableStringify(params)).digest("hex"),
-      capability_id: "desktop_exec", params, preconditions: {}, fencing_token: "fence", timeout_seconds: 30,
+      capability_id: "desktop_exec", path_parameters: ["cwd"], params, preconditions: {}, fencing_token: "fence", timeout_seconds: 30,
       scope: { allowed_capabilities: ["desktop_exec"], allowed_roots: [directory], allow_secrets: false },
     };
     node.send({ type: "operation.request", data: request });

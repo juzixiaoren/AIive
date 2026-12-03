@@ -59,17 +59,15 @@ def test_reverse_history_starts_next_to_the_current_page(db_session):
     assert "not projected" not in older["items"][-1]["summary"]
 
 
-def test_run_limit_pauses_without_spending_another_run(db_session, monkeypatch):
-    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+def test_model_call_limit_pauses_at_zero_without_calling_the_model(db_session):
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
 
-    monkeypatch.setattr(TaskAgentExecutor, "generate_report", lambda *args, **kwargs: ("阶段成果", {}, False))
-    task = _task(db_session, budgets={"max_runs": 1})
-    task.usage = {**task.usage, "runs": 1}
-    result = PersistentTaskRuntime(db_session).run(task.id)
-    assert result["reason"] == "run_budget_exhausted" and result["status"] == "blocked_user"
-    assert task.usage["runs"] == 1
-    assert db_session.query(AgentRun).filter_by(task_id=task.id).one().trigger == "report"
-    assert task.report is None or not task.report
+    task = _task(db_session, budgets={"max_model_calls": 0})
+    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent()).run(task.id)
+    assert result["reason"] == "model_call_budget_exhausted" and result["status"] == "blocked_user"
+    assert task.usage["model_calls"] == 0 and result["wake_at"] is None
+    assert db_session.query(AgentRun).filter_by(task_id=task.id).one().trigger == "dispatch"
+    assert not task.report
 
 
 def test_shell_log_survives_temporary_file_and_respects_task_boundary(db_session, tmp_path, monkeypatch):
@@ -227,7 +225,7 @@ def test_token_budget_preflights_and_pauses_without_report(db_session, monkeypat
     model.invoke.assert_not_called()
 
 
-def test_pending_report_resumes_without_running_actions_or_charging_an_execution_run(db_session, monkeypatch):
+def test_pending_report_resumes_without_running_actions(db_session, monkeypatch):
     from unittest.mock import Mock
 
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
@@ -265,3 +263,114 @@ def test_document_pages_are_bound_to_source_version(tmp_path, monkeypatch):
     filename.write_text("replaced source", encoding="utf-8")
     with pytest.raises(ValueError, match="document_version_changed"):
         read(str(filename), offset=page["next_offset"], version=page["version"])
+
+
+@pytest.mark.parametrize(("limit", "truncated"), [(1, False), (2, False), (2, True)])
+def test_report_uses_remaining_calls_tokens_and_cost(db_session, monkeypatch, limit, truncated):
+    from unittest.mock import Mock
+
+    from langchain_core.messages import AIMessage
+
+    from aiive.config import settings
+    from aiive.runtime.token_models import TokenCount
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+
+    task = _task(db_session, budgets={"max_model_calls": limit, "max_total_tokens": 4_000, "max_cost_usd": 0.004})
+    monkeypatch.setattr(settings, "aiive_worker_input_usd_per_million", 1.0)
+    monkeypatch.setattr(settings, "aiive_worker_output_usd_per_million", 2.0)
+    reply_usage = {"input_tokens": 70, "output_tokens": 30, "total_tokens": 100}
+    model = Mock()
+    model.bind_tools.return_value.invoke.return_value = AIMessage(
+        content="", tool_calls=[{"name": "task_finish", "id": "finish",
+                                 "args": {"summary": "Fallback from decision"}}],
+        usage_metadata=reply_usage,
+    )
+    model.invoke.return_value = AIMessage(content="Final model report", usage_metadata=reply_usage,
+                                          response_metadata={"finish_reason": "length"} if truncated else {})
+    executor = TaskAgentExecutor(db_session, chat_model=model)
+    monkeypatch.setattr(executor.counter, "count_messages", lambda *_: TokenCount(100, 50))
+    result = PersistentTaskRuntime(db_session, agent_executor=executor).run(task.id)
+    assert result["status"] == "succeeded"
+    assert task.usage["model_calls"] == limit
+    assert task.usage["prompt_tokens"] == 70 * limit and task.usage["completion_tokens"] == 30 * limit
+    assert task.usage["cost_usd"] == pytest.approx(0.00013 * limit)
+    assert task.usage["cost_reserved_usd"] == 0
+    if limit == 1:
+        model.invoke.assert_not_called()
+        assert result["report"]["summary"] == "Fallback from decision"
+    else:
+        model.invoke.assert_called_once()
+        assert result["report"]["summary"] == (
+            "Final model report\n\nFallback from decision" if truncated else "Final model report"
+        )
+        assert result["report"]["report_usage"]["total_tokens"] == 100
+
+
+@pytest.mark.parametrize("error_name", ["ConnectError", "ReadTimeout", None])
+def test_report_request_accounting_for_known_unsent_unknown_and_estimated_usage(db_session, monkeypatch, error_name):
+    from unittest.mock import Mock
+
+    import httpx
+    from langchain_core.messages import AIMessage
+
+    from aiive.config import settings
+    from aiive.runtime.token_models import TokenCount
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+
+    monkeypatch.setattr(settings, "aiive_worker_input_usd_per_million", 1.0)
+    monkeypatch.setattr(settings, "aiive_worker_output_usd_per_million", 1.0)
+    task = _task(db_session, budgets={"max_cost_usd": 1})
+    model = Mock()
+    model.invoke.return_value = AIMessage(content="Actual text")
+    if error_name:
+        model.invoke.side_effect = getattr(httpx, error_name)("transport error")
+    agent = TaskAgentExecutor(db_session, chat_model=model)
+    monkeypatch.setattr(agent.counter, "count_messages",
+                        lambda _model, messages, _: TokenCount(12 if messages[0]["role"] == "assistant" else 100, 50))
+    report, usage, incomplete = agent.generate_report(task, {"status": "succeeded"}, renew=lambda: True)
+    assert incomplete == bool(error_name)
+    if error_name == "ConnectError":
+        assert task.usage["model_calls"] == 0 and task.usage["cost_reserved_usd"] == 0
+    elif error_name == "ReadTimeout":
+        assert task.usage["model_calls"] == 1 and task.usage["cost_reserved_usd"] > 0
+        assert task.usage["cost_usd"] == 0
+    else:
+        assert report == "Actual text" and usage["estimated_token_calls"] == 1
+        assert task.usage["prompt_tokens"] == 100 and task.usage["completion_tokens"] == 12
+        assert task.usage["cost_usd"] == pytest.approx(0.000112)
+        assert task.usage["cost_reserved_usd"] == 0
+
+
+def test_daily_window_resets_counters_but_not_cost_or_deadline(db_session):
+    from aiive.task_runtime.budget import consumed, deadline_exceeded, model_budget_issue, open_window
+    from aiive.task_runtime.schemas import TaskBudget
+
+    first = datetime(2026, 12, 3, 23, 59, tzinfo=timezone.utc)
+    second = first + timedelta(minutes=1)
+    task = _task(db_session, budgets={"period": "day", "max_model_calls": 1, "max_cost_usd": 1,
+                                     "deadline_at": second.isoformat()})
+    budget = TaskBudget.from_stored(task.budgets)
+    open_window(task, first)
+    task.usage = {**task.usage, "model_calls": 1, "cost_usd": 0.9, "cost_reserved_usd": 0.1}
+    open_window(task, second.astimezone(timezone(timedelta(hours=-5))))
+    assert task.task_state["quota_window"]["day"] == "2026-12-04"
+    assert consumed(task, "model_calls") == 0
+    assert model_budget_issue(task, budget) == "cost_budget_exhausted"
+    assert deadline_exceeded(budget, second)
+
+
+def test_provider_quota_pause_does_not_schedule_utc_budget_reset(db_session, monkeypatch):
+    from aiive.core.llm_client import LLMClientError
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+
+    task = _task(db_session)
+    agent = SequenceAgent()
+
+    def quota(*_):
+        raise LLMClientError("Quota exhausted", status_code=429, code="llm_quota_exhausted")
+
+    monkeypatch.setattr(agent, "decide", quota)
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["reason"] == "llm_quota_exhausted" and result["wake_at"] is None
+    assert "budget_pause" not in task.task_state
+    assert WorkReadModel(db_session).work_view(task)["task"]["resume"] is not None
