@@ -62,19 +62,13 @@ class Settings(BaseSettings):
     # Set the uncached input and output rates of the configured Worker model.
     aiive_worker_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     aiive_worker_output_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    aiive_coding_max_actions: int = Field(default=64, ge=1, le=WORKER_BUDGET_LIMITS["max_actions"])
-    aiive_coding_max_model_calls: int = Field(default=80, ge=1, le=WORKER_BUDGET_LIMITS["max_model_calls"])
-    aiive_coding_max_tool_failures: int = Field(default=16, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"])
-    aiive_coding_max_runs: int = Field(default=16, ge=1, le=WORKER_BUDGET_LIMITS["max_runs"])
-    aiive_coding_max_total_tokens: int = Field(default=1_000_000, ge=1000, le=WORKER_BUDGET_LIMITS["max_total_tokens"])
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)
     aiive_worker_default_max_runs: int = Field(default=8, ge=1, le=WORKER_BUDGET_LIMITS["max_runs"])
     aiive_worker_default_max_model_calls: int = Field(default=32, ge=1, le=WORKER_BUDGET_LIMITS["max_model_calls"])
     aiive_worker_default_max_actions: int = Field(default=24, ge=1, le=WORKER_BUDGET_LIMITS["max_actions"])
     aiive_worker_default_max_actions_per_run: int = Field(default=8, ge=1, le=WORKER_BUDGET_LIMITS["max_actions_per_run"])
-    aiive_worker_default_max_tool_failures: int = Field(default=6, ge=1, le=WORKER_BUDGET_LIMITS["max_tool_failures"])
     aiive_worker_default_max_total_tokens: int | None = Field(default=None, ge=1000, le=WORKER_BUDGET_LIMITS["max_total_tokens"])
-    aiive_worker_default_max_wall_time_seconds: int = Field(default=90 * 86400, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"])
+    aiive_worker_default_max_wall_time_seconds: int = Field(default=1800, ge=1, le=WORKER_BUDGET_LIMITS["max_wall_time_seconds"])
     # 当前 Segment 历史量的密封阈值，实际取与全局输入上限一半的较小值。
     aiive_segment_seal_token_threshold: int = 64000
     # 内部分类/提取调用的 JSON mode。auto 遇到明确的不支持错误时回退为
@@ -124,16 +118,9 @@ class Settings(BaseSettings):
     aiive_knowledge_neighbor_budget_tokens: int = 600
 
     # 长期目标（Goal）：提案确认与步骤推进的时间阈值。
-    # 计划未确认：24 小时后提醒一次，7 天无回复则保留草稿并停止催促。
     aiive_goal_proposal_reminder_hours: int = 24
-    aiive_goal_proposal_expire_days: int = 7
     # 步骤等待用户输入：24 小时后最多提醒一次。
     aiive_goal_wait_reminder_hours: int = 24
-    # 连续错过同一周期任务达到该次数时，询问是否调整计划。
-    aiive_goal_missed_streak_threshold: int = 3
-    # 目标触发决策：单个目标 24 小时内最多调用模型的次数（硬上限，防止触发风暴）。
-    aiive_goal_trigger_max_decisions_per_day: int = 12
-
     # 记忆文件投影：输出目录只能来自服务端配置，Outbox payload 不接受路径。
     aiive_memory_file_projection_enabled: bool = True
     aiive_memory_file_projection_dir: str = ".data/memory_projection"
@@ -331,14 +318,8 @@ class Settings(BaseSettings):
             raise ValueError("AIIVE_EMBEDDING_BATCH_SIZE 必须大于 0")
         if self.aiive_goal_proposal_reminder_hours <= 0:
             raise ValueError("AIIVE_GOAL_PROPOSAL_REMINDER_HOURS 必须大于 0")
-        if self.aiive_goal_proposal_expire_days <= 0:
-            raise ValueError("AIIVE_GOAL_PROPOSAL_EXPIRE_DAYS 必须大于 0")
         if self.aiive_goal_wait_reminder_hours <= 0:
             raise ValueError("AIIVE_GOAL_WAIT_REMINDER_HOURS 必须大于 0")
-        if self.aiive_goal_missed_streak_threshold <= 0:
-            raise ValueError("AIIVE_GOAL_MISSED_STREAK_THRESHOLD 必须大于 0")
-        if self.aiive_goal_trigger_max_decisions_per_day <= 0:
-            raise ValueError("AIIVE_GOAL_TRIGGER_MAX_DECISIONS_PER_DAY 必须大于 0")
         if self.aiive_auth_secret.strip() and len(self.aiive_auth_secret.strip()) < 32:
             # HS256 密钥短于 32 字节会显著降低暴力破解成本。
             raise ValueError("AIIVE_AUTH_SECRET 至少需要 32 个字符")

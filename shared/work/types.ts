@@ -38,7 +38,6 @@ export interface Attention {
 export interface WorkSummary {
   task_id: string;
   title: string;
-  task_type: string;
   task_status: string;
   bucket: Bucket;
   bucket_reason: string;
@@ -80,6 +79,7 @@ export interface GoalStep {
   schedule?: Record<string, unknown> | null;
   trigger?: Record<string, unknown> | null;
   next_trigger_at?: string | null;
+  legacy_trigger_pending_migration?: boolean;
 }
 export interface Goal {
   summary: string;
@@ -98,7 +98,6 @@ export interface WorkView {
     WorkSummary,
     | "task_id"
     | "title"
-    | "task_type"
     | "task_status"
     | "created_at"
     | "updated_at"
@@ -106,6 +105,12 @@ export interface WorkView {
     goal: string;
     report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[] } | null;
     last_error: string | null;
+    resume?: {
+      version: number;
+      confirmations: string[];
+      legacy_steps?: { id: string; title: string }[];
+      budget_pause?: { reason: string; wake_at: string | null } | null;
+    } | null;
   };
   bucket: Bucket;
   continuation?: {
@@ -245,14 +250,4 @@ export function deviceLabel(device: Device): string {
 }
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "请求失败，请重试";
-}
-
-export function taskTypeLabel(value: string): string {
-  const types: Record<string, string> = {
-    general: "一般工作", long_term_goal: "长期目标", file_operation: "文件操作",
-    document: "文档处理", research: "调研", web_research: "网络调研",
-    self_improvement: "自进化", shell: "命令执行", development: "开发工作", desktop_project: "电脑任务",
-    knowledge: "知识处理", capability_management: "能力管理",
-  };
-  return types[value] || value;
 }

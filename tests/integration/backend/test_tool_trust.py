@@ -104,8 +104,9 @@ def test_pending_workspace_action_requires_explicit_decision_after_switch(db_ses
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
     source = tmp_path / "source"
     source.mkdir()
-    task = _task(db_session, _thread(db_session), task_type="coding", task_brief={
+    task = _task(db_session, _thread(db_session), task_brief={
         "scope": {"allowed_roots": [str(source)]},
+        "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}],
     })
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="write_file", arguments={"path": "new.txt", "content": "approved"}),
@@ -114,7 +115,7 @@ def test_pending_workspace_action_requires_explicit_decision_after_switch(db_ses
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
     pending = runtime.run(task.id)
     assert pending["status"] == "blocked_approval"
-    output = Path(task.task_state["worktree_path"]) / "new.txt"
+    output = Path(task.task_state["workspaces"]["backend"]["path"]) / "new.txt"
     ToolTrustPolicy.save(db_session, "full_trust", None)
     db_session.commit()
     assert db_session.get(ApprovalRequest, pending["approval_id"]).status == "pending"
@@ -129,7 +130,8 @@ def test_pending_workspace_action_requires_explicit_decision_after_switch(db_ses
         assert runtime.run(task.id, trigger="approval_granted")["status"] == "succeeded"
         assert output.read_text(encoding="utf-8") == "approved"
     else:
-        assert task.status == "failed"
+        assert task.status == "queued"
+        assert not output.exists()
 
 
 @pytest.mark.parametrize(("mode", "expected"), [("standard", "blocked_approval"), ("full_trust", "succeeded")])

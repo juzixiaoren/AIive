@@ -8,10 +8,13 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, DesktopActionReceipt
-from aiive.desktop.protocol import DesktopJournalEntry
+from aiive.desktop.protocol import DesktopJournalEntry, classify_pending_error
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from aiive.tools.base import UNKNOWN_OUTCOME_CODES
+
+_TERMINAL_RECEIPTS = {"committed", "failed", "cancelled"}
 
 
 def _hash_result(value: Any) -> str:
@@ -35,6 +38,10 @@ class DesktopReconciliationService:
         action = db.get(AgentAction, action_id)
         if action is None or action.target_node_id != node_id:
             return
+        repo = TaskRepository(db)
+        if repo.get_task(action.task_id, for_update=True) is None:
+            return
+        db.refresh(action)
         receipt = db.get(DesktopActionReceipt, action_id)
         if receipt is None:
             receipt = DesktopActionReceipt(
@@ -45,12 +52,14 @@ class DesktopReconciliationService:
                 status="received",
             )
             db.add(receipt)
+        if receipt.status in _TERMINAL_RECEIPTS:
+            return
         if status in {"received", "started"}:
             receipt.status = status
             if status == "started" and receipt.node_started_at is None:
                 receipt.node_started_at = utcnow()
             if status == "started" and action.status == ActionStatus.DISPATCHED.value:
-                TaskRepository(db).transition_action(
+                repo.transition_action(
                     action, ActionStatus.RUNNING.value, payload={"node_ack": "started"},
                 )
         db.flush()
@@ -71,6 +80,11 @@ class DesktopReconciliationService:
             return False
         if entry.result_hash and _hash_result(entry.result) != entry.result_hash:
             return False
+        repo = TaskRepository(db)
+        task = repo.get_task(action.task_id, for_update=True)
+        if task is None:
+            return False
+        db.refresh(action)
         receipt = db.get(DesktopActionReceipt, action.id)
         if receipt is None:
             receipt = DesktopActionReceipt(
@@ -85,11 +99,19 @@ class DesktopReconciliationService:
             "received": "received", "started": "started",
             "committed": "committed", "failed": "failed", "cancelled": "cancelled",
         }.get(entry.status, "unknown")
+        error_type = classify_pending_error(entry.error, entry.error_type, entry.status, entry.result) if mapped != "committed" else ""
+        if mapped == "failed" and error_type in UNKNOWN_OUTCOME_CODES:
+            mapped = "unknown"
+        if receipt.status in _TERMINAL_RECEIPTS and receipt.status != mapped:
+            return False
         receipt.status = mapped
         receipt.result_hash = entry.result_hash or None
-        receipt.result_payload = entry.result if isinstance(entry.result, dict) else {"value": entry.result}
+        result_payload = entry.result if isinstance(entry.result, dict) else {"value": entry.result}
+        if mapped in {"failed", "cancelled", "unknown"}:
+            result_payload = {**result_payload, "error_type": error_type}
+        receipt.result_payload = result_payload
         receipt.error_message = entry.error or None
-        if mapped in {"committed", "failed", "cancelled"}:
+        if mapped in _TERMINAL_RECEIPTS:
             receipt.node_completed_at = utcnow()
         db.flush()
 
@@ -100,10 +122,6 @@ class DesktopReconciliationService:
             ActionStatus.UNKNOWN.value, ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value,
         }:
             return True
-        repo = TaskRepository(db)
-        task = repo.get_task(action.task_id, for_update=True)
-        if task is None:
-            return False
         if mapped == "committed":
             evidence = EvidenceStore().capture_result(
                 db,
@@ -120,11 +138,18 @@ class DesktopReconciliationService:
         elif mapped == "cancelled":
             repo.transition_action(action, ActionStatus.CANCELLED.value, error="execution_cancelled", payload={"reconciled": True})
         elif mapped == "failed":
-            repo.transition_action(
-                action, ActionStatus.FAILED.value,
-                error=entry.error or "desktop_action_failed",
-                payload={"reconciled": True},
+            from aiive.task_runtime.action_failures import record_failure
+
+            error = entry.error or "desktop_action_failed"
+            result = {"ok": False, "outcome_known": True, "error": error,
+                      "error_type": error_type, "reconciled": True}
+            record_failure(db, task, action, "execution_failed", error, action.arguments, None, result)
+            evidence = EvidenceStore().capture_result(
+                db, task_id=task.id, run_id=action.execution_run_id or action.run_id,
+                action=action, result=result, kind="tool_error",
             )
+            repo.transition_action(action, ActionStatus.FAILED.value, error=error,
+                                   payload={"evidence_id": evidence.id, "error_type": error_type, "reconciled": True})
         else:
             return True
 

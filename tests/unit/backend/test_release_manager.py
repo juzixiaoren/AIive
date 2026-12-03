@@ -85,14 +85,3 @@ def test_release_promote_blocked_when_gate_fails(tmp_path) -> None:
     assert "Safety gate failed" in promoted["error"]
     assert promoted["gate"]["ok"] is False
     assert manager.get_active_slot() == "A"
-
-
-def test_release_promote_can_skip_gate_explicitly(tmp_path) -> None:
-    """run_gate=False 显式跳过（仅限测试/受控调用），闸门不被调用。"""
-    gate = FakeGate(ok=False)
-    release, manager, _probe = _release(tmp_path, gate=gate)
-
-    promoted = release.promote(run_gate=False)
-    assert promoted["ok"] is True
-    assert manager.get_active_slot() == "B"
-    assert gate.calls == []

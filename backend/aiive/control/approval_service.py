@@ -20,6 +20,7 @@ def _approval_hash(action: AgentAction, expires_at: datetime, checkpoint_id: str
         "action_id": action.id,
         "task_id": action.task_id,
         "capability_id": action.capability_id,
+        **({"workspace_id": action.workspace_id} if action.workspace_id is not None else {}),
         "target_node_id": action.target_node_id,
         "idempotency_key": action.idempotency_key,
         "checkpoint_id": checkpoint_id,
@@ -33,7 +34,9 @@ def _approval_hash(action: AgentAction, expires_at: datetime, checkpoint_id: str
 
 
 def _goal_allows_approval(task: AgentTask) -> bool:
-    if task.task_type != "long_term_goal":
+    from aiive.task_runtime.goal_service import GoalService
+
+    if not GoalService.is_goal_task(task):
         return True
     from aiive.task_runtime.goal_plan import GoalPlan
     try:
@@ -120,19 +123,16 @@ class TaskApprovalService:
             approval.decided_at = now
             approval.completed_at = now
             self.repo.transition_action(action, ActionStatus.CANCELLED.value, error="user_denied")
-            report = {
-                "status": "failed",
-                "summary": "用户拒绝了完成任务所需的高风险操作。",
-                "completed_actions": action.sequence - 1,
-                "evidence_refs": [], "artifact_refs": [],
-                "risks": [], "unresolved": [action.capability_id],
-            }
-            self.repo.transition_task(
-                task, TaskStatus.FAILED.value, report=report,
-                event_type="approval_denied",
-                event_payload={"approval_id": approval.id, "action_id": action.id},
-                visibility="conversation",
-            )
+            from aiive.task_runtime.action_failures import record_failure
+
+            prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments, workspace_id=action.workspace_id)
+            record_failure(self.db, task, action, "approval_denied", "user_denied",
+                           prepared.workspace_arguments or action.arguments, None, None)
+            self.repo.transition_task(task, TaskStatus.QUEUED.value)
+            self.repo.enqueue_run(task, trigger="approval_denied")
+            self.repo.append_event(task.id, "approval_denied",
+                                   {"approval_id": approval.id, "action_id": action.id,
+                                    "capability_id": action.capability_id}, visibility="conversation")
             self.repo.checkpoint(task.id, reason="approval_denied")
             self.db.flush()
             return self._payload(approval, idempotent=False)
@@ -142,7 +142,7 @@ class TaskApprovalService:
             return self._payload(approval, idempotent=False)
 
         expected_hash = _approval_hash(action, expires or now, str(approval.checkpoint_id or ""))
-        prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments or {})
+        prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments or {}, workspace_id=action.workspace_id)
         precondition_issues = CapabilityBroker.validate_preconditions(action)
         integrity_ok = (
             action.arguments_hash == approval.tool_args_hash

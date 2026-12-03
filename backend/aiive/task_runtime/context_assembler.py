@@ -12,9 +12,8 @@ from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
 from aiive.db.models import AgentRun, AgentTask, TaskEvidence
 from aiive.prompts import get_prompt_registry
-from aiive.skills import SkillDefinition
-from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.router import SELFDEV_TASK_TYPES
+from aiive.skills.catalog import SkillService, selected_skill_ids
+from aiive.task_runtime.workspace import backend_workspaces, local_workspace
 from aiive.task_runtime.evidence import EvidenceStore, FULL_OBSERVATION_TOOLS
 from aiive.task_runtime.tool_injection import build_tool_view, discovery_state
 from aiive.tools.registry import ToolRegistry
@@ -75,7 +74,24 @@ class TaskContextAssembler:
             "agent_run", previous_runs.order_by(AgentRun.run_index.desc()).limit(20).all(),
         )[:5]
         now = datetime.now(timezone.utc)
-        skill = self._active_skill(task)
+        skill_ids = selected_skill_ids(task)
+        skills: list[dict[str, Any]] = []
+        if not reporting and skill_ids:
+            service = SkillService(self.db)
+            remaining = 12_000
+            for skill_id in reversed(skill_ids):
+                definition = service.get(skill_id)
+                if definition is None:
+                    skills.append({"skill_id": skill_id, "status": "unavailable"})
+                    continue
+                entry = definition.as_dict(include_instructions=True)
+                if len(definition.instructions) > remaining:
+                    entry.pop("instructions")
+                    entry["status"] = "context_budget_exceeded"
+                else:
+                    remaining -= len(definition.instructions)
+                skills.append(entry)
+            skills.reverse()
         tool_view = {}
         experience = []
         if not reporting:
@@ -84,13 +100,13 @@ class TaskContextAssembler:
 
             get_discovery_service().warm(available)
             from aiive.control.scope import TaskScope
-            from aiive.experience.families import family_for
-            from aiive.experience.retrieval import ExperienceInsightRetriever
+            from aiive.runtime.agent_core import recall_experience
 
-            experience = ExperienceInsightRetriever(self.db).context(
-                task.goal, family_for(task.goal, task.task_type), execution,
+            experience = recall_experience(
+                self.db, task.goal, execution, exclude_task=task.id,
+                observations=str((task.task_state or {}).get("action_failures") or "")[-640:],
                 allow_network=TaskScope.from_brief(task.task_brief or {}).allow_network,
-                skill_id=initial.get("skill_id") if isinstance(initial, dict) else None,
+                skill_id=skill_ids[-1] if skill_ids else None,
             )
             tool_view = build_tool_view(
                 execution,
@@ -98,37 +114,49 @@ class TaskContextAssembler:
                 discovery_state(task.task_state or {}),
                 discovery_registry=available,
             )
-        checkpoint = TaskRepository(self.db).latest_checkpoint(task.id)
         actions = reader.actions(task.id)
         evidence = reader.recent_evidence(task.id, 20)
         capabilities_by_action = {a.id: a.capability_id for a in actions}
         artifacts = reader.artifacts(task.id)
-        event_types = ["user_input_received", "watch_triggered", "watch_failed", "approval_denied",
+        event_types = ["legacy_trigger_received", "user_input_received", "watch_triggered", "watch_failed", "approval_denied",
                        "task_recovered", "action_invalidated"]
         if not reporting:
-            event_types.extend(("tool_search", "tool_describe"))
+            event_types.extend(("tool_search", "tool_describe", "worker_context", "verification_rejected", "action_replay_blocked"))
         events = reader.signals(task.id, event_types)
-        workspace = None
-        if task.task_type == "desktop_project":
-            workspace = {"location": "desktop", "node_id": task.target_node_id,
-                         "allowed_roots": (task.task_brief.get("scope") or {}).get("allowed_roots", [])}
-        if (task.task_state or {}).get("worktree_path"):
-            from aiive.project_paths import runtime_identity
-            from aiive.supervisor.slot_manager import SlotManager
+        # At the first decision after a wake, include new external observations after the saved cursor.
+        # Pending/unknown actions, artifacts and receipts are always read from their authoritative tables.
+        run_context = (current_run.input_snapshot or {}) if current_run else {}
+        if "after_event_sequence" in run_context and "prompt_refs" not in run_context:
+            after = run_context["after_event_sequence"]
+            missed = reader.signals(task.id, event_types, limit=12, after_sequence=after)
+            by_sequence = {e.sequence: e for e in [*events, *missed] if e.event_type in event_types}
+            events = sorted(by_sequence.values(), key=lambda e: -e.sequence)[:12]
+        state = dict(task.task_state or {})
+        if state.get("imported_goal") and not reader.plan_visible(task):
+            state.pop("imported_goal")
+        brief = dict(task.task_brief or {})
+        if brief.get("scope"):
+            scope = dict(brief["scope"])
+            scope["env"] = sorted((scope.get("env") or {}).keys())
+            brief["scope"] = scope
+        workspace = local_workspace(task)
+        desktop = [item for item in brief.get("workspace_requests", []) if item["resource"] == "desktop_directory"]
+        if task.target_node_id:
+            from aiive.desktop.connection_manager import desktop_connection_manager
 
-            manager = SlotManager()
-            identity = runtime_identity()
-            active = identity["active_slot_pointer"]
-            inactive = "B" if active == "A" else "A" if active == "B" else None
-            workspace = {
-                **identity,
-                "source_repository": task.task_state["source_repository"],
-                "task_workspace": task.task_state["worktree_path"],
-                "inactive_slot": str(manager.base_dir / inactive / "app") if inactive else None,
-            }
+            desktop = [{**item, "node_id": task.target_node_id,
+                        "online": desktop_connection_manager.is_connected(task.target_node_id)} for item in desktop]
+        from aiive.task_runtime.budget import COUNTERS, consumed
+
         return {
             **({"continuation": continuation} if continuation is not None else {}),
-            "workspace": workspace,
+            "workspace": workspace or None,
+            "workspaces": list(backend_workspaces(task).values()),
+            "action_batch_limit": (current_run.input_snapshot or {}).get("action_batch_limit") if current_run else None,
+            "desktop_workspaces": desktop,
+            "handoff": brief.get("handoff_context"),
+            "worker_handoff": state.get("worker_handoff"),
+            "verification_contract": brief.get("verification_contract"),
             "temporal": {
                 "current_time": timestamp(now, zone),
                 "timezone": zone,
@@ -139,26 +167,22 @@ class TaskContextAssembler:
             },
             "task": {
                 "id": task.id,
-                "type": task.task_type,
                 "goal": task.goal,
                 "status": task.status,
-                "brief": _bounded_value(task.task_brief or {}, 20_000),
-                "state": _compact_task_state(task.task_state or {}),
+                "brief": _bounded_value({key: value for key, value in brief.items() if key not in {"goal", "handoff_context", "verification_contract"}}, 20_000),
+                "state": _compact_task_state(state),
                 "budgets": task.budgets or {},
                 "usage": task.usage or {},
+                **({"utc_day_usage": {key: consumed(task, key) for key in COUNTERS}}
+                   if (task.budgets or {}).get("period") == "day" else {}),
             },
-            "checkpoint": {
-                "version": checkpoint.version,
-                "state": _bounded_value(checkpoint.state, 16_000),
-                "plan": _bounded_value(checkpoint.plan, 8000),
-                "reason": checkpoint.reason,
-            } if checkpoint else None,
             "actions": [
                 {
                     "id": item.id,
                     "sequence": item.sequence,
                     "created_at": timestamp(item.created_at, zone),
                     "capability_id": item.capability_id,
+                    "workspace_id": item.workspace_id,
                     "status": item.status,
                     "arguments": _bounded_value(item.arguments, 3000),
                     "result_summary": _bounded_value(item.result_summary, 2000),
@@ -180,10 +204,8 @@ class TaskContextAssembler:
                 for item in reversed(events)
             ],
             "tools": tool_view,
-            "skill": skill.as_dict() if skill else None,
+            "skills": skills,
             "experience": experience,
-            # 长期目标：只注入当前步骤与进度，避免整份计划挤占工具定义预算。
-            "goal": self._goal_context(task),
         }
 
     def messages(
@@ -197,23 +219,12 @@ class TaskContextAssembler:
         snapshot = self.snapshot(
             task, capabilities, registry=registry, discovery_registry=discovery_registry,
         )
-        messages, prompt_refs = self.render(task, snapshot)
+        messages, prompt_refs = self.render(snapshot)
         return messages, snapshot, prompt_refs
 
-    def render(
-        self, task: AgentTask, snapshot: dict[str, Any],
-    ) -> tuple[list[dict[str, str]], list[str]]:
+    def render(self, snapshot: dict[str, Any]) -> tuple[list[dict[str, str]], list[str]]:
         prompts = get_prompt_registry()
         system = prompts.render("task_runtime.worker_system")
-        skill = self._active_skill(task)
-        system_content = system.content
-        refs = [system.audit_ref]
-        if task.task_type in SELFDEV_TASK_TYPES:
-            delivery = prompts.render("task_runtime.selfdev_delivery")
-            system_content += "\n\n" + delivery.content
-            refs.append(delivery.audit_ref)
-        if skill is not None:
-            system_content += f"\n\n# Active Skill: {skill.name}\n\n{skill.instructions}"
         from copy import deepcopy
 
         prompt_snapshot = deepcopy(snapshot)
@@ -222,6 +233,9 @@ class TaskContextAssembler:
             result = action["result_summary"]
             if isinstance(result, dict) and result.get("evidence_id") in evidence_ids:
                 result.pop("summary", None)
+        for signal in prompt_snapshot["signals"]:
+            if signal["event_type"] == "user_input_received" and isinstance(signal["payload"], dict):
+                signal["payload"].pop("content", None)
         for group in ("resident", "available", "loaded"):
             for definition in prompt_snapshot["tools"].get(group, []):
                 definition.pop("parameters", None)
@@ -233,8 +247,8 @@ class TaskContextAssembler:
             task_context=json.dumps(prompt_snapshot, ensure_ascii=False, default=str),
         )
         return (
-            [{"role": system.role, "content": system_content}, {"role": user.role, "content": user.content}],
-            [*refs, user.audit_ref],
+            [{"role": system.role, "content": system.content}, {"role": user.role, "content": user.content}],
+            [system.audit_ref, user.audit_ref],
         )
 
     def _registries(
@@ -254,51 +268,6 @@ class TaskContextAssembler:
             registry if registry is not None else broker.registry_for(task, available=available),
             available,
         )
-
-    @staticmethod
-    def _goal_context(task: AgentTask) -> dict[str, Any] | None:
-        """长期目标的聚焦视图：当前步骤 + 步骤状态清单（不含完整计划正文）。"""
-        raw = (task.task_state or {}).get("goal")
-        if not isinstance(raw, dict):
-            return None
-        steps = [item for item in (raw.get("steps") or []) if isinstance(item, dict)]
-        current_id = raw.get("current_step_id")
-        current = next((item for item in steps if item.get("id") == current_id), None)
-        return {
-            "status": raw.get("status"),
-            "deadline": raw.get("deadline"),
-            "acceptance": list(raw.get("acceptance") or []),
-            "current_step": (
-                {
-                    "id": current.get("id"),
-                    "title": current.get("title"),
-                    "kind": current.get("kind"),
-                    "acceptance": list(current.get("acceptance") or []),
-                }
-                if current
-                else None
-            ),
-            "steps": [
-                {
-                    "id": item.get("id"),
-                    "title": item.get("title"),
-                    "kind": item.get("kind"),
-                    "status": item.get("status"),
-                }
-                for item in steps
-            ],
-        }
-
-    @staticmethod
-    def _active_skill(task: AgentTask) -> SkillDefinition | None:
-        initial = (task.task_brief or {}).get("initial_input")
-        skill_id = initial.get("skill_id") if isinstance(initial, dict) else None
-        if not isinstance(skill_id, str) or not skill_id:
-            return None
-        from aiive.skills import get_skill
-
-        return get_skill(skill_id)
-
 
 def _run_time(run: AgentRun, zone: str) -> dict[str, Any]:
     start, end = run.started_at, run.completed_at
@@ -328,15 +297,14 @@ def _bounded_value(value: Any, max_chars: int) -> Any:
 def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
     compact = dict(state)
     # 工具发现状态已在 snapshot.tools 中按当前注册表重建，这里不重复注入原始记录。
+    compact.pop("quota_window", None)
     compact.pop("tool_discovery", None)
     compact.pop("searched_tool_queries", None)
     compact.pop("seen_tool_definitions", None)
-    compact.pop("workspace_observations", None)
-    compact.pop("workspace_delivery", None)
+    compact.pop("workspaces", None)
+    compact.pop("worker_handoff", None)
+    compact.pop("loaded_skill_ids", None)
     compact.pop("action_failures", None)
-    failure = compact.get("action_failure")
-    if isinstance(failure, dict):
-        compact["action_failure"] = {key: failure.get(key) for key in ("outcome", "reason", "capability", "attempts")}
     compact.pop("validation_feedback", None)
     compact.pop("validation_messages", None)
     inputs = state.get("inputs")
@@ -346,7 +314,11 @@ def _compact_task_state(state: dict[str, Any]) -> dict[str, Any]:
         ]
         if len(inputs) > 10:
             compact["older_input_count"] = len(inputs) - 10
-    for key in ("plan", "last_decision"):
+    imported_goal = compact.get("imported_goal")
+    legacy_steps = imported_goal.get("steps") if isinstance(imported_goal, dict) else None
+    if isinstance(legacy_steps, list) and any(isinstance(step, dict) and step.get("trigger") for step in legacy_steps):
+        compact["legacy_goal_trigger_status"] = "Historical rules are inactive. Use task_watch to register a new watch."
+    for key in ("plan", "last_decision", "imported_goal"):
         if key in compact:
             compact[key] = _bounded_value(compact[key], 6000)
     # Progress cursors are recovery state, never hide them inside a JSON preview.

@@ -141,7 +141,7 @@ def test_worker_progress_checkpoint_resume_and_forget(attachment, db_session):
     task = repo.create_task(
         thread_id=ctx.thread_id,
         goal="process attachment " + row.id,
-        task_brief={"initial_input": {"skill_id": "document_processing", "attachment_ids": [row.id]}},
+        task_brief={"skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id]}},
     )
     ctx.task_id = task.id
     first = invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=ctx)
@@ -220,7 +220,7 @@ def test_image_calls_vision_without_persisting_base64(
     task = TaskRepository(db_session).create_task(
         thread_id=ctx.thread_id, goal="process image", enqueue=False,
         task_brief={
-            "initial_input": {"skill_id": "document_processing", "attachment_ids": [row.id]},
+            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id]},
             "scope": {"capability_policy": "unified"},
         },
     )
@@ -275,7 +275,7 @@ def test_runtime_full_processing_and_partial_guard(
         goal="process attachment " + row.id,
         enqueue=False,
         task_brief={
-            "initial_input": {"skill_id": "document_processing", "attachment_ids": [row.id]},
+            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id]},
             "scope": {"capability_policy": "unified"},
         },
     )
@@ -315,7 +315,7 @@ def test_runtime_full_processing_and_partial_guard(
         )
     )
     result = PersistentTaskRuntime(
-        db_session, agent_executor=SequenceAgent(*proposals)
+        db_session, agent_executor=SequenceAgent(*proposals, ActionProposal(decision="finish", summary="Incomplete", report_status="partial"))
     ).run(task.id)
     assert result["status"] == ("partial" if finish_early else "succeeded")
     if not finish_early:

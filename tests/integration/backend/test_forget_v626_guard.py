@@ -13,7 +13,6 @@ from aiive.db.models import (
     MemoryRecord,
     OutboxJob,
     ToolOperation,
-    TurnRecord,
 )
 from aiive.worker.job_source_guard import (
     BLOCKED_REASON,
@@ -29,7 +28,7 @@ from tests.integration.backend.test_forget_v624_scope import (
     _thread,
     _turn,
 )
-from tests.support import ensure_running_claim, persist_running_job
+from tests.support import persist_running_job
 
 
 def _shield(db: Session, *, target_type: str, target_id: str, thread_id: str | None = None):
@@ -85,7 +84,7 @@ def test_goal_trigger_blocked_before_llm_when_shielded(
     turn = _turn(db_session, thread_id, _now())
     ev = _event(db_session, thread_id, "secret", _now(), turn_id=turn.turn_id)
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t", goal="g",
+        id=_id(), thread_id=thread_id, title="t", goal="g",
         status="queued", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_now(),
     )
@@ -101,11 +100,6 @@ def test_goal_trigger_blocked_before_llm_when_shielded(
     monkeypatch.setattr(handlers_goal_triggers, "SessionLocal",
                         sessionmaker(bind=db_session.get_bind()))
 
-    class _Boom:
-        def __init__(self, *args, **kwargs):
-            raise AssertionError("LLM 不得被调用")
-
-    monkeypatch.setattr(handlers_goal_triggers, "GoalDecisionEngine", _Boom)
     result = handlers_goal_triggers.handle_goal_trigger_decision(job)
     _assert_blocked(result, db_session)
 

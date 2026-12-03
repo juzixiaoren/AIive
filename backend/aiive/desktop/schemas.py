@@ -89,6 +89,7 @@ class DesktopOperationResult(BaseModel):
     ok: bool
     result: Any = None
     error: str = Field(default="", max_length=4000)
+    error_type: str = Field(default="", max_length=128)
 
 
 def capability_dicts(capabilities: list[DesktopCapability]) -> list[dict[str, Any]]:

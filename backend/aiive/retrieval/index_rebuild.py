@@ -42,7 +42,7 @@ from aiive.worker.outbox_dto import (
 logger = logging.getLogger(__name__)
 
 _BATCH_LIMIT = 200
-_SOURCE_ORDER = ("memory_record", "segment_summary", "epoch_checkpoint")
+_SOURCE_ORDER = ("memory_record", "segment_summary", "epoch_checkpoint", "experience_episode")
 
 
 # ── 可移植工具（避免与 outbox_handlers 形成循环导入）──

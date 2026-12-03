@@ -52,7 +52,7 @@ test("desktop project edits, searches and delivers a Go source file", async () =
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiive-project-"));
   const node = await host(directory);
   const project = path.join(directory, "用户项目");
-  async function run(capability_id, params) {
+  async function run(capability_id, params, failedWith) {
     const id = crypto.randomUUID();
     node.send({ type: "operation.request", data: {
       request_id: id, action_id: id, run_id: "run", task_id: "project", idempotency_key: id,
@@ -61,14 +61,25 @@ test("desktop project edits, searches and delivers a Go source file", async () =
       scope: { capability_policy: "unified", allowed_roots: [project] },
     } });
     const receipt = await node.wait("operation.result", value => value.action_id === id);
-    assert.equal(receipt.status, "committed", receipt.error);
+    assert.equal(receipt.status, failedWith ? "failed" : "committed", receipt.error);
+    if (failedWith) assert.equal(receipt.result.error_type, failedWith);
     return receipt.result;
   }
   try {
     const file = path.join(project, "main.go");
     await run("desktop_fs_mkdir", { path: project });
+    assert.equal((await run("desktop_fs_stat", { path: file })).exists, false);
+    await run("desktop_fs_read_text", { path: path.join(project, "unknown.txt") }, "ENOENT");
+    const journal = JSON.parse(await fs.readFile(path.join(directory, "journal.json"), "utf8"));
+    assert.ok(journal.entries.some(entry => entry.status === "failed" && entry.error_type === "ENOENT"));
     await run("desktop_fs_write_text", { path: file, content: 'package main\nfunc main(){println("hello")}\n' });
+    const before = await run("desktop_fs_stat", { path: file });
+    assert.equal(before.exists, true);
+    assert.match(before.mtime_ns, /^[0-9]+$/);
+    assert.match(before.file_id, /^[0-9]+:[0-9]+$/);
     await run("desktop_fs_edit_text", { path: file, old_text: "hello", new_text: "$& world" });
+    const after = await run("desktop_fs_stat", { path: file });
+    assert.notEqual(after.size, before.size);
     if (!spawnSync("gofmt", ["-h"]).error) {
       const formatted = await run("desktop_exec", { cwd: project, command: "gofmt -w main.go" });
       assert.equal(formatted.exit_code, 0, formatted.stderr);

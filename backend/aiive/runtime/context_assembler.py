@@ -255,10 +255,10 @@ class ContextAssembler:
 
         tool_registry = build_turn_tool_registry(open_questions)
         tools_schema = function_definitions(tool_registry)
-        from aiive.experience.families import family_for
-        from aiive.experience.retrieval import ExperienceInsightRetriever, context_uses, render_experience
+        from aiive.experience.retrieval import context_uses, render_experience
+        from aiive.runtime.agent_core import recall_experience
 
-        experience = (ExperienceInsightRetriever(db).context(message, family_for(message), tool_registry, main=True)
+        experience = (recall_experience(db, message, tool_registry, main=True)
                       if _source == "user" else [])
         events = self._load_history_bounded(
             db, thread_state, thread_id,

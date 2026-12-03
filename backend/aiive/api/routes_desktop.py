@@ -175,6 +175,7 @@ async def desktop_node_socket(websocket: WebSocket, node_id: str) -> None:
                             "result_hash": result.result_hash,
                             "result": result.result,
                             "error": result.error,
+                            "error_type": result.error_type,
                         }, reconcile_action=False)
                         result_db.commit()
                     except Exception:
@@ -191,6 +192,8 @@ async def desktop_node_socket(websocket: WebSocket, node_id: str) -> None:
                         ok=result.ok,
                         result=result.result,
                         error=result.error,
+                        error_type=result.error_type,
+                        status=result.status,
                         idempotent_replay=result.idempotent_replay,
                     )
             elif message_type == "operation.ack":

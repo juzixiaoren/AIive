@@ -69,6 +69,9 @@ def build_registry_for_thread(
     from aiive.mcp.bootstrap import sync_registry_candidates
     registry = get_tool_registry().snapshot()
     sync_registry_candidates(db, registry)
+    from aiive.tools.derived_capabilities import load_json_transforms
+
+    load_json_transforms(db, registry)
     try:
         node = desktop_node_service.resolve_task_node(db, thread_id, target_node_id)
     except Exception:

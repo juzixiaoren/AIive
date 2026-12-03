@@ -147,7 +147,7 @@ class ReadVisibilityContext:
             if not has_sources:
                 goal = (task.task_state or {}).get("goal") or {}
                 try:
-                    visible = isinstance(goal, dict) and int(goal.get("revision") or 1) <= 1
+                    visible = isinstance(goal, dict) and int((task.task_state or {}).get("legacy_goal_revision") or goal.get("revision") or 1) <= 1
                 except (TypeError, ValueError):
                     visible = False
             self.plans[task.id] = visible
@@ -305,10 +305,11 @@ class TaskReadRepository:
         return self._recent_visible("task_artifact", query, limit)
 
     def signals(
-        self, task_id: str, event_types: list[str], limit: int = 10
+        self, task_id: str, event_types: list[str], limit: int = 10, *, after_sequence: int = 0
     ) -> list[AgentTaskEvent]:
         query = select(AgentTaskEvent).filter(
             AgentTaskEvent.task_id == task_id, AgentTaskEvent.event_type.in_(event_types),
+            AgentTaskEvent.sequence > after_sequence,
         ).order_by(AgentTaskEvent.sequence.desc())
         return self._recent_visible("agent_task_event", query, limit)
 
@@ -392,18 +393,6 @@ class TaskReadRepository:
         item = self.db.get(AgentTaskEvent, event_id)
         return item if item is not None and self.visible_child("agent_task_event", item) else None
 
-    def event_by_dedupe(self, task_id: str, dedupe_key: str) -> AgentTaskEvent | None:
-        item = (
-            self.db.query(AgentTaskEvent)
-            .filter_by(task_id=task_id, dedupe_key=dedupe_key)
-            .one_or_none()
-        )
-        return (
-            item
-            if item is not None and self.visible_child("agent_task_event", item)
-            else None
-        )
-
     def events(
         self, task_id: str, after_sequence: int = 0, limit: int = 200
     ) -> list[AgentTaskEvent]:
@@ -445,7 +434,7 @@ class TaskReadRepository:
     def task_candidates(self, thread_id: str, before: tuple[datetime, str] | None = None, limit: int = 128) -> list[AgentTask]:
         from sqlalchemy import and_, or_
         query = self.db.query(AgentTask).options(load_only(
-            *TASK_VISIBILITY_COLUMNS, AgentTask.title, AgentTask.task_type,
+            *TASK_VISIBILITY_COLUMNS, AgentTask.title,
             AgentTask.status, AgentTask.updated_at, AgentTask.target_node_id,
         )).filter_by(thread_id=thread_id)
         if before is not None:

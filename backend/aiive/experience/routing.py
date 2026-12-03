@@ -44,7 +44,7 @@ def propose_capability_gap(db: Session, family: str, capability: str, refs: list
     if len(distinct) < 2 or known_capability(db, capability):
         return None
     return _create_candidate(
-        db, f"{family}:{capability}", route="mcp", title=f"能力目录缺少 {capability}",
+        db, f"{family}:{capability}", route="capability", title=f"能力目录缺少 {capability}",
         goal=capability, refs=distinct,
     )
 
@@ -75,7 +75,7 @@ def candidate_visible(db: Session, payload: dict[str, Any]) -> bool:
     route = payload.get("route", "code")
     if route == "code":
         return True
-    if route not in {"mcp", "memory"}:
+    if route not in {"capability", "mcp", "memory"}:
         return False
     refs = payload.get("experience_refs") or []
     if not refs:
@@ -111,14 +111,30 @@ def accept_routed(db: Session, row: SelfDevRequest, payload: dict[str, Any], tra
     from aiive.selfdev.improvement_discovery import CandidateStateError
 
     route = payload["route"]
-    if route == "mcp":
-        from aiive.tools.builtin_mcp import persist_capability_plan
+    if route in {"capability", "mcp"}:
+        from aiive.task_runtime.repository import TaskRepository
+        from aiive.task_runtime.read_repository import inherit_sources
 
-        capability = payload["target"]
-        if known_capability(db, capability):
+        target = payload["target"]
+        if known_capability(db, target):
             raise CandidateStateError("capability_already_available")
-        result = persist_capability_plan(db, f"为 {capability} 查找对应的 MCP 能力")
-        return {"capability_plan_id": result["plan_id"]}
+        if not candidate_visible(db, payload):
+            raise CandidateStateError("capability_sources_unavailable")
+        episode = db.get(ExperienceEpisode, payload["experience_refs"][0]["episode_id"])
+        assert episode is not None
+        repo = TaskRepository(db)
+        parent = repo.get_task(episode.source_id)
+        if parent is None:
+            raise CandidateStateError("source_task_unavailable")
+        task = repo.create_task(
+            thread_id=parent.thread_id, goal=f"寻找或开发可复用能力 {target}，并用实际调用验证。", enqueue=False,
+            task_brief={"initial_input": {"experience_refs": payload["experience_refs"]}},
+        )
+        inherit_sources(db, "agent_task", task.id, [
+            ("agent_task_event", ref["source_id"]) for ref in payload["experience_refs"]
+        ])
+        repo.enqueue_run(task, trigger="accepted_experience")
+        return {"task_id": task.id}
     from aiive.context.run_context import RUN_CTX_MANUAL_MEMORY_API, RunContext
     from aiive.memory.memory_types import TrustLevel, WriteOutcome
     from aiive.memory.memory_write_service import MemoryWriteService

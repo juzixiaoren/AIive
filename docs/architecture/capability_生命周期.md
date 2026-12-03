@@ -189,7 +189,7 @@ disabled     → active | verified
 
 - 发现：`CapabilityBroker.available_registry` / `search_capabilities`（unified，不收窄）；
 - 执行：`CapabilityBroker.dispatch` → TaskPolicyEngine → 审批 → 资源锁 →
-  `registry.execute_brokered`（校验 `descriptor_hash`）。
+  Dispatcher 复核 `descriptor_hash` 后执行。
 
 停用/卸载后能力从发现结果消失；定义变化后旧指纹失效。两者都不绕过上述链路。
 

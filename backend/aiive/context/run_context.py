@@ -93,6 +93,7 @@ class RunContext:
     action_id: str = ""
     shell_allowed_roots: tuple[str, ...] = ()
     task_workspace: str = ""
+    task_workspace_id: str = ""
     canonical_source_root: str = ""
     workspace_env: dict[str, str | None] = field(default_factory=dict)
     user_timezone: str | None = None

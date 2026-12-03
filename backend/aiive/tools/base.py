@@ -208,13 +208,9 @@ def outcome_is_unknown(payload: Mapping[str, Any]) -> bool:
 
     Callers must not downgrade these payloads to success, failure or cancellation.
     """
-    if payload.get("ok") is True:
-        return False
-    if payload.get("outcome_known") is False:
+    if payload.get("outcome_known") is False or payload.get("execution_status") == "execution_unknown":
         return True
-    if str(payload.get("execution_status") or "") == "execution_unknown":
-        return True
-    return str(payload.get("error_type") or "") in UNKNOWN_OUTCOME_CODES
+    return payload.get("ok") is not True and str(payload.get("error_type") or "") in UNKNOWN_OUTCOME_CODES
 
 
 class BaseTool(ABC):
@@ -286,7 +282,7 @@ class BaseTool(ABC):
             str(error),
             outcome_known=not external,
             side_effect_started=external,
-            details={"execution_id": context.execution_id},
+            details={"execution_id": context.execution_id, "exception_type": type(error).__name__},
         )
 
     def request_cancel(self, context: ToolExecutionContext) -> CancelResult:
@@ -304,17 +300,6 @@ class BaseTool(ABC):
                 details={"execution_id": context.execution_id},
             )
         )
-
-    def compensate(self, context: ToolExecutionContext, receipt: Any) -> ToolResult:
-        del receipt
-        return ToolResult(
-            error=ToolError(
-                "compensation_unavailable",
-                "Compensation requires a separate authorized operation",
-                details={"execution_id": context.execution_id},
-            )
-        )
-
 
 class DeadlineManagedTool(BaseTool, ABC):
     """Owns cancellation at context.deadline and returns after request cleanup."""

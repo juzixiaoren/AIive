@@ -697,7 +697,7 @@ class ImprovementDiscovery:
             raise CandidateStateError("candidate_goal_missing")
 
         route = payload.get("route", "code")
-        if route in {"mcp", "memory"}:
+        if route in {"capability", "mcp", "memory"}:
             result = accept_routed(db, row, payload, trace_id or row.trace_id)
             row.status = CANDIDATE_STATUS_ACCEPTED
             row.plan = {**(row.plan or {}), "decision": {

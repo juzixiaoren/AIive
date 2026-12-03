@@ -13,7 +13,6 @@ import {
 import {
   deviceLabel,
   statusLabel,
-  taskTypeLabel,
   type Attention,
 } from "../../../shared/work/types";
 import WorkFile from "./WorkFile";
@@ -21,6 +20,7 @@ import WorkPlanEditor from "./WorkPlanEditor";
 import { ContinuationForm } from "../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../shared/work/WorkReport";
 import { WorkPullRequest } from "../../../shared/work/WorkPullRequest";
+import { WorkResume } from "../../../shared/work/WorkResume";
 
 function AttentionCard({
   item,
@@ -148,7 +148,7 @@ export default function WorkDetail({
     <div className="work-detail">
       <header>
         <span className="work-eyebrow">
-          {taskTypeLabel(task.task_type)} · {statusLabel(task.task_status)}
+          {statusLabel(task.task_status)}
         </span>
         <h2>{task.title}</h2>
         <p>{task.goal}</p>
@@ -160,6 +160,7 @@ export default function WorkDetail({
       )}
       {task.last_error && <p role="alert">{task.last_error}</p>}
       <WorkPullRequest pr={view.github_pr} />
+        <WorkResume task={view.task} controller={controller} busy={state.busy} />
       {view.attention_items.length > 0 && (
         <section>
           <h2>待你处理</h2>
@@ -215,6 +216,7 @@ export default function WorkDetail({
                   }
                 </p>
                 {step.note && <p>{step.note}</p>}
+                {step.legacy_trigger_pending_migration && <small>历史触发规则待迁移</small>}
                 {step.next_trigger_at && (
                   <small>
                     下次触发 {new Date(step.next_trigger_at).toLocaleString()}

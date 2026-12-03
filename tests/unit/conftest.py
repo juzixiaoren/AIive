@@ -11,15 +11,6 @@ import pytest
 
 from tests.support import set_current_test_session
 
-# 已迁至 tests/flow/ 的关键流程测试（权威副本在那里）。
-# 同名旧副本仍残留在 tests/unit/backend/ 下时会被重复收集，此处显式忽略，
-# 待旧副本删除后本段可一并移除。
-collect_ignore = [
-    "backend/test_turn_execution.py",
-    "backend/test_reminder_end_to_end.py",
-]
-
-
 @pytest.fixture(autouse=True)
 def _patch_sessionlocal_to_sqlite(request):
     """按需重定向：仅当用例显式请求 db_session 时才注册隔离会话。

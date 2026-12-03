@@ -19,7 +19,7 @@ from aiive.runtime.turn_events import INTERNAL_CONTEXT_HEADER, claim_pending_eve
 from aiive.runtime.turn_execution import TurnExecutionService
 from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.schemas import ActionProposal, TaskStatus
+from aiive.task_runtime.schemas import ActionProposal, TaskStatus, VerificationClaim
 from aiive.task_runtime.tools import GetTaskStatusTool
 from aiive.worker.handler_registry import HandlerRegistry
 from aiive.worker.job_types import MAIN_AGENT_TASK_TERMINAL
@@ -74,7 +74,7 @@ class ReportReviewer:
         selected = [reports[task_id] for task_id in task_ids]
         for view in selected:
             assert view["goal"].startswith("原始目标")
-            assert view["acceptance_criteria"] == ["需要可核验的证据"]
+            assert view["acceptance_criteria"] == ["报告清楚说明交付结果"]
             assert view["usage"]["model_calls"] == 1 and view["budgets"]["max_runs"] > 0
         self.reports.append(selected)
         return AIMessage(content="\n".join(
@@ -95,7 +95,9 @@ def reviewer(monkeypatch):
 def finish_worker_task(db, monkeypatch):
     def decide(_executor, task, _capabilities):
         status = task.task_brief["initial_input"]["result"]
+        claims = [VerificationClaim(criterion_id="acceptance-1", rationale="报告说明了本次交付结果。")] if status == "succeeded" else []
         return AgentDecision(ActionProposal(decision="finish", report_status=status, summary="已运行",
+                                            verification_claims=claims,
                                             unresolved=["证据缺失"] if status != "succeeded" else []),
                              "offline", {"prompt_tokens": 20, "completion_tokens": 5}, {}, [])
 
@@ -106,7 +108,7 @@ def finish_worker_task(db, monkeypatch):
     def finish(thread_id, status="succeeded", name="测试任务"):
         task = TaskRepository(db).create_task(
             thread_id=thread_id, goal=f"原始目标 {name}", title=name,
-            task_brief={"acceptance_criteria": ["需要可核验的证据"], "initial_input": {"result": status}},
+            task_brief={"acceptance_criteria": ["报告清楚说明交付结果"], "initial_input": {"result": status}},
         )
         task_id = task.id
         db.commit()

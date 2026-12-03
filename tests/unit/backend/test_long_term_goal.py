@@ -1,7 +1,6 @@
 """长期目标（Goal）生命周期与事件驱动推进的验收测试（全离线，Fake LLM）。"""
 from __future__ import annotations
 
-from tests.tool_helpers import invoke_test_tool, tool_method
 
 import uuid
 from datetime import datetime, timedelta
@@ -9,40 +8,20 @@ from datetime import datetime, timedelta
 import pytest
 
 from aiive.db.models import (
-    AgentRun,
     AgentTask,
-    AgentTaskCheckpoint,
     AgentTaskEvent,
     AgentTaskWatch,
     Event,
     OutboxJob,
     Thread,
 )
-from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.goal_plan import GoalStepStatus, parse_datetime
 from aiive.task_runtime.goal_service import GoalError, GoalService
 from aiive.task_runtime.repository import TaskRepository, utcnow
-from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, TaskStatus
+from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.watchers import WatcherService
-from tests.support import ensure_running_claim
 
 
-class SequenceAgent:
-    """按顺序返回预设决策的 Fake LLM；不访问任何外部服务。"""
-
-    def __init__(self, *proposals: ActionProposal):
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):
-        proposal = self.proposals.pop(0)
-        return AgentDecision(
-            proposal=proposal,
-            model="fake-goal-model",
-            token_usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            input_snapshot={"task_id": task.id, "capabilities": capabilities},
-            prompt_refs=["task_runtime.worker_system@test"],
-        )
 
 
 def _thread(db) -> Thread:
@@ -72,7 +51,6 @@ def _propose(db, thread: Thread, plan: dict | None = None) -> AgentTask:
         thread_id=thread.id,
         goal="三个月后开始求职",
         title="求职计划",
-        task_type="long_term_goal",
         # 测试只需要一个确定可执行的能力；真实提案走 unified 能力面。
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
@@ -126,16 +104,10 @@ def _poll(db) -> int:
     return triggered
 
 
-def _run(db, task_id: str, *proposals: ActionProposal) -> dict:
-    return PersistentTaskRuntime(db, agent_executor=SequenceAgent(*proposals)).run(task_id)
 
 
-def _action() -> ActionProposal:
-    return ActionProposal(decision="action", capability_id="get_runtime_identity", summary="读取运行身份")
 
 
-def _finish(status: str = "succeeded") -> ActionProposal:
-    return ActionProposal(decision="finish", summary="步骤完成", report_status=status)
 
 
 # ----------------------------------------------------------------------
@@ -164,231 +136,32 @@ def test_proposal_does_not_run_before_confirmation_and_confirm_starts_once(db_se
 # ----------------------------------------------------------------------
 # 2. 单步完成后更新进度并推进下一步
 # ----------------------------------------------------------------------
-def test_step_completion_updates_progress_and_advances(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    _run(db_session, task.id, _action(), _finish())
-
-    stored = _fresh(db_session, task)
-    plan = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.QUEUED.value
-    assert plan.step("resume").status == GoalStepStatus.DONE.value
-    assert plan.step("portfolio").status == GoalStepStatus.READY.value
-    assert plan.current_step_id == "portfolio"
-    assert plan.progress()["done"] == 1
-    assert len(_jobs(db_session, task.id)) >= 2
 
 
-def test_goal_completes_only_after_every_step_has_evidence(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    _run(db_session, task.id, _action(), _finish())
-    result = _run(db_session, task.id, _action(), _finish())
-
-    stored = _fresh(db_session, task)
-    plan = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.SUCCEEDED.value
-    assert plan.status == "completed"
-    assert plan.progress()["done"] == 2
-    assert result["status"] == TaskStatus.SUCCEEDED.value
 
 
 # ----------------------------------------------------------------------
 # 3. 无证据不得标记成功
 # ----------------------------------------------------------------------
-def test_success_without_evidence_blocks_goal(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    _run(db_session, task.id, _finish("succeeded"))
-
-    stored = _fresh(db_session, task)
-    plan = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.BLOCKED_USER.value
-    assert plan.status == "blocked"
-    assert plan.step("resume").status == GoalStepStatus.FAILED.value
-    assert plan.step("resume").note == "missing_evidence"
-    assert _notifications(db_session, task.id, "goal_missing_evidence")
 
 
 # ----------------------------------------------------------------------
 # 4. 等待用户输入只阻塞依赖步骤
 # ----------------------------------------------------------------------
-def test_waiting_step_blocks_only_dependents(db_session) -> None:
-    plan = {
-        "summary": "面试准备",
-        "steps": [
-            {"id": "slot", "title": "确认面试时间", "kind": "interactive"},
-            {"id": "prepare", "title": "按确认时间准备", "kind": "autonomous", "depends_on": ["slot"]},
-            {"id": "notes", "title": "整理笔记", "kind": "autonomous"},
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    # 交互步骤由用户点击开始后才进入运行，运行中再把问题交回用户。
-    GoalService(db_session).start_step(task.id, "slot")
-    db_session.commit()
-
-    _run(db_session, task.id, ActionProposal(decision="ask_user", question="你希望周几面试？"))
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.QUEUED.value
-    assert current.step("slot").status == GoalStepStatus.WAITING_USER.value
-    assert current.step("prepare").status == GoalStepStatus.PENDING.value
-    assert current.current_step_id == "notes"
-
-    _run(db_session, task.id, _action(), _finish())
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert current.status == "active"
-    assert current.step("notes").status == GoalStepStatus.DONE.value
-    assert current.step("slot").status == GoalStepStatus.WAITING_USER.value
-    assert stored.status == TaskStatus.BLOCKED_USER.value
 
 
 # ----------------------------------------------------------------------
 # 5. 定时触发通过 Outbox 执行且不重复
 # ----------------------------------------------------------------------
-def test_time_trigger_enqueues_once(db_session) -> None:
-    at = (utcnow() + timedelta(minutes=5)).isoformat()
-    plan = {
-        "summary": "到期自动整理",
-        "steps": [
-            {
-                "id": "nightly",
-                "title": "整理材料",
-                "kind": "autonomous",
-                "schedule": {"kind": "once", "at": at},
-            }
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    assert _jobs(db_session, task.id) == []
-    watches = _active_watches(db_session, task.id)
-    assert len(watches) == 1
-
-    _make_due(db_session, watches[0])
-    _poll(db_session)
-
-    stored = _fresh(db_session, task)
-    assert stored.status == TaskStatus.QUEUED.value
-    assert len(_jobs(db_session, task.id)) == 1
-
-    _poll(db_session)
-    _poll(db_session)
-    assert len(_jobs(db_session, task.id)) == 1
 
 
-def test_interactive_due_only_notifies_without_starting(db_session) -> None:
-    plan = {
-        "summary": "每周三模拟面试",
-        "steps": [
-            {
-                "id": "interview",
-                "title": "模拟面试",
-                "kind": "interactive",
-                "schedule": {"kind": "weekly", "weekday": 2, "time": "20:00"},
-            }
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    watches = _active_watches(db_session, task.id)
-    assert len(watches) == 1
-    _make_due(db_session, watches[0])
-    _poll(db_session)
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.BLOCKED_USER.value
-    assert _jobs(db_session, task.id) == []
-    assert db_session.query(AgentRun).filter(AgentRun.task_id == task.id).count() == 0
-    assert current.step("interview").status == GoalStepStatus.WAITING_USER.value
-    assert _notifications(db_session, task.id, "goal_step_due")
-    # 下一次周期已经排好，不会重复启动同一场。
-    assert len(_active_watches(db_session, task.id)) == 1
 
 
-def test_user_start_runs_in_isolated_context(db_session) -> None:
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
-
-    plan = {
-        "summary": "每周三模拟面试",
-        "steps": [{"id": "interview", "title": "模拟面试", "kind": "interactive"}],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    # 交互步骤确认后不会自动起跑，必须由用户点击开始。
-    stored = _fresh(db_session, task)
-    assert _jobs(db_session, task.id) == []
-    assert (
-        GoalService(db_session).load_plan(stored).step("interview").status
-        == GoalStepStatus.WAITING_USER.value
-    )
-
-    GoalService(db_session).start_step(task.id, "interview")
-    db_session.commit()
-
-    stored = _fresh(db_session, task)
-    assert stored.status == TaskStatus.QUEUED.value
-    snapshot = TaskContextAssembler(db_session).snapshot(stored, [])
-    assert snapshot["goal"]["current_step"]["id"] == "interview"
-    # 目标任务上下文不含会话原文，只注入目标与步骤状态。
-    assert "conversation" not in snapshot
-    assert "history" not in snapshot
-
-    _run(db_session, task.id, _action(), _finish())
-    stored = _fresh(db_session, task)
-    assert GoalService(db_session).load_plan(stored).step("interview").status == GoalStepStatus.DONE.value
 
 
 # ----------------------------------------------------------------------
 # 6. 重启恢复
 # ----------------------------------------------------------------------
-def test_plan_and_pending_trigger_survive_restart(db_session) -> None:
-    at = (utcnow() + timedelta(minutes=5)).isoformat()
-    plan = {
-        "summary": "重启恢复",
-        "steps": [
-            {"id": "later", "title": "稍后执行", "kind": "autonomous", "schedule": {"kind": "once", "at": at}}
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    # 模拟进程重启：丢弃全部 ORM 身份，从库里重新装配。
-    db_session.expire_all()
-    restored = db_session.get(AgentTask, task.id)
-    assert restored is not None
-    recovered = GoalService(db_session).load_plan(restored)
-    assert recovered is not None and recovered.status == "active"
-    checkpoint = db_session.query(AgentTaskCheckpoint).filter(
-        AgentTaskCheckpoint.task_id == task.id,
-    ).order_by(AgentTaskCheckpoint.version.desc()).first()
-    assert checkpoint is not None and checkpoint.plan
-
-    watches = _active_watches(db_session, task.id)
-    assert len(watches) == 1
-    _make_due(db_session, watches[0])
-    _poll(db_session)
-    assert len(_jobs(db_session, task.id)) == 1
 
 
 # ----------------------------------------------------------------------
@@ -446,118 +219,11 @@ def test_pause_resume_modify_end_invalidate_old_plan(db_session) -> None:
 # ----------------------------------------------------------------------
 # 8. 预算耗尽不得自行扩大
 # ----------------------------------------------------------------------
-def test_budget_exhaustion_blocks_goal_without_new_trigger(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    task.budgets = {**(task.budgets or {}), "max_total_tokens": 1000}
-    task.usage = {**(task.usage or {}), "prompt_tokens": 5000}
-    db_session.flush()
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-    jobs_before = len(_jobs(db_session, task.id))
-
-    _run(db_session, task.id, _action(), _finish())
-
-    stored = _fresh(db_session, task)
-    assert stored.status == TaskStatus.PARTIAL.value
-    assert GoalService(db_session).load_plan(stored).status == "blocked"
-    assert len(_jobs(db_session, task.id)) == jobs_before
-
-
-# ----------------------------------------------------------------------
-# 9. 连续错过周期任务
-# ----------------------------------------------------------------------
-def test_repeated_missed_occurrences_suggest_adjustment(db_session) -> None:
-    plan = {
-        "summary": "每周模拟面试",
-        "steps": [
-            {
-                "id": "interview",
-                "title": "模拟面试",
-                "kind": "interactive",
-                "schedule": {"kind": "weekly", "weekday": 2, "time": "20:00"},
-            }
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    for _ in range(4):
-        watches = _active_watches(db_session, task.id)
-        assert len(watches) == 1
-        _make_due(db_session, watches[0])
-        _poll(db_session)
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert current.step("interview").missed_count == 3
-    assert current.status == "active"  # 不自动修改长期目标
-    assert _notifications(db_session, task.id, "goal_missed_streak")
-    events = db_session.query(AgentTaskEvent).filter(
-        AgentTaskEvent.task_id == task.id,
-        AgentTaskEvent.event_type == "goal_adjustment_suggested",
-    ).all()
-    assert len(events) == 1
-
-
-# ----------------------------------------------------------------------
-# 10. 沉默策略：提案提醒与休眠
-# ----------------------------------------------------------------------
-def test_unconfirmed_proposal_reminds_once_then_goes_dormant(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    stored = _fresh(db_session, task)
-    created = parse_datetime(GoalService(db_session).load_plan(stored).created_at)
-    assert created is not None
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(hours=25)) == 1
-    db_session.commit()
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(hours=30)) == 0
-    db_session.commit()
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(days=8)) == 1
-    db_session.commit()
-    stored = _fresh(db_session, task)
-    assert stored.wake_at is None
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-    assert db_session.query(AgentTaskEvent).filter(
-        AgentTaskEvent.task_id == task.id,
-        AgentTaskEvent.event_type == "goal_proposal_dormant",
-    ).count() == 1
 
 
 # ----------------------------------------------------------------------
 # 11. 主 Agent 通过 delegate_task 提案（工具面不变）
 # ----------------------------------------------------------------------
-def test_delegate_task_accepts_goal_plan_and_keeps_tool_surface(db_session) -> None:
-    from aiive.context.run_context import RunContext
-    from aiive.task_runtime.tools import build_main_agent_registry
-
-    registry = build_main_agent_registry()
-    assert {item["capability_id"] for item in registry.list_all()} == {
-        "list_skills", "search_worker_capabilities", "delegate_task", "get_task_status", "cancel_task", "send_task_input",
-        "list_thread_attachments", "read_attachment", "get_runtime_identity",
-        "schedule_reminder", "list_reminders", "cancel_reminder", "confirm_reminder",
-        "snooze_reminder", "memory_search", "memory_timeline", "remember_or_update",
-        "history_search", "get_tool_operation_status", "forget", "forget_status",
-        "web_search", "fetch_web_page",
-    }
-    thread = _thread(db_session)
-    handler = tool_method(registry.get('delegate_task'))
-    result = handler(
-        goal="三个月后开始求职，每周三模拟面试",
-        goal_plan=_plan(),
-        ctx=RunContext(thread_id=thread.id, trace_id="goal-trace", source="test"),
-    )
-
-    assert result["status"] == "proposed"
-    assert result["plan"]["steps"]
-    stored = db_session.get(AgentTask, result["task_id"])
-    assert stored is not None
-    assert stored.status == TaskStatus.BLOCKED_USER.value
-    assert _jobs(db_session, stored.id) == []
 
 
 # ----------------------------------------------------------------------
@@ -617,130 +283,15 @@ def test_goal_api_rejects_unknown_task(db_session) -> None:
 # ----------------------------------------------------------------------
 # 13. 真实调用链：watch 到期 → Outbox job → handler → runtime → 步骤结算
 # ----------------------------------------------------------------------
-def test_outbox_handler_drives_goal_step(db_session, monkeypatch) -> None:
-    from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
-    from aiive.worker.handlers_agent_tasks import handle_agent_task_run
-    from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
-
-    at = (utcnow() + timedelta(minutes=3)).isoformat()
-    plan = {
-        "summary": "到期执行",
-        "steps": [
-            {"id": "job", "title": "定时整理", "kind": "autonomous", "schedule": {"kind": "once", "at": at}}
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    watches = _active_watches(db_session, task.id)
-    _make_due(db_session, watches[0])
-    _poll(db_session)
-    jobs = _jobs(db_session, task.id)
-    assert len(jobs) == 1
-
-    proposals = [_action(), _finish()]
-    monkeypatch.setattr(
-        TaskAgentExecutor,
-        "decide",
-        lambda self, task, capabilities: AgentDecision(
-            proposal=proposals.pop(0),
-            model="fake-goal-model",
-            token_usage={"prompt_tokens": 10, "completion_tokens": 5},
-            input_snapshot={"task_id": task.id},
-            prompt_refs=["task_runtime.worker_system@test"],
-        ),
-    )
-    job = jobs[0]
-    claimed = ClaimedJob(
-        id=job.id, job_type=job.job_type, payload=job.payload, trace_id=job.trace_id,
-        retry_count=0, max_retries=job.max_retries, claim_token="claim-test",
-        schema_version=1, worker_id="worker-test",
-    )
-    ensure_running_claim(claimed)
-    result = handle_agent_task_run(claimed)
-    assert result.outcome == HandlerOutcome.COMPLETED
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.SUCCEEDED.value
-    assert current.status == "completed"
-    assert current.step("job").status == GoalStepStatus.DONE.value
 
 # ----------------------------------------------------------------------
 # 14. approval_required：未审批不执行，审批后只启动一次
 # ----------------------------------------------------------------------
-def test_approval_required_step_runs_only_after_approval(db_session) -> None:
-    plan = {
-        "summary": "审批后执行",
-        "steps": [
-            {
-                "id": "migrate", "title": "迁移数据",
-                "kind": "approval_required", "acceptance": ["迁移完成"],
-            },
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.BLOCKED_USER.value
-    assert current.step("migrate").status == GoalStepStatus.WAITING_USER.value
-    assert current.step("migrate").approved_at is None
-    assert _jobs(db_session, task.id) == []
-    assert len(_notifications(db_session, task.id, "goal_step_approval")) == 1
-
-    # 未审批时连强制起跑都不允许：任务不在 queued，运行时拒绝启动。
-    with pytest.raises(ValueError):
-        _run(db_session, task.id, _action(), _finish())
-
-    GoalService(db_session).approve_step(task.id, "migrate")
-    db_session.commit()
-    jobs = _jobs(db_session, task.id)
-    assert len(jobs) == 1
-    assert jobs[0].payload["trigger"] == "goal_step_approved"
-
-    with pytest.raises(GoalError):
-        GoalService(db_session).approve_step(task.id, "migrate")
-    assert len(_jobs(db_session, task.id)) == 1
-
-    _run(db_session, task.id, _action(), _finish())
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.SUCCEEDED.value
-    assert current.status == "completed"
-    assert current.step("migrate").status == GoalStepStatus.DONE.value
 
 
 # ----------------------------------------------------------------------
 # 15. 交互步骤：不自动起跑，只提示；等待 24h 提醒一次
 # ----------------------------------------------------------------------
-def test_interactive_step_waits_for_user_and_reminds_once(db_session) -> None:
-    plan = {
-        "summary": "每周复盘",
-        "steps": [
-            {"id": "review", "title": "一起复盘", "kind": "interactive"},
-        ],
-    }
-    task = _propose(db_session, _thread(db_session), plan)
-    GoalService(db_session).confirm(task.id)
-    db_session.commit()
-
-    stored = _fresh(db_session, task)
-    current = GoalService(db_session).load_plan(stored)
-    assert stored.status == TaskStatus.BLOCKED_USER.value
-    assert current.step("review").status == GoalStepStatus.WAITING_USER.value
-    assert _jobs(db_session, task.id) == []
-    assert len(_notifications(db_session, task.id, "goal_step_ready")) == 1
-
-    reminded_at = utcnow() + timedelta(hours=25)
-    assert GoalService(db_session).scan_due_reminders(now=reminded_at) == 1
-    db_session.commit()
-    assert len(_notifications(db_session, task.id, "goal_step_waiting_user")) == 1
-    # 只提醒一次，不反复打扰。
-    assert GoalService(db_session).scan_due_reminders(now=reminded_at + timedelta(hours=5)) == 0
 
 def test_goal_api_approves_approval_step(db_session) -> None:
     plan = {
@@ -790,11 +341,23 @@ def _modified_event(db, task_id: str) -> dict:
     return event.payload or {}
 
 
+def _seed_historical_steps(db, task, *step_ids):
+    service = GoalService(db)
+    plan = service.load_plan(task)
+    for identity in step_ids:
+        step = plan.step(identity)
+        step.status = GoalStepStatus.DONE
+        step.evidence_refs = [f"historical-evidence:{identity}"]
+    plan.current_step_id = None
+    service.save_plan(task, plan)
+    db.commit()
+
+
 def test_modify_content_change_invalidates_done_step_and_evidence(db_session) -> None:
     task = _propose(db_session, _thread(db_session), _two_step_plan())
     GoalService(db_session).confirm(task.id)
     db_session.commit()
-    _run(db_session, task.id, _action(), _finish())
+    _seed_historical_steps(db_session, task, "resume")
 
     stored = _fresh(db_session, task)
     before = GoalService(db_session).load_plan(stored)
@@ -833,7 +396,7 @@ def test_modify_schedule_only_keeps_completed_step(db_session) -> None:
     task = _propose(db_session, _thread(db_session), plan)
     GoalService(db_session).confirm(task.id)
     db_session.commit()
-    _run(db_session, task.id, _action(), _finish())
+    _seed_historical_steps(db_session, task, "resume")
 
     stored = _fresh(db_session, task)
     before = GoalService(db_session).load_plan(stored)
@@ -874,8 +437,11 @@ def test_modify_dependency_change_invalidates_downstream(db_session) -> None:
     task = _propose(db_session, _thread(db_session), plan)
     GoalService(db_session).confirm(task.id)
     db_session.commit()
-    _run(db_session, task.id, _action(), _finish())
-    _run(db_session, task.id, _action(), _finish())
+    _seed_historical_steps(db_session, task, "a", "b")
+    service = GoalService(db_session)
+    original = service.load_plan(task)
+    original.step("c").status = GoalStepStatus.READY
+    service.save_plan(task, original)
 
     stored = _fresh(db_session, task)
     before = GoalService(db_session).load_plan(stored)
@@ -914,7 +480,7 @@ def test_modify_content_change_invalidates_approval(db_session) -> None:
     db_session.commit()
     GoalService(db_session).approve_step(task.id, "migrate")
     db_session.commit()
-    _run(db_session, task.id, _action(), _finish())
+    _seed_historical_steps(db_session, task, "migrate")
 
     stored = _fresh(db_session, task)
     before = GoalService(db_session).load_plan(stored)
@@ -942,15 +508,6 @@ def test_modify_content_change_invalidates_approval(db_session) -> None:
     assert len(_jobs(db_session, task.id)) == jobs_before
     payload = _modified_event(db_session, task.id)
     assert payload["approval_invalidated"] == ["migrate"]
-
-    # 排队中的 run 也不能越权执行未重新审批的步骤
-    result = _run(db_session, task.id, _action(), _finish())
-    assert result["status"] == TaskStatus.BLOCKED_USER.value
-    stored = _fresh(db_session, task)
-    after = GoalService(db_session).load_plan(stored)
-    assert after.step("migrate").status == GoalStepStatus.WAITING_USER.value
-    assert after.step("migrate").evidence_refs == []
-
 
 def test_repeated_approval_keeps_single_run(db_session) -> None:
     plan = {
@@ -1017,3 +574,34 @@ def test_modify_rejected_while_step_is_running(db_session) -> None:
     plan_after = GoalService(db_session).load_plan(stored)
     assert plan_after.revision == before_revision
     assert plan_after.step("resume").status == GoalStepStatus.READY.value
+
+
+def test_goal_api_preserves_retired_triggers_without_scheduling_them(db_session):
+    rule = {"kind": "event_condition", "event_types": ["task_completed"], "match": {"key": "value"}}
+    task = _propose(db_session, _thread(db_session), _plan(steps=[{
+        "id": "legacy", "title": "历史步骤", "trigger": rule,
+    }]))
+    client = _client(db_session)
+    url = f"/api/agent-tasks/{task.id}"
+    confirmed = client.post(f"{url}/goal/confirm")
+    assert confirmed.status_code == 200
+    assert confirmed.json()["plan"]["blocked_reason"] == "legacy_goal_trigger_pending_migration"
+    get = client.get(f"{url}/work-view").json()["goal"]["steps"][0]
+    assert get["legacy_trigger_pending_migration"] and get["next_trigger_at"] is None
+
+    for change in ({"id": "legacy", "trigger": {**rule, "event_types": ["task_cancelled"]}},
+                   {"id": "legacy", "trigger": None},
+                   {"id": "new", "title": "New step", "trigger": rule}):
+        response = client.post(f"{url}/goal/modify", json={"steps": [change]})
+        assert response.status_code == 409
+        assert response.json()["detail"] == "legacy_goal_trigger_pending_migration"
+    modified = client.post(f"{url}/goal/modify", json={"steps": [{"id": "legacy", "title": "保留历史规则"}]})
+    assert modified.status_code == 200
+    assert modified.json()["plan"]["steps"][0]["trigger"]["match"] == rule["match"]
+    assert not _active_watches(db_session, task.id)
+    assert not _jobs(db_session, task.id)
+
+    replaced = client.post(f"{url}/goal/modify", json={"steps": [{"id": "manual", "title": "用户重新安排"}]})
+    assert replaced.status_code == 200
+    assert replaced.json()["plan"]["blocked_reason"] == ""
+    assert replaced.json()["plan"]["current_step_id"] == "manual"

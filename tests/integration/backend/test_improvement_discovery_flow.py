@@ -70,7 +70,6 @@ def _seed_failed_tasks(db, count: int = 2) -> list[str]:
     for _ in range(count):
         row = AgentTask(
             thread_id="thread-run",
-            task_type="research",
             title="研究任务",
             goal="研究",
             status="failed",

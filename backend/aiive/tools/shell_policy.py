@@ -120,14 +120,6 @@ def _commands(command: str, *, windows_shell: bool) -> tuple[list[_Command], boo
     return parts, dynamic or bool(pending)
 
 
-def shell_command_identity(command: str) -> object:
-    """Canonicalize the whitespace between simple shell tokens."""
-    parts, dynamic = _commands(command.strip(), windows_shell=False)
-    if dynamic:
-        return command.strip()
-    return [[part.words, part.redirects, part.separator] for part in parts]
-
-
 def classify_shell_command(command: str, *, windows_shell: bool = False) -> ShellVerdict:
     """Recognize scoped file commands, including pipelines and file redirects."""
     parts, dynamic = _commands(command.strip(), windows_shell=windows_shell)
@@ -401,6 +393,7 @@ def shell_path_violations(
     command: str, *, cwd: str, allowed_roots: tuple[str, ...] | list[str] | None,
     remote: bool = False,
     excluded_root: str = "", workspace_exception: str = "",
+    observed_paths: list[str] | None = None,
 ) -> tuple[list[str], bool]:
     """Check explicit arguments, including relative paths and redirect targets."""
     windows_shell = remote and bool(ntpath.splitdrive(cwd)[0])
@@ -430,6 +423,8 @@ def shell_path_violations(
                 continue
             resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
             dynamic |= is_dynamic
+            if resolved and observed_paths is not None:
+                observed_paths.append(resolved)
             if resolved and (excluded(resolved) or allowed_roots is not None and not any(
                 path_within(resolved, root) for root in allowed_roots
             )):
@@ -444,6 +439,8 @@ def shell_path_violations(
                 continue
             resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
             dynamic |= is_dynamic
+            if resolved and observed_paths is not None:
+                observed_paths.append(resolved)
             if resolved and (excluded(resolved) or allowed_roots is not None and not any(
                 path_within(resolved, root) for root in allowed_roots
             )):

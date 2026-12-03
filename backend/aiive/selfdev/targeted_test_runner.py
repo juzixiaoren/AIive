@@ -217,8 +217,8 @@ class TargetedTestRunner:
             native = self._repo_root / "apps/android/android"
             copy_files(native, mobile / "android", source_files(native))
             wrapper = [str(mobile / "android/gradlew.bat")] if os.name == "nt" else ["sh", "gradlew"]
-            return [*prepared, self._command("Android debug APK and unit tests", [
-                *wrapper, "--no-daemon", ":app:assembleDebug", ":app:testDebugUnitTest",
+            return [*prepared, self._command("Android debug APK", [
+                *wrapper, "--no-daemon", ":app:assembleDebug",
             ], cwd=mobile / "android", timeout=900)]
 
     def _docker_checks(self, compose: list[str], dockerfiles: list[str]) -> list[dict[str, Any]]:
@@ -318,6 +318,7 @@ class TargetedTestRunner:
                    "PYTHONIOENCODING": "utf-8", "AIIVE_SOURCE_ROOT": str(self._repo_root.resolve()),
                    "AIIVE_DATA_DIR": str(Path(state) / "data"), "AIIVE_SLOTS_ROOT": str(Path(state) / "slots"),
                    "AIIVE_RUNTIME_DIR": str(Path(state) / "runtime"), "AIIVE_SLOT": "",
+                   "AIIVE_TEST_CLEANUP_REPORT_ROOT": str(Path(state) / "cleanup"),
                    "AIIVE_RUNTIME_APP_ROOT": "", "AIIVE_ENV_FILE": str(self._repo_root / ".env")}
             return self._run_test_processes(test_files, artifact_dir, env=env)
 

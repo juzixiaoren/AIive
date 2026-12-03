@@ -253,7 +253,7 @@ def test_new_memory_extraction_job_still_executes(db_session: Session, monkeypat
 def test_partial_task_new_run_job_preserved(db_session: Session) -> None:
     thread_id = _thread(db_session)
     task = AgentTask(
-        id=_id(), thread_id=thread_id, task_type="research", title="t",
+        id=_id(), thread_id=thread_id, title="t",
         goal="g", status="running", executor_type="llm", priority=0,
         task_brief={}, task_state={}, created_at=_at(-3600),
     )

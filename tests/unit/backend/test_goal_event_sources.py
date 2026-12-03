@@ -11,11 +11,10 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import replace
-from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from aiive.db.models import AgentTask, Event, OutboxJob, Thread
+from aiive.db.models import AgentTask, OutboxJob, Thread
 from aiive.selfdev.repair_loop import persist_repair_run
 from aiive.task_runtime.goal_events import (
     DISPATCH_JOB_TYPE,
@@ -27,12 +26,10 @@ from aiive.task_runtime.goal_events import (
     event_from_job_payload,
     publish_goal_event,
 )
-from aiive.task_runtime.goal_service import GoalService
-from aiive.task_runtime.goal_trigger_service import GoalTriggerService
-from aiive.task_runtime.repository import TaskRepository, utcnow
+from aiive.task_runtime.watchers import WatcherService
+from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.schemas import TaskStatus
 from aiive.worker.handlers_goal_events import handle_goal_event_dispatch
-from aiive.worker.handlers_goal_triggers import handle_goal_trigger_decision
 from aiive.worker.handlers_knowledge import _publish as publish_knowledge_event
 from aiive.worker.handlers_knowledge import handle_knowledge_maintenance
 from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
@@ -82,14 +79,14 @@ def _confirmed(db, thread_id: str, plan: dict) -> str:
         thread_id=thread_id,
         goal="事件源测试",
         title="事件源测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )
     task_id = task.id
-    GoalService(db).attach_plan(task, plan)
-    db.commit()
-    GoalService(db).confirm(task_id)
+    rule = plan["steps"][0]["trigger"]
+    config = {"event_type": rule["event_types"][0], **(rule.get("match") or {})}
+    WatcherService(db).create_from_proposal(task, {"watch_type": "event", "config": config})
+    TaskRepository(db).transition_task(task, "blocked_user")
     db.commit()
     return task_id
 
@@ -101,7 +98,6 @@ def _complete_task(db, thread_id: str, *, status: str = TaskStatus.SUCCEEDED.val
         thread_id=thread_id,
         goal="普通后台任务",
         title="普通后台任务",
-        task_type="general",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )
@@ -151,19 +147,8 @@ def _claimed(job: dict, *, retry_count: int = 0) -> ClaimedJob:
     )
 
 
-def _patch_llm(monkeypatch, payload: dict | None = None) -> FakeLLM:
-    fake = FakeLLM(payload)
-    monkeypatch.setattr(
-        "aiive.task_runtime.goal_decision.default_llm_client", lambda: fake,
-    )
-    return fake
 
 
-def _plan_of(db, task_id: str):
-    db.expire_all()
-    stored = db.get(AgentTask, task_id)
-    assert stored is not None
-    return GoalService(db).load_plan(stored)
 
 
 # ----------------------------------------------------------------------
@@ -188,32 +173,11 @@ def test_task_success_event_reaches_goal_and_delivers_message(db_session, monkey
     result = handle_goal_event_dispatch(_claimed(dispatch))
     assert result.outcome == HandlerOutcome.COMPLETED
     assert result.reason == "goal_event_matched:1"
-    decisions = _jobs(db_session, DECISION_JOB_TYPE)
-    assert len(decisions) == 1
-    assert decisions[0]["payload"]["trigger_event_type"] == TASK_COMPLETED
-
-    fake = _patch_llm(monkeypatch, {
-        "action": "send_message",
-        "message": "刚才的后台任务已完成，需要我继续下一步吗？",
-        "reason": "task_succeeded",
-    })
-    outcome = handle_goal_trigger_decision(_claimed(decisions[0]))
-    assert outcome.outcome == HandlerOutcome.COMPLETED
-    assert len(fake.calls) == 1
-
-    messages = db_session.query(Event).filter(
-        Event.thread_id == thread_id,
-        Event.event_type == "llm_response",
-    ).all()
-    assert len(messages) == 1
-    assert messages[0].payload["proactive"] is True
-    assert "后台任务已完成" in messages[0].payload["content"]
-    assert _plan_of(db_session, task_id).step("followup").trigger_count == 1
+    assert db_session.get(AgentTask, task_id).status == "queued"
+    assert len(_jobs(db_session, "agent_task_run")) == 1
+    assert _jobs(db_session, DECISION_JOB_TYPE) == []
 
 
-# ----------------------------------------------------------------------
-# 2. 事件类型/条件不匹配：投递照常，但零决策、零 LLM 调用
-# ----------------------------------------------------------------------
 def test_unmatched_event_produces_no_decision_and_no_llm(db_session, monkeypatch) -> None:
     thread_id = _thread(db_session)
     _confirmed(db_session, thread_id, _plan([
@@ -224,13 +188,11 @@ def test_unmatched_event_produces_no_decision_and_no_llm(db_session, monkeypatch
              "match": {"status": "failed"},
          }},
     ]))
-    fake = _patch_llm(monkeypatch)
     _complete_task(db_session, thread_id, status=TaskStatus.SUCCEEDED.value)
 
     result = handle_goal_event_dispatch(_claimed(_dispatch_job(db_session)))
     assert result.reason == "goal_event_matched:0"
     assert _jobs(db_session, DECISION_JOB_TYPE) == []
-    assert fake.calls == []
 
 
 # ----------------------------------------------------------------------
@@ -251,9 +213,7 @@ def test_task_failure_event_triggers_rule(db_session) -> None:
     dispatch = _dispatch_job(db_session)
     assert dispatch["payload"]["event_payload"]["status"] == "failed"
     assert handle_goal_event_dispatch(_claimed(dispatch)).reason == "goal_event_matched:1"
-    decisions = _jobs(db_session, DECISION_JOB_TYPE)
-    assert len(decisions) == 1
-    assert decisions[0]["payload"]["trigger_event_payload"]["status"] == "failed"
+    assert len(_jobs(db_session, "agent_task_run")) == 1
 
 
 # ----------------------------------------------------------------------
@@ -290,7 +250,7 @@ def test_duplicate_event_and_redelivery_are_idempotent(db_session) -> None:
     assert handle_goal_event_dispatch(_claimed(dispatch)).reason == "goal_event_matched:1"
     # Outbox 重投同一作业：幂等键已写入计划，不产生第二条决策。
     assert handle_goal_event_dispatch(_claimed(dispatch)).reason == "goal_event_matched:0"
-    assert len(_jobs(db_session, DECISION_JOB_TYPE)) == 1
+    assert len(_jobs(db_session, "agent_task_run")) == 1
 
 
 # ----------------------------------------------------------------------
@@ -313,7 +273,7 @@ def test_dispatch_failure_is_retried_by_outbox(db_session, monkeypatch) -> None:
     def _boom(self, event, **kwargs):
         raise RuntimeError("db_unavailable")
 
-    monkeypatch.setattr(GoalTriggerService, "dispatch_event", _boom)
+    monkeypatch.setattr(WatcherService, "deliver_event", _boom)
     failed = handle_goal_event_dispatch(_claimed(dispatch))
     assert failed.outcome == HandlerOutcome.RETRYABLE_ERROR
     assert _jobs(db_session, DECISION_JOB_TYPE) == []
@@ -322,7 +282,7 @@ def test_dispatch_failure_is_retried_by_outbox(db_session, monkeypatch) -> None:
     retried = handle_goal_event_dispatch(_claimed(dispatch, retry_count=1))
     assert retried.outcome == HandlerOutcome.COMPLETED
     assert retried.reason == "goal_event_matched:1"
-    assert len(_jobs(db_session, DECISION_JOB_TYPE)) == 1
+    assert len(_jobs(db_session, "agent_task_run")) == 1
 
 
 # ----------------------------------------------------------------------
@@ -349,8 +309,8 @@ def test_pending_dispatch_survives_restart(db_session) -> None:
     db_session.expire_all()
     replay = event_from_job_payload(dict(dispatch["payload"]))
     assert replay is not None
-    assert GoalTriggerService(db_session).dispatch_event(replay) == 0
-    assert len(_jobs(db_session, DECISION_JOB_TYPE)) == 1
+    assert WatcherService(db_session).deliver_event(replay) == 0
+    assert len(_jobs(db_session, "agent_task_run")) == 1
 
 
 # ----------------------------------------------------------------------
@@ -370,50 +330,16 @@ def test_cancelled_goal_is_not_woken(db_session, monkeypatch) -> None:
     db_session.commit()
     dispatch = _dispatch_job(db_session)
 
-    GoalService(db_session).end(task_id, reason="用户结束目标")
+    TaskRepository(db_session).cancel_task(task_id, reason="用户结束目标")
     db_session.commit()
 
-    fake = _patch_llm(monkeypatch)
     assert handle_goal_event_dispatch(_claimed(dispatch)).reason == "goal_event_matched:0"
     assert _jobs(db_session, DECISION_JOB_TYPE) == []
-    assert fake.calls == []
 
 
 # ----------------------------------------------------------------------
 # 8. 窗口过期：触发一次决策并送达 LLM，重复扫描不重复
 # ----------------------------------------------------------------------
-def test_window_expiry_decision_is_delivered_once(db_session, monkeypatch) -> None:
-    thread_id = _thread(db_session)
-    now = utcnow()
-    task_id = _confirmed(db_session, thread_id, _plan([
-        {"id": "late", "title": "窗口任务", "kind": "autonomous",
-         "trigger": {
-             "kind": "window_once",
-             "start": (now - timedelta(hours=2)).isoformat(),
-             "end": (now - timedelta(hours=1)).isoformat(),
-             "event_types": ["never_happens"],
-         }},
-    ]))
-    assert GoalTriggerService(db_session).scan() == 1
-    assert GoalTriggerService(db_session).scan() == 0
-
-    decisions = _jobs(db_session, DECISION_JOB_TYPE)
-    assert len(decisions) == 1
-    assert decisions[0]["payload"]["reason"] == "window_expired"
-
-    fake = _patch_llm(monkeypatch, {
-        "action": "send_message",
-        "message": "这个窗口已经错过了，要不要我调整时间？",
-        "reason": "window_expired",
-    })
-    assert handle_goal_trigger_decision(_claimed(decisions[0])).outcome == HandlerOutcome.COMPLETED
-    assert len(fake.calls) == 1
-    messages = db_session.query(Event).filter(
-        Event.thread_id == thread_id, Event.event_type == "llm_response",
-    ).all()
-    assert len(messages) == 1
-    assert messages[0].payload["proactive"] is True
-    assert _plan_of(db_session, task_id).step("late").expired_at is not None
 
 
 # ----------------------------------------------------------------------
@@ -448,7 +374,7 @@ def test_knowledge_maintenance_publishes_completed_event(db_session) -> None:
     assert dispatch["payload"]["thread_id"] is None
     # 全局事件能唤醒任意线程里的订阅目标。
     assert handle_goal_event_dispatch(_claimed(dispatch)).reason == "goal_event_matched:1"
-    assert len(_jobs(db_session, DECISION_JOB_TYPE)) == 1
+    assert len(_jobs(db_session, "agent_task_run")) == 1
 
 
 # ----------------------------------------------------------------------

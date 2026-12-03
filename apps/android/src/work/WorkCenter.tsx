@@ -3,7 +3,6 @@ import {
   buckets,
   deviceLabel,
   statusLabel,
-  taskTypeLabel,
   type Attention,
   type Bucket,
 } from "../../../../shared/work/types";
@@ -22,6 +21,7 @@ import { useWorkCenter } from "./useWorkCenter";
 import { ContinuationForm } from "../../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../../shared/work/WorkReport";
 import { WorkPullRequest } from "../../../../shared/work/WorkPullRequest";
+import { WorkResume } from "../../../../shared/work/WorkResume";
 import WorkFile from "./WorkFile";
 import PlanEditor from "./PlanEditor";
 import "./work.css";
@@ -153,7 +153,7 @@ function WorkDetail({
     <div className="mobile-detail">
       <section>
         <small>
-          {taskTypeLabel(task.task_type)} · {statusLabel(task.task_status)}
+          {statusLabel(task.task_status)}
         </small>
         <h1>{task.title}</h1>
         <p>{task.goal}</p>
@@ -161,6 +161,7 @@ function WorkDetail({
         <small>更新于 {new Date(task.updated_at).toLocaleString()}</small>
         {task.last_error && <p role="alert">{task.last_error}</p>}
         <WorkPullRequest pr={view.github_pr} />
+        <WorkResume task={view.task} controller={controller} busy={state.busy} />
         {view.data_warning && <p>部分记录未完整读取，请刷新检查。</p>}
       </section>
       {view.attention_items.length > 0 && (
@@ -218,6 +219,7 @@ function WorkDetail({
                   }
                 </small>
                 {step.note && <p>{step.note}</p>}
+                {step.legacy_trigger_pending_migration && <small>历史触发规则待迁移</small>}
                 {step.next_trigger_at && (
                   <p>
                     下次触发 {new Date(step.next_trigger_at).toLocaleString()}

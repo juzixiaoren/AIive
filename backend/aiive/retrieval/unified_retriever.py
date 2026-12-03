@@ -321,7 +321,8 @@ class UnifiedRetriever:
         if not tokens:
             return []
         token_strs = [t for t, _ in tokens]
-        scored = self._index.query_tokens(self._db, gen.index_version, token_strs, top_k)
+        scored = self._index.query_tokens(self._db, gen.index_version, token_strs, top_k,
+                                          source_types=list(allowed or ['memory_record', 'segment_summary', 'epoch_checkpoint']))
         if not scored:
             return []
         max_hits = max(h for _, h in scored) or 1

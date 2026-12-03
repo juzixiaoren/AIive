@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,6 +12,7 @@ PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path",
 URL_ARGUMENTS = frozenset({"url"})
 TASK_READ_CAPABILITIES = frozenset({
     "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
+    "read_experience_episode",
 })
 
 
@@ -44,7 +45,7 @@ class TaskScope:
     allowed_hosts: frozenset[str]
     allow_network: bool = False
     allow_secrets: bool = False
-    isolation_mode: str = "shared"
+    env: dict[str, str | None] = field(default_factory=dict)
     # unified：不按任务类型/技能预置能力白名单，全部可用能力都可被发现和执行，
     # 真实约束（路径根、域名、密钥、节点可用性、策略/审批）仍然生效。
     # restricted：调用方显式给出 allowed_capabilities，作为授权白名单强制执行。
@@ -54,14 +55,14 @@ class TaskScope:
     def from_brief(cls, brief: dict[str, Any]) -> "TaskScope":
         raw = brief.get("scope")
         raw = raw if isinstance(raw, dict) else {}
-        policy = str(raw.get("capability_policy", "restricted"))
+        policy = str(raw.get("capability_policy", "restricted" if raw.get("allowed_capabilities") else "unified"))
         return cls(
             allowed_capabilities=frozenset(str(v) for v in raw.get("allowed_capabilities", []) if v),
             allowed_roots=tuple(str(v) for v in raw.get("allowed_roots", []) if v),
             allowed_hosts=frozenset(str(v).casefold() for v in raw.get("allowed_hosts", []) if v),
             allow_network=bool(raw.get("allow_network", False)),
             allow_secrets=bool(raw.get("allow_secrets", False)),
-            isolation_mode=str(raw.get("isolation_mode", "shared")),
+            env=dict(raw.get("env") or {}),
             capability_policy=policy if policy in {"unified", "restricted"} else "restricted",
         )
 
@@ -112,7 +113,6 @@ class TaskScope:
             "allowed_hosts": sorted(self.allowed_hosts),
             "allow_network": self.allow_network,
             "allow_secrets": self.allow_secrets,
-            "isolation_mode": self.isolation_mode,
             "capability_policy": self.capability_policy,
         }
 

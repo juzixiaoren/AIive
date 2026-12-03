@@ -1,17 +1,11 @@
-"""goal_event_dispatch Handler：把已投递的真实运行事件匹配到活动目标计划。
-
-事务边界：
-1. 从 Outbox 载荷还原最小事件视图（不完整/未知类型 → 不可重试）；
-2. 确定性匹配活动计划并按目标逐个提交（无匹配时不产生任何模型调用）；
-3. 失败交给 Outbox 重试；重复投递由 operation_id 与计划内的 last_trigger_key 去重。
-"""
+"""Deliver committed domain events to matching durable watches."""
 from __future__ import annotations
 
 import logging
 
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.goal_events import event_from_job_payload
-from aiive.task_runtime.goal_trigger_service import GoalTriggerService
+from aiive.task_runtime.watchers import WatcherService
 from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome, HandlerResult
 from aiive.worker.outbox_payload_contract import is_redacted_payload
 from aiive.worker.job_source_guard import guard_job_sources_visible
@@ -39,7 +33,7 @@ def handle_goal_event_dispatch(claimed: ClaimedJob) -> HandlerResult:
 
     db = SessionLocal()
     try:
-        fired = GoalTriggerService(db).dispatch_event(event)
+        fired = WatcherService(db).deliver_event(event)
         db.commit()
     except Exception:
         # 未提交的写入由 finally 的 close() 回滚；显式 rollback 会连带回滚
@@ -51,5 +45,4 @@ def handle_goal_event_dispatch(claimed: ClaimedJob) -> HandlerResult:
     finally:
         db.close()
 
-    # fired=0 表示没有订阅计划或条件不匹配：这是正常结果，不调用模型。
     return HandlerResult(HandlerOutcome.COMPLETED, f"goal_event_matched:{fired}")

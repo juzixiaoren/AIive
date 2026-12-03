@@ -16,26 +16,35 @@ from aiive.context.run_context import RunContext
 from aiive.control.scope import PATH_ARGUMENTS, TASK_READ_CAPABILITIES, TaskScope, action_resource_keys, path_within
 from aiive.control.task_policy import ActionPolicyDecision, TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability, TaskEvidence
+from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
 from aiive.desktop.registry_overlay import build_registry_for_thread
 from aiive.mcp.bootstrap import MCPTool, registered_tool_ids
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
+from aiive.task_runtime.workspace import backend_workspaces, effective_scope, local_workspace, protected_path, protected_repository, protected_workspace
+from aiive.task_runtime.tool_injection import WORKER_RESIDENT_CAPABILITIES
 from aiive.tools.base import BaseTool, outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
 from aiive.tools.tool_validation import validate_tool_params
 from aiive.tool_discovery import DEFAULT_LIMIT
-from aiive.tool_discovery.service import get_discovery_service
+from aiive.runtime.agent_core import discover_capabilities
 
 logger = logging.getLogger(__name__)
 SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
                                  "publish_task_pr", "get_task_pr_status"})
 SELFDEV_HEARTBEAT_SECONDS = 30
 
+WORKSPACE_TOOLS = frozenset({"read_file", "edit_file", "write_file", "apply_patch", "shell_session"})
+PROTECTED_SOURCE_TOOLS = frozenset({
+    "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
+    "promote_slot", "rollback_slot", "publish_task_pr", "get_task_pr_status",
+})
+
 @dataclass(frozen=True)
 class PreparedCapability:
     registration: BaseTool | None
     decision: ActionPolicyDecision
     workspace_arguments: dict[str, Any] | None = None
+    workspace_id: str | None = None
 
 
 class CapabilityBroker:
@@ -66,14 +75,7 @@ class CapabilityBroker:
         发现只回答"系统里有什么"，不代表获得执行授权；实际调用仍由
         registry_for 的授权视图与 TaskPolicyEngine 判定。
         """
-        registry = build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
-        if task.task_type == "desktop_project":
-            from aiive.task_runtime.router import CODING_CAPABILITIES, SELFDEV_CAPABILITIES
-
-            server_files = {*CODING_CAPABILITIES, *SELFDEV_CAPABILITIES, "run_shell", "safe_delete",
-                            "read_text_file", "ingest_document"}
-            return registry.scoped({entry["capability_id"] for entry in registry.catalog()} - server_files)
-        return registry
+        return build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
 
     def search_capabilities(
         self, task: AgentTask, query: str, *, namespace_ids: list[str] | None = None,
@@ -81,16 +83,13 @@ class CapabilityBroker:
         available: ToolRegistry | None = None,
     ) -> dict[str, Any]:
         """检索同一快照中的目录，为 Worker 选择预算内的执行定义引用。"""
-        from aiive.task_runtime.tool_injection import select_search_definitions, worker_resident_ids
+        from aiive.task_runtime.tool_injection import select_search_definitions
 
         available = (available if available is not None else self.available_registry(task)).snapshot()
         execution = self.registry_for(task, available=available)
         from aiive.experience.families import family_for
-        from aiive.experience.retrieval import ExperienceInsightRetriever
-
-        hints = ExperienceInsightRetriever(self.db).tool_hints(family_for(task.goal, task.task_type), query, execution)
-        result = get_discovery_service().search(
-            available, query, namespace_ids=namespace_ids, limit=limit, experience_hints=hints,
+        result = discover_capabilities(
+            self.db, available, execution, query, family_for(task.goal), namespace_ids=namespace_ids, limit=limit,
         )
         if result.get("experience_uses"):
             from aiive.experience.insights import source_payload
@@ -102,10 +101,16 @@ class CapabilityBroker:
                 "source_event_ids": refs.get("event", []),
                 "memory_ids": refs.get("memory_record", []),
             })
+        from aiive.task_runtime.read_repository import inherit_sources
+        from aiive.tools.derived_capabilities import transform_parents
+
+        inherit_sources(self.db, "agent_task", task.id, transform_parents(
+            self.db, (entry["capability_id"] for entry in result["tools"]),
+        ))
         for entry in result["tools"]:
             entry["in_scope"] = execution.get(entry["capability_id"]) is not None
         result["loaded"] = select_search_definitions(
-            execution, result["tools"], resident_ids=worker_resident_ids(task.task_type, has_workspace=bool((task.task_state or {}).get("worktree_path"))),
+            execution, result["tools"], resident_ids=WORKER_RESIDENT_CAPABILITIES,
         )
         return result
 
@@ -115,9 +120,14 @@ class CapabilityBroker:
         """从执行视图读取定义，授权范围外仅返回目录摘要。"""
         available = (available if available is not None else self.available_registry(task)).snapshot()
         definition = self.registry_for(task, available=available).definition(capability_id)
+        summary = available.summary(capability_id)
+        if definition is not None or summary is not None:
+            from aiive.task_runtime.read_repository import inherit_sources
+            from aiive.tools.derived_capabilities import transform_parents
+
+            inherit_sources(self.db, "agent_task", task.id, transform_parents(self.db, [capability_id]))
         if definition is not None:
             return {**definition, "in_scope": True}
-        summary = available.summary(capability_id)
         if summary is not None:
             return {**summary, "description": summary["description"][:500], "in_scope": False}
         return None
@@ -128,8 +138,8 @@ class CapabilityBroker:
     def prepare(
         self, task: AgentTask, capability_id: str, arguments: dict[str, Any],
         *, available: ToolRegistry | None = None, trust: ToolTrustPolicy | None = None,
+        workspace_id: str | None = None,
     ) -> PreparedCapability:
-        scope = TaskScope.from_brief(task.task_brief or {})
         available = available if available is not None else self.available_registry(task)
         registration = available.get(capability_id)
         if registration is None:
@@ -141,59 +151,143 @@ class CapabilityBroker:
             return PreparedCapability(None, ActionPolicyDecision("block", "capability_disabled"))
         if not validate_tool_params(registration, arguments).ok:
             return PreparedCapability(registration, ActionPolicyDecision("block", "invalid_tool_arguments"))
+        desktop = registration.executor_kind == "desktop_node"
+        if desktop and workspace_id is not None:
+            return PreparedCapability(registration, ActionPolicyDecision("block", "backend_workspace_not_valid_for_desktop"))
+        workspaces = backend_workspaces(task)
+        placement_tools = WORKSPACE_TOOLS | {"run_shell"}
+        if not desktop and workspace_id is None:
+            if capability_id in PROTECTED_SOURCE_TOOLS:
+                protected = protected_workspace(task)
+                workspace_id = next((identity for identity, entry in workspaces.items() if entry is protected), None)
+            elif capability_id == "shell_session" and workspaces:
+                from aiive.tools.shell_sessions import session_workspace
+
+                try:
+                    workspace_id = session_workspace(task.id, arguments["session_id"])
+                except (ValueError, OSError):
+                    return PreparedCapability(registration, ActionPolicyDecision("block", "shell_session_not_found"))
+            elif capability_id in placement_tools:
+                if len(workspaces) > 1:
+                    return PreparedCapability(registration, ActionPolicyDecision("block", "workspace_id_required"))
+                workspace_id = next(iter(workspaces), None)
+            else:
+                operands = [Path(value).expanduser().resolve() for name, value in arguments.items()
+                            if name in PATH_ARGUMENTS and isinstance(value, str) and Path(value).expanduser().is_absolute()]
+                matches = []
+                for identity, item in workspaces.items():
+                    root = item.get("path") or (item.get("request_root") if item.get("isolation") == "shared" else None)
+                    if root and any(path.is_relative_to(Path(root).resolve()) for path in operands):
+                        matches.append(identity)
+                if len(matches) == 1:
+                    workspace_id = matches[0]
+                elif len(matches) > 1:
+                    return PreparedCapability(registration, ActionPolicyDecision("block", "multiple_workspace_operands"))
+        workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
+        scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id)
+        if workspace_id is not None and not scope.allowed_roots:
+            return PreparedCapability(registration, ActionPolicyDecision("block", "task_workspace_unavailable"),
+                                      workspace_id=workspace_id)
         if capability_id == "manage_mcp_capability" and arguments.get("action") in {"verify", "enable"}:
             managed = self.db.query(Capability).filter_by(capability_id=arguments.get("capability_id")).one_or_none()
             if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
                 return PreparedCapability(registration, ActionPolicyDecision("block", "secret_access_not_in_task_scope"))
-        workspace = self.workspace_context(task)
-        from aiive.task_runtime.router import CODING_CAPABILITIES, SELFDEV_TASK_TYPES
-
-        selfdev = task.task_type in SELFDEV_TASK_TYPES
-        if selfdev and capability_id in {"install_mcp_sandbox", "manage_mcp_capability", "desktop_exec"}:
-            return PreparedCapability(registration, ActionPolicyDecision("block", "selfdev_requires_dedicated_lifecycle"))
-
-        if capability_id in CODING_CAPABILITIES and not workspace["task_workspace"]:
+        protected = bool(workspace.get("protected_source"))
+        workspace_root = workspace.get("path") if capability_id in placement_tools else None
+        if capability_id in WORKSPACE_TOOLS and not workspace_root:
             return PreparedCapability(registration, ActionPolicyDecision("block", "task_workspace_required"))
-        workspace_root = workspace["task_workspace"] if capability_id in {*CODING_CAPABILITIES, "run_shell"} else None
-        workspace_arguments = None
-        if workspace_root:
-            if not scope.allows_capability(capability_id):
-                return PreparedCapability(registration, ActionPolicyDecision("block", "capability_not_in_task_scope"))
-            try:
-                if capability_id == "run_shell":
-                    from aiive.tools.shell_policy import scoped_shell_cwd
-                    cwd = scoped_shell_cwd(workspace_root, arguments.get("cwd") or ".", scope.allowed_roots)
-                    workspace_arguments = {**arguments, "cwd": cwd}
-                else:
-                    workspace_arguments = self.workspace_arguments(workspace_root, capability_id, arguments)
-            except (ValueError, OSError, RuntimeError) as exc:
-                return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)))
-        # Workspace paths are resolved against the isolated copy, including when it lives under the project root.
-        lifecycle_block = None if workspace_root else self._lifecycle_block(task, registration, capability_id, arguments)
+        if capability_id in PROTECTED_SOURCE_TOOLS and (
+            not protected or workspace.get("isolation") != "git_worktree" or workspace.get("path") not in scope.allowed_roots
+        ):
+            return PreparedCapability(registration, ActionPolicyDecision("block", "protected_source_workspace_required"))
+        try:
+            resolved = self.resolve_arguments(scope, workspace_root, registration, capability_id, arguments)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)), workspace_id=workspace_id)
+        lifecycle_block = self._lifecycle_block(task, registration, capability_id, resolved, workspace, workspace_id)
         if lifecycle_block:
-            return PreparedCapability(
-                registration=registration,
-                decision=ActionPolicyDecision("block", lifecycle_block),
-            )
+            return PreparedCapability(registration, ActionPolicyDecision("block", lifecycle_block), resolved, workspace_id)
+        if self._read_only_workspace(task, registration, capability_id, resolved, workspace, scope):
+            return PreparedCapability(registration, ActionPolicyDecision("block", "workspace_is_read_only"), resolved, workspace_id)
+        if workspace_id and registration.safety.writes_external_world and capability_id != "shell_session":
+            from aiive.tools.shell_sessions import task_has_live_sessions
+
+            if task_has_live_sessions(task.id, workspace_id=workspace_id):
+                return PreparedCapability(registration, ActionPolicyDecision("block", "workspace_shell_session_active"),
+                                          resolved, workspace_id)
         return PreparedCapability(
             registration=registration,
             decision=self.policy.decide(
-                registration, scope, capability_id, workspace_arguments if workspace_arguments is not None else arguments,
-                trust=trust or ToolTrustPolicy.load(self.db), workspace_root=workspace_root,
-                canonical_source_root=workspace["canonical_source_root"], selfdev=selfdev,
+                registration, scope, capability_id, resolved, trust=trust or ToolTrustPolicy.load(self.db),
+                workspace_root=workspace_root, canonical_source_root=workspace.get("source_repository") or "",
+                protected_workspace=bool(protected and workspace_root),
             ),
-            workspace_arguments=workspace_arguments,
+            workspace_arguments=resolved, workspace_id=workspace_id,
         )
 
     @staticmethod
-    def workspace_context(task: AgentTask) -> dict[str, Any]:
-        state = task.task_state or {}
-        brief = task.task_brief or {}
+    def workspace_context(task: AgentTask, workspace_id: str | None) -> dict[str, Any]:
+        workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
         return {
-            "task_workspace": state.get("worktree_path") or "",
-            "canonical_source_root": state.get("source_repository") or "",
-            "workspace_env": (brief.get("scope") or {}).get("env") or {},
+            "task_workspace": workspace.get("path") or "",
+            "canonical_source_root": workspace.get("source_repository") or "",
+            "workspace_env": effective_scope(task, workspace_id=workspace_id).env,
+            "task_workspace_id": workspace_id or "",
         }
+
+    def resolve_arguments(
+        self, scope: TaskScope, workspace: str | None, registration: BaseTool,
+        capability_id: str, arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        if registration.executor_kind == "desktop_node":
+            return arguments
+        if workspace and capability_id == "run_shell":
+            from aiive.tools.shell_policy import scoped_shell_cwd
+
+            return {**arguments, "cwd": scoped_shell_cwd(workspace, arguments.get("cwd") or ".", scope.allowed_roots)}
+        if workspace and capability_id in WORKSPACE_TOOLS:
+            return self.workspace_arguments(workspace, capability_id, arguments)
+        return {
+            key: str(Path(value).expanduser().resolve()) if key in PATH_ARGUMENTS and isinstance(value, str) and value
+            else value for key, value in arguments.items()
+        }
+
+    @staticmethod
+    def _read_only_workspace(
+        task: AgentTask, registration: BaseTool, capability_id: str, arguments: dict[str, Any],
+        workspace: dict[str, Any], scope: TaskScope,
+    ) -> bool:
+        from aiive.tools.shell_policy import SHELL_CAPABILITIES, classify_shell_command, shell_path_violations
+
+        if not registration.safety.writes_external_world:
+            return False
+        remote = registration.executor_kind == "desktop_node"
+        if remote:
+            restricted = [item["root"] for item in (task.task_brief or {}).get("workspace_requests", [])
+                          if item["resource"] == "desktop_directory" and item["access"] == "read_only"]
+        else:
+            restricted = [item["path"] for item in backend_workspaces(task).values()
+                          if item.get("access") == "read_only" and item.get("path")]
+        if not restricted:
+            return False
+        selected_read_only = workspace.get("access") == "read_only"
+        if capability_id in SHELL_CAPABILITIES:
+            cwd = str(arguments.get("cwd") or "")
+            command = str(arguments.get("command") or "")
+            verdict = classify_shell_command(command, windows_shell=remote and bool(ntpath.splitdrive(cwd)[0]))
+            if verdict.read_only and not (arguments.get("env") or arguments.get("background")):
+                return False
+            for root in restricted:
+                if selected_read_only or path_within(cwd, root):
+                    return True
+                paths, dynamic = shell_path_violations(command, cwd=cwd, allowed_roots=None, excluded_root=root, remote=remote)
+                if paths or (dynamic and any(path_within(root, grant) or path_within(grant, root) for grant in scope.allowed_roots)):
+                    return True
+            return False
+        return (selected_read_only and capability_id in (WORKSPACE_TOOLS - {"read_file"}) | PROTECTED_SOURCE_TOOLS
+                or any(key in PATH_ARGUMENTS and isinstance(value, str)
+                       and any(path_within(value, root) or path_within(root, value) for root in restricted)
+                       for key, value in arguments.items()))
 
     @staticmethod
     def workspace_arguments(workspace: str, capability_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -209,85 +303,56 @@ class CapabilityBroker:
 
     def _lifecycle_block(
         self, task: AgentTask, registration: BaseTool, capability_id: str, arguments: dict[str, Any],
+        workspace: dict[str, Any], workspace_id: str | None,
     ) -> str | None:
-        from aiive.task_runtime.router import SELFDEV_TASK_TYPES
+        from aiive.project_paths import slots_root, source_root
         from aiive.tools.shell_policy import SHELL_CAPABILITIES, classify_shell_command, shell_path_violations
 
-        lifecycle = task.task_type in SELFDEV_TASK_TYPES
-        if capability_id in {"publish_task_pr", "get_task_pr_status"} and not lifecycle:
-            return "selfdev_task_required"
-        if capability_id in SHELL_CAPABILITIES:
-            from aiive.supervisor.slot_manager import SlotManager
-
+        remote = registration.executor_kind == "desktop_node"
+        if not remote and capability_id in SHELL_CAPABILITIES:
             command = str(arguments.get("command") or "")
             cwd = str(arguments.get("cwd") or "")
-            remote = capability_id == "desktop_exec"
-            verdict = classify_shell_command(command, windows_shell=remote and bool(ntpath.splitdrive(cwd)[0]))
-            if not verdict.read_only and cwd:
-                manager = SlotManager()
-                active_root = manager.active_app_root()
-                if lifecycle or active_root.is_dir():
-                    protected = str(manager.base_dir.parent.resolve() if lifecycle else active_root)
-                    working_dir = cwd if remote else str(Path(cwd).resolve())
-                    if path_within(working_dir, protected):
-                        return "selfdev_shell_requires_read_only_command"
+            verdict = classify_shell_command(command)
+            if cwd and (not verdict.read_only or arguments.get("env") or arguments.get("background")):
+                directory = Path(cwd)
+                if protected_path(directory) or any(protected_repository(root) for root in (directory, *directory.parents)):
+                    return "protected_source_requires_candidate_tools"
+                for root in (source_root(), slots_root()):
                     paths, _ = shell_path_violations(
-                        command, cwd=cwd, allowed_roots=None, excluded_root=protected, remote=remote,
+                        command, cwd=cwd, allowed_roots=None, excluded_root=str(root),
                     )
                     if paths:
-                        return "selfdev_shell_requires_read_only_command"
-        if not lifecycle:
-            return None
-        if registration.safety.writes_external_world and capability_id not in SHELL_CAPABILITIES:
-            from aiive.supervisor.slot_manager import SlotManager
-
-            manager = SlotManager()
-            root = str(manager.base_dir.parent.resolve())
+                        return "protected_source_requires_candidate_tools"
+        if not remote and registration.safety.writes_external_world and capability_id not in SHELL_CAPABILITIES:
             for name, value in arguments.items():
                 if name not in PATH_ARGUMENTS or not isinstance(value, str) or not value:
                     continue
-                if name == "source" and capability_id == "desktop_fs_copy":
+                path = Path(value).resolve()
+                if workspace.get("protected_source") and workspace.get("isolation") == "git_worktree" and (
+                    capability_id in WORKSPACE_TOOLS and path.is_relative_to(Path(workspace["path"]))
+                ):
                     continue
-                local = str(Path(value).resolve()) if registration.executor_kind != "desktop_node" else value
-                if path_within(local, root) or path_within(root, local):
-                    return "selfdev_project_changes_require_inactive_slot"
-        if capability_id == "promote_slot":
-            from aiive.supervisor.slot_manager import SlotManager
+                if protected_path(path) or any(root.is_relative_to(path) for root in (source_root(), slots_root())) or any(
+                    protected_repository(root) for root in (path, *path.parents)
+                ):
+                    return "protected_source_requires_candidate_tools"
+        if capability_id in {"publish_task_pr", "promote_slot"}:
+            from aiive.task_runtime.workspace import verified_workspace_hash
+            from aiive.task_runtime.verification import verified_delivery
 
-            manager = SlotManager()
-            candidate = next(item for item in manager.list_slots() if not item.active)
-            if candidate.manifest.get("source_snapshot"):
-                if candidate.manifest.get("workspace_task_id") != task.id:
-                    return "candidate_belongs_to_another_task"
-            import json
+            delivery = (task.task_state or {}).get("workspace_delivery") or {}
+            digest = delivery.get("hash")
+            if not digest or not verified_delivery(self.db, task, digest) or verified_workspace_hash(task.id, workspace_id) != digest:
+                return "candidate_requires_passing_isolated_evaluation"
+            if capability_id == "publish_task_pr" and arguments.get("workspace_hash") != digest:
+                return "publication_requires_current_verified_workspace_hash"
+            if capability_id == "promote_slot":
+                from aiive.supervisor.slot_manager import SlotManager
 
-            from aiive.task_runtime.evidence import EvidenceStore
-
-            from aiive.task_runtime.read_repository import TaskReadRepository
-            evidence = TaskReadRepository(self.db).recent_evidence(task.id, 20)
-
-            def passed(value: Any) -> bool:
-                if isinstance(value, dict):
-                    report = value.get("targeted_test_report")
-                    if isinstance(report, dict) and report.get("ok") is True:
-                        return True
-                    if value.get("status") == "tests_passed" and value.get("ok") is True:
-                        gate = value.get("gate")
-                        return isinstance(gate, dict) and gate.get("ok") is True
-                    return any(passed(item) for item in value.values())
-                if isinstance(value, list):
-                    return any(passed(item) for item in value)
-                return False
-
-            def payload(item: TaskEvidence) -> Any:
-                try:
-                    raw, _ = EvidenceStore.read(self.db, item, 0, min(item.content_size, 1_048_576))
-                    return json.loads(raw)
-                except Exception:
-                    return None
-
-            if not any(passed(payload(item)) for item in evidence):
-                return "promotion_requires_passing_isolated_evaluation"
+                candidate = next(item for item in SlotManager().list_slots() if not item.active)
+                if (candidate.manifest.get("workspace_task_id") != task.id
+                        or candidate.manifest.get("workspace_hash") != digest):
+                    return "candidate_does_not_match_verified_workspace"
         return None
 
     def _is_disabled(self, *, capability_id: str) -> bool:
@@ -370,10 +435,10 @@ class CapabilityBroker:
         from aiive.task_runtime.read_repository import TaskReadRepository
         if not task_sources_visible(self.db, task.id) or not TaskReadRepository(self.db).visible_child("agent_action", action):
             return {"ok": False, "error": "forget_source_blocked", "error_type": "source_blocked"}
-        scope = TaskScope.from_brief(task.task_brief or {})
         available = self.available_registry(task)
         registry = self.registry_for(task, available=available)
-        prepared = self.prepare(task, action.capability_id, action.arguments or {}, available=available, trust=trust)
+        prepared = self.prepare(task, action.capability_id, action.arguments or {}, available=available, trust=trust,
+                                workspace_id=action.workspace_id)
         registration = prepared.registration
         if registration is None:
             # 停用与"从未存在"必须区分：停用是用户显式动作，任务应按可恢复错误处理，
@@ -385,18 +450,19 @@ class CapabilityBroker:
                     "error_type": "capability_disabled",
                 }
             return {"ok": False, "error": "capability_unavailable", "error_type": "unknown_tool"}
+        if registration.executor_kind == "desktop_node" and registration.executor_node_id != action.target_node_id:
+            return {"ok": False, "error": "desktop_node_changed", "error_type": "descriptor_changed"}
         if registration.safety.descriptor_hash != action.descriptor_hash:
             return {"ok": False, "error": "descriptor_changed", "error_type": "descriptor_changed"}
         if prepared.decision.outcome == "block" or (
-            prepared.decision.outcome == "approval" and not self.has_approval(action)
+            (prepared.decision.outcome == "approval" or action.requires_approval) and not self.has_approval(action)
         ):
             return {"ok": False, "error": prepared.decision.reason, "error_type": "policy_denied",
                     "error_code": prepared.decision.error_code}
-        workspace = self.workspace_context(task)
+        workspace = self.workspace_context(task, prepared.workspace_id)
         arguments = action.arguments or {}
-        from aiive.task_runtime.router import SELFDEV_TASK_TYPES
-
-        if task.task_type in SELFDEV_TASK_TYPES and action.capability_id == "run_shell":
+        scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node", workspace_id=prepared.workspace_id)
+        if prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source") and action.capability_id == "run_shell":
             workspace["workspace_env"] = {}
         resource_arguments = prepared.workspace_arguments if prepared.workspace_arguments is not None else arguments
         issues = self.validate_preconditions(action)
@@ -410,7 +476,7 @@ class CapabilityBroker:
             mutates_resources=registration.safety.writes_external_world,
         )
         if workspace["task_workspace"] and registration.safety.writes_external_world:
-            resources = sorted(set(resources) | {f"server:workspace:{task.id}"})
+            resources = sorted(set(resources) | {f"server:workspace:{workspace['task_workspace']}"})
         try:
             grant = self.locks.acquire(
                 self.db,
@@ -449,7 +515,10 @@ class CapabilityBroker:
                     logger.exception("Failed to renew SelfDev Action lease")
 
             result = ToolExecutor(registry).execute(
-                action.capability_id, action.arguments or {}, "task_runtime",
+                action.capability_id,
+                arguments if registration.executor_kind == "desktop_node" or action.capability_id in WORKSPACE_TOOLS
+                else resource_arguments,
+                "task_runtime",
                 RunContext(thread_id=task.thread_id, trace_id=task.id, source="task_runtime",
                            task_id=task.id, agent_run_id=run.id, action_id=action.id,
                            shell_allowed_roots=scope.allowed_roots, **workspace, user_timezone=(task.task_brief.get("initial_input") or {}).get("user_timezone")),

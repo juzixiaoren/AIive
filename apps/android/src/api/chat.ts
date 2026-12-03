@@ -204,16 +204,6 @@ export async function streamMessage(
   return result;
 }
 
-export async function resetConversation(threadId?: string): Promise<void> {
-  if (!threadId || !hasBackendConfig()) return;
-  const response = await apiFetch("thread/reset", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ thread_id: threadId }),
-  });
-  if (!response.ok) throw await chatApiErrorFromResponse(response);
-}
-
 export async function respondApproval(
   approvalId: string,
   action: "approve" | "deny",

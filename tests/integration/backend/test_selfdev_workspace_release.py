@@ -19,7 +19,6 @@ from tests.unit.backend.test_coding_workspace import ScriptedCodingModel, _call,
 
 
 def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, monkeypatch):
-    from aiive.eval import gate
     from aiive.prompts import get_prompt_registry
     from aiive.supervisor.client import SupervisorClient
     from aiive.supervisor.daemon import Supervisor, SupervisorConfig
@@ -75,8 +74,6 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert (deploy.active_app_root() / ".env.example").is_file()
     assert deploy.read_manifest(deploy.base_dir / "B")["slot"] == "B"
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "true")
-    evaluate = gate.evaluate_promotion_gate
-    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda candidate: evaluate(candidate, persist=False))
 
     contract = "backend/aiive/prompts/agent/stable_contract.md"
     heading = (source / contract).read_text(encoding="utf-8").splitlines()[0]
@@ -88,9 +85,11 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     db_session.flush()
     deps = repo / "frontend" / "node_modules"
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="selfdev", goal="Test cumulative workspace repair and candidate release.",
+        thread_id=thread.id, goal="Test cumulative workspace repair and candidate release.",
         task_brief={"acceptance_criteria": ["Preserve prompt and desktop edits after fixing test failures."],
-                    "scope": {"allow_network": not deps.is_dir()}},
+                    "scope": {"allowed_roots": [str(source)], "allow_network": not deps.is_dir()},
+                    "workspace_requests": [{"resource": "git_repository", "root": str(source),
+                                            "isolation": "git_worktree", "access": "read_write"}]},
         budgets={"max_actions_per_run": 24}, enqueue=False,
     )
     steps = [
@@ -108,12 +107,15 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         _call("run_shell", command="npm run build",
               cwd="frontend", timeout_seconds=180),
         _call("run_selfdev_repair", goal="Validate all current workspace changes"),
-        ("task_finish", {"summary": "Candidate tested."}),
+        ("task_finish", {"summary": "Candidate tested.", "verification_claims": [{
+            "criterion_id": "acceptance-1",
+            "rationale": "The protected candidate contains both workspace edits and the repair passed targeted validation.",
+        }]}),
     ]
 
     class UseInstalledDependencies(ScriptedCodingModel):
         def invoke(self, messages, **kwargs):
-            installed = Path(task.task_state["worktree_path"]) / "frontend" / "node_modules"
+            installed = Path(task.task_state["workspaces"]["backend"]["path"]) / "frontend" / "node_modules"
             if deps.is_dir() and not installed.is_dir():
                 subprocess.run(["node", "-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
                                 str(deps), str(installed)], check=True, capture_output=True)
@@ -133,16 +135,22 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert _result(db_session, actions[1])["complete"]
     assert _result(db_session, actions[7])["content"].splitlines() == ["VALUE = 1"]
     assert _result(db_session, actions[6])["targeted_test_report"]["failed"] > 0
-    assert all("selfdev_shell_requires_read_only_command" in (actions[i].error_message or "") for i in (9, 10))
+    assert all("protected_source_requires_candidate_tools" in (actions[i].error_message or "") for i in (9, 10))
     staged = _result(db_session, actions[-1])
-    workspace = Path(task.task_state["worktree_path"])
+    workspace = Path(task.task_state["workspaces"]["backend"]["path"])
     candidate = Path(staged["candidate_root"])
     for root in (workspace, candidate):
         assert not (root / ".env").exists()
         assert not (root / "logs").exists()
         assert (root / ".env.example").is_file()
 
-    assert staged["gate"]["ok"]
+    from aiive.task_runtime.workspace import inventory, snapshot_hash
+
+    digest = snapshot_hash(inventory(workspace, git=True))
+    assert digest == staged["targeted_test_report"]["workspace_hash"] == staged["workspace_hash"]
+    assert digest == task.task_state["workspace_delivery"]["hash"] == deploy.read_manifest(candidate.parent)["workspace_hash"]
+    assert task.task_state["workspace_delivery"]["action_id"] == actions[-1].id
+    assert staged["targeted_test_report"]["ok"] and staged["gate"]["ok"]
     assert any("test:node-host" in check["file"] for check in staged["targeted_test_report"]["results"])
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
     assert deploy.get_active_slot() == "A"

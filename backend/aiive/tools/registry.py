@@ -343,13 +343,6 @@ class ToolRegistry:
         return ToolExecutor(self).execute(capability_id, params, "trusted_user_command", run_context,
                                           tool_call_id=tool_call_id, expected_descriptor_hash=expected_descriptor_hash)
 
-    def execute_brokered(self, capability_id: str, params: dict[str, Any], expected_descriptor_hash: str,
-                         run_context: RunContext) -> dict[str, Any]:
-        from aiive.tools.executor import ToolExecutor
-        return ToolExecutor(self).execute(capability_id, params, "task_runtime", run_context,
-                                          expected_descriptor_hash=expected_descriptor_hash, channel="task_action")
-
-
 # 全局单例
 _registry: ToolRegistry | None = None
 _registry_lock = RLock()

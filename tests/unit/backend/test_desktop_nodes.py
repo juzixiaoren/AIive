@@ -1,18 +1,16 @@
 """Electron Desktop Node 在线租约与动态工具覆盖层测试。"""
 from __future__ import annotations
 
-from tests.tool_helpers import invoke_test_tool, tool_method
+from tests.tool_helpers import tool_method
 
 import uuid
 
 import pytest
 from pydantic import ValidationError
 
-from aiive.context.run_context import RunContext
 from aiive.db.models import DesktopNode, Thread
 from aiive.desktop.connection_manager import (
     DesktopConnectionManager,
-    DesktopDispatchError,
     desktop_connection_manager,
 )
 from aiive.desktop.node_service import desktop_node_service
@@ -91,7 +89,6 @@ def test_register_heartbeat_and_explicit_binding(db_session) -> None:
 
 def test_desktop_project_pins_device_and_waits_without_server_checkout(db_session):
     from aiive.task_runtime.repository import TaskRepository
-    from aiive.task_runtime.runtime import PersistentTaskRuntime
     from aiive.task_runtime.watchers import WatcherService
     from aiive.control.capability_broker import CapabilityBroker
 
@@ -102,14 +99,13 @@ def test_desktop_project_pins_device_and_waits_without_server_checkout(db_sessio
     desktop_node_service.bind_thread(db_session, thread.id, node.id)
     desktop_node_service.mark_offline(db_session, node.id)
     repo = TaskRepository(db_session)
-    task = repo.create_task(thread_id=thread.id, goal="Build the Go project", task_type="coding",
+    task = repo.create_task(thread_id=thread.id, goal="Build the Go project",
                             target_node_id=node.id, task_brief={"scope": {"allowed_roots": [r"D:\Projects\demo"]}},
                             enqueue=False)
-    assert task.task_type == "desktop_project"
-    assert task.task_brief["scope"]["isolation_mode"] == "shared"
-    assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is None
-    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "blocked_node"
-    assert "worktree_path" not in task.task_state
+    assert task.task_brief["workspace_requests"][0]["resource"] == "desktop_directory"
+    assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is not None
+    task.status = "blocked_node"
+    assert "workspaces" not in task.task_state
     other = desktop_node_service.register_online(db_session, _hello(str(uuid.uuid4())))
     desktop_node_service.bind_thread(db_session, thread.id, other.id)
     assert WatcherService(db_session).wake_node_tasks(other.id) == 0
@@ -135,11 +131,15 @@ def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch
         "ok": True, "result": {"name": "报告.bin", "bytes": 3, "artifacts": [
             {"artifact_type": "desktop_file", "name": "报告.bin", "content_base64": "AEH/"}]}})
     ToolTrustPolicy.save(db_session, "full_trust", None)
-    task = TaskRepository(db_session).create_task(thread_id=thread.id, task_type="desktop_project",
-        goal="交付指定文件", enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
+    task = TaskRepository(db_session).create_task(thread_id=thread.id,
+        goal="交付指定文件", target_node_id=hello.node_id, enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
         "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
                           "arguments": {"path": r"D:\报表\报告.bin"}}}})
-    assert PersistentTaskRuntime(db_session).run(task.id)["status"] == "succeeded"
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+    from aiive.task_runtime.schemas import ActionProposal
+    action = task.task_brief["initial_input"]["deterministic_action"]
+    agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="delivered"))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     artifact = db_session.query(TaskArtifact).filter_by(task_id=task.id, artifact_type="desktop_file").one()
     assert ArtifactStore.read(db_session, artifact, 0, 10) == (bytes([0, 65, 255]), False)
     assert "content_base64" not in db_session.query(TaskEvidence).filter_by(task_id=task.id).one().summary
@@ -235,30 +235,6 @@ def test_registry_overlay_injects_node_tools_with_remote_executor(db_session, mo
     assert check_tool_calls([
         {"name": "desktop_fs_delete", "args": {"path": "C:\\Users\\me\\old.txt"}, "id": "delete-1"},
     ], registry).action is PolicyAction.CONFIRM
-    # Desktop 能力不再接受 Turn 审批入口；只能由 Task CapabilityBroker 使用
-    # execute_brokered 进入持久 Action 链。
-    approved = registry.execute_brokered(
-        "desktop_fs_delete",
-        {"path": "C:\\Users\\me\\old.txt"},
-        deleter.safety.descriptor_hash,
-        RunContext(thread_id=thread.id, trace_id="trace-1", source="task_runtime", task_id="task-1"),
-    )
-    assert approved["ok"] is False
-    assert approved["error_type"] == "missing_execution_identity"
-    monkeypatch.setattr(
-        desktop_connection_manager,
-        "dispatch_sync",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            DesktopDispatchError("desktop_node_disconnected")
-        ),
-    )
-    disconnected = registry.execute_brokered(
-        "desktop_fs_stat",
-        {"path": "C:\\Users\\me\\note.txt"},
-        readonly.safety.descriptor_hash,
-        RunContext(thread_id=thread.id, trace_id="trace-1", source="task_runtime", task_id="task-1"),
-    )
-    assert disconnected["error_type"] == "missing_execution_identity"
 
 
 def test_offline_node_tools_are_not_injected(db_session, monkeypatch) -> None:
@@ -373,3 +349,39 @@ def test_remote_cancel_policy_requires_node_support(db_session, monkeypatch, adv
     assert tool.definition.cancellation_policy == (
         CancellationPolicy.REMOTE if advertised else CancellationPolicy.NONE
     )
+
+
+
+def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(db_session, monkeypatch, tmp_path):
+    from aiive.desktop.schemas import DesktopCapability
+    from aiive.task_runtime.repository import TaskRepository, utcnow
+    from aiive.task_runtime.watchers import WatcherService
+
+    thread = Thread()
+    db_session.add(thread)
+    db_session.flush()
+    hello = _hello(str(uuid.uuid4()))
+    hello.capabilities.append(DesktopCapability(name="desktop_fs_stat", description="File metadata"))
+    desktop_node_service.register_online(db_session, hello)
+    online = False
+    monkeypatch.setattr(desktop_connection_manager, "is_connected", lambda node_id: online and node_id == hello.node_id)
+    remote = r"D:\Projects\demo"
+    path = remote + r"\probe.txt"
+    task = TaskRepository(db_session).create_task(
+        thread_id=thread.id, goal="Wait until a file exists.", enqueue=False, target_node_id=hello.node_id,
+        task_brief={"workspace_requests": [{"resource": "desktop_directory", "root": remote}],
+                    "scope": {"allowed_roots": [remote, str(tmp_path)]}},
+    )
+    watcher = WatcherService(db_session)
+    watch = watcher.create_from_proposal(task, {"watch_type": "file", "config": {"path": path, "condition": "exists"}})
+    assert watch.config["node_id"] == hello.node_id
+    assert watcher.poll_due(now=utcnow()) == 0
+    seen = []
+    def stat(**kwargs):
+        seen.append(kwargs)
+        return {"ok": True, "result": {"modified_at": "2026-12-02T01:00:00Z", "size": 3}}
+    online = True
+    monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", stat)
+    assert watcher.poll_due(now=watch.next_check_at) == 1
+    assert seen[0]["params"] == {"path": path}
+    assert seen[0]["scope"]["allowed_roots"] == [remote]

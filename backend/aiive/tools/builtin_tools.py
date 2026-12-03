@@ -67,6 +67,7 @@ def _build_safety(capability_id: str, **overrides: Any) -> CapabilitySafetySchem
 
 
 # Domain classes own their business methods; registration adds immutable definitions.
+from aiive.tools.derived_capabilities import RegisterJsonTransformTool
 from aiive.tools.builtin_basic import (
     EchoTool,
 )
@@ -140,6 +141,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         registry: 目标 ToolRegistry 实例
     """
     from aiive.tools.attachment_tools import register_attachment_tools
+    from aiive.experience.episodes import ReadExperienceEpisodeTool
     from aiive.tool_discovery.builtins import builtin_discovery
     from aiive.tools.builtin_knowledge import ReadKnowledgeChunkTool
     from aiive.memory.recall_config import RecallConfig
@@ -157,10 +159,23 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "cursor": {"type": "str", "maxLength": 512}, "limit": {"type": "int", "minimum": 1, "maximum": 10}}, "low", False, False),
         ("read_continuation_report", ReadContinuationReportTool, "按游标续读本次续作的原工作报告。",
          {"cursor": {"type": "str", "minLength": 1, "maxLength": 100, "required": True}}, "low", False, False),
+        ("read_experience_episode", ReadExperienceEpisodeTool, "按召回的经历 ID 查看有界结果和原始证据引用。",
+         {"episode_id": {"type": "str", "required": True, "maxLength": 36}}, "low", False, False),
         ("read_task_evidence", ReadTaskEvidenceTool, "按 ID 分段读取当前任务的持久证据。",
          {"evidence_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
         ("read_task_artifact", ReadTaskArtifactTool, "按 ID 分段读取当前任务的文本产物、Shell 日志或用户选中的续作产物。",
          {"artifact_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
+        ("register_json_transform", RegisterJsonTransformTool,
+         "验证示例并注册可重复发现的 JMESPath JSON 转换。调用同一转换时传 data。",
+         {"name": {"type": "str", "pattern": "^[a-z][a-z0-9_]{0,39}$", "required": True},
+          "description": {"type": "str", "minLength": 1, "maxLength": 300, "required": True},
+          "expression": {"type": "str", "minLength": 1, "maxLength": 512, "required": True},
+          "examples": {"type": "list", "required": True, "schema": {
+              "type": "array", "minItems": 1, "maxItems": 5, "items": {
+                  "type": "object", "required": ["input", "expected"], "additionalProperties": False,
+                  "properties": {"input": {}, "expected": {}},
+              },
+          }}}, "medium", True, False),
         # 基础工具
         ("echo", EchoTool, "回显输入消息", {"message": "str"}, "low", False, False),
         # 本机 Shell（常驻核心能力）：真实 bash，无需 Desktop Node。
@@ -341,8 +356,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "scope_id": {"type": "str", "description": "直接调用默认 test_artifacts；持久任务使用任务工作目录授权"},
           "mode": {
               "type": "str",
-              "description": "trash / quarantine / hard_delete_for_test_only",
-              "enum": ["trash", "quarantine", "hard_delete_for_test_only"],
+              "description": "trash / quarantine",
+              "enum": ["trash", "quarantine"],
           }}, "medium", True, True),
         ("read_text_file", ReadTextFileTool,
          "分页读取任务工作目录中的文本文件。直接调用时使用 ~/Documents 或工具日志目录。"

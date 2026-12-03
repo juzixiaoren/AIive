@@ -6,9 +6,9 @@ Trace 完整性，以及内部提示词不进入普通聊天界面。
 """
 from __future__ import annotations
 
-from tests.tool_helpers import invoke_test_tool, tool_method
+from tests.tool_helpers import invoke_test_tool
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -37,8 +37,7 @@ from aiive.task_runtime.goal_service import GoalService
 from aiive.task_runtime.repository import TaskRepository
 from aiive.tools.langchain_adapter import build_langchain_tools
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
-from aiive.worker.handlers_goal_triggers import handle_goal_trigger_decision
-from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome
+from aiive.worker.outbox_dto import ClaimedJob
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +427,6 @@ def _confirmed_goal(db, thread: Thread) -> AgentTask:
         thread_id=thread.id,
         goal="事件注入测试",
         title="事件注入测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )
@@ -466,97 +464,3 @@ def _decision_job(task: AgentTask, step_id: str, key: str) -> ClaimedJob:
         trace_id="trace-guard",
         worker_id="test",
     )
-
-
-def test_handler_defers_while_turn_active_then_recovers(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    turn = _running_turn(db_session, thread)
-    task = _confirmed_goal(db_session, thread)
-    plan = GoalService(db_session).load_plan(task)
-    assert plan is not None
-    step = plan.steps[0]
-    step.last_trigger_key = "key-1"
-    GoalService(db_session).save_plan(task, plan)
-    row = _enqueue(db_session, thread, key="goal_trigger:op-guard", priority=90)
-    row_id = row.id
-    db_session.commit()
-
-    calls: list[str] = []
-
-    class FailingDecision:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def decide(self, messages, trace_id=""):
-            calls.append(trace_id)
-            raise AssertionError("前台 Turn 活跃时不得发起第二次 LLM 决策")
-
-    monkeypatch.setattr("aiive.worker.handlers_goal_triggers.GoalDecisionEngine", FailingDecision)
-    job = _decision_job(task, step.id, "key-1")
-    deferred = handle_goal_trigger_decision(job)
-    assert deferred.outcome == HandlerOutcome.RETRY_LATER
-    assert calls == []
-
-    # Turn 结束（模拟正常完成或进程重启后租约失效）：Outbox 兜底继续决策。
-    db_session.query(TurnRecord).filter(TurnRecord.id == turn.id).update({
-        TurnRecord.status: "completed",
-        TurnRecord.lease_expires_at: None,
-    })
-    db_session.commit()
-
-    class NoActionDecision:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def context(self, task, plan, step, trigger):
-            return {}
-
-        def messages(self, context):
-            return [{"role": "system", "content": "no_action"}]
-
-        def decide(self, messages, trace_id=""):
-            calls.append(trace_id)
-            from aiive.task_runtime.goal_decision import GoalDecision
-
-            return GoalDecision(action="no_action"), {"model": "fake", "raw": "{}"}
-
-        def apply(self, **kwargs):
-            return {"status": "applied", "action": "no_action"}
-
-        def write_trace(self, **kwargs):
-            return None
-
-    monkeypatch.setattr("aiive.worker.handlers_goal_triggers.GoalDecisionEngine", NoActionDecision)
-    completed = handle_goal_trigger_decision(job)
-    assert completed.outcome == HandlerOutcome.COMPLETED
-    assert calls == ["trace-guard"]
-    db_session.expire_all()
-    stored = db_session.get(TurnEventInbox, row_id)
-    assert stored is not None and stored.status == "expired"
-
-
-def test_handler_skips_decision_when_turn_already_handled(db_session, monkeypatch) -> None:
-    thread = _thread(db_session)
-    _running_turn(db_session, thread)
-    task = _confirmed_goal(db_session, thread)
-    plan = GoalService(db_session).load_plan(task)
-    assert plan is not None
-    step = plan.steps[0]
-    step.last_trigger_key = "key-2"
-    GoalService(db_session).save_plan(task, plan)
-    row = _enqueue(db_session, thread, key="goal_trigger:op-guard", priority=90)
-    row.status = "handled"
-    row.decision = "notify"
-    db_session.commit()
-
-    class FailingDecision:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def decide(self, messages, trace_id=""):
-            raise AssertionError("已在 Turn 内处理的事件不得二次决策")
-
-    monkeypatch.setattr("aiive.worker.handlers_goal_triggers.GoalDecisionEngine", FailingDecision)
-    result = handle_goal_trigger_decision(_decision_job(task, step.id, "key-2"))
-    assert result.outcome == HandlerOutcome.COMPLETED
-    assert "handled_in_turn" in result.reason

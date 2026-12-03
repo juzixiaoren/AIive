@@ -252,36 +252,29 @@ def test_publisher_includes_checks_beyond_first_page(monkeypatch, last_id, concl
         assert result["checks"][0]["name"] == "101"
 
 
-def test_finish_waits_for_ci_of_the_published_workspace(repo):
-    from datetime import timedelta
+def test_finish_requires_ci_of_the_published_workspace(repo):
     from aiive.db.models import AgentTask
-    from aiive.task_runtime.repository import utcnow
-    from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
+    from aiive.task_runtime.verification import _resource_issues
     from aiive.task_runtime.workspace import inventory, snapshot_hash
 
     workspace, _ = create_workspace("finish", repo, selfdev=True)
     (workspace / "existing.txt").write_text("changed")
     digest = snapshot_hash(inventory(workspace, git=True))
-    task = AgentTask(task_type="selfdev", task_brief={"initial_input": {"publish_pr_requested": True}},
-                     task_state={"worktree_path": str(workspace), "workspace_delivery": {"verified": True, "hash": digest}})
-    finish = ActionProposal(decision="finish", report_status="succeeded", summary="done")
-
-    def verify():
-        return PersistentTaskRuntime._verify_selfdev_delivery(task, finish)
-
-    assert verify().capability_id == "publish_task_pr" and verify().arguments == {"workspace_hash": digest}
+    task = AgentTask(task_brief={"initial_input": {"publish_pr_requested": True}}, task_state={
+        "workspaces": {"backend": {"path": str(workspace), "protected_source": True, "isolation": "git_worktree"}},
+        "workspace_delivery": {"verified": True, "hash": digest},
+    })
+    assert _resource_issues(task) == ["workspace_publication_missing:publish_task_pr"]
     publication = {"hash": digest, "head": "f" * 40}
     task.task_state["github_publication"] = publication
-    assert verify().capability_id == "get_task_pr_status"
-    publication.update(ci="pending", next_check=(utcnow() + timedelta(minutes=1)).isoformat())
-    assert verify().decision == "watch"
-    publication["ci"] = "failed"
-    assert verify().report_status == "partial"
+    assert _resource_issues(task) == ["github_ci_unchecked:get_task_pr_status"]
+    for state in ("pending", "failed"):
+        publication["ci"] = state
+        assert _resource_issues(task) == [f"github_ci_{state}:get_task_pr_status"]
     publication["ci"] = "passed"
-    assert verify() == finish
+    assert not _resource_issues(task)
     (workspace / "existing.txt").write_text("newer")
-    assert verify().capability_id == "run_selfdev_repair"
+    assert _resource_issues(task) == ["workspace_candidate_unverified:run_selfdev_repair"]
 
 
 def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, monkeypatch):
@@ -312,9 +305,12 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
     db_session.add(thread)
     db_session.flush()
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, task_type="self_improvement", goal="Submit a tested PR.",
-        task_brief={"scope": {"allow_network": True}, "initial_input": {"publish_pr_requested": True}},
-        budgets={"max_actions_per_run": 16, "max_model_calls": 20}, enqueue=False)
+        thread_id=thread.id, goal="Submit a tested PR.",
+        task_brief={"scope": {"allow_network": True, "allowed_roots": [str(repo)]},
+                    "workspace_requests": [{"resource": "git_repository", "root": str(repo),
+                                            "isolation": "git_worktree", "access": "read_write"}],
+                    "initial_input": {"publish_pr_requested": True}},
+        budgets={"max_actions_per_run": 24, "max_model_calls": 28}, enqueue=False)
     task_id = task.id
     trees = []
     def request(method, url, **kwargs):
@@ -331,11 +327,19 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
 
     monkeypatch.setattr(httpx, "request", request)
     finish = ("task_finish", {"summary": "Review validated changes."})
-    steps = [_call("edit_file", path="existing.txt", old_text="original", new_text="candidate"),
-             finish, finish, finish,
-             _call("edit_file", path="existing.txt", old_text="candidate", new_text="fixed"),
-             finish, finish, finish, finish]
-    runtime = PersistentTaskRuntime(db_session, agent_executor=TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps)))
+    def steps():
+        yield _call("edit_file", path="existing.txt", old_text="original", new_text="candidate")
+        yield finish  # Refused until the Worker obtains actual candidate verification.
+        for previous in (None, "candidate"):
+            if previous:
+                yield _call("edit_file", path="existing.txt", old_text=previous, new_text="fixed")
+            yield _call("run_selfdev_repair", goal="Verify current candidate")
+            digest = task.task_state["workspace_delivery"]["hash"]
+            yield _call("publish_task_pr", workspace_hash=digest, expected_head=trees[-1] if trees else None)
+            yield _call("get_task_pr_status")
+            yield finish
+
+    runtime = PersistentTaskRuntime(db_session, agent_executor=TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps())))
     result = runtime.run(task_id)
     assert result["status"] == "succeeded", result
     assert len(set(trees)) == 2

@@ -16,9 +16,9 @@ from aiive.tools.shell_sessions import task_has_live_sessions
 
 def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list[str] | None = None) -> dict[str, Any]:
     """Validate a frozen copy of the task's cumulative changes under the existing release lock."""
-    if task_has_live_sessions(task_id):
-        return {"ok": False, "error": "wait_for_workspace_shell_sessions"}
     metadata = read_metadata(workspace)
+    if task_has_live_sessions(task_id, workspace_id=metadata.get("workspace_id") or "backend"):
+        return {"ok": False, "error": "wait_for_workspace_shell_sessions"}
     return stage_snapshot(workspace, task_id=task_id, run_id=run_id, metadata=metadata, files=files)
 
 
@@ -76,6 +76,7 @@ def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict
                 shutil.rmtree(target)
             staged.replace(target)
         report = TargetedTestRunner(repo_root=target).run_for_changed_files(verification_files)
+        report = {**report, "workspace_hash": workspace_hash}
         output: dict[str, Any] = {"candidate_root": str(target), "candidate_slot": candidate.name, "run_id": run_id,
                   "changed_files": changed, "workspace_hash": workspace_hash, "targeted_test_report": report}
         if not report.get("ok"):

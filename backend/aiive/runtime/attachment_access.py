@@ -42,8 +42,6 @@ def validate_task_attachments(
     db: Session, thread_id: str, initial: dict[str, Any]
 ) -> list[Attachment]:
     ids = explicit_ids(initial.get("attachment_ids", []))
-    if ids and initial.get("skill_id") != "document_processing":
-        raise ValueError("attachment_skill_required")
     rows = [bound_user_attachment(db, aid, thread_id) for aid in ids]
     from aiive.forget.durable_sources import references_visible
 
@@ -56,8 +54,6 @@ def validate_task_attachments(
 
 def worker_attachment_ids(task: AgentTask) -> list[str]:
     initial = (task.task_brief or {}).get("initial_input") or {}
-    if initial.get("skill_id") != "document_processing":
-        raise ValueError("attachment_skill_required")
     ids = explicit_ids(initial.get("attachment_ids", []))
     required = explicit_ids((task.task_state or {}).get("required_attachment_ids", []))
     if ids != required:

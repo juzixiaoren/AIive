@@ -23,7 +23,7 @@ from aiive.db.models import (
     TaskEvidence,
     Thread,
 )
-from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskBrief, TaskBudget, TaskStatus, WorkContinuation
+from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskBudget, TaskStatus, WorkContinuation
 from aiive.task_runtime.state_machine import ensure_transition
 from aiive.task_runtime.errors import TaskNotFoundError, TaskTerminalError, TaskNotRunnableError
 
@@ -181,7 +181,6 @@ class TaskRepository:
         thread_id: str,
         goal: str,
         title: str | None = None,
-        task_type: str = "general",
         source_turn_record_id: str | None = None,
         target_node_id: str | None = None,
         task_brief: dict[str, Any] | None = None,
@@ -199,59 +198,32 @@ class TaskRepository:
             from aiive.forget.durable_sources import references_visible
             if not references_visible(self.db, {"turn_record": [source_turn_record_id]}):
                 raise ValueError("task_source_unavailable")
-        # ``goal`` 是 API/Meta Tool 的权威用户输入，不能被 task_brief 内同名字段覆盖。
-        from aiive.task_runtime.router import device_task_type, normalize_task_brief, CODING_TASK_TYPES, DESKTOP_TASK
-
-        task_type = device_task_type(task_type.strip() or "general", target_node_id)
-        if task_type == DESKTOP_TASK:
-            from aiive.db.models import DesktopNode, ThreadDesktopBinding
-            from aiive.desktop.node_service import desktop_node_service
-
-            if not target_node_id:
-                binding = self.db.get(ThreadDesktopBinding, thread_id)
-                if binding:
-                    target_node_id = binding.node_id
-                else:
-                    node = desktop_node_service.resolve_online_node(self.db, thread_id)
-                    target_node_id = node.id if node else None
-            device = self.db.get(DesktopNode, target_node_id) if target_node_id else None
-            if device is None:
-                raise ValueError("desktop_project_requires_selected_device")
-            from pathlib import PurePosixPath, PureWindowsPath
-
-            roots = ((task_brief or {}).get("scope") or {}).get("allowed_roots") or []
-            path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
-            if not roots or not all(isinstance(root, str) and path_type(root).is_absolute() for root in roots):
-                raise ValueError("desktop_project_requires_allowed_directory")
-        raw_brief = dict(task_brief or {})
-        if task_type in CODING_TASK_TYPES:
-            raw_brief = normalize_task_brief(task_type, raw_brief)
-        brief = TaskBrief.model_validate({**raw_brief, "goal": goal})
+        from aiive.task_runtime.router import normalize_task_brief
+        from aiive.task_runtime.workspace import WorkspaceManager
         from aiive.runtime.attachment_access import validate_task_attachments
-        authorized_attachments = validate_task_attachments(self.db, thread_id, brief.initial_input or {})
-        if task_type in CODING_TASK_TYPES or brief.scope.isolation_mode == "git_worktree":
-            from aiive.config import settings
 
-            budgets = {
-                "max_actions": settings.aiive_coding_max_actions,
-                "max_model_calls": settings.aiive_coding_max_model_calls,
-                "max_runs": settings.aiive_coding_max_runs,
-                "max_tool_failures": settings.aiive_coding_max_tool_failures,
-                "max_total_tokens": settings.aiive_coding_max_total_tokens,
-                **{key: value for key, value in (budgets or {}).items() if value is not None},
-            }
+        brief = normalize_task_brief(goal, task_brief)
+        target_node_id = WorkspaceManager(self.db).validate_requests(brief, thread_id, target_node_id)
+        authorized_attachments = validate_task_attachments(self.db, thread_id, brief.initial_input)
+        if brief.skill_ids:
+            from aiive.skills.catalog import SkillService
+
+            skills = SkillService(self.db)
+            selected = [skills.get(key) for key in brief.skill_ids]
+            if any(item is None for item in selected):
+                raise ValueError("skill_not_found")
+            brief.skill_ids = list(dict.fromkeys(item.skill_id for item in selected if item is not None))
+        if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network:
+            raise ValueError("publish_pr_requires_network_authorization")
         budget = TaskBudget.for_new_task(budgets)
-        from aiive.task_runtime.router import select_executor_type
 
         task = AgentTask(
             id=task_id,
             thread_id=thread_id,
             source_turn_record_id=source_turn_record_id,
-            task_type=task_type,
             title=(title or goal.strip().splitlines()[0])[:255],
             goal=goal.strip(),
             status=TaskStatus.QUEUED.value,
-            executor_type=select_executor_type(brief.model_dump(mode="json")),
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
             task_state={"plan": [], "inputs": [], "last_decision": None},
@@ -290,11 +262,14 @@ class TaskRepository:
                 *(("task_artifact", identity) for identity in continuation.artifact_ids),
                 *(("task_evidence", identity) for identity in continuation.evidence_ids),
             ])
+        from aiive.task_runtime.handoff import bind_references
+
+        bind_references(self.db, task, brief.handoff_context)
         self.db.flush()
         self.append_event(
             task.id,
             "task_created",
-            {"title": task.title, "goal": task.goal, "task_type": task.task_type},
+            {"title": task.title, "goal": task.goal},
             visibility="conversation",
             dedupe_key="task_created",
         )
@@ -342,6 +317,10 @@ class TaskRepository:
         if status in TERMINAL_TASK_STATES:
             task.completed_at = utcnow()
             task.wake_at = None
+            from aiive.db.models import AgentTaskWatch
+
+            for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+                watch.status = "paused"
         self.db.flush()
         queue_work_changed(self.db, task)
         if event_type:
@@ -361,11 +340,14 @@ class TaskRepository:
 
         # 用户主动取消已有同步确认，Forget 取消也无需唤醒 Main Agent。
         if status != TaskStatus.CANCELLED.value:
+            completion = {"task_version": task.version} if (task.task_state or {}).get("reopened") else {}
             self.db.add(OutboxJob(
-                operation_id=f"{MAIN_AGENT_TASK_TERMINAL}:{task.id}:{status}",
+                operation_id=f"{MAIN_AGENT_TASK_TERMINAL}:{task.id}:{status}" + (
+                    f":v{task.version}" if (task.task_state or {}).get("reopened") else ""
+                ),
                 job_type=MAIN_AGENT_TASK_TERMINAL,
                 status="pending",
-                payload={"task_id": task.id, "thread_id": task.thread_id, "status": status},
+                payload={"task_id": task.id, "thread_id": task.thread_id, "status": status, **completion},
                 max_retries=3,
             ))
             self.db.flush()
@@ -461,13 +443,23 @@ class TaskRepository:
         event_sequence = int(self.db.query(func.max(AgentTaskEvent.sequence)).filter(
             AgentTaskEvent.task_id == task_id,
         ).scalar() or 0)
-        from aiive.task_runtime.read_repository import TaskReadRepository
-        evidence_refs = [row.id for row in TaskReadRepository(self.db).evidence(task_id)]
-        from aiive.task_runtime.read_repository import inherit_sources
-        inherit_sources(self.db, "agent_task", task_id, [("task_evidence", i) for i in evidence_refs])
+        # The task row lock serializes checkpoint writers. Receipts written after
+        # this query stay unassigned until the next boundary (including legacy rows).
+        from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
+        receipts = self.db.query(TaskEvidence).filter_by(task_id=task_id, checkpoint_version=None).all()
+        visible = TaskReadRepository(self.db).filter_children("task_evidence", receipts)
+        inherit_sources(self.db, "agent_task", task_id, [("task_evidence", e.id) for e in visible])
+        for receipt in receipts:
+            receipt.checkpoint_version = version
+        state = task.task_state or {}
+        # Audit only the working state needed to identify and resume this boundary.
+        # The Task owns the edit, discovery, validation and attachment history.
+        resume_state = {key: state[key] for key in ("attachment_processing", "resume_requirements", "budget_pause")
+                        if key in state}
         snapshot = {
+            "format_version": 2,
             "task_status": task.status,
-            "task_state": task.task_state or {},
+            "task_state": resume_state,
             "usage": task.usage or {},
             "current_run_id": task.current_run_id,
             "event_sequence": event_sequence,
@@ -482,15 +474,14 @@ class TaskRepository:
             state=snapshot,
             plan=saved_plan,
             pending_action_refs=pending_action_refs or [],
-            evidence_refs=evidence_refs,
+            evidence_refs=[],
             reason=reason[:128],
             snapshot_hash=sha256_json(snapshot),
         )
         self.db.add(checkpoint)
         self.db.flush()
-        from aiive.task_runtime.read_repository import inherit_sources
         inherit_sources(self.db, "agent_task_checkpoint", checkpoint.id,
-                        [("agent_task", task_id), ("goal_plan", task_id)] + [("task_evidence", i) for i in evidence_refs])
+                        [("agent_task", task_id), ("goal_plan", task_id)])
         self.db.flush()
         return checkpoint
 
@@ -539,6 +530,7 @@ class TaskRepository:
                 "task_id": task.id,
                 "task_version": task.version,
                 "checkpoint_id": checkpoint.id if checkpoint else None,
+                "after_event_sequence": checkpoint.event_sequence if checkpoint else 0,
                 "usage": task.usage or {},
             },
         )
@@ -608,6 +600,8 @@ class TaskRepository:
         preconditions: dict[str, Any] | None = None,
         effects: dict[str, Any] | None = None,
         target_node_id: str | None = None,
+        workspace_id: str | None = None,
+        summary: str = "",
     ) -> AgentAction:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
@@ -623,6 +617,7 @@ class TaskRepository:
             sequence=sequence,
             capability_id=capability_id,
             target_node_id=target_node_id,
+            workspace_id=workspace_id,
             arguments=arguments,
             arguments_hash=sha256_json(arguments),
             descriptor_hash=descriptor_hash,
@@ -646,7 +641,8 @@ class TaskRepository:
         self.append_event(
             task.id,
             "action_planned",
-            {"capability_id": capability_id, "sequence": sequence, "risk_level": risk_level},
+            {"capability_id": capability_id, "sequence": sequence, "risk_level": risk_level,
+             **({"summary": summary} if summary else {})},
             run_id=run.id,
             action_id=action.id,
         )
@@ -663,12 +659,6 @@ class TaskRepository:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
         ensure_transition("action", action.status, status)
-        if action.status == ActionStatus.UNKNOWN.value and status == ActionStatus.SUCCEEDED.value:
-            task = self.db.get(AgentTask, action.task_id)
-            if task is not None and (task.task_state or {}).get("no_progress"):
-                state = {**task.task_state, "no_progress": []}
-                state.pop("action_failure", None)
-                task.task_state = state
         action.status = status
         action.updated_at = utcnow()
         if status in {ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value} and action.started_at is None:
@@ -680,6 +670,12 @@ class TaskRepository:
             action.completed_at = utcnow()
         if error:
             action.error_message = error[:8000]
+        if status == ActionStatus.SUCCEEDED.value:
+            from aiive.task_runtime.action_failures import clear_failure_on_success
+
+            task = self.db.get(AgentTask, action.task_id)
+            if task is not None:
+                clear_failure_on_success(task, action)
         self.db.flush()
         self.append_event(
             action.task_id,
@@ -697,11 +693,16 @@ class TaskRepository:
         from aiive.task_runtime.read_repository import TaskReadRepository
         return row if row is not None and TaskReadRepository(self.db).visible_child("agent_task_checkpoint", row) else None
 
-    def ready_action(self, task_id: str) -> AgentAction | None:
+    def _ready_actions(self, task_id: str):
         return self.db.query(AgentAction).filter(
-            AgentAction.task_id == task_id,
-            AgentAction.status == ActionStatus.READY.value,
-        ).order_by(AgentAction.sequence.asc()).first()
+            AgentAction.task_id == task_id, AgentAction.status == ActionStatus.READY.value,
+        ).order_by(AgentAction.sequence.asc())
+
+    def ready_action(self, task_id: str) -> AgentAction | None:
+        return self._ready_actions(task_id).first()
+
+    def ready_actions(self, task_id: str) -> list[AgentAction]:
+        return self._ready_actions(task_id).all()
 
     def cancel_task(self, task_id: str, *, reason: str = "user_cancelled") -> AgentTask:
         task = self.get_task(task_id, for_update=True)
@@ -744,7 +745,9 @@ class TaskRepository:
             ApprovalRequest.decided_at: utcnow(),
             ApprovalRequest.completed_at: utcnow(),
         }, synchronize_session=False)
-        if (task.task_state or {}).get("worktree_path"):
+        from aiive.task_runtime.workspace import backend_workspaces
+
+        if backend_workspaces(task):
             from aiive.tools.shell_sessions import cancel_task_sessions
 
             cancel_task_sessions(task.id)
@@ -772,12 +775,51 @@ class TaskRepository:
         )
         # 用户文本只能解除明确的 user-input 阻塞。尤其不能把 unknown Action
         # 从 reconciling 提前改回 queued，否则可能与仍在 Node 执行的副作用并发。
-        if task.status == TaskStatus.BLOCKED_USER.value:
+        if task.status == TaskStatus.BLOCKED_USER.value and not (state.get("resume_requirements") or state.get("budget_pause")):
+            from aiive.db.models import AgentTaskWatch
+
+            for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+                watch.status = "paused"
+            task.wake_at = None
             self.transition_task(task, TaskStatus.QUEUED.value)
             self.enqueue_run(task, trigger="user_input")
         else:
             task.version += 1
         self.checkpoint(task.id, reason="user_input")
+        return task
+
+    def resume(self, task_id: str, version: int, confirmations: list[str],
+               budgets: dict[str, Any] | None = None) -> AgentTask:
+        task = self.get_task(task_id, for_update=True)
+        if task is None:
+            raise TaskNotFoundError("task_not_found")
+        if task.version != version:
+            raise ValueError("task_version_changed")
+        if task.status not in {"failed", "partial", "blocked_user"}:
+            raise ValueError("task_not_paused_or_failed")
+        state = dict(task.task_state or {})
+        if set(confirmations) != set(state.get("resume_requirements") or []):
+            raise ValueError("migration_confirmations_required")
+        if budgets is not None:
+            task.budgets = TaskBudget.model_validate({**(task.budgets or {}), **budgets}).model_dump(exclude_none=True)
+        from aiive.db.models import AgentTaskWatch
+        for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
+            watch.status = "paused"
+        state.pop("resume_requirements", None)
+        state.pop("budget_pause", None)
+        if task.status in {"failed", "partial"}:
+            state["reopened"] = True
+            for key in ("pending_report", "validation_failures", "validation_feedback", "validation_messages"):
+                state.pop(key, None)
+            task.completed_at = None
+            task.last_error = None
+            task.report = {}
+        task.wake_at = None
+        task.task_state = state
+        self.transition_task(task, TaskStatus.QUEUED.value, event_type="task_resumed",
+                             event_payload={"confirmed": confirmations, "budgets": task.budgets}, visibility="conversation")
+        self.enqueue_run(task, trigger="user_resume")
+        self.checkpoint(task.id, reason="user_resume")
         return task
 
     def summary(self, task: AgentTask) -> dict[str, Any]:
@@ -788,7 +830,6 @@ class TaskRepository:
         return {
             "id": task.id,
             "thread_id": task.thread_id,
-            "task_type": task.task_type,
             "title": task.title,
             "goal": task.goal,
             "status": task.status,
@@ -817,7 +858,6 @@ class TaskRepository:
         result: dict[str, Any] = {
             "id": task.id,
             "thread_id": task.thread_id,
-            "task_type": task.task_type,
             "title": task.title,
             "goal": task.goal,
             "status": task.status,
@@ -845,7 +885,7 @@ class TaskRepository:
             {
                 "id": action.id, "sequence": action.sequence,
                 "run_id": action.run_id, "execution_run_id": action.execution_run_id,
-                "capability_id": action.capability_id, "status": action.status,
+                "capability_id": action.capability_id, "status": action.status, "workspace_id": action.workspace_id,
                 "risk_level": action.risk_level, "requires_approval": action.requires_approval,
                 "arguments": action.arguments, "result_summary": action.result_summary,
                 "evidence_refs": action.evidence_refs or [], "error": action.error_message,

@@ -6,11 +6,12 @@ No new DB tables, no UI dependency.
 
 Directory resolution order (first hit wins):
   1. AIIVE_EVAL_RUNS_DIR environment variable (explicit override, e.g. Docker volume);
-  2. repo root detected by walking upward from this file (source layout:
+  2. AIIVE_RUNTIME_DIR/eval_runs when the supervisor configures runtime state;
+  3. repo root detected by walking upward from this file (source layout:
      <repo>/backend/aiive/eval/persistence.py -> <repo>);
-  3. repo root detected from the current working directory (wheel/site-packages
+  4. repo root detected from the current working directory (wheel/site-packages
      layout, e.g. the Docker backend container whose WORKDIR holds alembic.ini);
-  4. legacy fallback: parents[3] of this file.
+  5. legacy fallback: parents[3] of this file.
 
 A repo root is a directory containing ``alembic.ini`` (or both ``pyproject.toml``
 and ``backend/``), matching the markers copied into deployment images.
@@ -45,6 +46,9 @@ def _default_dir() -> Path:
     override = os.environ.get(_ENV_OVERRIDE)
     if override:
         return Path(override)
+    runtime = os.environ.get("AIIVE_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "eval_runs"
     root = _find_repo_root()
     if root is not None:
         return root / "runtime" / "eval_runs"

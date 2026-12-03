@@ -32,7 +32,6 @@ def _cancelled_task(factory) -> tuple[str, str, str]:
             thread_id=thread.id,
             goal="取消后崩溃恢复",
             title="取消恢复",
-            task_type="general",
             task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
             enqueue=False,
         )

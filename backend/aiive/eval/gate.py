@@ -31,7 +31,7 @@ def evaluate_promotion_gate(
     persist: bool = True,
     gate: SafetyGate | None = None,
 ) -> GateResult:
-    """晋升安全门的统一入口（fail-closed）：PromoteRollback 与 ReleaseManager 共用。
+    """发布候选版本前运行安全门。
 
     Args:
         candidate_slot_root: 非活跃槽位根目录，其下 ``app/`` 为候选代码树；

@@ -9,7 +9,6 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any, TypeVar
 
 from sqlalchemy import and_, func, or_, tuple_
@@ -46,13 +45,6 @@ from aiive.task_runtime.read_repository import (
 )
 from aiive.task_runtime.report_pages import ReportPage, report_page
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, canonical_json
-
-class WorkBucket(StrEnum):
-    ATTENTION = "attention"
-    ACTIVE = "active"
-    WAITING = "waiting"
-    ENDED = "ended"
-
 
 @dataclass(frozen=True)
 class WorkAttentionItem:
@@ -156,6 +148,8 @@ TIMELINE_TITLES = {
     "task_reconciling": "执行核对中",
     "task_cancelled": "任务已取消",
     "task_blocked_user": "等待用户回答",
+    "task_budget_paused": "额度已用尽",
+    "task_resumed": "已恢复执行",
     "task_watching": "等待事件",
     "user_input_received": "收到用户补充信息",
     "watch_triggered": "等待条件已满足",
@@ -261,11 +255,6 @@ class WorkReadModel:
                 # READ COMMITTED sees new rows, but existing ORM identities need refreshing.
                 self.db.expire_all()
         raise WorkReadRetry("work_visibility_changed_retry")
-
-    def project_many(self, tasks: list[AgentTask]) -> list[dict[str, Any]]:
-        return self._stable_read(lambda attempt, _: [
-            attempt._project_detail(inputs) for inputs in attempt._load_projections(tasks, detail=True)
-        ])
 
     def _load_projections(
         self, tasks: list[AgentTask], *, detail: bool,
@@ -674,7 +663,6 @@ class WorkReadModel:
         return {
             "task_id": task.id,
             "title": task.title,
-            "task_type": task.task_type,
             "task_status": task.status,
             "bucket": bucket,
             "bucket_reason": reason,
@@ -756,7 +744,7 @@ class WorkReadModel:
     def _load_task(self, task_id: str, *, detail: bool = False) -> AgentTask:
         columns = TASK_VISIBILITY_COLUMNS
         if detail:
-            columns = (*columns, AgentTask.title, AgentTask.task_type, AgentTask.status,
+            columns = (*columns, AgentTask.title, AgentTask.status,
                        AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error)
         task = self.db.query(AgentTask).options(load_only(*columns)).filter(AgentTask.id == task_id).one_or_none()
         if task is None:
@@ -1015,6 +1003,8 @@ class WorkReadModel:
                     step.pop("last_result", None)
                     if step.get("trigger"):
                         step["trigger"].pop("match", None)
+                        step["next_trigger_at"] = None
+                        step["legacy_trigger_pending_migration"] = step["status"] not in {"done", "skipped"}
             except ValueError:
                 pass
         history = self._project_history(history_rows)
@@ -1048,7 +1038,6 @@ class WorkReadModel:
             for k in (
                 "task_id",
                 "title",
-                "task_type",
                 "task_status",
                 "created_at",
                 "updated_at",
@@ -1064,11 +1053,26 @@ class WorkReadModel:
         task_info.update(
             {
                 "goal": task.goal[:2000],
+                "resume": {
+                    "version": task.version,
+                    "confirmations": (task.task_state or {}).get("resume_requirements") or [],
+                    "legacy_steps": [
+                        {"id": step["id"], "title": step.get("title", step["id"])}
+                        for step in ((task.task_state or {}).get("plan", {}).get("steps") or [])
+                        if isinstance(step, dict) and step.get("id")
+                    ] if isinstance((task.task_state or {}).get("plan"), dict) else [],
+                    "budget_pause": (task.task_state or {}).get("budget_pause"),
+                } if task.status in {"failed", "partial"} or (
+                    task.status == "blocked_user" and (
+                        (task.task_state or {}).get("resume_requirements") or (task.task_state or {}).get("budget_pause")
+                    )
+                ) else None,
                 "report": {
                     "summary": preview["content"],
                     "next_cursor": preview["next_cursor"],
                     "risks": (task.report or {}).get("risks", []),
                     "unresolved": (task.report or {}).get("unresolved", []),
+                    "verification": (task.report or {}).get("verification", []),
                 }
                 if task.report
                 else None,

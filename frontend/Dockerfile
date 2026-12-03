@@ -6,8 +6,8 @@ WORKDIR /app/frontend
 ARG NPM_REGISTRY=https://mirrors.cloud.tencent.com/npm/
 RUN npm config set registry "$NPM_REGISTRY"
 
-COPY frontend/package.json ./
-RUN npm install
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
 COPY frontend ./
 COPY shared /app/shared
 RUN npm run build

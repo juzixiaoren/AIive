@@ -42,10 +42,14 @@ def _valid_payload(db: Session, thread_id: str, key: str, payload: dict[str, Any
     task_id, status = payload.get("task_id"), payload.get("status")
     if not isinstance(task_id, str) or not isinstance(status, str) or status not in TERMINAL_STATUSES:
         return False
-    if key != f"{MAIN_AGENT_TASK_TERMINAL}:{task_id}:{status}":
+    version = payload.get("task_version")
+    suffix = f":v{version}" if type(version) is int else ""
+    if key != f"{MAIN_AGENT_TASK_TERMINAL}:{task_id}:{status}{suffix}":
         return False
     task = TaskReadRepository(db).get_task(task_id)
-    return task is not None and task.thread_id == thread_id and task.status == status
+    if task is None or task.thread_id != thread_id or task.status != status:
+        return False
+    return version == task.version if (task.task_state or {}).get("reopened") else version is None
 
 
 def _stage_due_peers(db: Session, thread_id: str, job_id: str) -> None:

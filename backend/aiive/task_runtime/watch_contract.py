@@ -37,7 +37,8 @@ class TimeConfig(BaseModel):
 class FileConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    path: str = Field(min_length=1, description="Absolute path in an allowed root on the backend host.")
+    path: str = Field(min_length=1, description="Absolute path in an authorized workspace.")
+    location: Literal["backend", "desktop"] | None = None
     condition: Literal["exists", "missing", "changed"] = Field(
         default="changed", description="changed compares existence, size and modification time.",
     )
@@ -50,6 +51,21 @@ class NodeConfig(BaseModel):
     node_id: str | None = Field(default=None, min_length=1, description="Registered node. Defaults to the task's target.")
     status: Literal["online", "offline"] = "online"
     interval_seconds: int = Field(default=30, ge=5, le=3600)
+
+
+class EventConfig(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    event_type: Literal[
+        "task_completed", "task_cancelled", "knowledge_maintenance_completed", "knowledge_maintenance_failed",
+        "selfdev_repair_completed", "selfdev_repair_failed",
+    ]
+    status: Literal["succeeded", "failed", "partial", "cancelled"] | None = None
+    task_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
+class EventWatch(WatchModel):
+    watch_type: Literal["event"]
+    config: EventConfig
 
 
 class TimeWatch(WatchModel):
@@ -67,4 +83,4 @@ class NodeWatch(WatchModel):
     config: NodeConfig = Field(default_factory=NodeConfig)
 
 
-WATCH_PROPOSAL = TypeAdapter(Annotated[TimeWatch | FileWatch | NodeWatch, Field(discriminator="watch_type")])
+WATCH_PROPOSAL = TypeAdapter(Annotated[TimeWatch | FileWatch | NodeWatch | EventWatch, Field(discriminator="watch_type")])

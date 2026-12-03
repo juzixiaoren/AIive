@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from tests.tool_helpers import invoke_test_tool, tool_method
+from tests.tool_helpers import invoke_test_tool
 
 import uuid
 from datetime import timedelta
@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from aiive.context.run_context import RunContext
 from aiive.db.models import AgentTask, AgentTaskEvent, Event, Thread
 from aiive.runtime.question_tool import AnswerGoalQuestionTool as answer_goal_question
-from aiive.task_runtime.goal_decision import GoalDecision, GoalDecisionEngine
+from tests.legacy_goal_fixture import seed_question
 from aiive.task_runtime.goal_plan import GoalStatus, GoalStepStatus
 from aiive.task_runtime.goal_questions import (
     QUESTION_RESOLVED_EVENT,
@@ -58,7 +58,6 @@ def _goal(db: Session, thread_id: str, steps: list[dict[str, Any]]) -> str:
         thread_id=thread_id,
         goal="状态一致性测试",
         title="状态一致性测试",
-        task_type="long_term_goal",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )
@@ -74,18 +73,7 @@ def _step(step_id: str, title: str = "步骤", kind: str = "autonomous") -> dict
 
 def _ask(db: Session, task_id: str, step_id: str, question: str,
          trigger_key: str = "once_at:2026-10-28T00:00:00+00:00") -> dict[str, Any]:
-    """模拟一次 ask_user 决策应用（真实路径：GoalDecisionEngine.apply）。"""
-    engine = GoalDecisionEngine(db)
-    outcome = engine.apply(
-        task_id=task_id,
-        step_id=step_id,
-        trigger_key=trigger_key,
-        decision=GoalDecision(action="ask_user", step_id=step_id, message=question),
-        message_text=question,
-        trace_id=f"trace-{task_id}",
-    )
-    db.commit()
-    return outcome
+    return seed_question(db, task_id, step_id, question, trigger_key)
 
 
 def _user_event(db: Session, thread_id: str, turn_id: str, content: str) -> str:

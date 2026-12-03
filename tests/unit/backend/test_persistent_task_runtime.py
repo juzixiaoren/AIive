@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -79,7 +80,6 @@ def _task(db_session, thread: Thread, **kwargs):
         thread_id=thread.id,
         goal=kwargs.pop("goal", "完成测试任务"),
         title=kwargs.pop("title", "测试任务"),
-        task_type=kwargs.pop("task_type", "general"),
         task_brief=kwargs.pop("task_brief", {"scope": {"allowed_capabilities": ["get_runtime_identity"]}}),
         enqueue=kwargs.pop("enqueue", False),
         **kwargs,
@@ -93,7 +93,7 @@ def test_main_agent_has_task_reminder_memory_and_privacy_entrypoints() -> None:
         "list_thread_attachments", "read_attachment",
         "get_runtime_identity", "schedule_reminder", "list_reminders", "cancel_reminder",
         "confirm_reminder", "snooze_reminder", "memory_search", "memory_timeline", "remember_or_update",
-        "history_search", "get_tool_operation_status", "forget", "forget_status",
+        "history_search", "read_experience_episode", "get_tool_operation_status", "forget", "forget_status",
         "web_search", "fetch_web_page",
     }
     assert registry.get("desktop_fs_read_text") is None
@@ -244,7 +244,7 @@ def test_create_without_budget_via_api_and_main_agent(db_session, budget_args) -
     assert task.budgets == defaults
     task.usage = {**task.usage, "runs": defaults["max_runs"]}
     result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent()).run(task.id)
-    assert result["report"]["stop_reason"] == "run_budget_exhausted"
+    assert result["status"] == "blocked_user" and result["reason"] == "run_budget_exhausted"
     assert task.usage["runs"] == defaults["max_runs"]
 
 
@@ -404,7 +404,7 @@ def test_simple_readonly_task_runs_to_report(db_session) -> None:
     assert db_session.query(AgentRun).filter(AgentRun.task_id == task.id).count() == 1
 
 
-def test_deterministic_executor_skips_worker_llm_but_keeps_action_audit(db_session) -> None:
+def test_legacy_deterministic_input_is_context_for_the_same_agent(db_session) -> None:
     task = _task(
         db_session,
         _thread(db_session),
@@ -416,12 +416,13 @@ def test_deterministic_executor_skips_worker_llm_but_keeps_action_audit(db_sessi
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    agent = SequenceAgent(ActionProposal(decision="action", capability_id="get_runtime_identity"),
+                          ActionProposal(decision="finish", summary="identity verified"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     db_session.refresh(task)
-
     assert result["status"] == TaskStatus.SUCCEEDED.value
-    assert task.executor_type == "deterministic"
-    assert task.usage["model_calls"] == 0
+    assert task.executor_type == "agent"
+    assert task.usage["model_calls"] == 2
     assert db_session.query(AgentAction).filter(AgentAction.task_id == task.id).count() == 1
 
 
@@ -432,7 +433,7 @@ def test_simple_desktop_file_read_stays_inside_task_context(
     source.write_text("task-only file content", encoding="utf-8")
     thread = _thread(db_session)
     node = DesktopNode(
-        id=str(uuid.uuid4()), name="node", platform="darwin", arch="arm64",
+        id=str(uuid.uuid4()), name="node", platform="win32" if os.name == "nt" else "darwin", arch="arm64",
         app_version="1", status="online", lease_expires_at=utcnow() + timedelta(minutes=5),
         capabilities=[{
             "name": "desktop_fs_read_text",
@@ -460,7 +461,6 @@ def test_simple_desktop_file_read_stays_inside_task_context(
         db_session,
         thread,
         target_node_id=node.id,
-        task_type="file_operation",
         task_brief={
             "scope": {
                 "allowed_capabilities": ["desktop_fs_read_text"],
@@ -474,7 +474,9 @@ def test_simple_desktop_file_read_stays_inside_task_context(
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    action = task.task_brief["initial_input"]["deterministic_action"]
+    agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="read"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     evidence = db_session.query(TaskEvidence).filter(TaskEvidence.task_id == task.id).one()
     conversation_events = [
         item["event_type"] for item in TaskRepository(db_session).detail(task, include_events=True)["events"]
@@ -582,7 +584,7 @@ def test_high_risk_action_blocks_for_hours_and_resumes_as_new_run(
     target = tmp_path / "old.txt"
     target.write_text("keep until approved")
     task = _task(
-        db_session, thread, task_type="file_operation",
+        db_session, thread,
         task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
     )
     agent = SequenceAgent(ActionProposal(
@@ -636,7 +638,7 @@ def test_toctou_change_invalidates_approved_action(db_session, tmp_path, approve
     target.write_text("v1")
     original_hash = hashlib.sha256(target.read_bytes()).hexdigest()
     task = _task(
-        db_session, thread, task_type="file_operation",
+        db_session, thread,
         task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(ActionProposal(
@@ -690,7 +692,6 @@ def test_expired_task_approval_is_requeued_by_scheduler_service(db_session, tmp_
     task = _task(
         db_session,
         _thread(db_session),
-        task_type="file_operation",
         task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(ActionProposal(
@@ -716,7 +717,7 @@ def test_task_approval_rejects_tampered_frozen_arguments(db_session, tmp_path, a
     other = tmp_path / "not-approved.txt"
     other.write_text("do not touch")
     task = _task(
-        db_session, _thread(db_session), task_type="file_operation",
+        db_session, _thread(db_session),
         task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(ActionProposal(
@@ -800,7 +801,7 @@ def test_unknown_desktop_action_retains_lock_until_journal_reconciliation(
     ToolTrustPolicy.save(db_session, "full_trust", None)
     thread = _thread(db_session)
     node = DesktopNode(
-        id=str(uuid.uuid4()), name="node", platform="darwin", arch="arm64",
+        id=str(uuid.uuid4()), name="node", platform="win32" if os.name == "nt" else "darwin", arch="arm64",
         app_version="1", status="online", lease_expires_at=utcnow() + timedelta(minutes=5),
         capabilities=[{
             "name": "desktop_fs_write_text",
@@ -820,7 +821,6 @@ def test_unknown_desktop_action_retains_lock_until_journal_reconciliation(
         db_session,
         thread,
         target_node_id=node.id,
-        task_type="file_operation",
         task_brief={
             "scope": {
                 "allowed_capabilities": ["desktop_fs_write_text"],
@@ -833,7 +833,8 @@ def test_unknown_desktop_action_retains_lock_until_journal_reconciliation(
         },
     )
 
-    result = PersistentTaskRuntime(db_session).run(task.id)
+    proposal = ActionProposal(decision="action", **task.task_brief["initial_input"]["deterministic_action"])
+    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(proposal)).run(task.id)
     action = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).one()
 
     assert result["status"] == TaskStatus.RECONCILING.value
@@ -921,34 +922,11 @@ def test_large_stdout_becomes_object_evidence_with_range_reads(db_session) -> No
     assert truncated is True
 
 
-def test_self_improvement_promotion_accepts_object_stored_test_evidence(db_session) -> None:
-    task = _task(
-        db_session,
-        _thread(db_session),
-        task_type="self_improvement",
-        task_brief={"scope": {"allowed_capabilities": ["promote_slot"]}},
-    )
-    broker = CapabilityBroker(db_session)
-    assert broker.prepare(task, "promote_slot", {}).decision.outcome == "block"
-
-    repo = TaskRepository(db_session)
-    _, run = repo.start_run(task.id, trigger="evaluation")
-    action = repo.create_action(
-        task=task, run=run, capability_id="promote_slot", arguments={},
-        descriptor_hash="evaluation", risk_level="high", requires_approval=True,
-    )
-    evidence = EvidenceStore().capture_result(
-        db_session,
-        task_id=task.id,
-        run_id=run.id,
-        action=action,
-        result={"targeted_test_report": {"ok": True}, "log": "x" * 10_000},
-        kind="isolated_evaluation",
-    )
-
-    assert evidence.inline_payload is None
-    prepared = broker.prepare(task, "promote_slot", {})
-    assert prepared.decision.outcome == "approval"
+def test_promotion_requires_an_isolated_protected_workspace(db_session) -> None:
+    task = _task(db_session, _thread(db_session),
+                 task_brief={"scope": {"allowed_capabilities": ["promote_slot"]}})
+    prepared = CapabilityBroker(db_session).prepare(task, "promote_slot", {})
+    assert prepared.decision.reason == "protected_source_workspace_required"
 
 
 def test_file_watcher_emits_event_and_wakes_task(db_session, tmp_path) -> None:
@@ -1031,7 +1009,7 @@ def test_resource_lock_and_scope_guards(db_session, tmp_path) -> None:
 
 
 def test_complex_task_keeps_multiple_actions_in_task_timeline(db_session) -> None:
-    task = _task(db_session, _thread(db_session), task_type="invoice_organization")
+    task = _task(db_session, _thread(db_session))
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="get_runtime_identity", summary="扫描阶段"),
         ActionProposal(decision="action", capability_id="get_runtime_identity", summary="验证阶段"),
@@ -1058,12 +1036,11 @@ def test_action_budget_stops_new_action_without_losing_completed_evidence(db_ses
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     actions = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).all()
 
-    assert result["status"] == TaskStatus.PARTIAL.value
-    assert len(actions) == 1 and actions[0].status == ActionStatus.SUCCEEDED.value
-    assert result["report"]["unresolved"] == ["action_budget_exhausted"]
-    assert result["report"]["evidence_refs"]
-    assert "此前已记录的用户要求" in result["report"]["summary"]
-    assert result["report"]["summary"].endswith("预算已达上限终止")
+    assert result["status"] == "blocked_user"
+    assert result["reason"] == "action_budget_exhausted" and result["wake_at"]
+    assert len(actions) == 1 and actions[0].status == "succeeded"
+    assert db_session.query(TaskEvidence).filter_by(task_id=task.id).count() == 1
+    assert task.task_state["progress_draft"] == "此前已记录的用户要求"
 
 
 def test_selfdev_path_validation_accepts_core_code_and_rejects_invalid_paths() -> None:
@@ -1083,25 +1060,21 @@ def test_selfdev_path_validation_accepts_core_code_and_rejects_invalid_paths() -
     ("missing_action_probe", "capability_unavailable"),
     ("web_search", "policy_denied"),
 ])
-def test_repeated_broker_rejections_stop_across_runs(db_session, capability_id, outcome) -> None:
-    task = _task(db_session, _thread(db_session), budgets={
-        "max_actions_per_run": 1, "max_runs": 10, "max_model_calls": 12,
-    })
+def test_repeated_broker_rejections_block_replay_and_continue(db_session, capability_id, outcome) -> None:
+    task = _task(db_session, _thread(db_session), budgets={"max_actions_per_run": 1})
     proposal = ActionProposal(decision="action", capability_id=capability_id, arguments={"query": "blocked"})
-    agent = SequenceAgent(proposal, proposal, proposal)
-    agent.generate_report = lambda *_args, **_kwargs: pytest.fail("stalled task spent a report call")
+    agent = SequenceAgent(proposal, proposal, ActionProposal(decision="finish", summary="Tried alternatives.",
+                                                            report_status="partial"))
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-
+    assert runtime.run(task.id)["status"] == "queued"
     assert runtime.run(task.id)["status"] == "queued"
     result = runtime.run(task.id)
-
-    assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "repeated_action_failure"
-    assert result["report"]["unresolved"][0].startswith(f"{outcome}:{capability_id}:")
-    assert task.usage["model_calls"] == task.usage["tool_failures"] == 2
-    events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_failed").all()
-    assert len(events) == 2
-    assert all(event.payload["outcome"] == outcome for event in events)
+    assert result["status"] == "partial" and not result["report"].get("stop_reason")
+    assert task.usage["model_calls"] == 3
+    replay = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_replay_blocked").one()
+    assert replay.payload["outcome"] == outcome
+    assert len(task.task_state["action_failures"]) == 1
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 1
 
 
 def test_denied_action_can_recover_with_different_resource(db_session, tmp_path) -> None:
@@ -1125,16 +1098,17 @@ def test_denied_action_can_recover_with_different_resource(db_session, tmp_path)
     assert [a.status for a in actions] == ["failed", "succeeded"]
 
 
-def test_missing_required_tool_stops_before_the_first_model_call(db_session) -> None:
+def test_missing_required_tool_allows_discovery_and_user_participation(db_session) -> None:
     task = _task(db_session, _thread(db_session), task_brief={
+        "initial_input": {"deterministic_action": {"capability_id": "missing_action_probe"}},
         "required_capabilities": ["missing_action_probe"],
         "scope": {"capability_policy": "unified"},
     })
-    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent()).run(task.id)
-    assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "required_capability_unavailable"
-    assert result["report"]["unresolved"] == ["capability_unavailable:missing_action_probe"]
-    assert task.usage["model_calls"] == 0
+    agent = SequenceAgent(ActionProposal(decision="describe_capability", capability_id="missing_action_probe"),
+                          ActionProposal(decision="ask_user", question="Which source may I use?"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == "blocked_user"
+    assert task.usage["model_calls"] == 2
 
 
 def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> None:
@@ -1158,7 +1132,7 @@ def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> No
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).one().status == "succeeded"
 
 
-def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, tmp_path, monkeypatch) -> None:
+def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypatch) -> None:
     ToolTrustPolicy.save(db_session, "full_trust", None)
     capabilities = ["desktop_fs_write_text", "desktop_fs_move", "desktop_fs_delete", "desktop_exec"]
     node = DesktopNode(
@@ -1170,22 +1144,25 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, tmp_path
     db_session.flush()
     monkeypatch.setattr(desktop_connection_manager, "is_connected", lambda node_id: node_id == node.id)
     called = []
+    root = "D:/Workspace"
 
     def dispatch(**envelope):
-        assert envelope["scope"]["allowed_roots"] == [str(tmp_path)]
+        assert envelope["scope"]["allowed_roots"] == [root]
         called.append(envelope["capability_id"])
+        desktop_reconciliation_service.record_ack(db_session, node.id, envelope["action_id"], "started")
+        db_session.commit()
         return {"ok": True, "result": {"capability_id": envelope["capability_id"]}}
 
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", dispatch)
     task = _task(db_session, _thread(db_session), target_node_id=node.id, task_brief={"scope": {
-        "allowed_roots": [str(tmp_path)], "allowed_capabilities": capabilities,
+        "allowed_roots": [root], "allowed_capabilities": capabilities,
     }})
-    first, second = str(tmp_path / "a.txt"), str(tmp_path / "b.txt")
+    first, second = f"{root}/a.txt", f"{root}/b.txt"
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="desktop_fs_write_text", arguments={"path": first, "content": "new"}),
         ActionProposal(decision="action", capability_id="desktop_fs_move", arguments={"source": first, "destination": second}),
         ActionProposal(decision="action", capability_id="desktop_fs_delete", arguments={"path": second}),
-        ActionProposal(decision="action", capability_id="desktop_exec", arguments={"command": "rm local.txt", "cwd": str(tmp_path)}),
+        ActionProposal(decision="action", capability_id="desktop_exec", arguments={"command": "rm local.txt", "cwd": root}),
         ActionProposal(decision="finish", summary="finished"),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
@@ -1212,11 +1189,13 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
     tools = ToolExecutor(build_main_agent_registry())
     ctx = RunContext(thread_id=thread.id, trace_id="selfdev-workspace", source="trusted_user_command")
     delegated = tools.execute(
-        "delegate_task", {"goal": "修复 AIive Runtime", "task_type": "self_improvement"}, "trusted_user_command", ctx,
+        "delegate_task", {"goal": "修复 AIive Runtime", "allowed_roots": [str(source)], "workspace_requests": [{
+            "resource": "git_repository", "root": str(source), "isolation": "git_worktree", "access": "read_write",
+        }]}, "trusted_user_command", ctx,
     )
     task = db_session.get(AgentTask, delegated["result"]["task_id"])
-    assert task.task_brief["scope"]["isolation_mode"] == "git_worktree"
-    assert task.budgets["max_actions"] >= 64 and task.budgets["max_model_calls"] >= 80
+    assert task.task_brief["workspace_requests"][0]["isolation"] == "git_worktree"
+    assert "max_tool_failures" not in task.budgets
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="edit_file", arguments={
             "path": "backend/aiive/runtime/system_contract.py", "old_text": "original", "new_text": "patched",
@@ -1224,13 +1203,13 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
         ActionProposal(decision="finish", summary="workspace patched", report_status="partial"),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "partial"
-    edited = Path(task.task_state["worktree_path"]) / target.relative_to(source)
+    edited = Path(task.task_state["workspaces"]["backend"]["path"]) / target.relative_to(source)
     assert edited.read_text(encoding="utf-8") == "patched"
     assert target.read_text(encoding="utf-8") == "original"
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
-def test_explicit_git_worktree_isolation_rewrites_task_scope(db_session, tmp_path, monkeypatch) -> None:
+def test_explicit_git_worktree_derives_effective_access_without_rewriting_scope(db_session, tmp_path, monkeypatch) -> None:
     from aiive.config import settings
 
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
@@ -1246,12 +1225,11 @@ def test_explicit_git_worktree_isolation_rewrites_task_scope(db_session, tmp_pat
     task = _task(
         db_session,
         _thread(db_session),
-        task_type="development",
         task_brief={"scope": {
             "allowed_capabilities": ["get_runtime_identity"],
             "allowed_roots": [str(repository)],
-            "isolation_mode": "git_worktree",
-        }},
+        }, "workspace_requests": [{"resource": "git_repository", "root": str(repository),
+                                    "isolation": "git_worktree", "access": "read_write"}]},
     )
 
     result = PersistentTaskRuntime(
@@ -1261,10 +1239,13 @@ def test_explicit_git_worktree_isolation_rewrites_task_scope(db_session, tmp_pat
         )),
     ).run(task.id)
     db_session.refresh(task)
-    workspace = task.task_state["worktree_path"]
+    workspace = task.task_state["workspaces"]["backend"]["path"]
 
     assert result["status"] == TaskStatus.SUCCEEDED.value
-    assert task.task_brief["scope"]["allowed_roots"] == [workspace]
+    from aiive.task_runtime.workspace import effective_scope
+
+    assert task.task_brief["scope"]["allowed_roots"] == [str(repository)]
+    assert effective_scope(task).allowed_roots == (workspace,)
     assert (tmp_path / "data" / "task-worktrees" / task.id).resolve() == Path(workspace).resolve()
     assert (Path(workspace) / "README.md").exists()
     isolation = WorktreeIsolation(repository)
@@ -1276,43 +1257,23 @@ def test_explicit_git_worktree_isolation_rewrites_task_scope(db_session, tmp_pat
     assert (recreated / "README.md").exists()
     isolation.remove(task.id)
 
-@pytest.mark.parametrize("commands", [
-    ("cat ../first-secret", "cat ../other-secret"),
-    ("cat missing-file", "cat  missing-file"),
-])
-def test_shell_failure_fingerprint_stops_across_runs(db_session, tmp_path, commands):
+def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path):
     from aiive.tools.local_shell import resolve_bash
 
-    if "missing-file" in commands[0] and not resolve_bash():
-        pytest.skip("Bash is required for the process failure regression")
-    task = _task(
-        db_session, _thread(db_session),
-        task_brief={"scope": {"allowed_roots": [str(tmp_path)], "allowed_capabilities": ["run_shell"]}},
-        budgets={"max_actions_per_run": 1, "max_runs": 10},
-    )
-    proposals = [
-        ActionProposal(decision="action", capability_id="run_shell", arguments={"cwd": str(tmp_path), "command": cmd})
-        for cmd in commands
-    ]
-    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(*proposals))
+    if not resolve_bash():
+        pytest.skip("Bash is required")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}},
+                 budgets={"max_actions_per_run": 1, "max_runs": 10})
+    read = ActionProposal(decision="action", capability_id="run_shell",
+                          arguments={"cwd": str(tmp_path), "command": "cat probe.txt"})
+    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
+        read, read, read, ActionProposal(decision="finish", summary="Read after file arrived."),
+    ))
     assert runtime.run(task.id)["status"] == "queued"
-    db_session.expire_all()
-    result = runtime.run(task.id)
-    assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "repeated_action_failure"
-    history = task.task_state["action_failures"]
-    assert [(row["code"], row["attempts"]) for row in history] == [
-        ("shell_path_outside_task_scope" if "secret" in commands[0] else "shell_exit_nonzero", 2),
-    ]
-
-
-def test_failure_history_survives_unrelated_outcomes(db_session):
-    task = _task(db_session, _thread(db_session))
-    record = PersistentTaskRuntime._record_outcome
-    record(task, "policy_denied", "run_shell", "shell_path_outside_task_scope:../first", arguments={})
-    record(task, "capability_unavailable", "unknown_tool", "unknown_capability", arguments={})
-    record(task, "succeeded", "read_file", "", progress=True)
-    db_session.commit()
-    db_session.expire_all()
-    record(task, "policy_denied", "run_shell", "shell_path_outside_task_scope:../other", arguments={})
-    assert [item["attempts"] for item in task.task_state["action_failures"]] == [1, 2]
+    assert runtime.run(task.id)["status"] == "queued"
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 1
+    (tmp_path / "probe.txt").write_text("ready", encoding="utf8")
+    assert runtime.run(task.id)["status"] == "queued"
+    assert runtime.run(task.id)["status"] == "succeeded"
+    assert [action.status for action in db_session.query(AgentAction).filter_by(task_id=task.id)
+            .order_by(AgentAction.sequence)] == ["failed", "succeeded"]

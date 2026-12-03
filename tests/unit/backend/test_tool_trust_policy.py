@@ -104,9 +104,10 @@ def test_partial_trust_pins_exact_definition_source_and_executor(registry):
 
 
 def test_workspace_and_desktop_execution_guards_still_apply(db_session, tmp_path, registry):
-    task = AgentTask(id=str(uuid.uuid4()), task_type="coding", task_brief={"scope": {
+    task = AgentTask(id=str(uuid.uuid4()), task_brief={"scope": {
         "capability_policy": "unified", "allowed_roots": [str(tmp_path)],
-    }}, task_state={"worktree_path": str(tmp_path)})
+    }, "workspace_requests": [{"resource": "desktop_directory", "root": str(tmp_path), "access": "read_write"}]},
+       task_state={"workspaces": {"backend": {"path": str(tmp_path), "isolation": "shared"}}})
     broker = CapabilityBroker(db_session)
     full = ToolTrustPolicy(mode="full_trust")
     assert broker.prepare(task, "write_file", {"path": "new.txt", "content": "test"}, available=registry).decision.outcome == "approval"

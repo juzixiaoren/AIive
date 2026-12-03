@@ -5,7 +5,7 @@
 > bm25_search.py、bm25_maintenance.py、vector_projection.py、forget/visibility_service.py、
 > backend/alembic/versions/c3f7b2a9d1e4_add_memory_bm25_index.py、
 > deploy/pg/Dockerfile、deploy/pg/ensure-preload.sh、deploy/pg/docker-entrypoint-bm25.sh
-> 关联：docs/CODE_MAP.md、docs/architecture/phase5.md、docs/architecture/memory_v2_architecture.md
+> 相关入口见 [记忆与 Forget](memory_and_forget.md)。
 
 ## 1. 结论与定位
 

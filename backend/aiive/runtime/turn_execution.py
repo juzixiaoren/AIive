@@ -976,6 +976,7 @@ class TurnExecutionService:
                 for position, record in enumerate(batch):
                     payload: dict[str, Any] = {
                         "name": record.name, "tool_call_id": record.tool_call_id, "batch_index": batch_index,
+                        "batch_position": record.batch_position,
                     }
                     if record.protocol_only or record.status in ("blocked", "pending_approval"):
                         payload["protocol_only"] = True
@@ -986,6 +987,8 @@ class TurnExecutionService:
                         payload["cancelled"] = True
                     if phase == "tool_call":
                         payload["params"] = record.params
+                        if record.read_only is not None:
+                            payload["read_only"] = record.read_only
                         if position == 0:
                             if carrier.provider_metadata:
                                 payload[PROVIDER_METADATA] = carrier.provider_metadata
@@ -993,6 +996,8 @@ class TurnExecutionService:
                                 payload["assistant_content"] = carrier.assistant_content
                     else:
                         payload.update(result=record.result, status=record.status)
+                        if record.observation:
+                            payload["tool_observation"] = record.observation
                     db.add(Event(
                         id=str(_uuid.uuid4()), trace_id=trace_id, thread_id=turn.thread_id,
                         turn_id=turn.turn_id, event_type=phase, turn_event_index=index, payload=payload,

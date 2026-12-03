@@ -399,7 +399,9 @@ class TestToolRecordState:
 
         assert completed.status == "completed" and completed.ok is True
         assert failed.status == "failed" and failed.error_type == "denied"
-        assert unknown.status == "execution_unknown" and unknown.operation_id == "op-1"
+        assert unknown.status == "execution_unknown" and not unknown.ok and unknown.operation_id == "op-1"
+        unknown_flag = parse_tool_execution_receipt('{"ok": true, "outcome_known": false}')
+        assert unknown_flag.status == "execution_unknown" and not unknown_flag.ok
         assert text_error.status == "failed" and text_error.ok is False
 
     def test_state_records_preserve_ids_batches_and_order(self):

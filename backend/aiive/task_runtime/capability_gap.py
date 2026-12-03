@@ -11,11 +11,10 @@ from aiive.experience.capture import known_capability
 from aiive.experience.insights import CAPABILITY
 from aiive.forget.durable_sources import persist_sources
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
-from aiive.task_runtime.router import SELFDEV_TASK_TYPES
 
 
 def gap_evidence(db: Session, task: AgentTask) -> dict[str, Any]:
-    if task.status not in {"partial", "failed"} or task.task_type in SELFDEV_TASK_TYPES:
+    if task.status not in {"partial", "failed"} or ((task.task_brief or {}).get("initial_input") or {}).get("capability_gap"):
         return {}
     report = task.report or {}
     candidates: dict[str, str | None] = {}

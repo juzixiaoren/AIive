@@ -42,14 +42,8 @@ def build_runtime_settings(
     return "\n\n".join(filter(None, parts))
 
 
-def build_stable_contract(
-    runtime_identity: dict[str, str] | None = None,
-    policies: list[dict[str, Any]] | None = None,
-) -> str:
-    """默认只返回版本化契约。显式传入身份和策略时兼容组合文本调用。"""
-    contract = get_prompt_registry().render("agent.stable_contract").content
-    settings = build_runtime_settings(runtime_identity, policies)
-    return f"{contract}\n\n{settings}" if settings else contract
+def build_stable_contract() -> str:
+    return get_prompt_registry().render("agent.stable_contract").content
 
 
 def stable_contract_audit() -> dict[str, Any]:

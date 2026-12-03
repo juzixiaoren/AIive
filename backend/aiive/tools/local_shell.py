@@ -96,10 +96,16 @@ def bash_version(path: str) -> str:
     return version
 
 
-def shell_env(overlay: dict[str, str | None] | None = None) -> dict[str, str]:
+def shell_env(
+    overlay: dict[str, str | None] | None = None, *, task_scoped: bool = False,
+) -> dict[str, str]:
     from aiive.project_paths import worker_subprocess_env
 
     env = worker_subprocess_env()
+    if task_scoped:
+        system_keys = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "HOME", "USERPROFILE",
+                       "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM"}
+        env = {name: value for name, value in env.items() if name.upper() in system_keys}
     for name, value in (overlay or {}).items():
         if value is None:
             env.pop(name, None)
@@ -118,7 +124,7 @@ def shell_timeout(timeout_seconds: float | None = None) -> float:
 def run_bash(
     command: str, *, cwd: str, timeout_seconds: float | None = None,
     cancel_check: Callable[[], bool] | None = None, env: dict[str, str | None] | None = None,
-    keep_logs: bool = False, on_start: Callable[[dict[str, str]], None] | None = None,
+    keep_logs: bool = False, task_scoped: bool = False, on_start: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     """在真实 bash 中执行单条命令并返回结构化结果。"""
     started = time.monotonic()
@@ -158,7 +164,7 @@ def run_bash(
         proc = subprocess.Popen(
             argv,
             cwd=str(workdir),
-            env=shell_env(env),
+            env=shell_env(env, task_scoped=task_scoped),
             bufsize=0,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

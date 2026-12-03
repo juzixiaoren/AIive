@@ -157,6 +157,8 @@ def test_desktop_disconnect_keeps_unknown_outcome(monkeypatch) -> None:
     assert classify_pending_error("cancelled_before_start") == "cancelled"
     assert classify_pending_error("precondition_sha256_changed") == "precondition_failed"
     assert classify_pending_error("node_bug") == "execution_failed"
+    assert classify_pending_error("node_bug", error_type="node_bug") == "node_bug"
+    assert classify_pending_error("ENOENT: missing path") == "ENOENT"
 
     monkeypatch.setattr(
         desktop_connection_manager,

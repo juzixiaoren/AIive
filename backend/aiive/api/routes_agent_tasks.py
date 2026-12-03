@@ -20,8 +20,6 @@ from aiive.db.models import AgentTaskEvent
 from aiive.task_runtime.evidence import EvidenceStore, artifact_bytes
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
-from aiive.task_runtime.router import device_task_type, normalize_task_brief
-from aiive.task_runtime.schemas import TaskBrief
 from aiive.task_runtime.work_read_model import WorkReadModel, WorkReadRetry
 
 
@@ -34,7 +32,6 @@ class CreateAgentTaskRequest(BaseModel):
     thread_id: str = Field(min_length=1, max_length=36)
     goal: str = Field(min_length=1, max_length=20_000)
     title: str = Field(default="", max_length=255)
-    task_type: str = Field(default="general", max_length=64)
     source_turn_record_id: str | None = None
     target_node_id: str | None = None
     task_brief: dict[str, Any] = Field(default_factory=dict)
@@ -83,17 +80,13 @@ def resolve_task_action(
 @router.post("")
 def create_agent_task(request: CreateAgentTaskRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
-        brief = normalize_task_brief(device_task_type(request.task_type, request.target_node_id), request.task_brief)
-        brief["goal"] = request.goal
-        TaskBrief.model_validate(brief)
         task = TaskRepository(db).create_task(
             thread_id=request.thread_id,
             source_turn_record_id=request.source_turn_record_id,
             goal=request.goal,
             title=request.title or None,
-            task_type=request.task_type,
             target_node_id=request.target_node_id,
-            task_brief=brief,
+            task_brief=request.task_brief,
             budgets=request.budgets,
             priority=request.priority,
         )
@@ -252,6 +245,24 @@ def send_agent_task_input(
         raise HTTPException(status_code=status, detail=str(error)) from error
 
 
+class ResumeTaskRequest(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    version: int = Field(ge=1)
+    confirmations: list[str] = Field(default_factory=list, max_length=64)
+    budgets: dict[str, Any] | None = None
+
+
+@router.post("/{task_id}/resume")
+def resume_task(task_id: str, request: ResumeTaskRequest, db: Session = Depends(get_db)):
+    try:
+        task = TaskRepository(db).resume(task_id, request.version, request.confirmations, request.budgets)
+        db.commit()
+        return {"task_id": task.id, "status": task.status}
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(status_code=404 if str(error) == "task_not_found" else 409, detail=str(error)) from error
+
+
 class GoalRejectRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     reason: str = Field(default="", max_length=500)
@@ -273,29 +284,6 @@ def _goal_http_error(error: Exception) -> HTTPException:
     return HTTPException(status_code=409, detail=message)
 
 
-def _preserve_unedited_steps(db: Session, task_id: str, changes: dict[str, Any]) -> dict[str, Any]:
-    """The safe view omits trigger match/context; an editor must not erase those fields.
-
-    Existing step IDs accept partial fields. Omitted steps are still removed and
-    explicit field values retain the existing modify API semantics.
-    """
-    if not isinstance(changes.get("steps"), list):
-        return changes
-    from aiive.task_runtime.goal_plan import GoalPlan
-
-    task = TaskReadRepository(db).get_task(task_id, for_update=True)
-    if task is None or not TaskReadRepository(db).plan_visible(task):
-        raise ValueError("goal_not_found")
-    plan = GoalPlan.model_validate((task.task_state or {}).get("goal"))
-    originals = {step.id: step.model_dump(mode="json") for step in plan.steps}
-    steps: list[dict[str, Any]] = []
-    for step in changes["steps"]:
-        if not isinstance(step, dict):
-            raise ValueError("plan_changes_invalid")
-        steps.append({**originals.get(str(step.get("id", "")), {}), **step})
-    return {**changes, "steps": steps}
-
-
 def _goal_call(db: Session, task_id: str, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """统一的 Goal 写入口：成功提交、可预期拒绝回滚并转 4xx。"""
     from aiive.task_runtime.goal_service import GoalService
@@ -313,7 +301,7 @@ def _goal_call(db: Session, task_id: str, action: str, payload: dict[str, Any] |
         elif action == "end":
             result = service.end(task_id, (payload or {}).get("reason", ""))
         elif action == "modify":
-            result = service.modify(task_id, _preserve_unedited_steps(db, task_id, payload or {}))
+            result = service.modify(task_id, payload or {})
         elif action == "start_step":
             result = service.start_step(task_id, str((payload or {}).get("step_id") or ""))
         elif action == "approve_step":
@@ -361,7 +349,7 @@ def answer_goal_step_question(task_id: str, request: AnswerGoalQuestionRequest,
     try:
         with db.begin_nested():
             task = TaskReadRepository(db).get_task(task_id, for_update=True)
-            if task is None or task.task_type != "long_term_goal":
+            if task is None or not GoalService.is_goal_task(task):
                 raise HTTPException(status_code=404, detail="goal_not_found")
             try:
                 plan = GoalPlan.model_validate((task.task_state or {}).get("goal"))
@@ -393,8 +381,7 @@ def answer_goal_step_question(task_id: str, request: AnswerGoalQuestionRequest,
             outcome = GoalService(db).answer_step_question(
                 task.id, step.id, answer=text, question_id=request.question_id or "",
                 user_event_id=user_event_id, intent=request.intent,
-                plan_changes=_preserve_unedited_steps(db, task.id, request.plan_changes)
-                if request.plan_changes is not None else None,
+                plan_changes=request.plan_changes,
             )
             if question and not resolve_question(db, question=question, user_event_id=user_event_id,
                     answer=text, intent=request.intent, outcome=outcome):

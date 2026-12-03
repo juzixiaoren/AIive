@@ -67,5 +67,3 @@ Worker 执行链：Function Calling → 共享参数校验 → 内部 ActionProp
 Worker 的工具搜索接受 `query`、可选 `namespace_ids` 和 `limit`（默认 5，最大 8）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名，并返回轻量摘要。授权范围内的候选按顺序加载最多五个定义；自动加载与常驻定义共用 24,000 字符预算，显式 describe 可单独加载较大的定义。
 
 执行视图是完整 Schema 的唯一来源。TaskContext 与 Function Calling 使用同一份选择快照。System/User Prompt 传递摘要、状态和指纹，参数 Schema 通过 Function Calling 传递。`task_state.tool_discovery` 保存查询、Namespace ID、能力 ID 和执行契约指纹。恢复时以当前执行视图重建定义，范围变化、卸载和指纹变化使旧引用失效。Worker 在内部 ActionProposal 上写入已绑定定义的指纹。若定义在模型调用期间发生变化，Runtime 以 `descriptor_changed` 拒绝旧提案，Broker 在分派时继续复核执行指纹。
-
-V2 复用现有 Task 状态和事件，无需迁移。离线集成测试通过 LangChain AIMessage 调用真实 `handle_agent_task_run`，覆盖中文语义检索、成批绑定、Broker 执行和 Evidence 写入。索引及配置见 [工具注入方案分析](工具注入方案分析.md)。

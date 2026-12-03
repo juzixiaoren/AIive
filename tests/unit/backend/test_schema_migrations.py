@@ -31,10 +31,7 @@ def _upgrade_empty_database(monkeypatch, tmp_path):
     return create_engine(database_url)
 
 
-def test_empty_database_upgrade_head_matches_memory_sensitivity_contract(
-    monkeypatch, tmp_path,
-):
-    """空库升级后 sensitivity 必须与 ORM 的最终约束一致。"""
+def test_empty_database_upgrade_head_matches_core_schema(monkeypatch, tmp_path):
     engine = _upgrade_empty_database(monkeypatch, tmp_path)
     try:
         inspector = inspect(engine)
@@ -55,24 +52,10 @@ def test_empty_database_upgrade_head_matches_memory_sensitivity_contract(
         assert str(sensitivity["default"]).strip("'\"") == "normal"
         assert "ck_memory_records_sensitivity" in constraints
         assert "ck_memory_records_sensitivity" in orm_constraints
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_removes_legacy_forget_requests(monkeypatch, tmp_path):
-    """最终 schema 与 ORM metadata 都不得再包含旧遗忘请求表。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         assert "forget_requests" not in inspect(engine).get_table_names()
         assert "forget_requests" not in Base.metadata.tables
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_contains_desktop_node_contract(monkeypatch, tmp_path):
-    """空库迁移后应包含 Desktop Node、在线租约和线程绑定结构。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert {"desktop_nodes", "thread_desktop_bindings"} <= tables
@@ -80,14 +63,7 @@ def test_upgrade_head_contains_desktop_node_contract(monkeypatch, tmp_path):
         assert {
             "id", "capabilities", "status", "last_seen_at", "lease_expires_at",
         } <= node_columns
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_contains_persistent_agent_task_contract(monkeypatch, tmp_path):
-    """P0-P8 任务运行时表、统一审批身份和对账投影必须由 Alembic 创建。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert {
@@ -310,5 +286,178 @@ def test_failed_reminder_backfill_is_scoped_and_preserves_payload(monkeypatch, t
                 if key in ("legacy", "current"):
                     expected["status"] = "failed"
                 assert db.get(Event, key).payload == expected
+    finally:
+        engine.dispose()
+
+
+
+def test_worker_migration_preserves_active_resources_and_historical_event(monkeypatch, tmp_path):
+    from sqlalchemy import MetaData, Table, select
+
+    database_url = f"sqlite:///{tmp_path / 'live-worker.db'}"
+    monkeypatch.setattr(settings, "database_url", database_url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "c94b1d6ea753")
+    engine = create_engine(database_url)
+    source = str(tmp_path / "source")
+    workspace = str(tmp_path / "data" / "task-worktrees" / "repair")
+    plan = {"status": "active", "current_step_id": "first", "steps": [{"id": "first"}]}
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        metadata = MetaData()
+        threads = Table("threads", metadata, autoload_with=conn)
+        tasks = Table("agent_tasks", metadata, autoload_with=conn)
+        events = Table("agent_task_events", metadata, autoload_with=conn)
+        conn.execute(threads.insert().values(id="thread", title="Worker migration", created_at=now, updated_at=now))
+        for identity, kind, status, target, brief, state in (
+            ("repair", "selfdev", "running", None, {"goal": "repair",
+             "acceptance_criteria": ["Repair is usable", "Read the result"],
+             "verification_contract": {"criteria": [{"id": "read", "description": "Read the result",
+                 "verification": "tool_result", "capability_id": "read_file"}]},
+             "scope": {
+                "allowed_roots": [workspace], "isolation_mode": "git_worktree", "allow_network": True,
+            }, "initial_input": {"skill_id": "mcp_management", "selfdev_project_root": source}},
+             {"worktree_path": workspace, "source_repository": source, "no_progress": ["historic"]}),
+            ("desktop", "desktop_project", "blocked_node", "node", {"goal": "desktop",
+             "scope": {"allowed_roots": [r"C:\Projects\Demo"], "allow_secrets": False}}, {}),
+            ("goal", "long_term_goal", "queued", None, {"goal": "goal"}, {"goal": plan}),
+        ):
+            conn.execute(tasks.insert().values(
+                id=identity, thread_id="thread", task_type=kind, title=identity, goal=identity, status=status,
+                target_node_id=target, executor_type="agent", priority=50, version=1,
+                task_brief=brief, task_state=state, budgets={"max_actions": 48, "max_tool_failures": 16 if target else 9},
+                usage={}, created_at=now, updated_at=now,
+            ))
+        conn.execute(events.insert().values(id="historic", task_id="repair", sequence=1, event_type="task_created",
+                                           visibility="task", payload={"task_type": "selfdev"}, created_at=now))
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        metadata = MetaData()
+        tasks = Table("agent_tasks", metadata, autoload_with=conn)
+        events = Table("agent_task_events", metadata, autoload_with=conn)
+        rows = {row["id"]: row for row in conn.execute(select(tasks)).mappings()}
+        assert "task_type" not in tasks.c and "task_type" not in Base.metadata.tables["agent_tasks"].c
+        assert rows["repair"]["status"] == "running"
+        recovery = rows["repair"]["task_state"]["workspaces"]["backend"]
+        assert recovery["path"] == workspace and recovery["source_repository"] == source
+        assert recovery["protected_source"] and recovery["workspace_id"] == "backend"
+        assert rows["repair"]["task_brief"]["workspace_requests"][0]["workspace_id"] == "backend"
+        assert [(item["id"], item["acceptance_index"], item["verification"])
+                for item in rows["repair"]["task_brief"]["verification_contract"]["criteria"]] == [
+            ("read", 2, "tool_result"), ("acceptance-1", 1, "agent_judgment"),
+        ]
+        assert "workspace_id" in Base.metadata.tables["agent_actions"].c
+        assert rows["repair"]["task_brief"]["scope"] == {"allowed_roots": [source], "allow_network": True}
+        assert rows["repair"]["task_brief"]["skill_ids"] == ["mcp_management"]
+        assert rows["repair"]["budgets"]["max_tool_failures"] == 9
+        assert rows["desktop"]["target_node_id"] == "node" and rows["desktop"]["status"] == "blocked_node"
+        assert "max_tool_failures" not in rows["desktop"]["budgets"]
+        desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
+        assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
+        assert "goal" not in rows["goal"]["task_state"]
+        assert rows["goal"]["task_state"]["imported_goal"]["steps"] == plan["steps"]
+        assert rows["goal"]["budgets"]["period"] == "day"
+        assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
+    engine.dispose()
+
+
+def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
+    from sqlalchemy.orm import Session
+    from aiive.db.models import AgentTask, AgentTaskWatch, Thread
+    from aiive.task_runtime.repository import TaskRepository
+
+    url = f"sqlite:///{tmp_path / 'goal-migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "21c785dab4e9")
+    engine = create_engine(url)
+    try:
+        with Session(engine) as db:
+            db.add(Thread(id="thread"))
+            db.flush()
+            task = AgentTask(id="legacy", thread_id="thread", goal="Continue recurring work", title="legacy",
+                             status="blocked_user", budgets={"max_runs": 4}, usage={"runs": 29}, task_state={
+                "goal": {"status": "paused", "revision": 1, "steps": [
+                    {"id": "done", "title": "Done", "status": "done", "evidence_refs": ["historic"]},
+                    {"id": "waiting", "title": "Publish", "status": "waiting_user", "kind": "approval_required"},
+                    {"id": "running", "title": "Draft", "status": "running"},
+                ]},
+                "progress_draft": "Preserved",
+            })
+            db.add(task)
+            db.flush()
+            db.add(AgentTaskWatch(task_id=task.id, watch_type="time", status="active", config={"goal_step_id": "waiting"}))
+            db.commit()
+
+        command.upgrade(config, "head")
+        with Session(engine) as db:
+            task = db.get(AgentTask, "legacy")
+            assert task.task_state["imported_goal"]["steps"][0]["evidence_refs"] == ["historic"]
+            assert task.task_state["imported_goal"]["steps"][2]["status"] == "running"
+            assert task.task_state["interrupted_goal_steps"] == ["running"]
+            assert all(isinstance(note, str) for note in task.task_state["plan"])
+            assert task.task_state["progress_draft"] == "Preserved"
+            assert task.task_state["quota_window"]["baseline"]["runs"] == task.usage["runs"] == 29
+            assert db.query(AgentTaskWatch).one().status == "paused"
+            repo = TaskRepository(db)
+            with pytest.raises(ValueError, match="migration_confirmations_required"):
+                repo.resume(task.id, task.version, [])
+            assert repo.resume(task.id, task.version, ["goal:paused", "approval:waiting"]).status == "queued"
+    finally:
+        engine.dispose()
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_tool_trace_migration_requeues_historical_turn_receipts(monkeypatch, tmp_path, read_only):
+    from datetime import UTC, datetime
+    from sqlalchemy.orm import Session
+    from aiive.db.models import Event, ExperienceEpisode, OutboxJob, Thread, TurnRecord
+    from aiive.experience.capture import build_episode
+    from aiive.experience.families import stable_id
+
+    url = f"sqlite:///{tmp_path / 'tool-trace-migration.db'}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_PROJECT_ROOT / "alembic.ini"))
+    command.upgrade(config, "c21ad63984b1")
+    engine = create_engine(url)
+    now = datetime.now(UTC)
+    key = stable_id("turn", "history-turn")
+    try:
+        with Session(engine) as db:
+            db.add(Thread(id="history-thread"))
+            db.flush()
+            db.add(TurnRecord(id="history-turn", turn_id="logical-turn", thread_id="history-thread",
+                              turn_sequence=1, status="completed", request_event_id="request",
+                              response_payload={"event_id": "answer"}, created_at=now, updated_at=now))
+            db.flush()
+            events = [("request", "user_message", {"content": "Check a catalog"})]
+            for batch, status in enumerate(("failed", "completed")):
+                args = {"name": "catalog", "tool_call_id": f"call-{batch}", "batch_index": batch}
+                events.extend([
+                    (f"call-{batch}", "tool_call", {**args, "params": {"query": "catalog"}, "read_only": read_only}),
+                    (f"result-{batch}", "tool_result", {**args, "status": status,
+                      "result": {"ok": False, "error": "Catalog temporarily unavailable", "error_type": "catalog_busy"}
+                      if status == "failed" else {"result_count": 2}}),
+                ])
+            events.append(("answer", "llm_response", {"content": "Catalog checked"}))
+            for position, (identity, kind, payload) in enumerate(events):
+                db.add(Event(id=identity, thread_id="history-thread", trace_id="trace", turn_id="logical-turn",
+                             turn_event_index=position, event_type=kind, payload=payload, created_at=now))
+            db.add(ExperienceEpisode(id=key, kind="turn", source_id="history-turn", thread_id="history-thread",
+                                     task_type="chat", family="general", outcome="unknown", completed_at=now,
+                                     refs={"event_ids": [e[0] for e in events], "request_event_id": "request",
+                                           "assistant_event_id": "answer"}, trajectory={"attempts": []}))
+            db.commit()
+        command.upgrade(config, "head")
+        with Session(engine) as db:
+            job = db.query(OutboxJob).filter_by(operation_id="experience_reindex_tool_trace:" + key).one()
+            assert job.status == "pending"
+            row = build_episode(db, job.payload)
+            assert row.id == key and row.outcome == "unknown"
+            failure, recovery = row.trajectory["attempts"]
+            assert failure["error"] == "Catalog temporarily unavailable"
+            if read_only:
+                assert recovery["recovery_method"] == "retry" and recovery["recovered_from"] == "result-0"
+            else:
+                assert "recovered_from" not in recovery
     finally:
         engine.dispose()

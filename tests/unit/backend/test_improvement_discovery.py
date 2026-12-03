@@ -67,7 +67,6 @@ def _seed_failures(db, count: int = 2) -> list[str]:
     for _ in range(count):
         row = AgentTask(
             thread_id="thread-sys",
-            task_type="research",
             title="研究任务",
             goal="研究",
             status="failed",
@@ -404,7 +403,7 @@ def test_accept_queues_worker_with_candidate_evidence(db_session, tmp_path) -> N
     candidate_id = discovery.run(db=db_session, now=_now())["candidate_ids"][0]
     result = discovery.accept(db_session, candidate_id)
     task = db_session.get(AgentTask, result["task_id"])
-    assert task.status == "queued" and task.task_type == "selfdev"
+    assert task.status == "queued" and task.task_brief["workspace_requests"][0]["isolation"] == "git_worktree"
     assert task.task_brief["acceptance_criteria"]
     initial = task.task_brief["initial_input"]
     assert initial["improvement_candidate_id"] == candidate_id

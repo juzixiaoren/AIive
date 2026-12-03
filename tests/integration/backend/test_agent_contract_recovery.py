@@ -1,6 +1,6 @@
 """Canonical contracts and real Outbox handler recovery (offline LLM boundary)."""
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 from datetime import timedelta
 import json
 from langchain_core.messages import AIMessage
@@ -88,7 +88,7 @@ def test_explicit_nested_contract_is_authoritative(source):
     assert registry.get("nested").safety.descriptor_hash != old
 
 
-def setup_job(db):
+def setup_job(db, *, seed_clock=True):
     thread = Thread(id=str(uuid.uuid4()), title="contract recovery")
     db.add(thread)
     db.flush()
@@ -96,6 +96,13 @@ def setup_job(db):
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}})
     claimed = ClaimedJob(str(uuid.uuid4()), "agent_task_run", {"task_id": task.id}, None, 0, 3, "claim", 1, "test")
     ensure_running_claim(claimed, db=db)
+    if seed_clock:
+        from aiive.task_runtime.tool_injection import merge_state, record_definition
+        from aiive.tools.registry import get_tool_registry
+
+        definition = get_tool_registry().definition("get_runtime_identity")
+        task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
+    db.commit()
     return task.id, claimed
 
 
@@ -110,7 +117,7 @@ class Model:
 
         self.definitions = definitions
         self.bound_names.append({item["function"]["name"] for item in definitions})
-        assert kwargs == {"tool_choice": "auto", "parallel_tool_calls": False,
+        assert kwargs == {"tool_choice": "auto", "parallel_tool_calls": True,
                           "max_tokens": ContextBudget.default().reserved_output_tokens}
         return self
 
@@ -161,11 +168,15 @@ def test_structural_exhaustion_real_handler(durable_db, monkeypatch, limit):
     task = durable_db.get(AgentTask, task_id)
     run = durable_db.get(AgentRun, task.current_run_id)
     calls = min(limit, 3)
-    assert task.status == "partial"
+    exhausted = limit <= 2
+    assert task.status == ("blocked_user" if exhausted else "partial")
     assert run.status == "completed" and run.lease_expires_at is None
-    assert task.report["stop_reason"] == ("model_call_budget_exhausted" if limit <= 2 else "agent_validation_exhausted")
+    if exhausted:
+        assert task.task_state["budget_pause"]["reason"] == "model_call_budget_exhausted"
+    else:
+        assert task.report["stop_reason"] == "agent_validation_exhausted"
     assert task.usage["model_calls"] == calls
-    assert len(model.messages) == calls + 1
+    assert len(model.messages) == calls + (0 if exhausted else 1)
     assert task.usage["prompt_tokens"] == calls * 10
     assert run.token_usage["total_tokens"] == calls * 15
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 0
@@ -430,7 +441,7 @@ def worker_discovery(monkeypatch):
     index = DenseIndex(ModelIdentity("local", "http://embedding/v1", "mock", "r1", 2, ""),
                        lambda: provider, batch_size=4)
     service = DiscoveryService(index)
-    monkeypatch.setattr("aiive.control.capability_broker.get_discovery_service", lambda: service)
+    monkeypatch.setattr("aiive.runtime.agent_core.get_discovery_service", lambda: service)
     monkeypatch.setattr("aiive.tool_discovery.service.get_discovery_service", lambda: service)
     try:
         yield service, provider
@@ -471,7 +482,7 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
                 discovery=DiscoveryMetadata(namespace_id=namespace),
             )))
         _wait_for_discovery(worker_discovery[0], registry, "ready")
-        task_id, claimed = setup_job(durable_db)
+        task_id, claimed = setup_job(durable_db, seed_clock=False)
         task = durable_db.get(AgentTask, task_id)
         task.task_brief = {"scope": {"capability_policy": "unified"}}
         durable_db.commit()
@@ -503,7 +514,7 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
         registry.unregister(exporter)
 
 
-def test_worker_resident_stays_bound_during_embedding_failure(durable_db, monkeypatch, worker_discovery):
+def test_worker_discovers_tool_during_embedding_failure(durable_db, monkeypatch, worker_discovery):
     from sqlalchemy.orm import Session
 
     from aiive.tools.registry import get_tool_registry
@@ -526,7 +537,8 @@ def test_worker_resident_stays_bound_during_embedding_failure(durable_db, monkey
     durable_db.expire_all()
     task = durable_db.get(AgentTask, task_id)
     assert task.status == "succeeded"
-    assert proposal_function_name("list_reminders") in model.bound_names[0]
+    assert proposal_function_name("list_reminders") not in model.bound_names[0]
+    assert proposal_function_name("list_reminders") in model.bound_names[1]
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).one().status == "succeeded"
 
 

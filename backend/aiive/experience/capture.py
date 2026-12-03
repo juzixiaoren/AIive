@@ -34,7 +34,7 @@ def enqueue_capture(
     else:
         assert task is not None
         refs = {"task_id": task.id}
-        key = f"task:{task.id}"
+        key = f"task:{task.id}" + (f":v{task.version}" if (task.task_state or {}).get("reopened") else "")
     db.add(OutboxJob(
         operation_id=f"{JOB_CAPTURE}:{key}", job_type=JOB_CAPTURE, status="pending",
         max_retries=3, trace_id=trace_id, payload={"schema_version": 1, **refs},
@@ -123,11 +123,15 @@ def signals_by_episode(db: Session, ids: Sequence[str]) -> dict[str, list[Experi
         rows = db.query(ExperienceSignal).filter(ExperienceSignal.episode_id.in_(ids)).order_by(
             ExperienceSignal.created_at, ExperienceSignal.id,
         ).all()
-        blocked = blocked_durable_references(db, {"event": [
-            row.source_id for row in rows if row.details.get("source_type") == "event"
-        ]})
+        def event_sources(row: ExperienceSignal) -> set[str]:
+            if row.details.get("source_type") != "event":
+                return set()
+            return {row.source_id, *row.details.get("source_event_ids", [])}
+
+        sources = {row.id: event_sources(row) for row in rows}
+        blocked = blocked_durable_references(db, {"event": set().union(*sources.values())})
         for row in rows:
-            if row.details.get("source_type") != "event" or ("event", row.source_id) not in blocked:
+            if not any(("event", identity) in blocked for identity in sources[row.id]):
                 grouped[row.episode_id].append(row)
     return grouped
 
@@ -148,6 +152,9 @@ def result_for(episode: ExperienceEpisode, signals: list[ExperienceSignal]) -> s
 
 def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | None:
     """The source lock serializes capture retries without duplicating signals."""
+    from aiive.forget.concurrency import acquire_forget_shared_lock
+
+    acquire_forget_shared_lock(db)
     turn_id, task_id = payload.get("turn_record_id"), payload.get("task_id")
     if bool(turn_id) == bool(task_id):
         raise ValueError("one_experience_source_required")
@@ -160,7 +167,18 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         return None
     identity = stable_id(kind, source_id)
     existing = db.get(ExperienceEpisode, identity)
-    if existing is not None:
+    if existing is not None and (
+        isinstance(source, TurnRecord) or source.completed_at is None
+        or utc(existing.completed_at) >= utc(source.completed_at)
+    ):
+        refresh_trace = existing.kind == "turn" and not (existing.trajectory or {}).get("tool_trace_version")
+        if existing.trajectory is None or refresh_trace:
+            from aiive.experience.episodes import project
+            project(db, existing)
+            if refresh_trace and existing.trajectory and any(
+                attempt.get("result") == "failed" for attempt in existing.trajectory.get("attempts", [])
+            ):
+                existing.reflected_at = None
         return existing
     if isinstance(source, TurnRecord):
         episode, discoveries = _build_turn(db, source, identity, payload)
@@ -168,10 +186,16 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
         episode, discoveries = _build_task(db, source, identity)
     if episode is None:
         return None
-    db.add(episode)
+    if existing is None:
+        db.add(episode)
+    else:
+        for field in ("task_type", "family", "outcome", "refs", "uses", "metrics", "completed_at"):
+            setattr(existing, field, getattr(episode, field))
+        existing.reflected_at = None
+        episode = existing
     db.flush()
     if episode.outcome != "unknown":
-        evidence = episode.refs.get("verification_event_id") or source_id
+        evidence = episode.refs.get("verification_event_id") or episode.refs.get("completion_event_id") or source_id
         add_signal(db, episode, episode.outcome, evidence, created_at=episode.completed_at)
     add_signal(db, episode, "execution_efficiency", source_id, created_at=episode.completed_at)
     for event, classification in discoveries:
@@ -181,6 +205,8 @@ def build_episode(db: Session, payload: dict[str, Any]) -> ExperienceEpisode | N
                 {"source_type": "event" if isinstance(event, Event) else "agent_task_event"},
                 created_at=event.created_at,
             )
+    from aiive.experience.episodes import project
+    project(db, episode)
     return episode
 
 
@@ -198,12 +224,13 @@ def _build_turn(
         return None, []
     close = next((event for event in reversed(events) if event.event_type == "chat_ended"), None)
     usage = (close.payload.get("llm_usage") or {}) if close is not None else {}
-    tools = [event for event in events if event.event_type == "tool_result"
-             and not event.payload.get("protocol_only") and event.payload.get("status") in TOOL_EXECUTED]
+    from aiive.experience.tool_trajectory import summarize_attempt
+
+    tools = [(event, attempt) for event in events if (attempt := summarize_attempt(event)) is not None]
     searches = misses = 0
     discovery_uses = []
     discoveries = []
-    for event in tools:
+    for event, attempt in tools:
         if event.payload.get("name") != "search_worker_capabilities":
             continue
         result = event.payload.get("result") or {}
@@ -224,7 +251,7 @@ def _build_turn(
                 "found": result["available"], "in_scope": result["available"],
                 "capability_id": result["capability_id"],
             })
-        elif event.payload.get("status") == "failed":
+        elif attempt["result"] == "failed":
             classification = "discovery_temporary_failure"
         else:
             continue
@@ -238,7 +265,7 @@ def _build_turn(
               "experience_context": bool(uses)},
         uses=uses,
         metrics={"actions": len(tools), "tool_calls": len(tools),
-                 "tool_failures": sum(event.payload.get("status") == "failed" for event in tools),
+                 "tool_failures": sum(attempt["result"] == "failed" for _, attempt in tools),
                  "searches": searches, "search_misses": misses,
                  "tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
                  if usage.get("calls_reported") else None,
@@ -257,11 +284,13 @@ def _build_task(
         return None, []
     actions = reader.actions(task.id, limit=100_000)
     events = reader.signals(task.id, ["tool_search", "tool_describe", "task_outcome_verified",
-                                      "experience_used", "task_completed"], limit=100_000)
+                                      "experience_used", "task_completed", "task_resumed"], limit=100_000)
     discoveries = [event for event in events if event.event_type in {"tool_search", "tool_describe"}]
     searches = [event for event in discoveries if event.event_type == "tool_search" and "matched" in event.payload
                 and event.payload.get("experience_classification") != "discovery_temporary_failure"]
-    proof = next((event for event in events if event.event_type == "task_outcome_verified"), None)
+    resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
+    completion = next((event for event in events if event.event_type == "task_completed" and event.sequence > resume), None)
+    proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"
     runs = reader.filter_children("agent_run", db.query(AgentRun).filter_by(task_id=task.id).all())
@@ -270,12 +299,14 @@ def _build_task(
     report_usage = (task.report or {}).get("report_usage") or {}
     token_usage = sum(part.get(key, 0) for part in (usage, report_usage)
                       for key in ("prompt_tokens", "completion_tokens"))
+    family = family_for(" ".join((task.goal, *(action.capability_id.replace("_", " ") for action in actual))))
     return ExperienceEpisode(
         id=identity, kind="task", source_id=task.id, thread_id=task.thread_id,
         parent_id=stable_id("turn", task.source_turn_record_id) if task.source_turn_record_id else None,
-        task_type=task.task_type, family=family_for(task.goal, task.task_type), outcome=outcome,
+        task_type=family, family=family, outcome=outcome,
         refs={"run_ids": [run.id for run in runs], "action_ids": [action.id for action in actions],
               "task_event_ids": [event.id for event in events], "verification_event_id": proof.id if proof else None,
+              "completion_event_id": completion.id if completion else None,
               "evidence_ids": [item.id for item in reader.evidence(task.id)],
               "artifact_ids": [item.id for item in reader.artifacts(task.id, limit=100_000)]},
         uses=merge_uses(*(event.payload.get("uses") or [] for event in events

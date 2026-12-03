@@ -21,19 +21,6 @@ from aiive.tools.safe_delete import (
 class TestScopeExemptsDangerousPrefix:
     """已注册 scope 内的仓库路径应允许删除。"""
 
-    def test_file_in_registered_repo_scope_is_deletable(self):
-        """tests/artifacts 是默认注册 scope，且位于仓库内，应放行删除。"""
-        artifacts = REPO_ROOT / "tests" / "artifacts"
-        artifacts.mkdir(parents=True, exist_ok=True)
-        target = artifacts / f"safe_delete_regression_{uuid.uuid4().hex}.txt"
-        target.write_text("delete me")
-
-        decision = safe_delete(
-            str(target), "test_artifacts", "hard_delete_for_test_only"
-        )
-        assert decision.allowed is True, decision.reason
-        assert not target.exists()
-
     def test_object_store_scope_is_deletable(self):
         """.data/object_store 是默认注册 scope，应放行删除（trash 模式）。"""
         store_root = REPO_ROOT / ".data" / "object_store"

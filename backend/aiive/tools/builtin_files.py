@@ -32,7 +32,7 @@ class SafeDeleteTool(BaseTool):
         参数:
             path: 要删除的文件路径
             scope_id: 范围标识符，默认 "test_artifacts"
-            mode: 删除模式（trash / quarantine / hard_delete_for_test_only）
+            mode: 删除模式（trash / quarantine）
 
         返回:
             包含 allowed、reason、resolved_path 的字典

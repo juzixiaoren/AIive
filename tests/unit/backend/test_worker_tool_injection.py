@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import json
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 
 import pytest
 from pydantic import ValidationError
 
 from aiive.control.capability_broker import CapabilityBroker
-from aiive.control.scope import TASK_READ_CAPABILITIES, TaskScope
+from aiive.control.scope import TaskScope
 from aiive.db.models import AgentAction, Thread
 from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.context_assembler import TaskContextAssembler
@@ -50,7 +50,7 @@ class _ScriptedAgent:
         )
 
 
-def _task(db_session, scope: dict, goal: str = "发现并使用工具"):
+def _task(db_session, scope: dict, goal: str = "发现并使用工具", budgets=None):
     thread = Thread(title="tool injection")
     db_session.add(thread)
     db_session.flush()
@@ -58,7 +58,7 @@ def _task(db_session, scope: dict, goal: str = "发现并使用工具"):
         thread_id=thread.id,
         goal=goal,
         task_brief={"goal": goal, "scope": scope},
-        enqueue=False,
+        budgets=budgets, enqueue=False,
     )
 
 
@@ -137,13 +137,12 @@ def test_unified_policy_keeps_real_constraints() -> None:
     ]
 
 
-def test_task_type_no_longer_narrows_discovery() -> None:
-    """task_type 不再生成能力白名单；显式列表仍按 restricted 执行。"""
+def test_scope_normalization_restricts_only_explicit_grants() -> None:
     unified = normalize_task_brief("research", {})
-    assert unified["scope"]["allowed_capabilities"] == []
-    assert unified["scope"]["capability_policy"] == "unified"
+    assert unified.scope.allowed_capabilities == []
+    assert unified.scope.capability_policy == "unified"
     restricted = normalize_task_brief("research", {"scope": {"allowed_capabilities": ["web_search"]}})
-    assert restricted["scope"]["capability_policy"] == "restricted"
+    assert restricted.scope.capability_policy == "restricted"
 
 
 def test_loaded_definition_is_rebuilt_and_stale_hash_is_flagged() -> None:
@@ -187,7 +186,7 @@ def test_worker_prompt_uses_discovery_mode_and_hides_non_resident_tools(db_sessi
     assert snapshot["tools"]["mode"] == "discovery"
     assert "capability_ids" not in snapshot
     resident_ids = {item["capability_id"] for item in snapshot["tools"]["resident"]}
-    assert "memory_search" in resident_ids
+    assert "read_task_evidence" in resident_ids
     assert "search_capabilities" in messages[0]["content"]
     content = messages[1]["content"]
     assert "safe_delete" not in content
@@ -198,34 +197,28 @@ def test_worker_prompt_uses_discovery_mode_and_hides_non_resident_tools(db_sessi
     assert set(functions.capabilities.values()) == resident_ids
 
 
-def test_small_catalog_injects_full_schemas(db_session) -> None:
-    """目录较小时直接注入完整 Schema，避免多余模型调用。"""
+def test_small_catalog_still_discovers_nonresident_definitions(db_session) -> None:
     task = _task(db_session, {"allowed_capabilities": ["echo", "get_runtime_identity"]})
     broker = CapabilityBroker(db_session)
-    messages, snapshot, _refs = TaskContextAssembler(db_session).messages(
-        task, [], registry=broker.registry_for(task),
-    )
-    assert snapshot["tools"]["mode"] == "full"
-    available_ids = {item["capability_id"] for item in snapshot["tools"]["available"]}
-    assert available_ids == {"echo", "get_runtime_identity"} | set(TASK_READ_CAPABILITIES)
+    messages, snapshot, _ = TaskContextAssembler(db_session).messages(task, [], registry=broker.registry_for(task))
+    assert snapshot["tools"]["mode"] == "discovery"
+    assert snapshot["tools"]["available"] == []
     assert '"input_schema"' not in messages[1]["content"]
-    from aiive.task_runtime.function_decisions import WorkerFunctions
-    functions = WorkerFunctions(snapshot["tools"])
-    assert set(functions.capabilities.values()) == available_ids
-    assert all(function["function"]["parameters"]["type"] == "object" for function in functions.definitions())
+    assert broker.describe_capability(task, "get_runtime_identity")["in_scope"]
 
 
-@pytest.mark.parametrize("task_type", ["general", "selfdev", "self_improvement", "lifecycle"])
-def test_worker_system_selects_delivery_rules_and_keeps_step_in_context(db_session, task_type):
-    task = _task(db_session, {"allowed_capabilities": ["echo"]})
-    task.task_type = task_type
-    task.task_state = {"goal": {"current_step_id": "s1", "steps": [{"id": "s1", "title": "核对五月交付物"}]}}
-    messages, snapshot, refs = TaskContextAssembler(db_session).messages(task, [])
-    assert json.loads(messages[1]["content"])["goal"]["current_step"] == snapshot["goal"]["current_step"]
-    assert "核对五月交付物" not in messages[0]["content"]
-    selfdev = task_type != "general"
-    assert ("run_selfdev_repair" in messages[0]["content"]) == selfdev
-    assert any(ref.startswith("task_runtime.selfdev_delivery@") for ref in refs) == selfdev
+def test_worker_system_is_shared_across_goal_and_protected_resource(db_session):
+    task = _task(db_session, {})
+    assembler = TaskContextAssembler(db_session)
+    plain, _, refs = assembler.messages(task, [])
+    task.task_state = {
+        "plan": ["核对五月交付物"],
+        "workspaces": {"backend": {"protected_source": True, "path": "/workspace"}},
+    }
+    messages, snapshot, goal_refs = assembler.messages(task, [])
+    assert plain[0] == messages[0] and refs == goal_refs
+    assert json.loads(messages[1]["content"])["task"]["state"]["plan"] == snapshot["task"]["state"]["plan"]
+    assert snapshot["workspace"]["protected_source"] is True
 
 
 def test_runtime_discovery_creates_no_action_and_injects_results(db_session) -> None:
@@ -263,84 +256,29 @@ def test_runtime_discovery_creates_no_action_and_injects_results(db_session) -> 
     assert "input_schema" not in describe["summary"]
 
 
-@pytest.mark.parametrize(("queries", "executed"), [
-    (["unfindableqzx", "  UNFINDABLEQZX ", "ＵＮＦＩＮＤＡＢＬＥＱＺＸ"], 1),
-    (["unfindableqzx", "zzzxqj", "yyzkcq"], 3),
-])
-def test_empty_discovery_stops_without_report_model(db_session, queries, executed) -> None:
-    task = _task(db_session, {"capability_policy": "unified"})
-    agent = _ScriptedAgent(*(ActionProposal(decision="search_capabilities", query=query) for query in queries))
-    agent.generate_report = lambda *_args, **_kwargs: pytest.fail("stalled task spent a report call")
-
-    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-
-    assert result["status"] == "partial"
-    assert result["report"]["stop_reason"] == "no_progress"
-    assert any("capability_unavailable" in reason for reason in result["report"]["unresolved"])
-    assert task.usage["discovery_queries"] == executed
-    assert task.usage["model_calls"] == 3
-
-
-def test_discovery_budget_is_consumed_even_when_search_loads_tools(db_session) -> None:
-    task = _task(db_session, {"capability_policy": "unified"})
-    registry = get_tool_registry()
-    existing = registry.catalog()
-    names = ["zqx_budgettool_a", "zqx_budgettool_b", "zqx_budgettool_c", "zqx_budgettool_d"]
-    tool = _probe_registration()
-    from dataclasses import replace
-
-    for name in names:
-        registry.register(tool.with_definition(replace(
-            tool.definition, safety=replace(tool.safety, capability_id=name, descriptor_hash=""),
-        )))
-    try:
-        agent = _ScriptedAgent(*(
-            ActionProposal(decision="search_capabilities", query=query, limit=1)
-            for query in [*names, "zqx_budgettool_e", "zqx_budgettool_f"]
-        ))
-        result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-        assert result["report"]["stop_reason"] == "no_progress"
-        assert result["report"]["unresolved"][0].endswith("discovery_query_budget_exhausted")
-        assert task.usage["discovery_queries"] == 3
-        assert task.usage["model_calls"] == 6
-    finally:
-        for name in names:
-            registry.unregister(name)
-    assert registry.catalog() == existing
-
-
-@pytest.mark.parametrize("task_type", ["self_improvement", "selfdev", "lifecycle"])
-def test_selfdev_functions_are_bound_on_the_first_decision(db_session, task_type, tmp_path, monkeypatch) -> None:
-    from aiive.config import settings
-
-    source = tmp_path / "source"
-    source.mkdir()
-    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
-    monkeypatch.setenv("AIIVE_SLOTS_ROOT", str(tmp_path / "slots"))
-    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
-    from langchain_core.messages import AIMessage
-    from aiive.task_runtime.agent_executor import TaskAgentExecutor
-    from aiive.task_runtime.function_decisions import proposal_function_name
-    from aiive.task_runtime.router import SELFDEV_CAPABILITIES
-
-    class Model:
-        def bind_tools(self, definitions, **kwargs):
-            names = {item["function"]["name"] for item in definitions}
-            assert {proposal_function_name(key) for key in SELFDEV_CAPABILITIES} <= names
-            return self
-
-        def invoke(self, messages, **kwargs):
-            assert "selfdev_project_root" in messages[-1].content
-            return AIMessage(content="", tool_calls=[{
-                "name": "task_finish", "args": {"summary": "verified"}, "id": "finish",
-            }])
-
+def test_duplicate_discovery_does_not_spend_search_or_end_task(db_session):
     task = _task(db_session, {})
-    task.task_type = task_type
-    agent = TaskAgentExecutor(db_session, chat_model=Model())
-    agent.generate_report = lambda *args, **kwargs: ("verified", {}, False)
-    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert result["status"] == "succeeded"
+    agent = _ScriptedAgent(
+        *(ActionProposal(decision="search_capabilities", query=query)
+          for query in ["unfindableqzx", "  UNFINDABLEQZX ", " ＵＮＦＩＮＤＡＢＬＥＱＺＸ "]),
+        ActionProposal(decision="finish", report_status="partial", summary="No matches."),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "partial"
+    assert task.usage["discovery_queries"] == 1 and task.usage["model_calls"] == 4
+
+
+def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session):
+    task = _task(db_session, {}, budgets={"max_actions_per_run": 3})
+    agent = _ScriptedAgent(
+        *(ActionProposal(decision="search_capabilities", query=f"unfindableqx{s}") for s in "abcdefghij"),
+        ActionProposal(decision="finish", report_status="partial", summary="Checked alternatives."),
+    )
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    for _ in range(3):
+        assert runtime.run(task.id)["status"] == "queued"
+    result = runtime.run(task.id)
+    assert result["status"] == "partial" and not result["report"].get("stop_reason")
+    assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 11
 
 
 def test_action_proposal_requires_discovery_payload() -> None:
@@ -408,9 +346,9 @@ def test_resident_entries_stay_visible_when_scope_is_restricted(db_session) -> N
         task, resident, registry=registry,
     )
     entries = {item["capability_id"]: item for item in snapshot["tools"]["resident"]}
-    assert "memory_search" in entries
-    assert entries["memory_search"]["in_scope"] is False
-    assert "input_schema" not in entries["memory_search"]
+    assert "read_task_evidence" in entries
+    assert entries["read_task_evidence"]["in_scope"] is True
+    assert "input_schema" in entries["read_task_evidence"]
 
 
 def test_historical_loaded_definition_respects_current_scope(db_session) -> None:
@@ -474,3 +412,95 @@ def test_worker_discovery_does_not_change_main_turn_definitions(db_session):
         assert main_definitions() == before
     finally:
         registry.unregister("probe_tool")
+
+
+
+def test_worker_loads_two_skills_and_repairs_finish_evidence(db_session):
+    from aiive.db.models import TaskEvidence
+    from aiive.task_runtime.schemas import VerificationClaim
+    from tests.unit.backend.test_persistent_task_runtime import _thread
+
+    thread = _thread(db_session)
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=thread.id, goal="Read runtime identity.",
+        task_brief={"verification_contract": {"criteria": [{
+            "id": "probe", "description": "Runtime identity receipt", "verification": "tool_result",
+            "capability_id": "get_runtime_identity",
+        }]}},
+        budgets={"max_actions_per_run": 24}, enqueue=False)
+    other = repo.create_task(thread_id=thread.id, goal="Different task", enqueue=False)
+    assert PersistentTaskRuntime(db_session, agent_executor=_ScriptedAgent(
+        ActionProposal(decision="action", capability_id="get_runtime_identity"),
+        ActionProposal(decision="finish", summary="Other task."),
+    )).run(other.id)["status"] == "succeeded"
+    unrelated = db_session.query(TaskEvidence).filter_by(task_id=other.id).one().id
+
+    class Agent(_ScriptedAgent):
+        def decide(self, current, resident):
+            snapshot = TaskContextAssembler(db_session).snapshot(current, resident)
+            upcoming = self.proposals[0]
+            if upcoming.decision == "finish" and upcoming.summary == "Verified":
+                assert [item["skill_id"] for item in snapshot["skills"]] == ["web_research", "mcp_management"]
+                assert all(item["instructions"] for item in snapshot["skills"])
+                assert not snapshot["task"]["brief"]["scope"]["allow_network"]
+                assert not snapshot["task"]["brief"]["scope"]["allow_secrets"]
+                messages = [signal["payload"]["issues"] for signal in snapshot["signals"]
+                            if signal["event_type"] == "verification_rejected"]
+                assert ["invalid_verification_reference:probe", "required_criterion_missing:probe"] in messages
+                assert ["required_criterion_missing:probe"] in messages
+                local = db_session.query(TaskEvidence).filter_by(task_id=task.id).one()
+                upcoming.verification_claims = [VerificationClaim(criterion_id="probe", refs=[local.id])]
+            return super().decide(current, resident)
+
+    agent = Agent(
+        ActionProposal(decision="search_skills", query="web_research"),
+        ActionProposal(decision="load_skill", skill_id="web_research"),
+        ActionProposal(decision="finish", summary="Missing proof"),
+        ActionProposal(decision="load_skill", skill_id="mcp_management"),
+        ActionProposal(decision="describe_capability", capability_id="get_runtime_identity"),
+        ActionProposal(decision="action", capability_id="get_runtime_identity"),
+        ActionProposal(decision="finish", summary="Wrong task proof",
+                       verification_claims=[VerificationClaim(criterion_id="probe", refs=[unrelated])]),
+        ActionProposal(decision="finish", summary="Verified"),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == "succeeded"
+    assert unrelated not in result["report"]["evidence_refs"]
+
+
+def test_handoff_reads_only_declared_same_thread_message(db_session):
+    from aiive.db.models import Event, Thread, TurnRecord
+    from aiive.task_runtime.schemas import HandoffContext
+    from aiive.task_runtime.handoff import declared_reference, visible_message
+
+    thread, outside = Thread(title="Handoff"), Thread(title="Private")
+    db_session.add_all([thread, outside])
+    db_session.flush()
+    events = []
+    for origin, content in ((thread, "Use only read access"), (thread, "Unrelated transcript"),
+                            (outside, "Private transcript")):
+        turn = TurnRecord(thread_id=origin.id, turn_id=content[:20], status="completed")
+        db_session.add(turn)
+        db_session.flush()
+        event = Event(thread_id=origin.id, turn_id=turn.turn_id, trace_id=turn.id,
+                      event_type="user_message", payload={"content": content})
+        db_session.add(event)
+        db_session.flush()
+        turn.request_event_id = event.id
+        events.append(event)
+    note = HandoffContext.model_validate({"user_constraints": [{"text": "Read access only", "sources": [
+        {"kind": "message", "id": events[0].id},
+    ]}]})
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=thread.id, goal="Summarize", enqueue=False,
+                            task_brief={"handoff_context": note.model_dump()})
+    assert declared_reference(task, "message", events[0].id)
+    assert not declared_reference(task, "message", events[1].id)
+    assert visible_message(db_session, task, note.user_constraints[0].sources[0]) == events[0]
+    snapshot = TaskContextAssembler(db_session).snapshot(task, [])
+    assert snapshot["handoff"]["user_constraints"][0]["text"] == "Read access only"
+    assert "Unrelated transcript" not in json.dumps(snapshot)
+    with pytest.raises(ValueError, match="handoff_message_unavailable"):
+        repo.create_task(thread_id=thread.id, goal="Reject", enqueue=False, task_brief={"handoff_context": {
+            "references": [{"kind": "message", "id": events[2].id}],
+        }})

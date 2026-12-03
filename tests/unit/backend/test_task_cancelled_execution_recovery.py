@@ -31,7 +31,6 @@ def _cancelled_task_with_dispatched_action(db_session, *, lease_seconds: float =
         thread_id=_thread(db_session).id,
         goal="取消后崩溃恢复",
         title="取消恢复",
-        task_type="general",
         task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
         enqueue=False,
     )
