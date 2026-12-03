@@ -144,7 +144,7 @@ def recall(db: Session, query: str, family: str, *, exclude_task: str | None = N
         return []
     rows = visible_episodes(db, db.query(ExperienceEpisode).filter(ExperienceEpisode.id.in_(scores)).all())
     signals = signals_by_episode(db, [r.id for r in rows])
-    items = []
+    items: list[tuple[float, str, dict[str, Any]]] = []
     for row in rows:
         trace = row.trajectory or {}
         outcome = result_for(row, signals[row.id])

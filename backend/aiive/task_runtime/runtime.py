@@ -266,7 +266,7 @@ class PersistentTaskRuntime:
                     from langchain_core.messages import HumanMessage, message_to_dict
 
                     repair = [message_to_dict(HumanMessage(content=json.dumps(payload, ensure_ascii=False)))]
-                    if decision is not None and decision.call_message is not None:
+                    if decision.call_message is not None:
                         repair = CallValidation({
                             str(call["id"]): errors.get(index, {
                                 "ok": False, "error_type": "batch_aborted_due_to_invalid_arguments", "retryable": True,
@@ -303,10 +303,9 @@ class PersistentTaskRuntime:
             progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
             if progress_draft:
                 task.task_state = {**(task.task_state or {}), "progress_draft": progress_draft}
-            if decision is not None:
-                budget_issue = self._budget_issue(task, budget, before_model=False)
-                if budget_issue:
-                    return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
+            budget_issue = self._budget_issue(task, budget, before_model=False)
+            if budget_issue:
+                return {"next_node": "end", "outcome": self._stop_for_budget(task, run, budget_issue)}
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
 
@@ -322,7 +321,7 @@ class PersistentTaskRuntime:
                     payload["issues"][0]["message"] = str(error)[:500]
                     from langchain_core.messages import HumanMessage, message_to_dict
                     repair = [message_to_dict(HumanMessage(content=json.dumps(payload, ensure_ascii=False)))]
-                    if decision is not None and decision.call_message is not None:
+                    if decision.call_message is not None:
                         call_id = str(decision.call_message.tool_calls[0]["id"])
                         repair = CallValidation({call_id: payload}).retry_turn(decision.call_message)
                     task.task_state = {**(task.task_state or {}), "validation_feedback": payload,

@@ -59,8 +59,10 @@ def compile_agent(
         boundary = "prepare"
         prepare_node = prepare
         graph.add_node(boundary, lambda state: prepare_node(state))
-        graph.add_conditional_edges(boundary, lambda state: state["next_node"],
-                                    {"assistant": "assistant", "tools": "tools", "end": END})
+        def route_prepared(state: dict[str, str]) -> str:
+            return state["next_node"]
+
+        graph.add_conditional_edges(boundary, route_prepared, {"assistant": "assistant", "tools": "tools", "end": END})
     graph.add_edge(START, boundary)
     graph.add_conditional_edges("assistant", authorize, {
         "continue": "validate_tools", "confirm": "confirm", "finalize": END, "retry": boundary,
