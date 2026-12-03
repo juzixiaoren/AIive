@@ -104,6 +104,9 @@ jobs:
         run: npm ci
       - name: 构建
         run: npm run build
+      - name: 安装跨客户端契约测试依赖
+        working-directory: apps/android
+        run: npm ci
       - name: 前端契约与交互测试
         run: npm run test:chat && npm run test:work && npm run test:inspector && npm run test:experience && npm run test:notifications
       - name: Desktop Node Host 测试
