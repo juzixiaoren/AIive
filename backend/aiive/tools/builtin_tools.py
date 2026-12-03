@@ -356,8 +356,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "scope_id": {"type": "str", "description": "直接调用默认 test_artifacts；持久任务使用任务工作目录授权"},
           "mode": {
               "type": "str",
-              "description": "trash / quarantine / hard_delete_for_test_only",
-              "enum": ["trash", "quarantine", "hard_delete_for_test_only"],
+              "description": "trash / quarantine",
+              "enum": ["trash", "quarantine"],
           }}, "medium", True, True),
         ("read_text_file", ReadTextFileTool,
          "分页读取任务工作目录中的文本文件。直接调用时使用 ~/Documents 或工具日志目录。"

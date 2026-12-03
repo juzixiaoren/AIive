@@ -393,18 +393,6 @@ class TaskReadRepository:
         item = self.db.get(AgentTaskEvent, event_id)
         return item if item is not None and self.visible_child("agent_task_event", item) else None
 
-    def event_by_dedupe(self, task_id: str, dedupe_key: str) -> AgentTaskEvent | None:
-        item = (
-            self.db.query(AgentTaskEvent)
-            .filter_by(task_id=task_id, dedupe_key=dedupe_key)
-            .one_or_none()
-        )
-        return (
-            item
-            if item is not None and self.visible_child("agent_task_event", item)
-            else None
-        )
-
     def events(
         self, task_id: str, after_sequence: int = 0, limit: int = 200
     ) -> list[AgentTaskEvent]:

@@ -2,7 +2,7 @@
 
 ## 从运行到下一次执行
 
-1. Main 的 `TurnExecutionService._finalize_turn` 与 Worker 的 `PersistentTaskRuntime._complete` 在原完成事务内写入 `experience_capture`。长期目标经协调器完成时也入队。取消、执行未知、内部唤醒等路径不会产生普通用户 Turn 经历。
+1. Main 的 `TurnExecutionService._finalize_turn` 与 Worker 的 `PersistentTaskRuntime._complete` 在原完成事务内写入 `experience_capture`。取消、执行未知、内部唤醒等路径不会产生普通用户 Turn 经历。
 2. 现有 Outbox 根据来源锁构建经历。每个物理 TurnRecord 或 AgentTask 对应一个稳定 ID。任务按 `source_turn_record_id` 计算父经历 ID，子任务先完成时也能随后关联。经历保存 Event、ContextSnapshot、AgentRun、AgentAction、AgentTaskEvent、TaskEvidence、TaskArtifact 引用及少量指标。较旧的 ContextSnapshot 仍按现有轮转策略淘汰。
 3. 六小时 `improvement_discovery` 作业先沿用原运行证据分析，再批处理反馈、发现重复能力缺口和工具别名，最后在有足够同族轨迹时调用一次 Reflector。模型批次读取短摘要和引用，服务端重新检查证据可见性、归属、结果和独立来源。用户可在自进化中心审阅增量操作。
 4. Main 和 Worker 共用 `recall_experience`，自动检索可见的原始经历及启用的工作方法。原始经历复用全文 posting 和可选向量检索。工作方法按适用词、任务族和能力可用性排序。明确指定的 Skill 优先。Main ContextSnapshot 和 Worker AgentRun 记录使用的经历或方法版本。
@@ -17,7 +17,7 @@
 | `ExperienceSignal` | 明确反馈、纠正、返工、普通延续、新需求、工具发现与执行信号 |
 | `ExperienceInsight` | Playbook、Skill、Tool Hint 的版本、作用范围、证据、支持与反驳计数、启用时间和生命周期 |
 
-普通 Turn 以 `unknown` 开始，有客观运行报告的 Worker 成功仍为 `agent_reported_success`。只有明确正反馈或独立验证信号计入技能学习的正向证据，现有正式部署确认可产生 `verified_success`。纠正和返工优先于正向评价。后台规则仅归因于同线程中前一个可见用户 Turn，且后续消息在回复结束后两天内到达。自进化中心可指定任何可见经历提供明确反馈。
+普通 Turn 以 `unknown` 开始，仅由 Agent 自报的 Worker 成功为 `agent_reported_success`。只有明确正反馈或独立验证信号计入技能学习的正向证据，现有正式部署确认可产生 `verified_success`。纠正和返工优先于正向评价。后台规则仅归因于同线程中前一个可见用户 Turn，且后续消息在回复结束后两天内到达。自进化中心可指定任何可见经历提供明确反馈。
 
 后续消息按时间和事件 ID 分批扫描，跳过过期或不可见消息后继续查找本轮可归因的反馈。重复提交相同反馈沿用已有记录，评价变化时才重新纳入学习。Reflector 为每个独立来源挑选一个正向样本，优先采用客观验证的结果。
 
@@ -49,18 +49,8 @@ Forget 来源覆盖原始调用与回执、工具信号、经历摘要及使用�
 - Action 数、已知 Token 和总耗时分别取中位数。缺失 Token 单独计为无样本。耗时包含排队、等待和恢复。
 - 统计为真实使用的观察性比较。不同版本与其他上下文变化可能同时作用，页面不据此推断因果。
 
-## 迁移与范围
+## 迁移
 
-Alembic revision `6d9e20b18c4a` 接续 `b6f801d924ac`，增加三张 Experience 表和索引。按现有启动迁移运行 `alembic upgrade head`。V1 从迁移后的正常收口开始采集历史，旧数据不回填。降级会删除三张 Experience 表。
+Alembic 修订 6d9e20b18c4a 新建 Experience 表。c21ad63984b1 为可见历史经历排队回填。ef31b581a402 回填仍保留前台工具回执的历史 Turn。迁移和后台任务都保留来源关系，已遗忘内容不得重新进入索引。
 
-V1 的任务族和后续反馈采用确定性规则。缺少明确指代、跨线程回到旧问题和超过归因窗口的反馈需要通过经历详情确认。通用任务没有机器可判定的验收证据时，继续保留 Agent 自报或未知。真实线上效果须等同族用户使用样本累计。Android 原生入口、模型微调、大型评测平台和多模态均未实现。
-
-
-
-## 验证
-
-- 七项 Experience 流程测试覆盖 Turn / Task 采集与父子关联、取消、纠正与新需求、证据拒绝、动态 Skill 注入及版本升级、工具搜索提示、效果分母、候选路由和 Forget 清理。
-- Experience、Schema、Memory Outbox 定向回归共 17 项通过。SQLite 迁移已验证升级、降级与再升级，PostgreSQL 迁移已生成离线 SQL。
-- 前端 TypeScript / Vite 构建及聊天、工作中心、上下文检查器 41 项测试通过。Chromium 使用独立 SQLite 和真实认证、Experience API，验证导航、查看证据、反馈、拒绝、接受、停用、再次启用和窄屏布局。
-- 后端单元、集成和流程分组复跑共 2422 项通过，0 项失败，166 项按环境条件跳过。通过项包含 Memory、Forget、Persistent Task Runtime、SelfDev 工作区验证与晋升、Eval Gate，以及 Work Inbox 查询预算。跳过项包括 Windows 上未运行的 POSIX Bash 用例和需 PostgreSQL / Embedding 服务的专项用例。
-- basedpyright 检查 349 个后端文件，0 错误、0 警告。
+自动反馈归因限于同线程的近期可见用户 Turn。跨线程或更早的反馈可从经历详情提交。没有客观验收证据的任务结果继续保留 Agent 自报或未知。

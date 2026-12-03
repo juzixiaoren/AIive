@@ -6,13 +6,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from aiive.config import settings
 from aiive.db.models import AgentTask, AgentTaskWatch, Event, Thread
 from aiive.task_runtime.goal_plan import (
     FINISHED_STEP_STATES,
-    has_goal_plan,
     GoalPlan,
     GoalStatus,
     GoalStep,
@@ -64,7 +64,7 @@ class GoalService:
             return None
         try:
             return GoalPlan.model_validate(raw)
-        except Exception:  # noqa: BLE001 - 计划被外部写坏时不能拖垮任务
+        except ValidationError:
             logger.warning("目标计划解析失败: task_id=%s", task.id, exc_info=True)
             return None
 
@@ -138,7 +138,7 @@ class GoalService:
             plan.current_step_id = runnable.id
             self._save(task, plan)
             task.wake_at = now + timedelta(
-                hours=max(1, settings.aiive_goal_wait_reminder_hours)
+                hours=settings.aiive_goal_wait_reminder_hours
             )
             self.repo.transition_task(
                 task, TaskStatus.BLOCKED_USER.value,
@@ -471,7 +471,7 @@ class GoalService:
         if plan.current_step_id == step.id:
             plan.current_step_id = None
         self._save(task, plan)
-        task.wake_at = now + timedelta(hours=max(1, settings.aiive_goal_wait_reminder_hours))
+        task.wake_at = now + timedelta(hours=settings.aiive_goal_wait_reminder_hours)
         self.repo.append_event(
             task.id, "goal_step_waiting_user",
             {"step_id": step.id, "question": question},
@@ -592,7 +592,7 @@ class GoalService:
         now = utcnow()
         created = 0
         for step in plan.steps:
-            # 显式触发规则（V50）由 GoalTriggerService 驱动，不再建 time watch，
+            # 历史显式触发规则不生成 time watch，
             # 否则同一规则会出现"watch 到点 + 扫描器命中"两条启动路径。
             if step.schedule is None or step.trigger is not None:
                 continue
@@ -646,78 +646,6 @@ class GoalService:
         self.db.flush()
         return int(count or 0)
 
-    def scan_due_reminders(self, *, now: datetime | None = None, limit: int = 50) -> int:
-        now = now or utcnow()
-        tasks = self.db.query(AgentTask).filter(
-            has_goal_plan(),
-            AgentTask.status == TaskStatus.BLOCKED_USER.value,
-            AgentTask.wake_at.is_not(None),
-            AgentTask.wake_at <= now,
-        ).order_by(AgentTask.wake_at.asc()).limit(limit).all()
-        handled = 0
-        for task in tasks:
-            plan = self.load_plan(task)
-            if plan is None:
-                task.wake_at = None
-                handled += 1
-                continue
-            if plan.status == GoalStatus.PROPOSED:
-                self._remind_proposal(task, plan, now)
-            elif plan.status == GoalStatus.ACTIVE:
-                self._remind_waiting_steps(task, plan, now)
-            else:
-                task.wake_at = None
-            handled += 1
-        self.db.flush()
-        return handled
-
-    def _remind_proposal(self, task: AgentTask, plan: GoalPlan, now: datetime) -> None:
-        created = parse_datetime(plan.created_at) or now
-        expire_at = created + timedelta(days=max(1, settings.aiive_goal_proposal_expire_days))
-        if now >= expire_at:
-            # 7 天仍无回复：保留草稿，停止催促。
-            task.wake_at = None
-            plan.reminder["proposal_expired_at"] = _iso(now)
-            self._save(task, plan)
-            self.repo.append_event(task.id, "goal_proposal_dormant", {}, visibility="task")
-            return
-        if not plan.reminder.get("proposal_reminded_at"):
-            plan.reminder["proposal_reminded_at"] = _iso(now)
-            self._save(task, plan)
-            self._notify(
-                task, title="目标计划待确认",
-                content=f"「{task.title}」的计划还在等待你确认，确认后才会开始执行。",
-                category="goal_proposal_pending", dedupe="proposal",
-            )
-            self.repo.append_event(
-                task.id, "goal_proposal_reminded", {}, visibility="conversation",
-            )
-        task.wake_at = expire_at
-
-    def _remind_waiting_steps(self, task: AgentTask, plan: GoalPlan, now: datetime) -> None:
-        pending: list[GoalStep] = []
-        for step in plan.steps:
-            if step.status != GoalStepStatus.WAITING_USER:
-                continue
-            if plan.reminder.get(f"wait_reminded:{step.id}"):
-                continue
-            pending.append(step)
-        if not pending:
-            task.wake_at = None
-            return
-        step = pending[0]
-        plan.reminder[f"wait_reminded:{step.id}"] = _iso(now)
-        self._save(task, plan)
-        self._notify(
-            task, title="目标步骤在等待你",
-            content=f"「{step.title}」需要你的输入才能继续：{step.note or '请回复或点击继续'}",
-            category="goal_step_waiting_user", dedupe=step.id,
-        )
-        self.repo.append_event(
-            task.id, "goal_step_reminded", {"step_id": step.id}, visibility="conversation",
-        )
-        task.wake_at = None
-
     # ------------------------------------------------------------------
     # 内部工具
     # ------------------------------------------------------------------
@@ -734,7 +662,7 @@ class GoalService:
             plan.blocked_reason = ""
             self._save(task, plan)
             task.wake_at = now + timedelta(
-                hours=max(1, settings.aiive_goal_wait_reminder_hours)
+                hours=settings.aiive_goal_wait_reminder_hours
             )
             self._notify(
                 task, title="步骤等待审批",
@@ -780,7 +708,7 @@ class GoalService:
                 category="goal_step_ready", dedupe=f"{first.id}:v{plan.revision}",
             )
             task.wake_at = task.wake_at or (
-                now + timedelta(hours=max(1, settings.aiive_goal_wait_reminder_hours))
+                now + timedelta(hours=settings.aiive_goal_wait_reminder_hours)
             )
             return "wait"
         triggered = [
@@ -801,7 +729,7 @@ class GoalService:
             plan.current_step_id = None
             plan.last_progress_at = _iso(now)
             self._save(task, plan)
-            task.wake_at = task.wake_at or (now + timedelta(hours=max(1, settings.aiive_goal_wait_reminder_hours)))
+            task.wake_at = task.wake_at or (now + timedelta(hours=settings.aiive_goal_wait_reminder_hours))
             return "wait"
         if plan_complete(plan):
             missing = [item.id for item in plan.steps if item.requires_evidence and not item.evidence_refs]

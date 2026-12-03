@@ -73,16 +73,6 @@ def _atomic_put(ref: ObjectRef, data: bytes) -> ObjectRef:
     return ref
 
 
-def put_text(
-    bucket: str,
-    key: str,
-    text: str,
-    metadata: dict[str, Any] | None = None,
-) -> ObjectRef:
-    """以 UTF-8 字节存储文本对象。"""
-    return put_bytes(bucket, key, text.encode("utf-8"), metadata)
-
-
 def put_bytes(
     bucket: str,
     key: str,
@@ -144,11 +134,6 @@ def get_verified(ref: ObjectRef, expected_hash: str) -> bytes:
     if actual_hash != expected_hash:
         raise ValueError("知识原文对象内容哈希校验失败")
     return data
-
-
-def get_text(ref: ObjectRef) -> str:
-    """以 UTF-8 读取文本对象。"""
-    return get(ref).decode("utf-8")
 
 
 def get_range(ref: ObjectRef, offset: int = 0, max_bytes: int = 65536) -> bytes:

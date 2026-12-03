@@ -9,7 +9,6 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any, TypeVar
 
 from sqlalchemy import and_, func, or_, tuple_
@@ -46,13 +45,6 @@ from aiive.task_runtime.read_repository import (
 )
 from aiive.task_runtime.report_pages import ReportPage, report_page
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, canonical_json
-
-class WorkBucket(StrEnum):
-    ATTENTION = "attention"
-    ACTIVE = "active"
-    WAITING = "waiting"
-    ENDED = "ended"
-
 
 @dataclass(frozen=True)
 class WorkAttentionItem:
@@ -263,11 +255,6 @@ class WorkReadModel:
                 # READ COMMITTED sees new rows, but existing ORM identities need refreshing.
                 self.db.expire_all()
         raise WorkReadRetry("work_visibility_changed_retry")
-
-    def project_many(self, tasks: list[AgentTask]) -> list[dict[str, Any]]:
-        return self._stable_read(lambda attempt, _: [
-            attempt._project_detail(inputs) for inputs in attempt._load_projections(tasks, detail=True)
-        ])
 
     def _load_projections(
         self, tasks: list[AgentTask], *, detail: bool,

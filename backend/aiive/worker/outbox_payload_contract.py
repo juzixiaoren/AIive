@@ -25,7 +25,6 @@ COMMON_CONTENT_FIELDS: frozenset[str] = frozenset({
 })
 # 明确不属于正文的执行控制字段（绝不能脱敏，否则状态机断链）：
 #   trigger —— agent_task_run 的派发原因（dispatch / reminder / goal），
-#   step_id / task_type / status 等见 REFERENCE_FIELDS。
 
 # job_type → 该类型实际携带正文的字段（生产结构）。
 CONTENT_FIELDS_BY_JOB_TYPE: dict[str, frozenset[str]] = {
@@ -60,22 +59,6 @@ CONTENT_FIELDS_BY_JOB_TYPE: dict[str, frozenset[str]] = {
         "content", "reason", "summary", "progress", "details", "state",
     }),
 }
-
-# 定位与幂等字段：任何情况下保留。
-REFERENCE_FIELDS: frozenset[str] = frozenset({
-    "operation_id", "event_id", "trigger_event_id", "assistant_event_id",
-    "request_event_id", "message_event_id", "source_event_ids",
-    "source_turn_record_id", "source_turn_id", "turn_id", "turn_record_id",
-    "thread_id", "task_id", "step_id", "memory_id", "old_memory_id",
-    "resolved_memory_id", "conflict_case_id", "case_id", "approval_id",
-    "action_id", "run_id", "evidence_id", "artifact_id", "checkpoint_id",
-    "tool_call_id", "tool_operation_id", "forget_operation_id", "operation_key",
-    "idempotency_key", "trigger_key", "batch_index", "source_id", "source_type",
-    "source_version", "record_version", "trace_id", "request_id",
-    "schema_version", "message_source", "extraction_mode", "event_type",
-    "task_type", "status", "occurred_at", "fired_at", "scheduled_at",
-    "pending_event_dedupe_key", "available_at", "max_retries",
-})
 
 INTERNAL_JOB_PREFIXES: tuple[str, ...] = ("forget_", "retention_cleanup")
 
@@ -246,14 +229,6 @@ class JobReferences:
     trace_ids: set[str] = field(default_factory=set)
     operation_ids: set[str] = field(default_factory=set)
     unparseable: bool = False
-
-    @property
-    def exact_source_ids(self) -> set[str]:
-        return (
-            self.event_ids | self.turn_ids | self.memory_ids | self.child_ids
-            | self.trace_ids
-        )
-
 
 from aiive.forget.reference_ids import parse_reference_ids as parse_reference_ids
 

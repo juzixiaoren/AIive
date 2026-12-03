@@ -31,10 +31,7 @@ def _upgrade_empty_database(monkeypatch, tmp_path):
     return create_engine(database_url)
 
 
-def test_empty_database_upgrade_head_matches_memory_sensitivity_contract(
-    monkeypatch, tmp_path,
-):
-    """空库升级后 sensitivity 必须与 ORM 的最终约束一致。"""
+def test_empty_database_upgrade_head_matches_core_schema(monkeypatch, tmp_path):
     engine = _upgrade_empty_database(monkeypatch, tmp_path)
     try:
         inspector = inspect(engine)
@@ -55,24 +52,10 @@ def test_empty_database_upgrade_head_matches_memory_sensitivity_contract(
         assert str(sensitivity["default"]).strip("'\"") == "normal"
         assert "ck_memory_records_sensitivity" in constraints
         assert "ck_memory_records_sensitivity" in orm_constraints
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_removes_legacy_forget_requests(monkeypatch, tmp_path):
-    """最终 schema 与 ORM metadata 都不得再包含旧遗忘请求表。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         assert "forget_requests" not in inspect(engine).get_table_names()
         assert "forget_requests" not in Base.metadata.tables
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_contains_desktop_node_contract(monkeypatch, tmp_path):
-    """空库迁移后应包含 Desktop Node、在线租约和线程绑定结构。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert {"desktop_nodes", "thread_desktop_bindings"} <= tables
@@ -80,14 +63,7 @@ def test_upgrade_head_contains_desktop_node_contract(monkeypatch, tmp_path):
         assert {
             "id", "capabilities", "status", "last_seen_at", "lease_expires_at",
         } <= node_columns
-    finally:
-        engine.dispose()
 
-
-def test_upgrade_head_contains_persistent_agent_task_contract(monkeypatch, tmp_path):
-    """P0-P8 任务运行时表、统一审批身份和对账投影必须由 Alembic 创建。"""
-    engine = _upgrade_empty_database(monkeypatch, tmp_path)
-    try:
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert {

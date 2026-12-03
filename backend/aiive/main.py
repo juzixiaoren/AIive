@@ -276,16 +276,6 @@ def create_app() -> FastAPI:
             ensure_retrieval_backfill()
         except Exception:
             logger.exception("检索索引历史 backfill 引导失败")
-        try:
-            from aiive.runtime.context_budget import (
-                ContextBudget,
-                warn_deprecated_budget_override,
-            )
-
-            warn_deprecated_budget_override()
-            ContextBudget.default()
-        except Exception:
-            logger.exception("ContextBudget 启动校验失败")
         from aiive.config import settings
         if settings.aiive_memory_vector_enabled:
             from aiive.db.base import SessionLocal

@@ -62,4 +62,4 @@ sudo AIIVE_TEST_BACKEND_IMAGE=aiive-backend:test \
 
 当前默认策略于 2026-11-16 调整为 3 个每日快照；以下保留当时 7 日策略的历史实测结果。
 
-2026-11-14 已在 Docker Desktop Linux Engine + Ubuntu 24.04 一次性容器完成真实集成演练，退出码 0：新快照、7 每日保留、删旧卷后新卷恢复、历史消息/附件/认证 API，以及错误密码、并发、空间不足、中断、仓库损坏均通过。仓库逻辑字节 88,592，分配字节 1,208,320。完整证据及缓存镜像构建限制见 [验收报告](../reports/2026-11-14_local_backup_restore.md)。systemd timer/journald 尚未在实际 Ubuntu 部署宿主机运行验证。
+2026-11-14 已在 Docker Desktop Linux Engine + Ubuntu 24.04 一次性容器完成真实集成演练，退出码 0：新快照、7 每日保留、删旧卷后新卷恢复、历史消息/附件/认证 API，以及错误密码、并发、空间不足、中断、仓库损坏均通过。仓库逻辑字节 88,592，分配字节 1,208,320。完整证据及缓存镜像构建限制见 [验收报告](../archive/reports/2026-11-14_local_backup_restore.md)。systemd timer/journald 尚未在实际 Ubuntu 部署宿主机运行验证。

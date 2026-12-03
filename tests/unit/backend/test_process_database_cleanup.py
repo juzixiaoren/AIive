@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -55,7 +53,9 @@ def test_cleanup_failure_sets_nonzero_exit_and_writes_report(tmp_path):
 
 
 def _run_child(script, directory):
-    env = dict(os.environ, PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    report_root = directory / "reports"
+    env = dict(os.environ, PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+               AIIVE_TEST_CLEANUP_REPORT_ROOT=str(report_root))
     args = [sys.executable, "-m", "pytest", "-p", "conftest", "-c", str(ROOT / "pyproject.toml"),
             "--confcutdir", str(directory), str(script), "-q"]
     with subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -67,15 +67,9 @@ def _run_child(script, directory):
             process.communicate()
             raise
         result = subprocess.CompletedProcess(args, process.returncode, stdout=output)
-    # Windows venv launchers may spawn a different interpreter PID.
-    match = re.search(r"(aiive_test_(\d+)_[A-Za-z0-9_-]+\.db)", result.stdout)
-    assert match is not None, result.stdout
-    pid = match.group(2)
-    database = Path(tempfile.gettempdir()) / match.group(1)
-    path = ROOT / "tests/artifacts/validation/cleanup" / pid / "cleanup_report.json"
-    assert path.exists(), result.stdout
-    report = json.loads(path.read_text(encoding="utf-8"))
-    assert Path(report["process_database"]) == database
+    paths = list(report_root.glob("*/cleanup_report.json"))
+    assert len(paths) == 1, result.stdout
+    report = json.loads(paths[0].read_text(encoding="utf-8"))
     return result, report
 
 

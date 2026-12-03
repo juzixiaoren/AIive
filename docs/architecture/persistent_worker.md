@@ -13,7 +13,9 @@ TaskRepository → Outbox → PersistentTaskRuntime → TaskContextAssembler
 
 `agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约、预算和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。授权工作区、命令和写入操作使用持久任务的资源边界。
 
-## 目标、Run 和 Action
+## Harness 与持久对象
+
+Harness 管理上下文、资源、授权、Action、恢复与验收。Agent 按目标与反馈决定何时调用工具、等待或完成。
 
 | 对象 | 职责 |
 | --- | --- |
@@ -47,6 +49,6 @@ AIive 源码编辑使用用户授权的隔离 Git worktree。Agent 用普通文�
 
 升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。活跃旧目标恢复时有新的 UTC 日配额。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。旧步骤 Watch 退役，Agent 读取迁入的计划并按实际需要登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
 
-原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。旧触发作业按既有来源和幂等标识消费。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本、迁移确认项以及可选预算调整。升级前的执行语义可从升级前备份恢复。
+原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。迁移前已入队的旧触发作业按原来源和幂等标识作为唤醒信号消费。新工作使用 Task Watch。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本、迁移确认项以及可选预算调整。升级前的执行语义可从升级前备份恢复。
 
 修订 `c21ad63984b1` 为已运行过上一版迁移的数据库从历史 Checkpoint 恢复原始计划，并排队回填可见历史经历。历史原件无法恢复时保存显式确认项。

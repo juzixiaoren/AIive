@@ -301,17 +301,6 @@ class BaseTool(ABC):
             )
         )
 
-    def compensate(self, context: ToolExecutionContext, receipt: Any) -> ToolResult:
-        del receipt
-        return ToolResult(
-            error=ToolError(
-                "compensation_unavailable",
-                "Compensation requires a separate authorized operation",
-                details={"execution_id": context.execution_id},
-            )
-        )
-
-
 class DeadlineManagedTool(BaseTool, ABC):
     """Owns cancellation at context.deadline and returns after request cleanup."""
 

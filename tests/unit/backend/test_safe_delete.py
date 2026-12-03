@@ -6,11 +6,9 @@
 import os
 from pathlib import Path
 
-import pytest
 
 from aiive.tools.safe_delete import (
     DANGEROUS_PATHS,
-    DeleteDecision,
     REPO_ROOT,
     SafeDeleteScopeRegistry,
     safe_delete,
@@ -31,21 +29,6 @@ class TestRepoRoot:
         assert str(REPO_ROOT / "backend") in DANGEROUS_PATHS
         # 仓库外一级目录绝不应被列为危险路径
         assert str(REPO_ROOT.parent) not in DANGEROUS_PATHS
-
-
-class TestSafeDeleteScopeRegistry:
-    """测试 SafeDeleteScopeRegistry 的范围注册和查询功能。"""
-
-    def test_register_and_get(self):
-        """注册范围后应能正确获取其根路径。"""
-        registry = SafeDeleteScopeRegistry()
-        registry.register("test", Path("/tmp/test_area"))
-        assert registry.get_scope_root("test") == Path("/tmp/test_area").resolve()
-
-    def test_unknown_scope_returns_none(self):
-        """未知范围应返回 None。"""
-        registry = SafeDeleteScopeRegistry()
-        assert registry.get_scope_root("unknown") is None
 
 
 class TestSafeDelete:
@@ -87,40 +70,9 @@ class TestSafeDelete:
         quarantine_dir = scope_dir / ".quarantine"
         assert quarantine_dir.exists()
 
-    def test_hard_delete_removes_file(self, tmp_path):
-        """hard_delete 模式应直接删除文件，不创建 .trash 目录。"""
-        registry = SafeDeleteScopeRegistry()
-        scope_dir = tmp_path / "sandbox"
-        scope_dir.mkdir()
-        registry.register("sandbox", scope_dir)
-
-        test_file = scope_dir / "temp.txt"
-        test_file.write_text("gone")
-
-        decision = safe_delete(str(test_file), "sandbox", "hard_delete_for_test_only", registry)
-        assert decision.allowed is True
-        assert not test_file.exists()
-        # 不应创建 .trash 或 .quarantine
-        assert not (scope_dir / ".trash").exists()
-
-    def test_hard_delete_removes_directory(self, tmp_path):
-        """hard_delete 模式应能删除整个目录。"""
-        registry = SafeDeleteScopeRegistry()
-        scope_dir = tmp_path / "sandbox"
-        scope_dir.mkdir()
-        registry.register("sandbox", scope_dir)
-
-        test_dir = scope_dir / "subdir"
-        test_dir.mkdir()
-        (test_dir / "f.txt").write_text("x")
-
-        decision = safe_delete(str(test_dir), "sandbox", "hard_delete_for_test_only", registry)
-        assert decision.allowed is True
-        assert not test_dir.exists()
-
     def test_denies_root_path(self):
         """删除根路径 / 应被拒绝。"""
-        decision = safe_delete("/", "test_sandbox", "trash")
+        decision = safe_delete("/", "test_artifacts", "trash")
         assert decision.allowed is False
         assert "dangerous" in decision.reason.lower()
 
@@ -182,8 +134,8 @@ class TestSafeDelete:
         assert decision.allowed is False
         assert "does not exist" in decision.reason.lower()
 
-    def test_unknown_mode_denied(self, tmp_path):
-        """未知的删除模式应被拒绝。"""
+    def test_retired_hard_delete_mode_is_denied(self, tmp_path):
+        """退役模式不能通过工具直接永久删除文件。"""
         registry = SafeDeleteScopeRegistry()
         scope_dir = tmp_path / "sandbox"
         scope_dir.mkdir()
@@ -192,12 +144,12 @@ class TestSafeDelete:
         test_file = scope_dir / "x.txt"
         test_file.write_text("x")
 
-        decision = safe_delete(str(test_file), "sandbox", "invalid_mode", registry)
+        decision = safe_delete(str(test_file), "sandbox", "hard_delete_for_test_only", registry)
         assert decision.allowed is False
         assert "Any mode" in decision.reason
 
     def test_denies_repo_root(self, tmp_path):
         """仓库根目录的删除应被拒绝。"""
-        decision = safe_delete(str(Path(__file__).resolve().parent.parent.parent.parent.parent), "test_sandbox", "trash")
+        decision = safe_delete(str(Path(__file__).resolve().parent.parent.parent.parent.parent), "test_artifacts", "trash")
         # 应为拒绝，因为它是仓库根目录（或超出范围）
         assert decision.allowed is False

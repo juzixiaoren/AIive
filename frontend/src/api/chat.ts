@@ -39,12 +39,6 @@ export async function getThreadMessages(threadId: string, beforeSequence?: numbe
   return res.json();
 }
 
-/** SSE 流式事件类型定义 */
-export interface StreamEvent {
-  event: "started" | "token" | "tool_call" | "tool_result" | "done" | "cancelled" | "error";
-  data: Record<string, unknown>;
-}
-
 /** 服务端已提交 Turn 后立即发送的流式启动信息。 */
 export interface StreamStartedEvent {
   thread_id: string;

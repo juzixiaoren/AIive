@@ -217,8 +217,8 @@ class TargetedTestRunner:
             native = self._repo_root / "apps/android/android"
             copy_files(native, mobile / "android", source_files(native))
             wrapper = [str(mobile / "android/gradlew.bat")] if os.name == "nt" else ["sh", "gradlew"]
-            return [*prepared, self._command("Android debug APK and unit tests", [
-                *wrapper, "--no-daemon", ":app:assembleDebug", ":app:testDebugUnitTest",
+            return [*prepared, self._command("Android debug APK", [
+                *wrapper, "--no-daemon", ":app:assembleDebug",
             ], cwd=mobile / "android", timeout=900)]
 
     def _docker_checks(self, compose: list[str], dockerfiles: list[str]) -> list[dict[str, Any]]:

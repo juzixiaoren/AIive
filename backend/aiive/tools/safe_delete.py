@@ -1,7 +1,7 @@
 """
 安全删除模块：提供可控、安全的文件删除操作。
 仅允许删除注册的 scope 范围内的文件，禁用符号链接、保护危险路径。
-支持三种模式：trash（回收站）、quarantine（隔离）、hard_delete_for_test_only（仅测试用）。
+支持 trash（回收站）和 quarantine（隔离）。
 """
 
 import logging
@@ -52,16 +52,12 @@ REPO_ROOT = Path.cwd().resolve()
 def _build_default_registry() -> SafeDeleteScopeRegistry:
     """构建默认的范围注册表，注册安全的删除范围。
 
-    默认注册四个范围：
-    - test_sandbox: 测试沙箱目录
+    默认注册两个范围：
     - test_artifacts: 测试产物目录
-    - inactive_slot_placeholder: 非活跃槽占位目录
     - object_store: 对象存储目录
     """
     registry = SafeDeleteScopeRegistry()
-    registry.register("test_sandbox", REPO_ROOT / "tests" / "artifacts")
     registry.register("test_artifacts", REPO_ROOT / "tests" / "artifacts")
-    registry.register("inactive_slot_placeholder", REPO_ROOT / "tests" / "artifacts" / "slot_placeholder")
     from aiive.storage.object_store import ROOT
 
     registry.register("object_store", ROOT)
@@ -144,7 +140,6 @@ def safe_delete(
     支持的模式：
     - trash: 移动到 .trash 子目录（可恢复）
     - quarantine: 移动到 .quarantine 子目录（隔离）
-    - hard_delete_for_test_only: 永久删除（仅限测试）
 
     参数:
         path: 要删除的路径
@@ -170,7 +165,7 @@ def safe_delete(
     # 解析为绝对路径
     try:
         resolved = raw_path.resolve()
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         logger.warning("路径解析失败: path=%s", path, exc_info=True)
         return DeleteDecision(
             allowed=False,
@@ -230,36 +225,20 @@ def safe_delete(
             mode=mode,
         )
 
-    # 执行删除
+    if mode not in {"trash", "quarantine"}:
+        return DeleteDecision(
+            allowed=False,
+            reason=f"Any mode: {mode}",
+            resolved_path=resolved_str,
+        )
+
     try:
-        if mode == "trash":
-            # 移动到 .trash 目录（文件名冲突时追加时间戳）
-            trash_dir = resolved.parent / ".trash"
-            trash_dir.mkdir(exist_ok=True)
-            dest = trash_dir / resolved.name
-            if dest.exists():
-                dest = trash_dir / f"{resolved.name}.{_timestamp()}"
-            shutil.move(str(resolved), str(dest))
-        elif mode == "quarantine":
-            # 移动到 .quarantine 目录
-            quarantine_dir = resolved.parent / ".quarantine"
-            quarantine_dir.mkdir(exist_ok=True)
-            dest = quarantine_dir / resolved.name
-            if dest.exists():
-                dest = quarantine_dir / f"{resolved.name}.{_timestamp()}"
-            shutil.move(str(resolved), str(dest))
-        elif mode == "hard_delete_for_test_only":
-            # 永久删除（仅限测试环境）
-            if resolved.is_dir():
-                shutil.rmtree(str(resolved))
-            else:
-                resolved.unlink()
-        else:
-            return DeleteDecision(
-                allowed=False,
-                reason=f"Any mode: {mode}",
-                resolved_path=resolved_str,
-            )
+        destination_dir = resolved.parent / f".{mode}"
+        destination_dir.mkdir(exist_ok=True)
+        destination = destination_dir / resolved.name
+        if destination.exists():
+            destination = destination_dir / f"{resolved.name}.{_timestamp()}"
+        shutil.move(str(resolved), str(destination))
 
         return DeleteDecision(
             allowed=True,
@@ -268,7 +247,7 @@ def safe_delete(
             scope_id=scope_id,
             mode=mode,
         )
-    except Exception as e:
+    except OSError as e:
         logger.error("文件删除失败: path=%s mode=%s", resolved_str, mode, exc_info=True)
         return DeleteDecision(
             allowed=False,

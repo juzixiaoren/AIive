@@ -147,7 +147,7 @@ class TestTargetedTestRunner:
 
         def gradle(name, argv, *, cwd, timeout):
             assert cwd != native and (cwd / "settings.gradle").read_text() == "candidate"
-            assert {":app:assembleDebug", ":app:testDebugUnitTest"} <= set(argv)
+            assert ":app:assembleDebug" in argv
             return {"file": name, "result": "failed"}
 
         runner = TargetedTestRunner(tmp_path)

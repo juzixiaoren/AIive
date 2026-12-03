@@ -301,25 +301,6 @@ def test_context_budget_default_reads_global_settings(monkeypatch):
     assert budget.hard_input_limit == 64000 - 2048
 
 
-@pytest.mark.parametrize("raw", [
-    '{"tool_results": {"hard_limit_tokens": 5000}}',
-    '{"tool_results": {"hard_limit_tokens": "invalid"}}',
-    '{"tool_results": {"hard_limit_tokens": 999999}}', 'not-json', '',
-])
-def test_deprecated_budget_override_warns_once_at_startup(monkeypatch, caplog, raw):
-    from aiive.runtime import context_budget
-
-    monkeypatch.setenv("AIIVE_CONTEXT_BUDGET_JSON", raw)
-    monkeypatch.setattr(context_budget, "_warned_deprecated_override", False)
-
-    with caplog.at_level("WARNING"):
-        context_budget.warn_deprecated_budget_override()
-        context_budget.warn_deprecated_budget_override()
-
-    assert caplog.text.count("deprecated and ignored") == 1
-    assert ContextBudget.default() == ContextBudget.default()
-
-
 @pytest.mark.parametrize("window", [32000, 50000, 256000, 1000000])
 def test_global_budget_windows(monkeypatch, window):
     from aiive.config import settings

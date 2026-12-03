@@ -222,39 +222,6 @@ def test_pause_resume_modify_end_invalidate_old_plan(db_session) -> None:
 
 
 # ----------------------------------------------------------------------
-# 9. 连续错过周期任务
-# ----------------------------------------------------------------------
-
-
-# ----------------------------------------------------------------------
-# 10. 沉默策略：提案提醒与休眠
-# ----------------------------------------------------------------------
-def test_unconfirmed_proposal_reminds_once_then_goes_dormant(db_session) -> None:
-    task = _propose(db_session, _thread(db_session))
-    stored = _fresh(db_session, task)
-    created = parse_datetime(GoalService(db_session).load_plan(stored).created_at)
-    assert created is not None
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(hours=25)) == 1
-    db_session.commit()
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(hours=30)) == 0
-    db_session.commit()
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-
-    assert GoalService(db_session).scan_due_reminders(now=created + timedelta(days=8)) == 1
-    db_session.commit()
-    stored = _fresh(db_session, task)
-    assert stored.wake_at is None
-    assert len(_notifications(db_session, task.id, "goal_proposal_pending")) == 1
-    assert db_session.query(AgentTaskEvent).filter(
-        AgentTaskEvent.task_id == task.id,
-        AgentTaskEvent.event_type == "goal_proposal_dormant",
-    ).count() == 1
-
-
-# ----------------------------------------------------------------------
 # 11. 主 Agent 通过 delegate_task 提案（工具面不变）
 # ----------------------------------------------------------------------
 

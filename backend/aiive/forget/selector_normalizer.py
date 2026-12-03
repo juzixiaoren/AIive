@@ -34,7 +34,7 @@ def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 # ── Mode / Selector 兼容矩阵 ──
-# 语义以 docs/architecture/phase_6A.md §G 为准：
+# 语义以 docs/architecture/forget_content_matrix.md 为准：
 #   memory_only 只定位长期记忆表示（memory_ids / canonical_key / scope）；
 #   history_only 只定位原始历史（thread / turn_ids / event_ids / time_range）；
 #   everywhere 允许全部选择器。

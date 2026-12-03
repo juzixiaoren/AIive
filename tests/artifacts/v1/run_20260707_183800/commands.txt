@@ -1,7 +1,0 @@
-# V1 Test Commands
-
-## Unit Tests
-python3 -m pytest tests/unit/backend/test_llm_client.py -q
-
-## Smoke
-python3 scripts/smoke/smoke_llm_ping.py

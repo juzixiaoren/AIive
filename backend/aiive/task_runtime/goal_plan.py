@@ -434,7 +434,7 @@ def next_runnable_step(plan: GoalPlan, now: datetime) -> GoalStep | None:
         # 交互步骤必须由用户点击开始（置为 READY）后才可执行，不能自动起跑。
         if step.kind == GoalStepKind.INTERACTIVE.value:
             continue
-        # 显式触发规则（V50）只由 GoalTriggerService 命中后置 READY，
+        # 历史显式触发规则仍保留在计划中，
         # 这里不能按时间自动起跑，否则 window_once / event_condition 会被绕过。
         if step.trigger is not None:
             continue

@@ -54,7 +54,7 @@ class ReleaseManager:
         # None 表示未启用 Supervisor（例如 docker compose 由容器编排负责重启）。
         self._client: SupervisorClient | None = client
 
-    def promote(self, run_gate: bool = True, *, task_id: str | None = None,
+    def promote(self, *, task_id: str | None = None,
                 expected_run_id: str | None = None) -> dict[str, Any]:
         with _release_lock:
             previous = self._manager.get_active_slot()
@@ -81,20 +81,19 @@ class ReleaseManager:
             # 自进化安全门禁：契约 + Replay Eval + 候选评测（fail-closed）。
             # 这是 promote 的真实生产入口（REST /api/selfdev/{id}/promote 与
             # promote_slot 工具都经由本方法），闸门必须在此生效。
-            if run_gate:
-                slot = next(
-                    (item for item in self._manager.list_slots() if item.name == current), None,
-                )
-                gate_result = evaluate_promotion_gate(
-                    slot.root if slot is not None else None,
-                    gate=self._gate,
-                )
-                if not gate_result.ok:
-                    return {
-                        "ok": False,
-                        "error": "Safety gate failed: promote blocked",
-                        "gate": gate_result.to_summary(),
-                    }
+            slot = next(
+                (item for item in self._manager.list_slots() if item.name == current), None,
+            )
+            gate_result = evaluate_promotion_gate(
+                slot.root if slot is not None else None,
+                gate=self._gate,
+            )
+            if not gate_result.ok:
+                return {
+                    "ok": False,
+                    "error": "Safety gate failed: promote blocked",
+                    "gate": gate_result.to_summary(),
+                }
             if self._client is not None:
                 if (self._manager.get_active_slot() != previous
                         or read_candidate_state(candidate_root) != candidate_state):
@@ -107,7 +106,7 @@ class ReleaseManager:
                     return {"ok": False, "error": "supervisor_unavailable", "previous_active": previous}
                 accepted = self._client.submit(
                     "promote",
-                    {"target": current, "gate_ok": bool(run_gate),
+                    {"target": current, "gate_ok": True,
                      "fingerprint": fingerprint, "task_id": task_id,
                      "candidate_run_id": candidate_state.get("run_id")},
                     idempotency_key=str(uuid4()),

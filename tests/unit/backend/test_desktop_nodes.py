@@ -8,11 +8,9 @@ import uuid
 import pytest
 from pydantic import ValidationError
 
-from aiive.context.run_context import RunContext
 from aiive.db.models import DesktopNode, Thread
 from aiive.desktop.connection_manager import (
     DesktopConnectionManager,
-    DesktopDispatchError,
     desktop_connection_manager,
 )
 from aiive.desktop.node_service import desktop_node_service
@@ -237,30 +235,6 @@ def test_registry_overlay_injects_node_tools_with_remote_executor(db_session, mo
     assert check_tool_calls([
         {"name": "desktop_fs_delete", "args": {"path": "C:\\Users\\me\\old.txt"}, "id": "delete-1"},
     ], registry).action is PolicyAction.CONFIRM
-    # Desktop 能力不再接受 Turn 审批入口；只能由 Task CapabilityBroker 使用
-    # execute_brokered 进入持久 Action 链。
-    approved = registry.execute_brokered(
-        "desktop_fs_delete",
-        {"path": "C:\\Users\\me\\old.txt"},
-        deleter.safety.descriptor_hash,
-        RunContext(thread_id=thread.id, trace_id="trace-1", source="task_runtime", task_id="task-1"),
-    )
-    assert approved["ok"] is False
-    assert approved["error_type"] == "missing_execution_identity"
-    monkeypatch.setattr(
-        desktop_connection_manager,
-        "dispatch_sync",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            DesktopDispatchError("desktop_node_disconnected")
-        ),
-    )
-    disconnected = registry.execute_brokered(
-        "desktop_fs_stat",
-        {"path": "C:\\Users\\me\\note.txt"},
-        readonly.safety.descriptor_hash,
-        RunContext(thread_id=thread.id, trace_id="trace-1", source="task_runtime", task_id="task-1"),
-    )
-    assert disconnected["error_type"] == "missing_execution_identity"
 
 
 def test_offline_node_tools_are_not_injected(db_session, monkeypatch) -> None:

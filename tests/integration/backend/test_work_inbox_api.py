@@ -397,7 +397,7 @@ def test_history_query_count_is_bounded(db_session):
         connection = db_session.connection()
         event.listen(connection, "before_cursor_execute", capture)
         try:
-            model.project_many([db_session.get(AgentTask, "00000")])
+            model.work_view("00000")
         finally:
             event.remove(connection, "before_cursor_execute", capture)
         return len(statements)

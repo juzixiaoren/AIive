@@ -16,10 +16,6 @@ declare global {
   }
 }
 
-export function isDesktopShell(): boolean {
-  return typeof window !== "undefined" && Boolean(window.aiiveDesktop);
-}
-
 /** 同步登录态给桌面主进程；浏览器环境下是空操作。 */
 export function syncDesktopToken(token: string | null): void {
   if (typeof window === "undefined") return;

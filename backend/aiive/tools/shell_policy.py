@@ -120,14 +120,6 @@ def _commands(command: str, *, windows_shell: bool) -> tuple[list[_Command], boo
     return parts, dynamic or bool(pending)
 
 
-def shell_command_identity(command: str) -> object:
-    """Canonicalize the whitespace between simple shell tokens."""
-    parts, dynamic = _commands(command.strip(), windows_shell=False)
-    if dynamic:
-        return command.strip()
-    return [[part.words, part.redirects, part.separator] for part in parts]
-
-
 def classify_shell_command(command: str, *, windows_shell: bool = False) -> ShellVerdict:
     """Recognize scoped file commands, including pipelines and file redirects."""
     parts, dynamic = _commands(command.strip(), windows_shell=windows_shell)

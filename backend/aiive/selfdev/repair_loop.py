@@ -305,7 +305,6 @@ class SelfDevRepairLoop:
         trace_id: str | None = None,
         files: list[str] | None = None,
         promote: bool = False,
-        run_gate: bool = True,
         run_id: str | None = None,
     ) -> dict[str, Any]:
         """执行一次完整的自主修复闭环，返回可审计的结构化记录。
@@ -345,7 +344,7 @@ class SelfDevRepairLoop:
             )
             return self._run_locked(
                 record, goal, trace_id, files, baseline=baseline,
-                promote=promote, run_gate=run_gate,
+                promote=promote,
             )
         except Exception as exc:
             logger.exception("修复闭环异常终止")
@@ -363,7 +362,6 @@ class SelfDevRepairLoop:
         *,
         baseline: Baseline | None,
         promote: bool,
-        run_gate: bool,
     ) -> dict[str, Any]:
         """持锁执行闭环主流程（调用方保证已持有并发锁并记录基线）。"""
         context = self._collect_context(goal, files, record)
@@ -478,7 +476,7 @@ class SelfDevRepairLoop:
             if test_report.get("ok"):
                 record["rounds"].append(round_data.to_dict())
                 return self._after_tests(
-                    record, candidate_root, promote=promote, run_gate=run_gate,
+                    record, candidate_root, promote=promote,
                 )
 
             round_data.failure_reason = "tests_failed"
@@ -626,30 +624,28 @@ class SelfDevRepairLoop:
         candidate_root: str,
         *,
         promote: bool,
-        run_gate: bool,
     ) -> dict[str, Any]:
         """测试通过后：指纹复核 → 安全门 → 指纹复核 → （可选）受控晋升。"""
         verified = self._verify_candidate(record, stage="after_tests")
         if not verified["ok"]:
             return self._abort(record, "candidate_changed", str(verified["reason"]))
 
-        if run_gate:
-            self._write_journal(record, phase="gate")
-            try:
-                gate_result = self._gate_runner(candidate_root)
-            except Exception as exc:
-                logger.exception("安全门执行异常")
-                record["gate"] = {"ok": False, "error": f"gate raised: {exc}"}
-                return self._abort(record, "gate_failed", "gate_raised")
-            record["gate"] = _gate_summary(gate_result)
-            if not _gate_ok(gate_result):
-                return self._abort(record, "gate_failed", _gate_error(gate_result))
-            # 闸门跑完再核一次：闸门/候选评测期间代码不得被改动。
-            verified = self._verify_candidate(record, stage="after_gate")
-            if not verified["ok"]:
-                return self._abort(
-                    record, "candidate_changed", str(verified["reason"])
-                )
+        self._write_journal(record, phase="gate")
+        try:
+            gate_result = self._gate_runner(candidate_root)
+        except Exception as exc:
+            logger.exception("安全门执行异常")
+            record["gate"] = {"ok": False, "error": f"gate raised: {exc}"}
+            return self._abort(record, "gate_failed", "gate_raised")
+        record["gate"] = _gate_summary(gate_result)
+        if not _gate_ok(gate_result):
+            return self._abort(record, "gate_failed", _gate_error(gate_result))
+        # 闸门跑完再核一次：闸门/候选评测期间代码不得被改动。
+        verified = self._verify_candidate(record, stage="after_gate")
+        if not verified["ok"]:
+            return self._abort(
+                record, "candidate_changed", str(verified["reason"])
+            )
 
         self._mark_candidate_verified(record)
 
