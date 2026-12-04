@@ -101,4 +101,9 @@ def put_tool_trust(request: ToolTrustUpdate, db: DbSession) -> ToolTrustResponse
     ToolTrustPolicy.save(db, request.mode, exemptions)
     response = _response(ToolTrustPolicy.load(db), tools)
     db.commit()
+    if request.mode == "full_trust":
+        from aiive.control.approval_service import TaskApprovalService
+
+        TaskApprovalService(db).wake_for_full_trust()
+        db.commit()
     return response

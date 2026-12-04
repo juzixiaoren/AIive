@@ -1187,6 +1187,10 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
     target = source / "backend/aiive/runtime/system_contract.py"
     target.parent.mkdir(parents=True)
     target.write_text("original", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+    subprocess.run(["git", "add", "."], cwd=source, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "fixture"], cwd=source, check=True)
     monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
     monkeypatch.setenv("AIIVE_SLOTS_ROOT", str(tmp_path / "slots"))
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
@@ -1195,16 +1199,14 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
     tools = ToolExecutor(build_main_agent_registry())
     ctx = RunContext(thread_id=thread.id, trace_id="selfdev-workspace", source="trusted_user_command")
     delegated = tools.execute(
-        "delegate_task", {"goal": "修复 AIive Runtime", "allowed_roots": [str(source)], "workspace_requests": [{
-            "resource": "git_repository", "root": str(source), "isolation": "git_worktree", "access": "read_write",
-        }]}, "trusted_user_command", ctx,
+        "delegate_task", {"goal": "修复 AIive Runtime"}, "trusted_user_command", ctx,
     )
     task = db_session.get(AgentTask, delegated["result"]["task_id"])
-    assert task.task_brief["workspace_requests"][0]["isolation"] == "git_worktree"
+    assert task.task_brief["workspace_requests"] == []
     assert "max_tool_failures" not in task.budgets
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="edit_file", arguments={
-            "path": "backend/aiive/runtime/system_contract.py", "old_text": "original", "new_text": "patched",
+            "path": str(target), "old_text": "original", "new_text": "patched",
         }),
         ActionProposal(decision="finish", summary="workspace patched", report_status="partial"),
     )
@@ -1360,7 +1362,9 @@ def test_deadline_during_decision_preserves_ready_action_for_resume(db_session, 
     assert result["status"] == "succeeded" and action.status == "succeeded"
 
 
-def test_tool_failure_limit_preserves_ready_actions(db_session, monkeypatch):
+def test_tool_failure_limit_preserves_ready_actions(db_session, monkeypatch, tmp_path):
+    readme = tmp_path / "README.md"
+    readme.write_text("fixture", encoding="utf-8")
     dispatch = CapabilityBroker.dispatch
 
     def fail_first(broker, task, run, action, **kwargs):
@@ -1374,9 +1378,9 @@ def test_tool_failure_limit_preserves_ready_actions(db_session, monkeypatch):
     monkeypatch.setattr(agent, "decide", lambda *_: AgentDecision(
         ActionProposal(decision="action", capability_id="get_runtime_identity"), "fake", {}, {}, [],
         additional_proposals=(ActionProposal(decision="action", capability_id="read_text_file",
-                                              arguments={"path": str(Path.cwd() / "README.md")}),),
+                                              arguments={"path": str(readme)}),),
     ))
-    task.task_brief = {**task.task_brief, "scope": {"allowed_roots": [str(Path.cwd())]}}
+    task.task_brief = {**task.task_brief, "scope": {"allowed_roots": [str(tmp_path)]}}
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert result["reason"] == "tool_failure_budget_exhausted"
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()

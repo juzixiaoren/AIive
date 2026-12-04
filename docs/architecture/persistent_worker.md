@@ -45,7 +45,13 @@ Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或受保护源码交付路径实现。
 
-AIive 源码编辑使用用户授权的隔离 Git worktree。Agent 用普通文件工具修改代码，用工作区交付工具运行候选测试并记录快照 Hash。有发布或部署授权时，持同一验证 Hash 提交。Supervisor 负责确认运行版本、观察健康和执行回滚。候选测试与发布回执可以通过工具查询和 Watcher 等待。
+通用委派只需目标。由用户消息触发的任务保留原消息的来源绑定，并索引可见附件。Worker 可分页查找同会话消息及任务，用现有读取工具查阅附件、证据和产物。显式要求处理的附件继续逐项验收。工具读取会记录来源，遗忘后按现有可见性规则过滤。API 和定时任务沿用其输入和显式引用。
+
+指定工作区优先。省略目录范围的新任务可用 `AIIVE_TASK_LOCAL_ROOTS` 中配置的绝对目录（JSON 数组）。Task Context 提供 AIive 源码入口。首次访问该项目或使用 SelfDev 工具时建立任务专属 Git worktree。规范源码路径和项目相对路径映射到候选。已选候选也是省略 Shell cwd 时的根。候选 Shell 需要 Linux Bubblewrap 和可用的用户、挂载、进程及网络命名空间。进程树使用只读宿主挂载，候选目录可写，共享 Git 元数据只读，临时空间独立。部署不满足条件时 Shell 返回具体资源错误。
+
+全局 Tool Trust 在 Action 派发意图处读取。Full Trust 免除 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。旧 TaskBrief 保留已存储的资源范围和网络限制。新任务单独记录资源省略与显式限制。
+
+交付工具运行候选测试并记录快照 Hash。用户请求 PR 时，已配置的 GitHub Publisher 使用同一验证 Hash，通用工具保留原网络范围。Supervisor 负责确认运行版本、观察健康和执行回滚。候选测试与发布回执可以通过工具查询和 Watcher 等待。
 
 长期事实由 Memory 保存。Experience 用 Outbox 捕获真实任务结果、失败行动、能力搜索和用户反馈。客观验收通过时记录 `verified_success`，主观判断保留为 Agent 报告，明确反馈保留独立信号。Main 与 Worker 自动召回有界轨迹，使用现有全文 posting 与可选 pgvector，任务族与验收结果参与排名。原始经历的可见性与 Skill 审批独立。Forget 屏蔽来源后立即阻止召回，清理阶段删除轨迹和向量，并清理各索引代际。重复证据支持的程序性经验可以生成版本化 Skill。接受能力缺口建议会创建通用任务，Agent 可以选择使用现有能力、开发转换、接入 MCP 或在已有授权下修改源码。
 

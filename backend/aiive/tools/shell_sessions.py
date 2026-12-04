@@ -59,6 +59,7 @@ def session_workspace(task_id: str, session_id: str) -> str:
 
 def start_session(
     task_id: str, command: str, cwd: str, timeout: float, env: dict[str, Any], *, workspace_id: str = "backend",
+    isolation: str = "", network: bool = False,
 ) -> dict[str, Any]:
     session_id = str(uuid4())
     directory = _directory(task_id, session_id)
@@ -82,7 +83,8 @@ def start_session(
         _save(state_path, {"status": "starting", "pid": process.pid})
         stdin = process.stdin
         assert stdin is not None  # Popen was configured with stdin=PIPE.
-        stdin.write(json.dumps({"command": command, "cwd": cwd, "timeout": timeout, "env": env}).encode())
+        stdin.write(json.dumps({"command": command, "cwd": cwd, "timeout": timeout, "env": env,
+                                "isolation": isolation, "network": network}).encode())
         stdin.close()
     except OSError:
         process.terminate()
@@ -104,6 +106,7 @@ def _run_session(task_id: str, session_id: str) -> None:
         result = run_bash(
             spec["command"], cwd=spec["cwd"], timeout_seconds=spec["timeout"],
             env=spec["env"], keep_logs=True, task_scoped=True,
+            isolation=spec.get("isolation", ""), network=spec.get("network", False),
             cancel_check=lambda: (directory / "cancel").exists(),
             on_start=lambda paths: _save(
                 state_path, {"status": "running", "pid": os.getpid(), "streams": paths},

@@ -28,9 +28,9 @@ def _file_owner(reader: TaskReadRepository, task: AgentTask, identity: str, kind
         parent = visible_continuation_parent(reader, task, link)
         if parent is not None:
             return parent.id
-    from aiive.task_runtime.handoff import declared_reference, file_owner
+    from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner
 
-    if declared_reference(task, kind, identity):
+    if conversation_origin(task) or declared_reference(task, kind, identity):
         owner = file_owner(reader, task, kind, identity)
         if owner is not None:
             return owner
@@ -59,10 +59,17 @@ class ReadContinuationReportTool(DatabaseTool):
 
 class ListTaskFilesTool(DatabaseTool):
     @override
-    def _run(self, db: Session, ctx: RunContext | None, kind: str, cursor: str = "", limit: int = 10):
+    def _run(self, db: Session, ctx: RunContext | None, kind: str, cursor: str = "", limit: int = 10, task_id: str = ""):
+        from aiive.task_runtime.handoff import conversation_origin
         from aiive.task_runtime.work_read_model import WorkReadModel
 
-        page = WorkReadModel(db).metadata_page(_task(TaskReadRepository(db), ctx).id, kind, cursor or None, limit)
+        reader = TaskReadRepository(db)
+        task = _task(reader, ctx)
+        if task_id and task_id != task.id:
+            parent = reader.get_task(task_id) if conversation_origin(task) else None
+            if parent is None or parent.thread_id != task.thread_id:
+                raise ValueError("task_files_unavailable")
+        page = WorkReadModel(db).metadata_page(task_id or task.id, kind, cursor or None, limit)
         owner = "task_evidence" if kind == "evidence" else "task_artifact"
         if ctx and ctx.action_id:
             inherit_sources(db, "agent_action", ctx.action_id, [(owner, item["id"]) for item in page["items"]])

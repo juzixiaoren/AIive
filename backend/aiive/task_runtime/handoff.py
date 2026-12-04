@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from aiive.db.models import AgentTask, Event, TaskArtifact, TaskEvidence
+from aiive.db.models import AgentTask, Attachment, Event, TaskArtifact, TaskEvidence, TurnRecord
 from aiive.forget.durable_sources import persist_sources, references_visible
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.schemas import HandoffContext, HandoffReference
@@ -66,3 +66,71 @@ def bind_references(db: Session, task: AgentTask, context: HandoffContext) -> No
             parents.append((f"task_{kind}", identity))
     persist_sources(db, "agent_task", task.id, {"event_ids": event_ids})
     inherit_sources(db, "agent_task", task.id, parents)
+
+
+def conversation_origin(task: AgentTask) -> str | None:
+    value = (task.task_state or {}).get("source_message_id")
+    return value if isinstance(value, str) and task.source_turn_record_id else None
+
+
+def bind_conversation_origin(db: Session, task: AgentTask) -> None:
+    turn = db.get(TurnRecord, task.source_turn_record_id) if task.source_turn_record_id else None
+    if turn is None or turn.source != "user" or not turn.request_event_id:
+        return
+    event = visible_message(db, task, HandoffReference(kind="message", id=turn.request_event_id))
+    if event is None or event.event_type != "user_message" or event.turn_id != turn.turn_id:
+        return
+    task.task_state = {**(task.task_state or {}), "source_message_id": event.id}
+    persist_sources(db, "agent_task", task.id, {"event_ids": [event.id]})
+
+
+def origin_context(db: Session, task: AgentTask) -> dict[str, object] | None:
+    from aiive.runtime.attachments import visible_rows
+
+    identity = conversation_origin(task)
+    if identity is None:
+        return None
+    event = visible_message(db, task, HandoffReference(kind="message", id=identity))
+    if event is None:
+        return None
+    content = str((event.payload or {}).get("content") or "")
+    rows = db.query(Attachment).filter_by(thread_id=task.thread_id, event_id=event.id).order_by(
+        Attachment.created_at, Attachment.id,
+    ).limit(20).all()
+    return {
+        "thread_id": task.thread_id, "turn_record_id": task.source_turn_record_id,
+        "message_id": event.id, "user_message": content[:2000],
+        "more_message": len(content) > 2000,
+        "attachments": [{"id": row.id, "name": row.filename, "mime": row.mime, "size": row.size}
+                        for row in visible_rows(db, rows)],
+    }
+
+
+def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset: int) -> dict[str, object]:
+    from aiive.forget.concurrency import acquire_forget_shared_lock
+
+    acquire_forget_shared_lock(db)
+    if conversation_origin(task) is None or not TaskReadRepository(db).task_visible(task):
+        return {"items": [], "next_offset": None}
+    query = query.strip().casefold()
+    # Traverse the conversation in bounded windows. A window may yield zero visible matches.
+    size = 30
+    if kind == "task":
+        rows = db.query(AgentTask).filter(AgentTask.thread_id == task.thread_id, AgentTask.id != task.id).order_by(
+            AgentTask.created_at.desc(), AgentTask.id.desc(),
+        ).offset(offset).limit(size + 1).all()
+        visible = TaskReadRepository(db).task_visible_many(rows[:size])
+        items = [{"id": row.id, "title": row.title, "status": row.status} for row in rows[:size]
+                 if row.id in visible and (not query or query in (row.title + " " + row.goal).casefold())]
+        inherit_sources(db, "agent_task", task.id, [("agent_task", str(item["id"])) for item in items])
+    else:
+        rows = db.query(Event).filter(Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response"))).order_by(
+            Event.created_at.desc(), Event.id.desc(),
+        ).offset(offset).limit(size + 1).all()
+        items = []
+        for row in rows[:size]:
+            content = str((row.payload or {}).get("content") or "")
+            if (not query or query in content.casefold()) and references_visible(db, {"event": [row.id]}):
+                items.append({"id": row.id, "role": row.event_type, "summary": content[:400]})
+        persist_sources(db, "agent_task", task.id, {"event_ids": [item["id"] for item in items]})
+    return {"items": items, "next_offset": offset + size if len(rows) > size else None}

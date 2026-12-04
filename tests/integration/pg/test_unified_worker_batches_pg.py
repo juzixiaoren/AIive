@@ -81,3 +81,56 @@ def test_postgres_redacts_derived_capability_and_its_version(pg_session):
     load_json_transforms(pg_session, registry)
     assert registry.get(name) is None
     assert capability.definition == {} and version.definition_snapshot == {}
+
+
+
+def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg_engine, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from aiive.control.approval_service import TaskApprovalService
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.db.models import ApprovalRequest
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.schemas import ActionProposal
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
+
+    monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)
+    with auth.shared_execution_authorization(), pg_sessionmaker() as db:
+        task = _task(db, _thread(db), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+        task_id = task.id
+        pending = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
+            ActionProposal(decision="action", capability_id="write_file", arguments={"path": "only.txt", "content": "once"}),
+        )).run(task_id)
+        assert pending["status"] == "blocked_approval"
+        ToolTrustPolicy.save(db, "full_trust", None)
+        db.commit()
+
+    barrier = Barrier(2, timeout=10)
+
+    def resolve(manually):
+        with pg_sessionmaker() as db:
+            service = TaskApprovalService(db)
+            barrier.wait()
+            if manually:
+                try:
+                    service.decide(pending["approval_id"], "approve")
+                except ValueError as error:
+                    assert str(error) == "task_not_waiting_approval:queued"
+            else:
+                service.wake_for_full_trust()
+            db.commit()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(resolve, True), pool.submit(resolve, False)]:
+            future.result(timeout=15)
+
+    with auth.shared_execution_authorization(), pg_sessionmaker() as db:
+        assert TaskApprovalService(db).wake_for_full_trust() == 0
+        result = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
+            ActionProposal(decision="finish", summary="Completed"),
+        )).run(task_id)
+        assert result["status"] == "succeeded"
+        actions = db.query(AgentAction).filter_by(task_id=task_id).all()
+        assert len(actions) == 1 and actions[0].status == "succeeded"
+        approval = db.query(ApprovalRequest).filter_by(task_id=task_id).one()
+        assert approval.status == "succeeded" and approval.decision in {"approve", "policy"}
+        assert (tmp_path / "only.txt").read_text(encoding="utf-8") == "once"

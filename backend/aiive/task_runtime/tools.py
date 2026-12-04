@@ -52,11 +52,9 @@ class DelegateTaskTool(BaseTool):
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
-        *, publish_pr: bool = False, capability_gap_task_id: str = "",
+        *, publish_pr: bool = False, read_only: bool = False, capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
-        if publish_pr and not allow_network:
-            raise ValueError("publish_pr_requires_network_authorization")
         raw_brief: dict[str, Any] = {
             "acceptance_criteria": acceptance_criteria or [],
             "constraints": constraints or [],
@@ -66,11 +64,12 @@ class DelegateTaskTool(BaseTool):
             "handoff_context": handoff_context or {},
             "verification_contract": verification_contract or {},
             "scope": {
-                "allowed_roots": allowed_roots or [],
-                "allowed_capabilities": allowed_capabilities or [],
-                "allowed_hosts": allowed_hosts or [],
-                "allow_network": bool(allow_network),
+                **({"allowed_roots": allowed_roots} if allowed_roots is not None else {}),
+                **({"allowed_capabilities": allowed_capabilities} if allowed_capabilities is not None else {}),
+                **({"allowed_hosts": allowed_hosts} if allowed_hosts is not None else {}),
+                **({"allow_network": allow_network} if allow_network is not None else {}),
                 "allow_secrets": allow_secrets,
+                "read_only": read_only,
                 "env": env or {},
             },
             "initial_input": {
@@ -372,8 +371,8 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "delegate_task",
-        "创建可跨会话、审批和重启持续执行的任务。需要持久化、后台执行、隔离资源或等待唤醒时可使用。"
-        "仅在任务创建者明确要求时传入 budgets。",
+        "委派目标，后台持续执行并交付。自动关联用户消息和可见材料。"
+        + "可补充明确的约束、验收和交付意图。仅在任务创建者明确要求时传入 budgets。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1},
             "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},
@@ -381,29 +380,30 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "str",
                 "description": "可选 Skill ID；先用 list_skills 查询。",
             },
-            "attachment_ids": {"type": "list", "description": "聊天附件任务的明确授权 ID 列表，目标文本不授予附件权限。"},
+            "attachment_ids": {"type": "list", "description": "需要逐项处理的附件 ID。来源会话中的可见附件可由 Worker 自行发现。"},
             "title": {"type": "str", "description": "简短任务标题，完整目标和约束请写入 goal 和 constraints。"},
             "acceptance_criteria": {"type": "list"},
             "constraints": {"type": "list"},
             "allowed_roots": {
                 "type": "list",
-                "description": "本机或桌面文件、Shell 工作目录、文件等待和知识摄取需要用户授权的最小绝对路径根。聊天附件用 attachment_ids。",
+                "description": "用户显式限定的绝对路径根。省略时使用可用的项目和已配置的目录。",
             },
             "allowed_capabilities": {
                 "type": "list",
-                "description": "非空时为任务的能力授权白名单；留空时由 Worker 在统一工具目录按需发现，仍受任务范围和审批约束。",
+                "description": "显式能力白名单。省略时 Worker 按需发现可用工具。",
             },
             "required_capabilities": {
                 "type": "list", "items": {"type": "string"},
                 "description": "可选，列出用户明确要求使用的能力 ID。",
             },
             "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
-            "allow_network": {"type": "bool", "default": False},
-            "publish_pr": {"type": "bool", "default": False, "description": "自开发任务提交草稿 PR 并验收 CI。需要 allow_network=true。"},
+            "allow_network": {"type": "bool", "description": "显式允许或禁用通用网络访问。省略时按已配置的连接和工具授权解析。"},
+            "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，使用已配置的 GitHub Publisher 提交经验证的草稿 PR 并检查 CI。"},
             "allow_secrets": {"type": "bool", "default": False},
+            "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "workspace_requests": {
                 "type": "list", "schema": {"type": "array", "items": WorkspaceRequest.model_json_schema()},
-                "description": "明确请求使用已授权的目录、桌面目录或 Git worktree。修改 AIive 源码需要隔离的 Git workspace。",
+                "description": "可选，明确指定目录、桌面目录、隔离方式或访问范围。访问 AIive 项目时可自动创建隔离候选。",
             },
             "skill_ids": {"type": "list", "items": {"type": "string"}, "description": "用户选定的初始 Skill ID。"},
             "handoff_context": {

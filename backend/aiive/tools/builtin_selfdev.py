@@ -155,7 +155,7 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
     if not task_id or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", task_id):
         return {"ok": False, "error": "selfdev_task_required"}
     if not url or not secret:
-        return {"ok": False, "error": "github_publisher_not_configured"}
+        return {"ok": False, "error": "github_publisher_not_configured", "error_type": "execution_resource_missing"}
     if payload is not None:
         from aiive.task_runtime.workspace import verified_workspace_hash
 
@@ -172,7 +172,7 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
         if payload is not None:
             return {"ok": False, "error": "github_publication_unknown", "error_type": "execution_unknown",
                     "side_effect_started": True, "outcome_known": False}
-        return {"ok": False, "error": "github_publisher_unavailable"}
+        return {"ok": False, "error": "github_publisher_unavailable", "error_type": "execution_resource_missing"}
 
 
 class PublishTaskPrTool(BaseTool):

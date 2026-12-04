@@ -306,12 +306,13 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
     db_session.flush()
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Submit a tested PR.",
-        task_brief={"scope": {"allow_network": True, "allowed_roots": [str(repo)]},
+        task_brief={"scope": {"allowed_roots": [str(repo)]},
                     "workspace_requests": [{"resource": "git_repository", "root": str(repo),
                                             "isolation": "git_worktree", "access": "read_write"}],
                     "initial_input": {"publish_pr_requested": True}},
         budgets={"max_model_calls": 28}, enqueue=False)
     task_id = task.id
+    assert task.task_brief["scope"]["allow_network"] is False
     trees = []
     def request(method, url, **kwargs):
         assert url == f"http://publisher/tasks/{task_id}/pr"

@@ -55,6 +55,8 @@ class TaskContextAssembler:
         """
         from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
         from aiive.task_runtime.continuation import continuation_context
+        from aiive.task_runtime.handoff import origin_context
+        from aiive.task_runtime.workspace import discover_project_resources
         reader = TaskReadRepository(self.db)
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
@@ -154,6 +156,8 @@ class TaskContextAssembler:
             "workspaces": list(backend_workspaces(task).values()),
             "action_batch_limit": (current_run.input_snapshot or {}).get("action_batch_limit") if current_run else None,
             "desktop_workspaces": desktop,
+            "conversation_origin": origin_context(self.db, task),
+            "project_resources": discover_project_resources(task),
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),

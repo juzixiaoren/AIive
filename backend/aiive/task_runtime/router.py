@@ -11,8 +11,10 @@ from aiive.task_runtime.schemas import TaskBrief
 def normalize_task_brief(goal: str, raw: dict[str, Any] | None) -> TaskBrief:
     brief = dict(raw or {})
     scope = dict(brief.get("scope") or {})
-    if scope.get("allowed_capabilities"):
+    if "allowed_capabilities" in scope and "capability_policy" not in scope:
         scope["capability_policy"] = "restricted"
+    scope.setdefault("resolve_roots", "allowed_roots" not in scope)
+    scope.setdefault("resolve_network", "allow_network" not in scope)
     brief["scope"] = scope
     normalized = TaskBrief.model_validate({**brief, "goal": goal.strip()})
     normalized.verification_contract = normalized.verification_contract.cover(normalized.acceptance_criteria)
@@ -39,7 +41,7 @@ def enqueue_selfdev_task(
         task_brief={
             "acceptance_criteria": acceptance_criteria or [],
             "workspace_requests": [workspace],
-            "scope": {"allowed_roots": [workspace["root"]], "allow_network": publish_pr},
+            "scope": {"allowed_roots": [workspace["root"]]},
             "initial_input": {**(initial_input or {}), "files": files or [], "promote_requested": promote,
                               **({"publish_pr_requested": True} if publish_pr else {})},
         },

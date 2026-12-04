@@ -100,7 +100,7 @@ def test_main_graph_uses_persisted_tool_trust(db_session, mode, approval):
 
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_pending_workspace_action_requires_explicit_decision_after_switch(db_session, tmp_path, monkeypatch, decision):
+def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monkeypatch, decision):
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
     source = tmp_path / "source"
     source.mkdir()
@@ -164,3 +164,40 @@ def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected
         assert db_session.get(ApprovalRequest, result["approval_id"]).status == "pending"
     else:
         assert not target.exists() and action.status == "succeeded"
+
+
+
+@pytest.mark.parametrize("return_to_standard", [False, True])
+def test_switch_requeues_pending_action_and_dispatches_once(db_session, tmp_path, return_to_standard):
+    from aiive.api.routes_settings import ToolTrustUpdate, put_tool_trust
+    from aiive.db.models import AgentTaskEvent
+
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+    agent = SequenceAgent(
+        ActionProposal(decision="action", capability_id="write_file", arguments={"path": "new.txt", "content": "once"}),
+        ActionProposal(decision="finish", summary="done"),
+    )
+    pending = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert pending["status"] == "blocked_approval"
+    assert put_tool_trust(ToolTrustUpdate(mode="full_trust"), db_session).mode == "full_trust"
+    assert TaskApprovalService(db_session).wake_for_full_trust() == 0
+    assert task.status == "queued"
+    assert not (tmp_path / "new.txt").exists()
+    db_session.expire_all()
+    if return_to_standard:
+        put_tool_trust(ToolTrustUpdate(mode="standard"), db_session)
+        blocked = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id, trigger="tool_trust_changed")
+        assert blocked["approval_id"] == pending["approval_id"]
+        assert blocked["status"] == "blocked_approval"
+        assert not (tmp_path / "new.txt").exists()
+        put_tool_trust(ToolTrustUpdate(mode="full_trust"), db_session)
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id, trigger="tool_trust_changed")
+    assert result["status"] == "succeeded"
+    assert (tmp_path / "new.txt").read_text(encoding="utf-8") == "once"
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 1
+    approvals = db_session.query(ApprovalRequest).filter_by(task_id=task.id).all()
+    assert [(row.status, row.decision) for row in approvals] == [("succeeded", "policy")]
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="approval_bypassed").count() == 1
+    assert TaskApprovalService(db_session).wake_for_full_trust() == 0
+    with pytest.raises(ValueError, match="approval_already_succeeded"):
+        TaskApprovalService(db_session).decide(pending["approval_id"], "deny")

@@ -20,6 +20,7 @@ from aiive.forget.concurrency import acquire_forget_shared_lock, forget_revision
 from aiive.forget.durable_sources import persist_sources, references_visible
 from aiive.runtime.attachments import BUCKET, visible_rows
 from aiive.runtime.attachment_access import bound_user_attachment, worker_attachment_ids
+from aiive.task_runtime.handoff import conversation_origin
 from aiive.storage import object_store
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
 from aiive.tool_discovery.builtins import builtin_discovery
@@ -53,7 +54,7 @@ def _authorized_attachment(
 ) -> Attachment:
     if run.task_id:
         task = db.get(AgentTask, run.task_id)
-        if task is None or attachment_id not in worker_attachment_ids(task):
+        if task is None or (conversation_origin(task) is None and attachment_id not in worker_attachment_ids(task)):
             raise ValueError("attachment_not_authorized")
     return bound_user_attachment(db, attachment_id, run.thread_id)
 
@@ -79,7 +80,7 @@ class ListThreadAttachmentsTool(BaseTool):
             allowed = None
             if run.task_id:
                 task = db.get(AgentTask, run.task_id)
-                allowed = worker_attachment_ids(task) if task is not None else []
+                allowed = [] if task is None else None if conversation_origin(task) else worker_attachment_ids(task)
             rows = visible_rows(
                 db,
                 db.query(Attachment)

@@ -33,7 +33,6 @@ class TaskPolicyEngine:
         trust: ToolTrustPolicy | None = None,
         workspace_root: str | None = None,
         canonical_source_root: str = "",
-        protected_workspace: bool = False,
     ) -> ActionPolicyDecision:
         if registration is None:
             return ActionPolicyDecision("block", "unknown_capability")
@@ -41,19 +40,27 @@ class TaskPolicyEngine:
         if issues:
             return ActionPolicyDecision("block", ";".join(issues))
         safety = registration.safety
+        if scope.read_only and safety.writes_external_world and capability_id not in SHELL_CAPABILITIES:
+            return ActionPolicyDecision("block", "task_scope_is_read_only")
         if safety.can_access_secret and not scope.allow_secrets:
             return ActionPolicyDecision("block", "secret_access_not_in_task_scope")
         if capability_id == "install_mcp_sandbox" and arguments.get("env_keys") and not scope.allow_secrets:
             return ActionPolicyDecision("block", "mcp_environment_access_not_in_task_scope")
-        if safety.uses_network and not scope.allow_network:
+        configured_connection = (
+            capability_id in {"publish_task_pr", "get_task_pr_status", "search_mcp", "install_mcp_sandbox", "manage_mcp_capability"}
+            or safety.definition_source == "remote_mcp"
+        )
+        if safety.uses_network and not (scope.allow_network or (scope.resolve_network and configured_connection)):
             return ActionPolicyDecision("block", "network_access_not_in_task_scope")
         if capability_id in SHELL_CAPABILITIES:
             command = str(arguments.get("command") or "")
             cwd = str(arguments.get("cwd") or "")
             remote = capability_id == "desktop_exec"
             if not cwd or not scope.allowed_roots:
-                return ActionPolicyDecision("block", "shell_requires_scoped_cwd")
+                return ActionPolicyDecision("block", "shell_requires_scoped_cwd", "execution_resource_missing")
             verdict = classify_shell_command(command, windows_shell=remote and bool(ntpath.splitdrive(cwd)[0]))
+            if scope.read_only and (not verdict.read_only or arguments.get("env") or arguments.get("background")):
+                return ActionPolicyDecision("block", "task_scope_is_read_only")
             if not remote and arguments.get("env") and (
                 not isinstance(arguments["env"], dict)
                 or any(key not in scope.env for key in arguments["env"])
@@ -71,8 +78,6 @@ class TaskPolicyEngine:
             if violations:
                 detail = ",".join(violations[:3])
                 return ActionPolicyDecision("block", f"shell_path_outside_task_scope:{detail}", "shell_path_outside_task_scope")
-            if protected_workspace and (remote or dynamic or not verdict.read_only or arguments.get("background") or arguments.get("env")):
-                return ActionPolicyDecision("block", "protected_workspace_shell_requires_read_only_command")
             if dynamic and (trust or ToolTrustPolicy()).mode != "full_trust":
                 return ActionPolicyDecision("approval", "shell_dynamic_path_requires_approval")
         if reason := (trust or ToolTrustPolicy()).approval_reason(registration, arguments):

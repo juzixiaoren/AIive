@@ -269,7 +269,7 @@ class TaskReadRepository:
             from aiive.forget.concurrency import acquire_forget_shared_lock
 
             acquire_forget_shared_lock(self.db)
-            query = query.with_for_update()
+            query = query.populate_existing().with_for_update()
         task = query.first()
         return task if task is not None and self.task_visible(task) else None
 

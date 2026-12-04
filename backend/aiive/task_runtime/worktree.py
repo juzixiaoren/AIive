@@ -58,9 +58,14 @@ class WorktreeIsolation:
     def path_for(cls, task_id: str, workspace_id: str = "backend") -> Path:
         from aiive.storage.data_paths import data_path
 
-        return data_path("task-worktrees", cls.storage_key(task_id, workspace_id))
+        from aiive.storage.data_paths import data_root
 
-    def _is_registered_worktree(self, destination: Path) -> bool:
+        directory = data_path("task-worktrees")
+        if directory != data_root() / "task-worktrees":
+            raise ValueError("managed_worktree_directory_is_aliased")
+        return directory / cls.storage_key(task_id, workspace_id)
+
+    def is_registered_worktree(self, destination: Path) -> bool:
         if not destination.is_dir():
             return False
         probe = run_git(["rev-parse", "--show-toplevel"], destination, check=False)
@@ -79,7 +84,7 @@ class WorktreeIsolation:
         destination = self.path_for(task_id, workspace_id)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
-            if self._is_registered_worktree(destination):
+            if self.is_registered_worktree(destination):
                 return destination
             raise RuntimeError("worktree_destination_conflict")
 
@@ -108,7 +113,7 @@ class WorktreeIsolation:
         destination = self.path_for(task_id, workspace_id)
         if not destination.exists():
             return
-        if not self._is_registered_worktree(destination):
+        if not self.is_registered_worktree(destination):
             raise ValueError("worktree_destination_conflict")
         flags = ["--force"] if force else []
         run_git(["worktree", "remove", *flags, str(destination)], self.repo_root, check=True)

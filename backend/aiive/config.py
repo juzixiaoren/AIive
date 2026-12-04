@@ -171,6 +171,7 @@ class Settings(BaseSettings):
     # shell_default_timeout_seconds / shell_max_timeout_seconds: 单次命令默认与最大超时。
     # shell_max_output_bytes: stdout / stderr 各自保留的最大字节数，超出截断。
     shell_bash_path: str = ""
+    aiive_task_local_roots: list[str] = Field(default_factory=list)
     shell_default_timeout_seconds: int = 60
     shell_max_timeout_seconds: int = 300
     shell_max_output_bytes: int = 65536
