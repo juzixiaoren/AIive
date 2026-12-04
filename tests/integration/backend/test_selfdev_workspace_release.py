@@ -281,19 +281,19 @@ for path in [protected, {str(active_file)!r}, {str(config)!r}, "alias", ".git"]:
     write = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('changed')"
     assert subprocess.run([sys.executable, "-c", write, path], capture_output=True).returncode != 0, path
 Path("alias").unlink()
-with Path("marker.txt").open("a") as stream:
+with Path("logs/marker.txt").open("a") as stream:
     stream.write("allowed\\n")
 """
 
     def steps():
         yield _call("read_file", path=str(protected))
-        yield _call("write_file", path="probe.py", content=probe)
-        yield _call("run_shell", command="python probe.py")
+        yield _call("write_file", path="logs/probe.py", content=probe)
+        yield _call("run_shell", command="python logs/probe.py")
         workspace = Path(task.task_state["workspaces"]["backend"]["path"])
-        if not (workspace / "marker.txt").exists():
+        if not (workspace / "logs/marker.txt").exists():
             yield ("task_finish", {"summary": "Shell isolation unavailable", "report_status": "partial"})
             return
-        yield _call("run_shell", command="python probe.py", cwd=str(source), background=True)
+        yield _call("run_shell", command="python logs/probe.py", cwd=str(source), background=True)
         latest = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence.desc())
         session_id = _result(db_session, latest.first())["session_id"]
         for _ in range(4):
@@ -320,10 +320,10 @@ with Path("marker.txt").open("a") as stream:
     if isolation_error(str(workspace), network=False):
         assert result["status"] == "partial"
         assert "candidate_shell_isolation_unavailable" in actions[2].error_message
-        assert not (workspace / "marker.txt").exists()
+        assert not (workspace / "logs/marker.txt").exists()
     else:
         assert result["status"] == "succeeded"
-        assert (workspace / "marker.txt").read_text(encoding="utf-8").splitlines() == ["allowed", "allowed"]
+        assert (workspace / "logs/marker.txt").read_text(encoding="utf-8").splitlines() == ["allowed", "allowed"]
     assert protected.read_text(encoding="utf-8") == "canonical"
     assert active_file.read_text(encoding="utf-8") == "active"
     assert config.read_bytes() == git_before
