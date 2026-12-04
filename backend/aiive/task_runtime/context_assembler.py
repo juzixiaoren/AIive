@@ -55,6 +55,8 @@ class TaskContextAssembler:
         """
         from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
         from aiive.task_runtime.continuation import continuation_context
+        from aiive.task_runtime.handoff import origin_context
+        from aiive.task_runtime.workspace import discover_project_resources
         reader = TaskReadRepository(self.db)
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
@@ -146,6 +148,14 @@ class TaskContextAssembler:
 
             desktop = [{**item, "node_id": task.target_node_id,
                         "online": desktop_connection_manager.is_connected(task.target_node_id)} for item in desktop]
+        if not desktop and (brief.get("scope") or {}).get("resolve_roots"):
+            from aiive.desktop.node_service import desktop_node_service
+            from aiive.task_runtime.workspace import effective_scope
+
+            node = desktop_node_service.resolve_task_node(self.db, task.thread_id, task.target_node_id)
+            if node is not None:
+                desktop = [{"node_id": node.id, "root": root, "access": "read_write"}
+                           for root in effective_scope(task, desktop=True, node_id=node.id).allowed_roots]
         from aiive.task_runtime.budget import COUNTERS, consumed
 
         return {
@@ -154,6 +164,8 @@ class TaskContextAssembler:
             "workspaces": list(backend_workspaces(task).values()),
             "action_batch_limit": (current_run.input_snapshot or {}).get("action_batch_limit") if current_run else None,
             "desktop_workspaces": desktop,
+            "conversation_origin": origin_context(self.db, task),
+            "project_resources": discover_project_resources(task),
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),

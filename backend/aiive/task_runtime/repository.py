@@ -196,7 +196,11 @@ class TaskRepository:
             raise ValueError("thread_not_found")
         if source_turn_record_id:
             from aiive.forget.durable_sources import references_visible
-            if not references_visible(self.db, {"turn_record": [source_turn_record_id]}):
+            from aiive.db.models import TurnRecord
+
+            source_turn = self.db.get(TurnRecord, source_turn_record_id)
+            if (source_turn is None or source_turn.thread_id != thread_id
+                    or not references_visible(self.db, {"turn_record": [source_turn_record_id]})):
                 raise ValueError("task_source_unavailable")
         from aiive.task_runtime.router import normalize_task_brief
         from aiive.task_runtime.workspace import WorkspaceManager
@@ -213,8 +217,13 @@ class TaskRepository:
             if any(item is None for item in selected):
                 raise ValueError("skill_not_found")
             brief.skill_ids = list(dict.fromkeys(item.skill_id for item in selected if item is not None))
-        if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network:
-            raise ValueError("publish_pr_requires_network_authorization")
+        if brief.scope.read_only and any(brief.initial_input.get(key) for key in
+                                         ("publish_pr_requested", "promote_requested", "rollback_requested")):
+            raise ValueError("release_conflicts_with_read_only_scope")
+        if brief.initial_input.get("publish_pr_requested") and brief.initial_input.get("promote_requested"):
+            raise ValueError("publish_pr_requires_merge_before_promotion")
+        if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network and not brief.scope.resolve_network:
+            raise ValueError("publish_pr_conflicts_with_offline_scope")
         budget = TaskBudget.for_new_task(budgets)
 
         task = AgentTask(
@@ -265,6 +274,9 @@ class TaskRepository:
         from aiive.task_runtime.handoff import bind_references
 
         bind_references(self.db, task, brief.handoff_context)
+        from aiive.task_runtime.handoff import bind_conversation_origin
+
+        bind_conversation_origin(self.db, task)
         self.db.flush()
         self.append_event(
             task.id,

@@ -154,8 +154,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     }
     recall = RecallConfig()
     tools: list[tuple[str, type[BaseTool], str, dict[str, Any], str, bool, bool]] = [
-        ("list_task_files", ListTaskFilesTool, "分页列出本任务成果或证据，使用 next_cursor 续页。",
+        ("list_task_files", ListTaskFilesTool, "分页列出本任务或来源会话中可见任务的成果和证据，使用 next_cursor 续页。",
          {"kind": {"type": "str", "enum": ["artifacts", "evidence"], "required": True},
+          "task_id": {"type": "str", "maxLength": 36},
           "cursor": {"type": "str", "maxLength": 512}, "limit": {"type": "int", "minimum": 1, "maximum": 10}}, "low", False, False),
         ("read_continuation_report", ReadContinuationReportTool, "按游标续读本次续作的原工作报告。",
          {"cursor": {"type": "str", "minLength": 1, "maxLength": 100, "required": True}}, "low", False, False),
@@ -215,7 +216,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                            "description": f"默认 {DEFAULT_WAIT_SECONDS} 秒；有新输出、结束或取消立即返回"},
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
-        ("read_file", ReadFileTool, "读取工作区文件、SHA256、字节数和 mtime_ns。行号从 1 开始，字节偏移从 0 开始。按返回的 next 字段续读。",
+        ("read_file", ReadFileTool, "按项目相对路径或绝对路径读取任务文件、SHA256、字节数和 mtime_ns。行号从 1 开始，字节偏移从 0 开始。按返回的 next 字段续读。",
          {"path": {"type": "str", "required": True}, "encoding": {"type": "str"},
           "start_line": {"type": "int", "minimum": 1}, "end_line": {"type": "int", "minimum": 1},
           "char_offset": {"type": "int", "minimum": 0}, "byte_offset": {"type": "int", "minimum": 0},
@@ -225,7 +226,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"path": {"type": "str", "required": True}, "old_text": {"type": "str", "minLength": 1, "required": True},
           "new_text": {"type": "str", "required": True}, "expected_sha256": {"type": "str"}, "encoding": {"type": "str"}},
          "medium", True, False),
-        ("write_file", WriteFileTool, "创建或完整写入工作区文件。",
+        ("write_file", WriteFileTool, "创建或完整写入任务文件。AIive 源码路径映射到任务候选。",
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
         ("apply_patch", ApplyPatchTool, "在工作区应用标准 Unified Diff，支持创建、编辑、重命名和删除。",
@@ -439,7 +440,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("get_runtime_identity", RuntimeIdentityTool, "查询运行版本、实际代码与 Prompt 路径、Prompt 审计指纹、活动槽位及重启状态。", {}, "low", False, False),
         ("get_promotion_status", PromotionStatusTool, "读取本任务晋升 Action 的实际启动、观察、成功或回滚结果。",
          {"action_id": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
-        ("publish_task_pr", PublishTaskPrTool, "将本任务已验证的代码提交到 GitHub 草稿 PR；重复发布更新同一个 PR。",
+        ("publish_task_pr", PublishTaskPrTool, "按任务中的发布意图，将最新验证的候选通过已配置的 GitHub Publisher 提交草稿 PR。",
          {"workspace_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "required": True},
           "expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新 PR 时传上次发布的 head"}},
          "high", True, False),

@@ -30,7 +30,7 @@ npm 使用偏移量，每个来源都有页数预算。以 `sources` 为准。`p
 只有不支持的候选和无候选。`not_requested` 表示该来源未查询。
 HTTP 客户端可传 `include_statistics=true` 读取同样的统计。
 
-第三方安装需要审批，使用搜索结果中的候选名、固定版本和 `candidate_descriptor_hash`。
+Standard 和 Partial Trust 下第三方安装需要审批。Full Trust 下直接按工具规则校验。各模式均使用搜索结果中的候选名、固定版本和 `candidate_descriptor_hash`。
 官方 Registry 候选另传搜索结果中的 `registry_version`（服务器版本）。`version`（npm 包版本）和
 `registry_version` 由不同字段校验。工具定义和服务端会按候选前缀检查必填身份字段。安装时重新解析来源，
 验证 npm 发布身份、tarball URL 和 SHA-512，并核对 Registry 声明的 SHA-256（如果有）。

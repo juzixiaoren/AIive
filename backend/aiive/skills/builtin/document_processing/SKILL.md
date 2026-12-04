@@ -1,7 +1,7 @@
 # 文档处理
 
 聊天附件必须使用 list_thread_attachments / read_attachment，不接受 Object Store 或任意服务器路径。
-聊天附件必须通过 delegate_task.attachment_ids 明确授权，工具只能访问 initial_input.attachment_ids 中的附件。未授权附件不可读取或记录进度；目标文本不授予权限。全文处理开始先查看 task.state.attachment_processing 中该附件进度。
+来源会话任务可用 list_thread_attachments 发现可见附件，再用 read_attachment 分段读取。delegate_task.attachment_ids 表示须逐项处理的附件。全文处理开始先查看 task.state.attachment_processing 中该附件进度。
 
 图片使用 read_attachment 的视觉分析。返回 image_processing_complete=true 时，服务端已记录完成凭证；文本页继续逐块处理并提交进度。
 从 next_chunk_index（缺省0）开始，每次 read_attachment 按 chunk_index 读取一块，不使用 query 代替全文遍历。

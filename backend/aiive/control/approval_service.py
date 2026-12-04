@@ -5,9 +5,11 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aiive.control.capability_broker import CapabilityBroker
+from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentTask, ApprovalRequest
 from aiive.task_runtime.repository import TaskRepository, canonical_json, utcnow
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
@@ -91,10 +93,11 @@ class TaskApprovalService:
         return approval
 
     def decide(self, approval_id: str, decision: str) -> dict[str, Any]:
-        approval = self.db.query(ApprovalRequest).filter(
-            ApprovalRequest.id == approval_id,
-            ApprovalRequest.task_id.is_not(None),
-        ).with_for_update().one_or_none()
+        owner = self.db.scalar(select(ApprovalRequest.task_id).where(ApprovalRequest.id == approval_id))
+        if owner is None:
+            raise ValueError("task_approval_not_found")
+        task = self.repo.get_task(owner, for_update=True)
+        approval = self.db.query(ApprovalRequest).filter_by(id=approval_id).populate_existing().with_for_update().one_or_none()
         if approval is None:
             raise ValueError("task_approval_not_found")
         if approval.status != "pending":
@@ -102,7 +105,6 @@ class TaskApprovalService:
             if approval.status == expected:
                 return self._payload(approval, idempotent=True)
             raise ValueError(f"approval_already_{approval.status}")
-        task = self.repo.get_task(str(approval.task_id), for_update=True)
         action = self.db.get(AgentAction, approval.action_id)
         if task is None or action is None:
             raise ValueError("approval_owner_missing")
@@ -195,19 +197,74 @@ class TaskApprovalService:
         self.db.flush()
         return self._payload(approval, idempotent=False)
 
+    def wake_for_full_trust(self, *, limit: int = 100) -> int:
+        """Queue only undispatched actions. Approval stays pending until dispatch intent."""
+        if ToolTrustPolicy.load(self.db).mode != "full_trust":
+            return 0
+        now = utcnow()
+        candidates = self.db.scalars(select(AgentTask.id).join(
+            ApprovalRequest, ApprovalRequest.task_id == AgentTask.id,
+        ).where(
+            AgentTask.status == TaskStatus.BLOCKED_APPROVAL.value,
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.expires_at > now,
+        ).order_by(AgentTask.id).limit(limit)).all()
+        count = 0
+        for task_id in candidates:
+            task = self.repo.get_task(task_id, for_update=True)
+            if task is None or task.status != TaskStatus.BLOCKED_APPROVAL.value or not _goal_allows_approval(task):
+                continue
+            if ToolTrustPolicy.load(self.db).mode != "full_trust":
+                break
+            pending = self.db.query(ApprovalRequest).filter_by(task_id=task.id, status="pending").filter(
+                ApprovalRequest.expires_at > now,
+            ).order_by(ApprovalRequest.created_at).first()
+            action = self.db.get(AgentAction, pending.action_id) if pending is not None else None
+            if action is None or action.status != ActionStatus.AWAITING_APPROVAL.value or action.execution_token:
+                continue
+            self.repo.transition_action(action, ActionStatus.READY.value)
+            self.repo.transition_task(task, TaskStatus.QUEUED.value)
+            self.repo.enqueue_run(task, trigger="tool_trust_changed")
+            self.repo.append_event(task.id, "approval_recheck_queued", {"action_id": action.id})
+            self.repo.checkpoint(task.id, reason="approval_recheck_queued", pending_action_refs=[action.id])
+            count += 1
+        return count
+
+    def pending(self, *, approval_id: str | None = None, action_id: str | None = None) -> ApprovalRequest | None:
+        query = self.db.query(ApprovalRequest).filter_by(status="pending")
+        query = query.filter_by(id=approval_id) if approval_id is not None else query.filter_by(action_id=action_id)
+        return query.populate_existing().with_for_update().one_or_none()
+
+    def close_at_dispatch(self, task: AgentTask, action: AgentAction, approval: ApprovalRequest, *,
+                          trust: ToolTrustPolicy, error: str = "") -> None:
+        now = utcnow()
+        approval.status = "failed" if error else "succeeded"
+        approval.decision = "policy"
+        approval.decided_at = now
+        approval.completed_at = now
+        approval.error_message = error or None
+        approval.execution_result = {"authorization": "policy", "mode": trust.mode, "action_id": action.id}
+        self.repo.append_event(task.id, "approval_invalidated" if error else "approval_bypassed",
+                               {"action_id": action.id, "approval_id": approval.id, "mode": trust.mode, "error": error},
+                               visibility="conversation")
+
     def expire_due(self, *, now: datetime | None = None, limit: int = 100) -> int:
         """确定性回收过期审批，避免 Task 永久停在 blocked_approval。"""
         now = now or utcnow()
-        approvals = self.db.query(ApprovalRequest).filter(
+        due = self.db.execute(select(ApprovalRequest.id, ApprovalRequest.task_id).where(
             ApprovalRequest.task_id.is_not(None),
             ApprovalRequest.status == "pending",
-            ApprovalRequest.expires_at.is_not(None),
             ApprovalRequest.expires_at <= now,
-        ).order_by(ApprovalRequest.expires_at.asc()).limit(limit).with_for_update(skip_locked=True).all()
+        ).order_by(ApprovalRequest.task_id, ApprovalRequest.id).limit(limit)).all()
         expired = 0
-        for approval in approvals:
-            task = self.repo.get_task(str(approval.task_id), for_update=True)
+        for approval_id, task_id in due:
+            task = self.repo.get_task(str(task_id), for_update=True)
+            approval = self.pending(approval_id=approval_id)
+            if approval is None:
+                continue
             action = self.db.get(AgentAction, approval.action_id)
+            if task is not None and task.status in {"queued", "running"} and action is not None and action.status == ActionStatus.READY.value:
+                continue
             if task is not None and not _goal_allows_approval(task):
                 continue
             if (

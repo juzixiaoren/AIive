@@ -127,6 +127,9 @@ class TaskScopeModel(BaseModel):
     allow_secrets: bool = False
     env: dict[str, str | None] = Field(default_factory=dict)
     capability_policy: Literal["unified", "restricted"] = "unified"
+    read_only: bool = False
+    resolve_roots: bool = False
+    resolve_network: bool = False
 
 
 WorkspaceId = Annotated[str, Field(min_length=1, max_length=36, pattern=r"^[a-z0-9][a-z0-9-]*$")]
@@ -281,7 +284,7 @@ class ActionProposal(BaseModel):
 
     decision: Literal[
         "action", "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
-        "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history",
+        "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history", "find_sources",
     ]
     capability_id: str = ""
     descriptor_hash: str = ""
@@ -306,6 +309,7 @@ class ActionProposal(BaseModel):
     unresolved: list[ReportNote] = Field(default_factory=list, max_length=16)
     verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=192)
     skill_id: str = Field(default="", max_length=128)
+    source_kind: Literal["message", "task"] = "message"
     handoff_update: HandoffContext | None = None
     reference_id: str = Field(default="", max_length=36)
     after_sequence: int = Field(default=0, ge=0)

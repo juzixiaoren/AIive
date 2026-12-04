@@ -51,6 +51,9 @@ class TaskScope:
     # 真实约束（路径根、域名、密钥、节点可用性、策略/审批）仍然生效。
     # restricted：调用方显式给出 allowed_capabilities，作为授权白名单强制执行。
     capability_policy: str = "restricted"
+    read_only: bool = False
+    resolve_roots: bool = False
+    resolve_network: bool = False
 
     @classmethod
     def from_brief(cls, brief: dict[str, Any]) -> "TaskScope":
@@ -65,6 +68,9 @@ class TaskScope:
             allow_secrets=bool(raw.get("allow_secrets", False)),
             env=dict(raw.get("env") or {}),
             capability_policy=policy if policy in {"unified", "restricted"} else "restricted",
+            read_only=raw.get("read_only") is True,
+            resolve_roots=raw.get("resolve_roots") is True,
+            resolve_network=raw.get("resolve_network") is True,
         )
 
     def allows_capability(self, capability_id: str) -> bool:

@@ -69,6 +69,7 @@ def compile_agent(
     })
     graph.add_conditional_edges("validate_tools", after_validation, {
         "tools": "tools", "assistant": boundary, "validation_abort": "validation_abort",
+        "confirm": "confirm", "finalize": END,
     })
     graph.add_edge("tools", boundary)
     graph.add_edge("confirm", END)

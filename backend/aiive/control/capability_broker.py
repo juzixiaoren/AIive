@@ -36,7 +36,7 @@ SELFDEV_HEARTBEAT_SECONDS = 30
 WORKSPACE_TOOLS = frozenset({"read_file", "edit_file", "write_file", "apply_patch", "shell_session"})
 PROTECTED_SOURCE_TOOLS = frozenset({
     "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
-    "promote_slot", "rollback_slot", "publish_task_pr", "get_task_pr_status",
+    "promote_slot", "publish_task_pr", "get_task_pr_status",
 })
 
 @dataclass(frozen=True)
@@ -143,6 +143,10 @@ class CapabilityBroker:
         available = available if available is not None else self.available_registry(task)
         registration = available.get(capability_id)
         if registration is None:
+            if capability_id.startswith("desktop_"):
+                return PreparedCapability(None, ActionPolicyDecision(
+                    "block", "desktop_node_or_capability_unavailable", "execution_resource_missing",
+                ))
             reason = "capability_disabled" if self._is_disabled(capability_id=capability_id) else "unknown_capability"
             return PreparedCapability(None, ActionPolicyDecision("block", reason))
         if isinstance(registration, MCPTool) and self.db.query(Capability.id).filter(
@@ -155,7 +159,7 @@ class CapabilityBroker:
         if desktop and workspace_id is not None:
             return PreparedCapability(registration, ActionPolicyDecision("block", "backend_workspace_not_valid_for_desktop"))
         workspaces = backend_workspaces(task)
-        placement_tools = WORKSPACE_TOOLS | {"run_shell"}
+        placement_tools = WORKSPACE_TOOLS | {"run_shell", "read_text_file"}
         if not desktop and workspace_id is None:
             if capability_id in PROTECTED_SOURCE_TOOLS:
                 protected = protected_workspace(task)
@@ -168,9 +172,19 @@ class CapabilityBroker:
                 except (ValueError, OSError):
                     return PreparedCapability(registration, ActionPolicyDecision("block", "shell_session_not_found"))
             elif capability_id in placement_tools:
-                if len(workspaces) > 1:
+                operands = [Path(value).expanduser().resolve() for name, value in arguments.items()
+                            if name in registration.definition.path_parameters and isinstance(value, str)
+                            and Path(value).expanduser().is_absolute()]
+                matches = [identity for identity, item in workspaces.items()
+                           if operands and all(any(path.is_relative_to(Path(root)) for root in
+                                                  (item.get("path"), item.get("request_root")) if root)
+                                               for path in operands)]
+                if len(matches) == 1:
+                    workspace_id = matches[0]
+                elif len(workspaces) == 1:
+                    workspace_id = next(iter(workspaces))
+                elif workspaces:
                     return PreparedCapability(registration, ActionPolicyDecision("block", "workspace_id_required"))
-                workspace_id = next(iter(workspaces), None)
             else:
                 operands = [Path(value).expanduser().resolve() for name, value in arguments.items()
                             if name in registration.definition.path_parameters and isinstance(value, str) and Path(value).expanduser().is_absolute()]
@@ -184,10 +198,13 @@ class CapabilityBroker:
                 elif len(matches) > 1:
                     return PreparedCapability(registration, ActionPolicyDecision("block", "multiple_workspace_operands"))
         workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
-        scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id)
+        scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id, node_id=registration.executor_node_id)
         if workspace_id is not None and not scope.allowed_roots:
-            return PreparedCapability(registration, ActionPolicyDecision("block", "task_workspace_unavailable"),
-                                      workspace_id=workspace_id)
+            reason = workspace.get("error")
+            return PreparedCapability(registration, ActionPolicyDecision(
+                "block", f"task_workspace_unavailable:{reason}" if reason else "task_workspace_unavailable",
+                "execution_resource_missing",
+            ), workspace_id=workspace_id)
         if capability_id == "manage_mcp_capability" and arguments.get("action") in {"verify", "enable"}:
             managed = self.db.query(Capability).filter_by(capability_id=arguments.get("capability_id")).one_or_none()
             if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
@@ -195,13 +212,27 @@ class CapabilityBroker:
         protected = bool(workspace.get("protected_source"))
         workspace_root = workspace.get("path") if capability_id in placement_tools else None
         if capability_id in WORKSPACE_TOOLS and not workspace_root:
-            return PreparedCapability(registration, ActionPolicyDecision("block", "task_workspace_required"))
+            return PreparedCapability(registration, ActionPolicyDecision(
+                "block", "task_workspace_required: select an authorized directory or discovered project",
+                "execution_resource_missing",
+            ))
         if capability_id in PROTECTED_SOURCE_TOOLS and (
             not protected or workspace.get("isolation") != "git_worktree" or workspace.get("path") not in scope.allowed_roots
         ):
-            return PreparedCapability(registration, ActionPolicyDecision("block", "protected_source_workspace_required"))
+            return PreparedCapability(registration, ActionPolicyDecision(
+                "block", "protected_source_workspace_required", "execution_resource_missing",
+            ))
         try:
-            resolved = self.resolve_arguments(scope, workspace_root, registration, capability_id, arguments)
+            logical = dict(arguments)
+            if protected and workspace_root:
+                canonical = Path(workspace["source_repository"])
+                for key in registration.definition.path_parameters:
+                    value = logical.get(key)
+                    if isinstance(value, str) and Path(value).is_absolute():
+                        path = Path(value).resolve()
+                        if path.is_relative_to(canonical) and not path.is_relative_to(Path(workspace_root)):
+                            logical[key] = str(path.relative_to(canonical))
+            resolved = self.resolve_arguments(scope, workspace_root, registration, capability_id, logical)
         except (ValueError, OSError, RuntimeError) as exc:
             return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)), workspace_id=workspace_id)
         lifecycle_block = self._lifecycle_block(task, registration, capability_id, resolved, workspace, workspace_id)
@@ -220,7 +251,6 @@ class CapabilityBroker:
             decision=self.policy.decide(
                 registration, scope, capability_id, resolved, trust=trust or ToolTrustPolicy.load(self.db),
                 workspace_root=workspace_root, canonical_source_root=workspace.get("source_repository") or "",
-                protected_workspace=bool(protected and workspace_root),
             ),
             workspace_arguments=resolved, workspace_id=workspace_id,
         )
@@ -245,7 +275,7 @@ class CapabilityBroker:
             from aiive.tools.shell_policy import scoped_shell_cwd
 
             return {**arguments, "cwd": scoped_shell_cwd(workspace, arguments.get("cwd") or ".", scope.allowed_roots)}
-        if workspace and capability_id in WORKSPACE_TOOLS:
+        if workspace and capability_id in WORKSPACE_TOOLS | {"read_text_file"}:
             return self.workspace_arguments(workspace, registration.definition.path_parameters, arguments)
         return {
             key: str(Path(value).expanduser().resolve()) if key in registration.definition.path_parameters and isinstance(value, str) and value
@@ -310,7 +340,7 @@ class CapabilityBroker:
         from aiive.tools.shell_policy import SHELL_CAPABILITIES, classify_shell_command, shell_path_violations
 
         remote = registration.executor_kind == "desktop_node"
-        if not remote and capability_id in SHELL_CAPABILITIES:
+        if not remote and capability_id in SHELL_CAPABILITIES and not workspace.get("protected_source"):
             command = str(arguments.get("command") or "")
             cwd = str(arguments.get("cwd") or "")
             verdict = classify_shell_command(command)
@@ -337,6 +367,16 @@ class CapabilityBroker:
                     protected_repository(root) for root in (path, *path.parents)
                 ):
                     return "protected_source_requires_candidate_tools"
+        initial = (task.task_brief or {}).get("initial_input") or {}
+        if capability_id == "publish_task_pr" and not initial.get("publish_pr_requested"):
+            return "publication_not_requested"
+        promotes = capability_id == "promote_slot" or (
+            capability_id == "run_selfdev_repair" and arguments.get("promote") is True
+        )
+        if promotes and not initial.get("promote_requested"):
+            return "promotion_not_requested"
+        if capability_id == "rollback_slot" and not initial.get("rollback_requested"):
+            return "rollback_not_requested"
         if capability_id in {"publish_task_pr", "promote_slot"}:
             from aiive.task_runtime.workspace import verified_workspace_hash
             from aiive.task_runtime.verification import verified_delivery
@@ -454,21 +494,30 @@ class CapabilityBroker:
                     "error": "capability_disabled",
                     "error_type": "capability_disabled",
                 }
-            return {"ok": False, "error": "capability_unavailable", "error_type": "unknown_tool"}
+            return {"ok": False, "error": prepared.decision.reason,
+                    "error_type": prepared.decision.error_code or "unknown_tool"}
         if registration.executor_kind == "desktop_node" and registration.executor_node_id != action.target_node_id:
             return {"ok": False, "error": "desktop_node_changed", "error_type": "descriptor_changed"}
         if registration.safety.descriptor_hash != action.descriptor_hash:
             return {"ok": False, "error": "descriptor_changed", "error_type": "descriptor_changed"}
         if prepared.decision.outcome == "block" or (
-            (prepared.decision.outcome == "approval" or action.requires_approval) and not self.has_approval(action)
+            prepared.decision.outcome == "approval" and not self.has_approval(action)
         ):
             return {"ok": False, "error": prepared.decision.reason, "error_type": "policy_denied",
                     "error_code": prepared.decision.error_code}
         workspace = self.workspace_context(task, prepared.workspace_id)
         arguments = action.arguments or {}
-        scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node", workspace_id=prepared.workspace_id)
-        if prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source") and action.capability_id == "run_shell":
+        scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node",
+                                workspace_id=prepared.workspace_id, node_id=registration.executor_node_id)
+        if action.capability_id == "run_selfdev_repair":
+            workspace["workspace_validation_network"] = scope.allow_network
+        if action.capability_id == "run_shell" and prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source"):
             workspace["workspace_env"] = {}
+            workspace["isolate_shell"] = True
+            workspace["isolated_shell_network"] = scope.allow_network
+            workspace["isolated_shell_read_only"] = (
+                scope.read_only or local_workspace(task, prepared.workspace_id).get("access") == "read_only"
+            )
         resource_arguments = prepared.workspace_arguments if prepared.workspace_arguments is not None else arguments
         issues = self.validate_preconditions(action, prepared)
         if issues:
@@ -522,8 +571,7 @@ class CapabilityBroker:
 
             result = ToolExecutor(registry).execute(
                 action.capability_id,
-                arguments if registration.executor_kind == "desktop_node" or action.capability_id in WORKSPACE_TOOLS
-                else resource_arguments,
+                arguments if registration.executor_kind == "desktop_node" else resource_arguments,
                 "task_runtime",
                 RunContext(thread_id=task.thread_id, trace_id=task.id, source="task_runtime",
                            task_id=task.id, agent_run_id=run.id, action_id=action.id,

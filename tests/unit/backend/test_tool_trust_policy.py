@@ -79,6 +79,12 @@ def test_standard_matrix_shared_by_main_and_worker(registry, tmp_path, name, arg
 def test_full_trust_exempts_every_registered_tool(registry):
     full = ToolTrustPolicy(mode="full_trust")
     assert all(full.approval_reason(tool, {}) is None for tool in registry.registrations())
+    installer = registry.get("install_mcp_sandbox")
+    for prefix in ("npm:", "registry:", "github:"):
+        args = {"candidate_name": prefix + "fixture"}
+        assert full.approval_reason(installer, args) is None
+        partial = ToolTrustPolicy(mode="partial_trust", approval_exempt_capabilities={ToolIdentity.from_tool(installer)})
+        assert partial.approval_reason(installer, args) == "mcp_third_party_install_requires_approval"
     assert check_tool_calls([{"name": "missing"}], registry, trust=full).action is PolicyAction.BLOCK
 
 

@@ -28,5 +28,5 @@ def excluded_source_path(relative: PurePosixPath, *, directory: bool = False) ->
     name = relative.name.lower()
     return (
         name in EXCLUDED_FILES or name == ".git" or name.endswith(EXCLUDED_SUFFIXES)
-        or (name.startswith(".env") and name != ".env.example")
+        or (name.startswith(".env") and not name.endswith(".example"))
     )

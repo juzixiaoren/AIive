@@ -297,21 +297,25 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
     shutil.copytree(prompts, repo / prompts, ignore=shutil.ignore_patterns("__pycache__"))
     git(repo, "add", ".")
     git(repo, "commit", "-m", "prompt registry")
+    from aiive.tools import shell_isolation
+
+    monkeypatch.setattr(shell_isolation, "isolation_error", lambda *args, **kwargs: None)
     monkeypatch.setattr(TargetedTestRunner, "run_for_changed_files", lambda self, files: {"ok": True})
     from types import SimpleNamespace
-    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda root: SimpleNamespace(ok=True, to_summary=lambda: {"ok": True}))
+    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda root, **kwargs: SimpleNamespace(ok=True, to_summary=lambda: {"ok": True}))
     ToolTrustPolicy.save(db_session, "full_trust", None)
     thread = Thread(title="CI repair")
     db_session.add(thread)
     db_session.flush()
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Submit a tested PR.",
-        task_brief={"scope": {"allow_network": True, "allowed_roots": [str(repo)]},
+        task_brief={"scope": {"allowed_roots": [str(repo)]},
                     "workspace_requests": [{"resource": "git_repository", "root": str(repo),
                                             "isolation": "git_worktree", "access": "read_write"}],
                     "initial_input": {"publish_pr_requested": True}},
         budgets={"max_model_calls": 28}, enqueue=False)
     task_id = task.id
+    assert task.task_brief["scope"]["allow_network"] is False
     trees = []
     def request(method, url, **kwargs):
         assert url == f"http://publisher/tasks/{task_id}/pr"

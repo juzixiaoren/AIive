@@ -17,6 +17,8 @@ from aiive.core.llm_client import LLMClientError
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker, PreparedCapability
 from aiive.control.tool_trust import ToolTrustPolicy
+from aiive.control.scope import TaskScope
+from aiive.core.message_time import as_utc
 from aiive.db.models import AgentAction, AgentRun, AgentTask, TaskArtifact, TaskEvidence
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
 from aiive.task_runtime.budget import change_model_calls, consumed, deadline_exceeded, model_budget_issue, open_window, record_tokens
@@ -118,7 +120,10 @@ class PersistentTaskRuntime:
         if {"budget_pause", "execution_pause"} & (task.task_state or {}).keys():
             task.task_state = {k: v for k, v in task.task_state.items() if k not in {"budget_pause", "execution_pause"}}
             task.wake_at = None
-        WorkspaceManager(self.db).ensure(task, run.id)
+        locked = self.repo.get_task(task.id, for_update=True)
+        if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
+            raise TaskNotRunnableError("workspace_request_owner_changed")
+        WorkspaceManager(self.db).ensure(locked, run.id)
         self.db.commit()
         budget = TaskBudget.from_stored(task.budgets)
 
@@ -342,7 +347,7 @@ class PersistentTaskRuntime:
                 completed_cycles += 1
                 return {"next_node": "prepare"}
 
-            if proposal.decision in {"search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message", "update_plan", "read_history"}:
+            if proposal.decision in {"search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message", "update_plan", "read_history", "find_sources"}:
                 self._context_decision(task, run, proposal)
                 completed_cycles += 1
                 return {"next_node": "prepare"}
@@ -455,6 +460,21 @@ class PersistentTaskRuntime:
         seen: set[str] = set()
         blocked = 0
         for proposal in proposals:
+            from aiive.control.capability_broker import PROTECTED_SOURCE_TOOLS, WORKSPACE_TOOLS
+
+            tool = fresh.get(proposal.capability_id)
+            initial_scope = TaskScope.from_brief(task.task_brief or {})
+            if (tool is not None and tool.executor_kind != "desktop_node"
+                    and initial_scope.allows_capability(proposal.capability_id)
+                    and (not proposal.descriptor_hash or proposal.descriptor_hash == tool.safety.descriptor_hash)
+                    and validate_tool_params(tool, proposal.arguments).ok
+                    and proposal.capability_id in WORKSPACE_TOOLS | PROTECTED_SOURCE_TOOLS | {"run_shell", "read_text_file"}):
+                paths = [value for key, value in proposal.arguments.items()
+                         if key in tool.definition.path_parameters and isinstance(value, str) and value]
+                WorkspaceManager(self.db).resolve_for_action(
+                    task, run.id, workspace_id=proposal.workspace_id,
+                    project_operation=proposal.capability_id in PROTECTED_SOURCE_TOOLS, path_arguments=paths,
+                )
             prepared = broker.prepare(task, proposal.capability_id, proposal.arguments, available=fresh,
                                       trust=trust, workspace_id=proposal.workspace_id)
             registration = prepared.registration
@@ -496,6 +516,7 @@ class PersistentTaskRuntime:
             elif block_reason is not None:
                 outcome = (
                     "definition_changed" if stale else
+                    "execution_resource_missing" if prepared.decision.error_code == "execution_resource_missing" else
                     "capability_unavailable" if block_reason in {"unknown_capability", "capability_disabled"}
                     else "invalid_tool_arguments" if block_reason == "invalid_tool_arguments" else "policy_denied"
                 )
@@ -569,7 +590,7 @@ class PersistentTaskRuntime:
 
     def _context_decision(self, task: AgentTask, run: AgentRun, proposal: ActionProposal) -> None:
         from aiive.skills.catalog import SkillService, selected_skill_ids
-        from aiive.task_runtime.handoff import bind_references, declared_reference, visible_message
+        from aiive.task_runtime.handoff import bind_references, conversation_origin, declared_reference, find_sources, visible_message
         from aiive.task_runtime.schemas import HandoffReference
 
         state = dict(task.task_state or {})
@@ -604,11 +625,20 @@ class PersistentTaskRuntime:
                     for row in page
                 ]
                 payload["next_sequence"] = page[-1].sequence if len(rows) > len(page) else None
+            elif proposal.decision == "find_sources":
+                payload.update(find_sources(self.db, task, kind=proposal.source_kind, query=proposal.query, offset=proposal.offset))
             elif proposal.decision == "read_handoff_message":
+                from aiive.forget.concurrency import acquire_forget_shared_lock
+                from aiive.forget.durable_sources import persist_sources
+
+                acquire_forget_shared_lock(self.db)
+
                 reference = HandoffReference(kind="message", id=proposal.reference_id)
-                event = visible_message(self.db, task, reference) if declared_reference(task, "message", reference.id) else None
+                authorized = conversation_origin(task) or declared_reference(task, "message", reference.id)
+                event = visible_message(self.db, task, reference) if authorized else None
                 if event is None:
                     raise ValueError("handoff_message_unavailable")
+                persist_sources(self.db, "agent_task", task.id, {"event_ids": [event.id]})
                 content = str(event.payload.get("content") or "")
                 end = proposal.offset + 2000
                 payload.update(reference_id=reference.id, content=content[proposal.offset:end],
@@ -956,6 +986,12 @@ class PersistentTaskRuntime:
                                   workspace_id=action.workspace_id)
         path_parameters = prepared.registration.definition.path_parameters if prepared.registration else ()
         issues = broker.validate_preconditions(action, prepared)
+        approvals = TaskApprovalService(self.db)
+        pending = approvals.pending(action_id=action.id) if action.requires_approval else None
+        if pending and pending.expires_at and as_utc(pending.expires_at) <= utcnow():
+            issues.append("approval_expired")
+        if pending and issues:
+            approvals.close_at_dispatch(task, action, pending, trust=trust, error=";".join(issues))
         if issues:
             self._record_action_failure(task, action, "precondition_failed", ";".join(issues),
                                         arguments=prepared.workspace_arguments, path_parameters=path_parameters)
@@ -966,7 +1002,7 @@ class PersistentTaskRuntime:
             self.db.commit()
             return "continue"
         if (
-            (prepared.decision.outcome == "approval" or (action.requires_approval and prepared.decision.outcome == "allow"))
+            prepared.decision.outcome == "approval"
             and prepared.registration is not None
             and prepared.registration.safety.descriptor_hash == action.descriptor_hash
             and not broker.has_approval(action)
@@ -974,6 +1010,10 @@ class PersistentTaskRuntime:
             return self._request_approval(task, run, action, token_usage=token_usage, model=model)
         if issue := self._action_execution_issue(task, TaskBudget.from_stored(task.budgets)):
             return self._stop_for_budget(task, run, issue)
+        if pending is not None:
+            error = "" if (prepared.decision.outcome == "allow" and prepared.registration is not None
+                           and prepared.registration.safety.descriptor_hash == action.descriptor_hash) else "approval_invalidated"
+            approvals.close_at_dispatch(task, action, pending, trust=trust, error=error)
         action.execution_run_id = run.id
         action.execution_token = str(uuid.uuid4())
         self.repo.transition_action(action, ActionStatus.DISPATCHED.value)

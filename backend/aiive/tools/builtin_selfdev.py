@@ -131,7 +131,8 @@ class RunSelfdevRepairTool(BaseTool):
             # Clear sessions left by older Workers before staging a candidate.
             if cancel_task_sessions(ctx.task_id):
                 return {"ok": False, "error": "legacy_shell_sessions_cancelling"}
-            result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files)
+            result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files,
+                                       allow_network=ctx.workspace_validation_network)
             if result.get("ok") and promote:
                 result["promotion"] = _promote_slot(ctx.task_id)
                 result["ok"] = result["promotion"].get("ok", False)
@@ -155,7 +156,7 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
     if not task_id or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", task_id):
         return {"ok": False, "error": "selfdev_task_required"}
     if not url or not secret:
-        return {"ok": False, "error": "github_publisher_not_configured"}
+        return {"ok": False, "error": "github_publisher_not_configured", "error_type": "execution_resource_missing"}
     if payload is not None:
         from aiive.task_runtime.workspace import verified_workspace_hash
 
@@ -172,7 +173,7 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
         if payload is not None:
             return {"ok": False, "error": "github_publication_unknown", "error_type": "execution_unknown",
                     "side_effect_started": True, "outcome_known": False}
-        return {"ok": False, "error": "github_publisher_unavailable"}
+        return {"ok": False, "error": "github_publisher_unavailable", "error_type": "execution_resource_missing"}
 
 
 class PublishTaskPrTool(BaseTool):

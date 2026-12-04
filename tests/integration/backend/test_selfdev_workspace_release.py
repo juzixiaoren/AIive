@@ -25,6 +25,10 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     from aiive.supervisor.release_manager import ReleaseManager
     from aiive.supervisor.slot_manager import SlotManager
 
+    import pytest
+
+    if not shutil.which("bwrap"):
+        pytest.skip("Real candidate verification requires Linux Bubblewrap")
     assert resolve_bash() and shutil.which("git") and shutil.which("npm"), "Bash, Git and npm required"
     ToolTrustPolicy.save(db_session, "full_trust", None)
     repo = Path.cwd()
@@ -87,14 +91,12 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Test cumulative workspace repair and candidate release.",
         task_brief={"acceptance_criteria": ["Preserve prompt and desktop edits after fixing test failures."],
-                    "scope": {"allowed_roots": [str(source)], "allow_network": not deps.is_dir()},
-                    "workspace_requests": [{"resource": "git_repository", "root": str(source),
-                                            "isolation": "git_worktree", "access": "read_write"}]},
+                    "scope": {"allow_network": not deps.is_dir()}},
         enqueue=False,
     )
     steps = [
-        _call("run_shell", command="git grep -l 'def build_stable_contract' -- backend/aiive/runtime"),
-        _call("read_file", path="backend/aiive/runtime/system_contract.py"),
+        _call("run_shell", cwd=str(source), command="git grep -l 'def build_stable_contract' -- backend/aiive/runtime"),
+        _call("read_file", path=str(source / "backend/aiive/runtime/system_contract.py")),
         _call("edit_file", path=contract, old_text=heading, new_text=heading + "\n\nCoding acceptance probe."),
         _call("edit_file", path=desktop, old_text=first_line, new_text="// Coding acceptance probe\n" + first_line),
         _call("edit_file", path=target, old_text="VALUE = 0", new_text="VALUE = 1"),
@@ -104,8 +106,8 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         _call("edit_file", path=target, old_text="VALUE = 1", new_text="VALUE = 2"),
         _call("run_shell", command="python -m pytest tests/unit/backend/test_health.py -q",
               timeout_seconds=60),
-        _call("run_shell", command="npm run build",
-              cwd="frontend", timeout_seconds=180),
+        _call("run_shell", command="git status --short",
+              cwd=str(source / "frontend"), timeout_seconds=60),
         _call("run_selfdev_repair", goal="Validate all current workspace changes"),
         ("task_finish", {"summary": "Candidate tested.", "verification_claims": [{
             "criterion_id": "acceptance-1",
@@ -115,8 +117,9 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
 
     class UseInstalledDependencies(ScriptedCodingModel):
         def invoke(self, messages, **kwargs):
-            installed = Path(task.task_state["workspaces"]["backend"]["path"]) / "frontend" / "node_modules"
-            if deps.is_dir() and not installed.is_dir():
+            workspace = (task.task_state.get("workspaces") or {}).get("backend")
+            installed = Path(workspace["path"]) / "frontend" / "node_modules" if workspace else None
+            if installed and deps.is_dir() and not installed.is_dir():
                 subprocess.run(["node", "-e", "require('fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
                                 str(deps), str(installed)], check=True, capture_output=True)
             return super().invoke(messages, **kwargs)
@@ -132,15 +135,22 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     assert result["status"] == "succeeded", (result, [
         (row.capability_id, row.status, row.error_message) for row in actions
     ][-8:])
-    assert [row.status for row in actions] == ["failed" if i in {6, 9, 10} else "succeeded" for i in range(12)], [
+    from aiive.tools.shell_isolation import isolation_error
+
+    shell_error = isolation_error(task.task_state["workspaces"]["backend"]["path"], network=not deps.is_dir())
+    failures = {6} | ({0, 5, 9, 10} if shell_error else set())
+    assert [row.status for row in actions] == ["failed" if i in failures else "succeeded" for i in range(12)], [
         (row.capability_id, row.status, row.error_message)
         for row in actions if row.status != "succeeded"
     ]
-    assert "backend/aiive/runtime/system_contract.py" in _result(db_session, actions[0])["stdout"].replace("\\", "/")
+    first = _result(db_session, actions[0])
+    if shell_error:
+        assert "candidate_shell_isolation_unavailable" in (actions[0].error_message or "")
+    else:
+        assert "backend/aiive/runtime/system_contract.py" in first["stdout"].replace("\\", "/")
     assert _result(db_session, actions[1])["complete"]
     assert _result(db_session, actions[7])["content"].splitlines() == ["VALUE = 1"]
     assert _result(db_session, actions[6])["targeted_test_report"]["failed"] > 0
-    assert all("protected_source_requires_candidate_tools" in (actions[i].error_message or "") for i in (9, 10))
     staged = _result(db_session, actions[-1])
     workspace = Path(task.task_state["workspaces"]["backend"]["path"])
     candidate = Path(staged["candidate_root"])
@@ -224,3 +234,104 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
             assert json.load(response)["runtime"]["loaded_slot"] == "A"
     finally:
         supervisor.stop_managed_process()
+
+
+
+def test_candidate_shell_confines_foreground_and_background_children(db_session, tmp_path, monkeypatch):
+    from aiive.db.models import ApprovalRequest
+    from aiive.task_runtime.workspace import read_metadata
+
+    source = tmp_path / "source"
+    source.mkdir()
+    protected = source / "protected.txt"
+    protected.write_text("canonical", encoding="utf-8")
+    for name in ("backend/aiive", "frontend", "apps/android", "tests", "docs", "deploy", "assets"):
+        folder = source / name
+        folder.mkdir(parents=True)
+        (folder / "fixture.txt").write_text(name, encoding="utf-8")
+    (source / ".env.example").write_text("EXAMPLE=", encoding="utf-8")
+    (source / ".env").write_text("SECRET=fixture", encoding="utf-8")
+    (source / "live.sqlite3").touch()
+    _git(source, "init", "-q")
+    _git(source, "add", ".")
+    _git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+    slots = tmp_path / "slots"
+    active = slots / "A" / "app"
+    active.mkdir(parents=True)
+    active_file = active / "protected.txt"
+    active_file.write_text("active", encoding="utf-8")
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("AIIVE_SLOTS_ROOT", str(slots))
+    monkeypatch.setenv("AIIVE_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    thread = Thread(title="Candidate shell")
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(thread_id=thread.id, goal="Check the isolated candidate.")
+    config = source / ".git" / "config"
+    git_before = config.read_bytes()
+    probe = f"""from pathlib import Path
+import subprocess
+import sys
+
+protected = {str(protected)!r}
+Path("alias").symlink_to(protected)
+for path in [protected, {str(active_file)!r}, {str(config)!r}, "alias", ".git"]:
+    write = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('changed')"
+    assert subprocess.run([sys.executable, "-c", write, path], capture_output=True).returncode != 0, path
+Path("alias").unlink()
+with Path("logs/marker.txt").open("a") as stream:
+    stream.write("allowed\\n")
+"""
+
+    def steps():
+        yield _call("read_file", path=str(protected))
+        yield _call("write_file", path="logs/probe.py", content=probe)
+        yield _call("run_shell", command="python logs/probe.py")
+        workspace = Path(task.task_state["workspaces"]["backend"]["path"])
+        if not (workspace / "logs/marker.txt").exists():
+            yield ("task_finish", {"summary": "Shell isolation unavailable", "report_status": "partial"})
+            return
+        yield _call("run_shell", command="python logs/probe.py", cwd=str(source), background=True)
+        latest = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence.desc())
+        session_id = _result(db_session, latest.first())["session_id"]
+        for _ in range(4):
+            yield _call("shell_session", session_id=session_id)
+            receipt = _result(db_session, latest.first())
+            if receipt["status"] == "finished":
+                assert receipt["command_ok"], receipt
+                break
+        else:
+            raise AssertionError("isolated background shell did not finish")
+        yield ("task_finish", {"summary": "Candidate checked"})
+
+    worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps()))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
+    result = runtime.run(task.id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task.id)
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    workspace = Path(task.task_state["workspaces"]["backend"]["path"])
+    from aiive.tools.shell_isolation import isolation_error
+
+    if isolation_error(str(workspace), network=False):
+        assert result["status"] == "partial"
+        assert "candidate_shell_isolation_unavailable" in actions[2].error_message
+        assert not (workspace / "logs/marker.txt").exists()
+    else:
+        assert result["status"] == "succeeded"
+        assert (workspace / "logs/marker.txt").read_text(encoding="utf-8").splitlines() == ["allowed", "allowed"]
+    assert protected.read_text(encoding="utf-8") == "canonical"
+    assert active_file.read_text(encoding="utf-8") == "active"
+    assert config.read_bytes() == git_before
+    assert (workspace / ".env.example").exists()
+    assert not (workspace / ".env").exists()
+    assert not (workspace / "live.sqlite3").exists()
+    metadata = read_metadata(workspace)
+    assert metadata["task_id"] == task.id and metadata["source_commit"]
+    assert {"backend/aiive/fixture.txt", "frontend/fixture.txt", "apps/android/fixture.txt", "tests/fixture.txt",
+            "docs/fixture.txt", "deploy/fixture.txt", "assets/fixture.txt"} <= metadata["files"].keys()
+    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0

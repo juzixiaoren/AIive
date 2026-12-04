@@ -32,19 +32,31 @@ class RunShellTool(BaseTool):
                 **ctx.workspace_env,
                 **(env or {}),
             }
+        isolation = str(workspace) if workspace is not None and ctx and ctx.isolate_shell else ""
+        network = bool(ctx and ctx.isolated_shell_network)
+        read_only = bool(ctx and ctx.isolated_shell_read_only)
+        if isolation:
+            from aiive.tools.shell_isolation import isolation_error
+
+            error = isolation_error(isolation, network=network)
+            if error:
+                return {"ok": False, "error_type": "execution_resource_missing", "error": error}
+            env = {**(env or {}), "GIT_OPTIONAL_LOCKS": "0", "TMPDIR": "/dev/shm",
+                   "HOME": "/dev/shm", "XDG_CACHE_HOME": "/dev/shm"}
         if background:
             if not ctx or not ctx.task_workspace:
                 raise ValueError("task_workspace_required")
             from aiive.tools.shell_sessions import start_session
 
             return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds), env or {},
-                                 workspace_id=ctx.task_workspace_id or "backend")
+                                 workspace_id=ctx.task_workspace_id or "backend", isolation=isolation, network=network)
         if ctx and ctx.task_id and workspace is None:
             env = {**ctx.workspace_env, **(env or {})}
         before = _stamp(workspace)
         result = run_bash(
             command, cwd=cwd, timeout_seconds=timeout_seconds, env=env, task_scoped=bool(ctx and ctx.task_id),
             cancel_check=_cancel_check(_execution) if _execution else None,
+            isolation=isolation, network=network, read_only=read_only,
         )
         if before is not None:
             after = _stamp(workspace)

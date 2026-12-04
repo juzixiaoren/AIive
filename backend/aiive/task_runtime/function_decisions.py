@@ -25,6 +25,7 @@ CONTROLS = {
     "task_update_plan": ("update_plan", ("plan",)),
     "task_update_handoff": ("update_handoff", ("handoff_update",)),
     "task_request_workspace": ("request_workspace", ("workspace_request", "replace_workspace_id")),
+    "task_find_sources": ("find_sources", ("source_kind", "query", "offset")),
     "task_read_history": ("read_history", ("after_sequence",)),
     "task_read_handoff_message": ("read_handoff_message", ("reference_id", "offset")),
 }
@@ -63,7 +64,11 @@ class WorkerFunctions:
             for key in ("question", "query", "capability_id", "skill_id"):
                 if key in properties:
                     properties[key]["minLength"] = 1
-            if name == "task_watch":
+            if name == "task_find_sources":
+                required = []
+                properties["query"].pop("minLength", None)
+                description = "Discover visible messages or earlier tasks in the source conversation. Search by keyword or browse by offset. Use the returned IDs with task_read_handoff_message or list_task_files."
+            elif name == "task_watch":
                 properties["watch"] = WATCH_PROPOSAL.json_schema()
                 definitions = properties["watch"].pop("$defs", {})
                 description = "Wait for one match, then resume this task. A file watch observes its resolved workspace."
@@ -82,7 +87,7 @@ class WorkerFunctions:
             elif name == "task_read_history":
                 description = "Read up to six visible events in task history after the given sequence, starting at zero."
             elif name == "task_read_handoff_message":
-                description = "Read a single declared handoff message using its reference ID and optional offset."
+                description = "Read a visible source conversation or declared handoff message by ID and optional offset."
             elif name == "task_request_workspace":
                 description = "Request an authorized workspace. Supply replace_workspace_id to replace a failed unused backend workspace."
             elif name == "task_finish":

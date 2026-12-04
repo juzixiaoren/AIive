@@ -14,16 +14,23 @@ from aiive.task_runtime.worktree import run_git
 from aiive.tools.shell_sessions import task_has_live_sessions
 
 
-def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list[str] | None = None) -> dict[str, Any]:
+def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list[str] | None = None,
+                      allow_network: bool = False) -> dict[str, Any]:
     """Validate a frozen copy of the task's cumulative changes under the existing release lock."""
+    from aiive.tools.shell_isolation import isolation_error
+
+    if error := isolation_error(str(workspace), network=allow_network):
+        return {"ok": False, "error_type": "execution_resource_missing", "error": error}
     metadata = read_metadata(workspace)
     if task_has_live_sessions(task_id, workspace_id=metadata.get("workspace_id") or "backend"):
         return {"ok": False, "error": "wait_for_workspace_shell_sessions"}
-    return stage_snapshot(workspace, task_id=task_id, run_id=run_id, metadata=metadata, files=files)
+    return stage_snapshot(workspace, task_id=task_id, run_id=run_id, metadata=metadata, files=files,
+                          isolated_network=allow_network)
 
 
 def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict[str, Any],
-                   files: list[str] | None = None, source_commit: str | None = None) -> dict[str, Any]:
+                   files: list[str] | None = None, source_commit: str | None = None,
+                   isolated_network: bool | None = None) -> dict[str, Any]:
     from aiive.eval.gate import evaluate_promotion_gate
     from aiive.selfdev.targeted_test_runner import TargetedTestRunner
 
@@ -75,7 +82,22 @@ def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict
             if target.exists():
                 shutil.rmtree(target)
             staged.replace(target)
-        report = TargetedTestRunner(repo_root=target).run_for_changed_files(verification_files)
+        with tempfile.TemporaryDirectory(prefix="aiive-workspace-validation-") as scratch:
+            verification_root = Path(scratch) / "app" if isolated_network is not None else target
+            if isolated_network is not None:
+                verification_root.mkdir()
+                copy_files(target, verification_root, list(before))
+            report = TargetedTestRunner(
+                repo_root=verification_root, isolated_network=isolated_network,
+            ).run_for_changed_files(verification_files)
+            gate = None
+            if report.get("ok"):
+                if isolated_network is None:
+                    gate = evaluate_promotion_gate(candidate.root)
+                elif tree_fingerprint(verification_root) == fingerprint:
+                    gate = evaluate_promotion_gate(verification_root.parent, isolate_candidate=True)
+                    if tree_fingerprint(verification_root) != fingerprint:
+                        gate = None
         report = {**report, "workspace_hash": workspace_hash}
         output: dict[str, Any] = {"candidate_root": str(target), "candidate_slot": candidate.name, "run_id": run_id,
                   "changed_files": changed, "workspace_hash": workspace_hash, "targeted_test_report": report}
@@ -89,7 +111,8 @@ def stage_snapshot(workspace: Path, *, task_id: str, run_id: str, metadata: dict
                       else "targeted_tests_failed")
             guard.mark_not_promotable(candidate.name, reason=reason, run_id=run_id)
             return {**output, "ok": False, "error": reason}
-        gate = evaluate_promotion_gate(candidate.root)
+        if gate is None:
+            return {**output, "ok": False, "error": "candidate_changed_during_validation"}
         output["gate"] = gate.to_summary()
         if not gate.ok:
             guard.mark_not_promotable(candidate.name, reason="safety_gate_failed", run_id=run_id)

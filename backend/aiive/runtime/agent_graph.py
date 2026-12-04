@@ -900,7 +900,8 @@ class AgentGraph:
 
         def _route_after_validation(state: _AgentState) -> str:
             if state.get("tool_validation_ok", True):
-                return "tools"
+                decision = _policy_check(state)
+                return "tools" if decision == "continue" else decision
             attempts = int(state.get("tool_validation_attempts", 0) or 0)
             if not correction_allowed(attempts):
                 return "validation_abort"

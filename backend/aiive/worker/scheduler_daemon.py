@@ -282,7 +282,9 @@ def _agent_task_scanner_job() -> None:
         from aiive.task_runtime.workspace import reap_workspaces
 
         reap_workspaces(db)
-        TaskApprovalService(db).expire_due()
+        approvals = TaskApprovalService(db)
+        approvals.expire_due()
+        approvals.wake_for_full_trust()
         ResourceLockService().expire(db)
         WatcherService(db).poll_due()
         db.commit()

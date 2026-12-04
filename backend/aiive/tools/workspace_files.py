@@ -23,6 +23,8 @@ def workspace_path(ctx: RunContext | None, path: str = ".") -> Path:
     target = (root / path).resolve()
     if not target.is_relative_to(root):
         raise ValueError("path_outside_task_workspace")
+    if ctx.canonical_source_root and (root / ".git").is_file() and target == root / ".git":
+        raise ValueError("workspace_git_metadata_is_managed")
     return target
 
 

@@ -360,3 +360,61 @@ def test_structured_required_ids_drive_full_completion(files, db_session, finish
         ),
     ).run(task.id)
     assert result["status"] == ("succeeded" if finish_all else "partial")
+
+
+
+def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_session, tmp_path, monkeypatch):
+    from aiive.config import settings
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.task_runtime import tools as meta
+    from aiive.task_runtime.context_assembler import TaskContextAssembler
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.schemas import ActionProposal
+    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+
+    (earlier, current), main = files
+    turn = db_session.get(TurnRecord, current.turn_record_id)
+    turn.request_event_id = current.event_id
+    main.turn_record_id = turn.id
+    db_session.get(Event, current.event_id).payload = {"content": "Use B and save a one-line result."}
+    db_session.get(Event, earlier.event_id).payload = {"content": "Keep the heading in English."}
+    extra = Attachment(
+        thread_id=main.thread_id, event_id=current.event_id, turn_record_id=turn.id,
+        filename="unrelated.md", mime=current.mime, size=current.size, sha256=current.sha256,
+        object_key=current.object_key,
+    )
+    foreign = Thread()
+    db_session.add_all([extra, foreign])
+    db_session.flush()
+    hidden = Event(thread_id=foreign.id, trace_id="other", event_type="user_message", payload={"content": "private"})
+    db_session.add(hidden)
+    db_session.commit()
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    monkeypatch.setattr(meta, "SessionLocal", lambda: db_session)
+    monkeypatch.setattr(settings, "aiive_task_local_roots", [str(tmp_path)])
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    result = invoke_test_tool(meta.DelegateTaskTool, goal="Complete the file request", ctx=main)
+    task = db_session.get(AgentTask, result["task_id"])
+    origin = TaskContextAssembler(db_session).snapshot(task, [], reporting=True)["conversation_origin"]
+    assert origin["user_message"] == "Use B and save a one-line result."
+    assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
+    assert task.task_state["required_attachment_ids"] == []
+    agent = SequenceAgent(
+        ActionProposal(decision="find_sources", query="heading"),
+        ActionProposal(decision="read_handoff_message", reference_id=earlier.event_id),
+        ActionProposal(decision="read_handoff_message", reference_id=hidden.id),
+        ActionProposal(decision="action", capability_id="read_attachment", arguments={"attachment_id": current.id}),
+        ActionProposal(decision="action", capability_id="write_file", arguments={"path": "result.txt", "content": "Result"}),
+        ActionProposal(decision="finish", summary="Result saved"),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "Result"
+    from aiive.db.models import AgentAction, AgentTaskEvent, ApprovalRequest
+
+    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
+    assert {row.capability_id for row in db_session.query(AgentAction).filter_by(task_id=task.id, status="succeeded")} == {
+        "read_attachment", "write_file",
+    }
+    events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="worker_context").all()
+    assert any(item.payload.get("content") == "Keep the heading in English." for item in events)
+    assert not any("private" in str(item.payload) for item in events)

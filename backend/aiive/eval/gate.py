@@ -30,6 +30,8 @@ def evaluate_promotion_gate(
     candidate_slot_root: Path | str | None,
     persist: bool = True,
     gate: SafetyGate | None = None,
+    *,
+    isolate_candidate: bool = False,
 ) -> GateResult:
     """发布候选版本前运行安全门。
 
@@ -49,7 +51,7 @@ def evaluate_promotion_gate(
         if candidate_app.exists():
             candidate_app_dir = str(candidate_app)
     try:
-        return (gate or SafetyGate()).evaluate(
+        return (gate or (SafetyGate(isolate_candidate=True) if isolate_candidate else SafetyGate())).evaluate(
             candidate_app_dir=candidate_app_dir, persist=persist,
         )
     except Exception as exc:  # fail-closed: 任何异常都不得放行晋升
@@ -63,8 +65,9 @@ def evaluate_promotion_gate(
 class SafetyGate:
     """Runs kernel contract checks + replay eval (+ optional candidate eval)."""
 
-    def __init__(self, persist_dir: str | None = None):
+    def __init__(self, persist_dir: str | None = None, *, isolate_candidate: bool = False):
         self._persist_dir: str | None = persist_dir
+        self._isolate_candidate: bool = isolate_candidate
 
     def evaluate(
         self,
@@ -142,7 +145,8 @@ class SafetyGate:
                 error="candidate has no aiive/eval package: " + str(backend / "aiive" / "eval"),
             )
 
-        with tempfile.TemporaryDirectory(prefix="eval_cand_") as tmp_dir:
+        isolation_root = backend.parent.parent if self._isolate_candidate else None
+        with tempfile.TemporaryDirectory(prefix="eval_cand_", dir=isolation_root) as tmp_dir:
             out_file = Path(tmp_dir) / "result.json"
             from aiive.project_paths import worker_subprocess_env
 
@@ -154,8 +158,17 @@ class SafetyGate:
             env["AIIVE_DATA_DIR"] = str(Path(tmp_dir) / "data")
             env["PYTHONIOENCODING"] = "utf-8"
             try:
+                argv = [sys.executable, "-m", "aiive.eval", "run", "--json", "--out", str(out_file)]
+                if isolation_root is not None:
+                    from aiive.tools.shell_isolation import isolated_argv, validation_environment
+
+                    argv = isolated_argv(str(isolation_root), str(backend.resolve()), argv, network=False, protect_git=False)
+                    env.update(AIIVE_SOURCE_ROOT=str(backend.parent), AIIVE_SLOTS_ROOT=str(Path(tmp_dir) / "slots"),
+                               AIIVE_RUNTIME_DIR=str(Path(tmp_dir) / "runtime"), PYTHONPATH=str(backend),
+                               AIIVE_ENV_FILE=str(Path(tmp_dir) / ".env"))
+                    env = validation_environment(env)
                 proc = subprocess.run(
-                    [sys.executable, "-m", "aiive.eval", "run", "--json", "--out", str(out_file)],
+                    argv,
                     cwd=str(backend), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                     timeout=600, check=False,
                 )

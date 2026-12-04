@@ -57,6 +57,14 @@ jobs:
         with:
           node-version: "20"
       - run: python -m pip install -e ".[dev]"
+      - name: 准备候选 Shell 隔离
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-user --disable-userns --unshare-pid --unshare-net --ro-bind / / -- /bin/true
       - run: pytest tests/unit tests/flow tests/integration --ignore=tests/integration/pg --durations=15
 
   single-file:
