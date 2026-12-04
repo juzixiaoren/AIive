@@ -238,7 +238,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
 
 
 def test_candidate_shell_confines_foreground_and_background_children(db_session, tmp_path, monkeypatch):
-    from aiive.db.models import ApprovalRequest, TaskEvidence
+    from aiive.db.models import ApprovalRequest
     from aiive.task_runtime.workspace import read_metadata
 
     source = tmp_path / "source"
@@ -294,15 +294,25 @@ with Path("marker.txt").open("a") as stream:
             yield ("task_finish", {"summary": "Shell isolation unavailable", "report_status": "partial"})
             return
         yield _call("run_shell", command="python probe.py", cwd=str(source), background=True)
-        rows = db_session.query(TaskEvidence).filter_by(task_id=task.id).order_by(TaskEvidence.created_at.desc()).all()
-        session_id = next(item.inline_payload["result"]["session_id"] for item in rows
-                          if item.inline_payload.get("result", {}).get("status") == "starting")
-        yield _call("shell_session", session_id=session_id)
+        latest = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence.desc())
+        session_id = _result(db_session, latest.first())["session_id"]
+        for _ in range(4):
+            yield _call("shell_session", session_id=session_id)
+            receipt = _result(db_session, latest.first())
+            if receipt["status"] == "finished":
+                assert receipt["command_ok"], receipt
+                break
+        else:
+            raise AssertionError("isolated background shell did not finish")
         yield ("task_finish", {"summary": "Candidate checked"})
 
     worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps()))
     runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
     result = runtime.run(task.id)
+    for _ in range(4):
+        if not result.get("continued"):
+            break
+        result = runtime.run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
     workspace = Path(task.task_state["workspaces"]["backend"]["path"])
     from aiive.tools.shell_isolation import isolation_error
