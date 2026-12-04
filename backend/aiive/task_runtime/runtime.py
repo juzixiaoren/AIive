@@ -120,7 +120,10 @@ class PersistentTaskRuntime:
         if {"budget_pause", "execution_pause"} & (task.task_state or {}).keys():
             task.task_state = {k: v for k, v in task.task_state.items() if k not in {"budget_pause", "execution_pause"}}
             task.wake_at = None
-        WorkspaceManager(self.db).ensure(task, run.id)
+        locked = self.repo.get_task(task.id, for_update=True)
+        if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
+            raise TaskNotRunnableError("workspace_request_owner_changed")
+        WorkspaceManager(self.db).ensure(locked, run.id)
         self.db.commit()
         budget = TaskBudget.from_stored(task.budgets)
 

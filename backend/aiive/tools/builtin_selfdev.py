@@ -131,7 +131,8 @@ class RunSelfdevRepairTool(BaseTool):
             # Clear sessions left by older Workers before staging a candidate.
             if cancel_task_sessions(ctx.task_id):
                 return {"ok": False, "error": "legacy_shell_sessions_cancelling"}
-            result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files)
+            result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files,
+                                       allow_network=ctx.workspace_validation_network)
             if result.get("ok") and promote:
                 result["promotion"] = _promote_slot(ctx.task_id)
                 result["ok"] = result["promotion"].get("ok", False)

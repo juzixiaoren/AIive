@@ -99,6 +99,7 @@ class RunContext:
     isolate_shell: bool = False
     isolated_shell_network: bool = False
     isolated_shell_read_only: bool = False
+    workspace_validation_network: bool = False
     user_timezone: str | None = None
     web_search_calls: int = field(default=0, init=False)
     _web_search_lock: LockType = field(default_factory=Lock, init=False, repr=False, compare=False)

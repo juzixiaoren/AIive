@@ -52,7 +52,8 @@ class DelegateTaskTool(BaseTool):
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
-        *, publish_pr: bool = False, read_only: bool = False, capability_gap_task_id: str = "",
+        *, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
+        read_only: bool = False, capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
         raw_brief: dict[str, Any] = {
@@ -74,6 +75,8 @@ class DelegateTaskTool(BaseTool):
             },
             "initial_input": {
                 **({"publish_pr_requested": True} if publish_pr else {}),
+                **({"promote_requested": True} if promote else {}),
+                **({"rollback_requested": True} if rollback else {}),
                 "attachment_ids": attachment_ids or [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
             },
@@ -399,6 +402,8 @@ def build_main_agent_registry() -> ToolRegistry:
             "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
             "allow_network": {"type": "bool", "description": "显式允许或禁用通用网络访问。省略时按已配置的连接和工具授权解析。"},
             "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，使用已配置的 GitHub Publisher 提交经验证的草稿 PR 并检查 CI。"},
+            "promote": {"type": "bool", "description": "用户明确要求晋升当次通过验证的候选时设为 true。"},
+            "rollback": {"type": "bool", "description": "用户明确要求回滚运行版本时设为 true。"},
             "allow_secrets": {"type": "bool", "default": False},
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "workspace_requests": {

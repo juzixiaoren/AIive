@@ -25,6 +25,10 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     from aiive.supervisor.release_manager import ReleaseManager
     from aiive.supervisor.slot_manager import SlotManager
 
+    import pytest
+
+    if not shutil.which("bwrap"):
+        pytest.skip("Real candidate verification requires Linux Bubblewrap")
     assert resolve_bash() and shutil.which("git") and shutil.which("npm"), "Bash, Git and npm required"
     ToolTrustPolicy.save(db_session, "full_trust", None)
     repo = Path.cwd()

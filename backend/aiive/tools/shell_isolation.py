@@ -9,7 +9,10 @@ from pathlib import Path
 from aiive.project_paths import slots_root, source_root
 
 
-def isolated_argv(workspace: str, cwd: str, argv: list[str], *, network: bool, read_only: bool = False) -> list[str]:
+def isolated_argv(
+    workspace: str, cwd: str, argv: list[str], *, network: bool,
+    read_only: bool = False, protect_git: bool = True,
+) -> list[str]:
     bubblewrap = shutil.which("bwrap") if sys.platform.startswith("linux") else None
     if not bubblewrap:
         raise ValueError("candidate_shell_isolation_unavailable: requires Linux with Bubblewrap (bwrap)")
@@ -17,7 +20,7 @@ def isolated_argv(workspace: str, cwd: str, argv: list[str], *, network: bool, r
     source, slots = source_root(), slots_root()
     if not Path(cwd).is_relative_to(root) or any(
         path.is_relative_to(root) for path in (source, slots)
-    ) or root.is_relative_to(slots) or not (root / ".git").is_file():
+    ) or root.is_relative_to(slots) or (protect_git and not (root / ".git").is_file()):
         raise ValueError("candidate_shell_workspace_invalid")
     git_link = str(root / ".git")
     return [
@@ -26,9 +29,23 @@ def isolated_argv(workspace: str, cwd: str, argv: list[str], *, network: bool, r
         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm",
         # Unix sockets for host services are commonly under /run.
         *([] if root.is_relative_to("/run") else ["--tmpfs", "/run"]),
-        "--ro-bind" if read_only else "--bind", str(root), str(root), "--ro-bind", git_link, git_link,
+        "--ro-bind" if read_only else "--bind", str(root), str(root),
+        *(["--ro-bind", git_link, git_link] if protect_git else []),
         "--chdir", cwd, "--", *argv,
     ]
+
+
+def validation_environment(env: dict[str, str]) -> dict[str, str]:
+    # Candidate checks receive the toolchain and their own disposable application state.
+    allowed = {
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "CI", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+        "PYTHONIOENCODING", "PYTHONPATH", "DATABASE_URL", "AIIVE_SOURCE_ROOT", "AIIVE_DATA_DIR",
+        "AIIVE_SLOTS_ROOT", "AIIVE_RUNTIME_DIR", "AIIVE_RUNTIME_APP_ROOT", "AIIVE_TEST_CLEANUP_REPORT_ROOT",
+        "AIIVE_ENV_FILE", "AIIVE_MEMORY_VECTOR_ENABLED", "AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED",
+    }
+    return {**{key: value for key, value in env.items() if key in allowed},
+            "HOME": "/dev/shm", "XDG_CACHE_HOME": "/dev/shm", "TMPDIR": "/dev/shm",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "true"}
 
 
 def isolation_error(workspace: str, *, network: bool) -> str | None:

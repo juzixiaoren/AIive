@@ -97,15 +97,23 @@ def discover_project_resources(task: AgentTask) -> list[dict[str, str]]:
     return result
 
 
-def effective_scope(task: AgentTask, *, desktop: bool = False, workspace_id: str | None = None) -> TaskScope:
+def effective_scope(
+    task: AgentTask, *, desktop: bool = False, workspace_id: str | None = None, node_id: str = "",
+) -> TaskScope:
     scope = TaskScope.from_brief(task.task_brief or {})
     requests = workspace_requests(task)
     remote_roots = [item["root"] for item in requests if item["resource"] == "desktop_directory"]
     if not desktop and scope.resolve_roots:
         scope = replace(scope, allowed_roots=tuple(dict.fromkeys((*scope.allowed_roots, *configured_local_roots()))))
     if desktop:
-        roots = tuple(remote for remote in remote_roots if any(path_within(remote, root) for root in scope.allowed_roots))
-        return replace(scope, allowed_roots=roots, env={})
+        grants = scope.allowed_roots
+        if scope.resolve_roots:
+            from aiive.config import settings
+
+            grants = (*grants, *(root for root in settings.aiive_task_desktop_roots.get(node_id, [])
+                                 if PurePosixPath(root).is_absolute() or PureWindowsPath(root).is_absolute()))
+        roots = tuple(remote for remote in remote_roots if any(path_within(remote, root) for root in grants))
+        return replace(scope, allowed_roots=roots if remote_roots else grants if scope.resolve_roots else (), env={})
     workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
     if workspace_id is not None:
         root = workspace.get("request_root") or workspace.get("source_repository") or workspace.get("path")
@@ -174,6 +182,17 @@ class WorkspaceManager:
                 item.workspace_id = "backend" if item.resource != "desktop_directory" and "backend" not in ids else str(uuid4())
                 ids.add(item.workspace_id)
             permitted = brief.scope.allowed_roots
+            if brief.scope.resolve_roots:
+                if item.resource == "desktop_directory" and device:
+                    from aiive.config import settings
+
+                    permitted = [*permitted, *settings.aiive_task_desktop_roots.get(device.id, [])]
+                else:
+                    from aiive.project_paths import source_root
+
+                    permitted = [*permitted, *configured_local_roots()]
+                    if item.resource == "git_repository" and item.isolation == "git_worktree":
+                        permitted.append(str(source_root()))
             if item.resource == "desktop_directory" and device:
                 path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
                 authorized = (path_type(item.root).is_absolute()

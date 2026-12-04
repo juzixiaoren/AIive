@@ -36,7 +36,7 @@ SELFDEV_HEARTBEAT_SECONDS = 30
 WORKSPACE_TOOLS = frozenset({"read_file", "edit_file", "write_file", "apply_patch", "shell_session"})
 PROTECTED_SOURCE_TOOLS = frozenset({
     "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
-    "promote_slot", "rollback_slot", "publish_task_pr", "get_task_pr_status",
+    "promote_slot", "publish_task_pr", "get_task_pr_status",
 })
 
 @dataclass(frozen=True)
@@ -198,7 +198,7 @@ class CapabilityBroker:
                 elif len(matches) > 1:
                     return PreparedCapability(registration, ActionPolicyDecision("block", "multiple_workspace_operands"))
         workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
-        scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id)
+        scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id, node_id=registration.executor_node_id)
         if workspace_id is not None and not scope.allowed_roots:
             reason = workspace.get("error")
             return PreparedCapability(registration, ActionPolicyDecision(
@@ -370,6 +370,13 @@ class CapabilityBroker:
         initial = (task.task_brief or {}).get("initial_input") or {}
         if capability_id == "publish_task_pr" and not initial.get("publish_pr_requested"):
             return "publication_not_requested"
+        promotes = capability_id == "promote_slot" or (
+            capability_id == "run_selfdev_repair" and arguments.get("promote") is True
+        )
+        if promotes and not initial.get("promote_requested"):
+            return "promotion_not_requested"
+        if capability_id == "rollback_slot" and not initial.get("rollback_requested"):
+            return "rollback_not_requested"
         if capability_id in {"publish_task_pr", "promote_slot"}:
             from aiive.task_runtime.workspace import verified_workspace_hash
             from aiive.task_runtime.verification import verified_delivery
@@ -500,7 +507,10 @@ class CapabilityBroker:
                     "error_code": prepared.decision.error_code}
         workspace = self.workspace_context(task, prepared.workspace_id)
         arguments = action.arguments or {}
-        scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node", workspace_id=prepared.workspace_id)
+        scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node",
+                                workspace_id=prepared.workspace_id, node_id=registration.executor_node_id)
+        if action.capability_id == "run_selfdev_repair":
+            workspace["workspace_validation_network"] = scope.allow_network
         if action.capability_id == "run_shell" and prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source"):
             workspace["workspace_env"] = {}
             workspace["isolate_shell"] = True

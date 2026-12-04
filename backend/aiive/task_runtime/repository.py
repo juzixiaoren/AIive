@@ -217,6 +217,11 @@ class TaskRepository:
             if any(item is None for item in selected):
                 raise ValueError("skill_not_found")
             brief.skill_ids = list(dict.fromkeys(item.skill_id for item in selected if item is not None))
+        if brief.scope.read_only and any(brief.initial_input.get(key) for key in
+                                         ("publish_pr_requested", "promote_requested", "rollback_requested")):
+            raise ValueError("release_conflicts_with_read_only_scope")
+        if brief.initial_input.get("publish_pr_requested") and brief.initial_input.get("promote_requested"):
+            raise ValueError("publish_pr_requires_merge_before_promotion")
         if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network and not brief.scope.resolve_network:
             raise ValueError("publish_pr_conflicts_with_offline_scope")
         budget = TaskBudget.for_new_task(budgets)

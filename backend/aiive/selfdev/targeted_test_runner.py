@@ -102,7 +102,7 @@ TEST_MAPPING = {
 class TargetedTestRunner:
     """定向测试运行器，根据变更文件选择并执行相关测试。"""
 
-    def __init__(self, repo_root: Path | None = None):
+    def __init__(self, repo_root: Path | None = None, *, isolated_network: bool | None = None):
         """
         初始化测试运行器。
 
@@ -110,6 +110,7 @@ class TargetedTestRunner:
             repo_root: 项目根目录路径，默认使用配置的 canonical source root。
         """
         self._repo_root: Path = repo_root or source_root()
+        self._isolated_network: bool | None = isolated_network
         if repo_root is None and not (self._repo_root / "backend" / "aiive").is_dir():
             logger.warning(
                 "推导的仓库根疑似不正确（缺少 backend/aiive）: %s", self._repo_root
@@ -256,14 +257,27 @@ class TargetedTestRunner:
                     ]) for path in dockerfiles)
         return results
 
+    def _spawn(self, argv: list[str], cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if self._isolated_network is not None:
+            from aiive.tools.shell_isolation import isolated_argv, validation_environment
+
+            argv = isolated_argv(str(self._repo_root.parent), str(cwd.resolve()), argv,
+                                 network=self._isolated_network, protect_git=False)
+            env = validation_environment(env)
+        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, check=False)
+
     def _command(self, name: str, argv: list[str], *, cwd: Path | None = None, timeout: int = 240) -> dict[str, Any]:
         try:
-            proc = subprocess.run(argv, cwd=cwd or self._repo_root, env=worker_subprocess_env(), capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=timeout, check=False)
+            env = worker_subprocess_env() if self._isolated_network is None else {
+                key: value for key, value in os.environ.items()
+                if key in {"PATH", "LANG", "CI", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"}
+            }
+            proc = self._spawn(argv, cwd or self._repo_root, env, timeout)
             return {"file": name, "result": "passed" if proc.returncode == 0 else "failed",
                     "stdout": (proc.stdout + proc.stderr) if argv[-1] == "--help"
                     else (proc.stdout + proc.stderr)[-5000:]}
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             return {"file": name, "result": "error", "error": str(error)}
 
     def _npm_checks(self, directory: str, scripts: list[str], *, install: bool = False) -> list[dict[str, Any]]:
@@ -272,7 +286,8 @@ class TargetedTestRunner:
         if not npm or not (root / "package.json").is_file():
             return [{"file": directory, "result": "error", "error": "npm or package.json missing"}]
         if install and not (root / "node_modules").is_dir():
-            installed = self._command(f"{directory}: npm ci", [npm, "ci", "--no-audit", "--no-fund"], cwd=root)
+            offline = ["--offline"] if self._isolated_network is False else []
+            installed = self._command(f"{directory}: npm ci", [npm, "ci", "--no-audit", "--no-fund", *offline], cwd=root)
             if installed["result"] != "passed":
                 return [installed]
         return [self._command(f"{directory}: npm run {script}", [npm, "run", script], cwd=root)
@@ -313,13 +328,17 @@ class TargetedTestRunner:
         返回:
             测试报告字典。
         """
-        with tempfile.TemporaryDirectory(prefix="aiive-candidate-tests-") as state:
+        tests_dir = self._repo_root.parent if self._isolated_network is not None else None
+        with tempfile.TemporaryDirectory(prefix="aiive-candidate-tests-", dir=tests_dir) as state:
             env = {**worker_subprocess_env(), "PYTHONPATH": str((self._repo_root / "backend").resolve()),
                    "PYTHONIOENCODING": "utf-8", "AIIVE_SOURCE_ROOT": str(self._repo_root.resolve()),
                    "AIIVE_DATA_DIR": str(Path(state) / "data"), "AIIVE_SLOTS_ROOT": str(Path(state) / "slots"),
                    "AIIVE_RUNTIME_DIR": str(Path(state) / "runtime"), "AIIVE_SLOT": "",
                    "AIIVE_TEST_CLEANUP_REPORT_ROOT": str(Path(state) / "cleanup"),
                    "AIIVE_RUNTIME_APP_ROOT": "", "AIIVE_ENV_FILE": str(self._repo_root / ".env")}
+            if self._isolated_network is not None:
+                env.update(DATABASE_URL=f"sqlite:///{(Path(state) / 'tests.db').as_posix()}",
+                           AIIVE_MEMORY_VECTOR_ENABLED="false", AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED="false")
             return self._run_test_processes(test_files, artifact_dir, env=env)
 
     def _run_test_processes(self, test_files: list[str], artifact_dir: Path | None, *, env: dict[str, str]) -> dict[str, Any]:
@@ -336,15 +355,9 @@ class TargetedTestRunner:
 
             try:
                 # 用当前解释器（sys.executable）而非硬编码 "python3"（Windows 不存在）
-                proc = subprocess.run(
+                proc = self._spawn(
                     [sys.executable, "-m", "pytest", str(test_path), "-q", "--tb=short"],
-                    cwd=str(self._repo_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=env,
-                    timeout=420 if tf == SELFDEV_FLOW_TEST else 120,
+                    self._repo_root, env, 420 if tf == SELFDEV_FLOW_TEST else 120,
                 )
                 ok = proc.returncode == 0
                 if ok:

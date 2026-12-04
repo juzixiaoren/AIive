@@ -1176,12 +1176,17 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
-def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["standard", "partial_trust", "full_trust"])
+def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkeypatch, mode) -> None:
     from aiive.config import settings
+    from aiive.control.tool_trust import ToolIdentity
     from aiive.context.run_context import RunContext
     from aiive.tools.executor import ToolExecutor
+    from aiive.tools.registry import get_tool_registry
 
-    ToolTrustPolicy.save(db_session, "full_trust", None)
+    edit_tool = get_tool_registry().get("edit_file")
+    exemptions = [ToolIdentity.from_tool(edit_tool)] if mode == "partial_trust" else None
+    ToolTrustPolicy.save(db_session, mode, exemptions)
     source = tmp_path / "source"
     source.mkdir()
     target = source / "backend/aiive/runtime/system_contract.py"
@@ -1210,11 +1215,18 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
         }),
         ActionProposal(decision="finish", summary="workspace patched", report_status="partial"),
     )
-    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "partial"
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    result = runtime.run(task.id)
+    if mode == "standard":
+        assert result["status"] == "blocked_approval"
+        TaskApprovalService(db_session).decide(result["approval_id"], "approve")
+        db_session.commit()
+        result = runtime.run(task.id)
+    assert result["status"] == "partial"
     edited = Path(task.task_state["workspaces"]["backend"]["path"]) / target.relative_to(source)
     assert edited.read_text(encoding="utf-8") == "patched"
     assert target.read_text(encoding="utf-8") == "original"
-    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
+    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == int(mode == "standard")
 
 
 def test_explicit_git_worktree_derives_effective_access_without_rewriting_scope(db_session, tmp_path, monkeypatch) -> None:
