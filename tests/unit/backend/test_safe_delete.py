@@ -20,7 +20,7 @@ class TestRepoRoot:
 
     def test_repo_root_is_project_root(self):
         """REPO_ROOT 应解析为包含 backend/aiive 的仓库根目录。"""
-        assert REPO_ROOT.name == "AIive"
+        assert REPO_ROOT == Path(__file__).resolve().parents[3]
         assert (REPO_ROOT / "backend" / "aiive" / "tools" / "safe_delete.py").exists()
 
     def test_dangerous_paths_protect_real_repo(self):

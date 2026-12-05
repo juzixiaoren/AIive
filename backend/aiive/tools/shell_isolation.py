@@ -34,6 +34,8 @@ def isolated_argv(
     return [
         *namespaces,
         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm",
+        # An AppArmor executable transition can strip TMPDIR before bwrap runs.
+        "--setenv", "TMPDIR", "/dev/shm",
         # Unix sockets for host services are commonly under /run.
         *([] if root.is_relative_to("/run") else ["--tmpfs", "/run"]),
         "--ro-bind" if read_only else "--bind", str(root), str(root),
@@ -59,6 +61,7 @@ def isolated_mcp_argv(package: str, argv: list[str]) -> list[str]:
     return [
         *_namespace_args(network=True), *mounts,
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp", "--tmpfs", "/run",
+        "--setenv", "TMPDIR", "/tmp",
         "--ro-bind", str(package_root), str(package_root), "--chdir", str(package_root), "--", *argv,
     ]
 
