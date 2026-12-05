@@ -59,7 +59,8 @@ def stage_release(repo: Path, commit: str, *, promote: bool = False) -> dict[str
     tip = listing.stdout.split()[0]
     if tip != commit:
         return {"ok": False, "error": "target_branch_tip_changed", "current_commit": tip}
-    run_git(["fetch", "--no-tags", "origin", commit], repo, check=True)
+    if run_git(["cat-file", "-e", f"{commit}^{{commit}}"], repo, check=False).returncode:
+        run_git(["fetch", "--no-tags", "origin", commit], repo, check=True)
     manager = SlotManager()
     manager.ensure_initialized(repo)
     slot = manager.get_active_slot()

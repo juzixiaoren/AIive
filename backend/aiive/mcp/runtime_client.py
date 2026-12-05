@@ -251,6 +251,8 @@ class _SessionWorker:
         return {key: value for key, value in env.items() if key.upper() not in PUBLISHER_ENV_KEYS}
 
     def _server_parameters(self) -> Any:
+        if StdioServerParameters is None:
+            raise RuntimeError(f"MCP Python SDK unavailable: {_mcp_sdk_import_error}")
         command, args = self._spec.command, list(self._spec.args)
         env = self._build_env()
         if self._spec.third_party and os.environ.get("AIIVE_GITHUB_PUBLISHER_SECRET"):
@@ -265,7 +267,7 @@ class _SessionWorker:
     async def _run(self) -> None:
         assert self._queue is not None
         try:
-            if StdioServerParameters is None or stdio_client is None or ClientSession is None:
+            if stdio_client is None or ClientSession is None:
                 raise RuntimeError(f"MCP Python SDK unavailable: {_mcp_sdk_import_error}")
             params = self._server_parameters()
             async with stdio_client(params) as (read_stream, write_stream):
