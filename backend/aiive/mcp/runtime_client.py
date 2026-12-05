@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from aiive.project_paths import PUBLISHER_ENV_KEYS
+
 logger = logging.getLogger(__name__)
 
 # 会话空闲超时（秒）：超过后自动关闭子进程
@@ -88,6 +90,7 @@ class MCPLaunchSpec:
     env_keys: tuple[str, ...] = ()
     optional_env_keys: tuple[str, ...] = ()
     cwd: str | None = None
+    third_party: bool = False
 
 
 def build_launch_spec(launch_config: dict[str, Any]) -> MCPLaunchSpec:
@@ -148,6 +151,7 @@ def build_launch_spec(launch_config: dict[str, Any]) -> MCPLaunchSpec:
         command=node_path,
         args=(str(entry_path),) + args,
         cwd=cwd,
+        third_party=True,
         env_keys=env_keys,
         optional_env_keys=optional_env_keys,
     )
@@ -227,8 +231,10 @@ class _SessionWorker:
         if get_default_environment is not None:
             env = dict(get_default_environment())
         else:  # pragma: no cover
-            env = {k: v for k, v in os.environ.items() if not k.startswith("_")}
+            env = {}
         for key in self._spec.env_keys:
+            if key.upper() in PUBLISHER_ENV_KEYS:
+                continue
             value = os.environ.get(key)
             if value is not None:
                 env[key] = value
@@ -237,22 +243,31 @@ class _SessionWorker:
                     "MCP 能力 %s 声明的环境变量缺失: %s", self._capability_id, key,
                 )
         for key in self._spec.optional_env_keys:
+            if key.upper() in PUBLISHER_ENV_KEYS:
+                continue
             value = os.environ.get(key)
             if value is not None:
                 env[key] = value
-        return env
+        return {key: value for key, value in env.items() if key.upper() not in PUBLISHER_ENV_KEYS}
+
+    def _server_parameters(self) -> Any:
+        command, args = self._spec.command, list(self._spec.args)
+        env = self._build_env()
+        if self._spec.third_party and os.environ.get("AIIVE_GITHUB_PUBLISHER_SECRET"):
+            from aiive.tools.shell_isolation import isolated_mcp_argv
+
+            if self._spec.cwd is None:
+                raise ValueError("MCP isolation requires a managed package directory")
+            command, *args = isolated_mcp_argv(self._spec.cwd, [command, *args])
+            env.update(HOME="/tmp", TMPDIR="/tmp", XDG_CACHE_HOME="/tmp")
+        return StdioServerParameters(command=command, args=args, env=env, cwd=self._spec.cwd)
 
     async def _run(self) -> None:
         assert self._queue is not None
         try:
             if StdioServerParameters is None or stdio_client is None or ClientSession is None:
                 raise RuntimeError(f"MCP Python SDK unavailable: {_mcp_sdk_import_error}")
-            params = StdioServerParameters(
-                command=self._spec.command,
-                args=list(self._spec.args),
-                env=self._build_env(),
-                cwd=self._spec.cwd,
-            )
+            params = self._server_parameters()
             async with stdio_client(params) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()

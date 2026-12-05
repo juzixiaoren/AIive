@@ -7,6 +7,11 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
+PUBLISHER_ENV_KEYS = frozenset({
+    "AIIVE_GITHUB_PUBLISHER_SECRET", "AIIVE_GITHUB_PUBLISHER_URL",
+    "AIIVE_GITHUB_APP_PRIVATE_KEY_FILE", "AIIVE_GITHUB_APP_ID", "AIIVE_GITHUB_INSTALLATION_ID",
+})
+
 
 def source_root() -> Path:
     """Resolve the checkout from configuration or project markers at the launch cwd."""
@@ -33,7 +38,7 @@ def runtime_root() -> Path:
 def worker_subprocess_env() -> dict[str, str]:
     """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
     return {key: value for key, value in os.environ.items()
-            if key.upper() not in {"AIIVE_GITHUB_PUBLISHER_SECRET", "AIIVE_GITHUB_PUBLISHER_URL"}}
+            if key.upper() not in PUBLISHER_ENV_KEYS}
 
 
 def runtime_identity() -> dict[str, Any]:

@@ -15,6 +15,7 @@ from aiive.mcp.runtime_client import (
     MCPLaunchSpec,
     MCPRuntimeClient,
     MCPToolResult,
+    _SessionWorker,
     _convert_call_result,
     build_launch_spec,
     tool_result_is_untrusted,
@@ -74,6 +75,30 @@ class TestBuildLaunchSpec:
     def test_rejects_nonexistent_entry_file(self):
         with pytest.raises(ValueError, match="not found"):
             build_launch_spec({"runner": "node", "entry_js": "Z:/no/such/entry.js"})
+
+
+def test_publisher_requires_third_party_mcp_sandbox_and_filters_credentials(monkeypatch):
+    from aiive.tools import shell_isolation
+
+    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "test-publisher-secret")
+    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_URL", "http://publisher.test")
+    monkeypatch.setenv("MCP_SERVICE_KEY", "declared-service-key")
+    monkeypatch.setattr(shell_isolation, "isolated_mcp_argv", lambda cwd, args: ["bwrap", cwd, *args])
+    spec = MCPLaunchSpec(
+        command="node", args=("index.js",), cwd="/managed/package", third_party=True,
+        env_keys=("AIIVE_GITHUB_PUBLISHER_SECRET", "MCP_SERVICE_KEY"),
+        optional_env_keys=("AIIVE_GITHUB_PUBLISHER_URL",),
+    )
+    worker = object.__new__(_SessionWorker)
+    worker._spec = spec
+
+    params = worker._server_parameters()
+    assert params.command == "bwrap"
+    assert params.args == ["/managed/package", "node", "index.js"]
+    assert params.env is not None
+    assert params.env["MCP_SERVICE_KEY"] == "declared-service-key"
+    assert "AIIVE_GITHUB_PUBLISHER_SECRET" not in params.env
+    assert "AIIVE_GITHUB_PUBLISHER_URL" not in params.env
 
 
 class TestConvertCallResult:

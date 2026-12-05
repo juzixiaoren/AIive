@@ -1,0 +1,45 @@
+abi <abi/3.0>,
+#include <tunables/global>
+
+profile aiive-worker flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  deny network alg,
+  capability,
+  file,
+  deny mount,
+  deny /proc/{acpi,asound,interrupts,kcore,keys,latency_stats,sched_debug,scsi,timer_list,timer_stats}{,/**} rwklx,
+  deny /proc/{bus,fs,irq,sys,sysrq-trigger}{,/**} wklx,
+  deny /sys/** wklx,
+  deny /sys/{firmware,devices/virtual/powercap}{,/**} r,
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send, receive) peer=aiive-worker,
+  signal (send, receive) peer=aiive-worker-bwrap,
+  /usr/bin/bwrap Px -> aiive-worker-bwrap,
+}
+
+profile aiive-worker-bwrap flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  deny network alg,
+  capability,
+  file,
+  # Bubblewrap creates the mounts in its user namespace, then drops all capabilities.
+  userns,
+  mount,
+  umount,
+  pivot_root,
+  deny /proc/{acpi,asound,interrupts,kcore,keys,latency_stats,sched_debug,scsi,timer_list,timer_stats,sysrq-trigger}{,/**} rwklx,
+  deny /proc/{bus,fs,irq}{,/**} wklx,
+  # bwrap writes max_user_namespaces in its own user namespace to prevent nesting.
+  deny /proc/sys/[^u]** wklx,
+  deny /sys/** wklx,
+  deny /sys/{firmware,devices/virtual/powercap}{,/**} r,
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send, receive) peer=aiive-worker,
+  signal (send, receive) peer=aiive-worker-bwrap,
+}

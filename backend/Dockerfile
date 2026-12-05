@@ -19,7 +19,7 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
             /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true; \
     fi; \
     apt-get update && apt-get install -y --no-install-recommends \
-    build-essential gcc curl bash git ripgrep \
+    build-essential gcc curl bash git ripgrep bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 
 # 先复制依赖声明与迁移文件，最大化利用 Docker 层缓存

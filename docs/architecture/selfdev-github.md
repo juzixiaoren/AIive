@@ -20,6 +20,19 @@
 
 设置发布端地址会启用 GitHub 交付模式，任务的候选槽用作 PR 验证。直接晋升这类候选会返回 `github_release_requires_merged_commit`。未配置发布端的安装沿用原有槽位流程。用于自开发的源目录需要是目标仓库的 Git checkout。发布端只向配置的仓库创建任务分支，工作流文件变更由维护者提交。
 
+### Docker 中的候选隔离
+
+后端镜像包含 Bubblewrap。在启用 AppArmor 的 Linux Docker 主机上，先加载 `deploy/worker/apparmor`，并用 `deploy/worker/seccomp.py` 扩展可信的 Docker 默认 seccomp 配置。只在后端服务上应用以下设置。`systempaths=unconfined` 允许 Bubblewrap 挂载独立的 `/proc`，相应的宿主路径访问仍由 AppArmor 限制。
+
+```yaml
+security_opt:
+  - apparmor=aiive-worker
+  - seccomp=/etc/aiive/worker-seccomp.json
+  - systempaths=unconfined
+```
+
+配置 Publisher 密钥后，第三方 stdio MCP 必须从安装目录进入 Bubblewrap。它能访问自身的软件包和系统工具，使用独立的进程视图和临时目录。启用 Publisher 前应在相同容器策略下验证候选 Shell，并试用已安装的 MCP。
+
 ## 提交和跟进 PR
 
 在聊天中要求“修改 AIive、提交草稿 PR，并跟进 CI”。支持管理 API 的部署也可向 `POST /api/selfdev/repair` 提交：
