@@ -11,16 +11,17 @@ import unicodedata
 from typing import Any
 
 from aiive.core.function_calling import FUNCTION_NAME_PATTERN
-from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
+from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
 
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
+    "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
     "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
     "read_experience_episode",
 )
-FULL_INJECTION_MAX_CHARS = 24_000
-MAX_LOADED_DEFINITIONS = 6
+FULL_INJECTION_MAX_CHARS = 36_000
+MAX_LOADED_DEFINITIONS = 16
 # Bound only the results shown in Context. The deduplication index and event history survive across Runs.
 RECENT_QUERY_RESULTS = 6
 STATE_KEY = "tool_discovery"
@@ -144,7 +145,7 @@ def select_search_definitions(
         if size <= remaining:
             remaining -= size
             selected.append({"capability_id": capability_id, "descriptor_hash": definition["descriptor_hash"]})
-            if len(selected) == min(DEFAULT_LIMIT, MAX_LOADED_DEFINITIONS):
+            if len(selected) == MAX_LOADED_DEFINITIONS:
                 break
     return selected
 

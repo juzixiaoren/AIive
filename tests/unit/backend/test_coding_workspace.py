@@ -1,6 +1,7 @@
 """Scripted model decisions through real Worker functions and local processes."""
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -100,7 +101,8 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
         _call("run_shell", command="python -m pytest -q test_probe.py"),
         _call("read_file", path="test_probe.py"),
         _call("edit_file", path="test_probe.py", old_text="assert 1 == 2", new_text="assert 2 == 2"),
-        _call("edit_file", path="second.txt", old_text="before", new_text="after", expected_sha256="0" * 64),
+        _call("edit_file", path="second.txt", old_text="before", new_text="after",
+              expected_sha256=hashlib.sha256(b"before\r\n").hexdigest()),
         _call("apply_patch", patch="--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n"),
         _call("run_shell", command="python -m pytest -q test_probe.py" + (" && git diff" if git else "")),
         ("task_finish", {"summary": "Tests passed."}),
@@ -124,7 +126,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     assert (workspace / "backend/aiive/runtime/fixture.py").is_file()
     assert not any((workspace / name).exists() for name in
                    (".data", "slots", "runtime", "pgdata", "postgres", "qdrant", "object_store", "logs"))
-    assert _result(db_session, actions[3])["rebased"]
+    assert _result(db_session, actions[3])["changed"]
     assert (workspace / "third.txt").read_text(encoding="utf-8") == "created\n"
     assert "assert 2 == 2" in (workspace / "test_probe.py").read_text(encoding="utf-8")
     assert (source / "second.txt").read_bytes() == b"before\r\n"
@@ -184,7 +186,7 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
-    assert model.decisions == (4 if recovers else 3) and model.reports == 1
+    assert model.decisions == 3 and model.reports == 1
     assert result["status"] == ("succeeded" if recovers else "partial"), result
     if recovers:
         assert [action.capability_id for action in actions] == ["read_file"]
@@ -261,8 +263,8 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     assert "".join(stdout) == ("begin" if cancel else "beginend")
     assert "".join(stderr) == ("" if cancel else "err")
     assert stdout[0] == "begin"
-    assert task.usage["discovery_steps"] == 2
-    assert model.decisions - task.usage["discovery_steps"] <= 6 and time.monotonic() - before < 30
+    assert task.usage.get("discovery_steps", 0) == 0
+    assert model.decisions <= 6 and time.monotonic() - before < 30
 
 
 def test_workspace_reaper_keeps_blocked_task_without_deadline_and_reaps_terminal(db_session, tmp_path, monkeypatch):

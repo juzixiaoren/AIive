@@ -1762,6 +1762,10 @@ class AgentTask(Base):
     source_turn_record_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("turn_records.id", ondelete="SET NULL"), nullable=True
     )
+    parent_task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_tasks.id", ondelete="CASCADE", name="fk_agent_task_parent"), nullable=True
+    )
+    delegation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
@@ -1784,7 +1788,8 @@ class AgentTask(Base):
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
     )
 
-    __table_args__: tuple[Index | CheckConstraint, ...] = (
+    __table_args__: tuple[Index | CheckConstraint | UniqueConstraint, ...] = (
+        UniqueConstraint("parent_task_id", "delegation_id", name="uq_agent_task_parent_delegation"),
         Index("ix_agent_tasks_thread_status", "thread_id", "status"),
         Index("ix_agent_tasks_wake", "status", "wake_at"),
         Index("ix_agent_tasks_node_status", "target_node_id", "status"),

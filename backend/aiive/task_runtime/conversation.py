@@ -155,22 +155,31 @@ class ConversationStore:
         return list(TaskReadRepository(self.db).filter_children("agent_task_event", rows))
 
     def load(self, events: list[AgentTaskEvent] | None = None) -> list[BaseMessage]:
-        """最近一次压缩摘要之后的可见消息；对话永不截断。"""
+        """读取最近摘要和覆盖范围之外的原始消息。"""
         events = self.events() if events is None else events
-        start = 0
-        for index, row in enumerate(events):
-            if row.event_type == "context_compacted":
-                start = index
-        messages: list[BaseMessage] = []
-        for row in events[start:]:
-            stored = (row.payload or {}).get("message")
-            if not isinstance(stored, dict):
-                continue
+        summary, tail = self.active_events(events)
+        return paired_messages([message for row in ([summary] if summary else []) + tail
+                                if (message := self.decode(row)) is not None])
+
+    @staticmethod
+    def decode(row: AgentTaskEvent) -> BaseMessage | None:
+        stored = (row.payload or {}).get("message")
+        if isinstance(stored, dict):
             try:
-                messages.append(messages_from_dict([stored])[0])
-            except Exception:  # noqa: BLE001 - 单条损坏消息不阻断整个对话
-                continue
-        return paired_messages(messages)
+                return messages_from_dict([stored])[0]
+            except (TypeError, ValueError, KeyError):
+                return None
+        return None
+
+    @staticmethod
+    def active_events(events: list[AgentTaskEvent]) -> tuple[AgentTaskEvent | None, list[AgentTaskEvent]]:
+        summary = next((row for row in reversed(events) if row.event_type == "context_compacted"
+                        and isinstance((row.payload or {}).get("through_sequence"), int)
+                        and ConversationStore.decode(row) is not None), None)
+        through = summary.payload["through_sequence"] if summary else 0
+        tail = [row for row in events if row.sequence > through
+                and row.event_type not in {"context_compacted", "context_updated"}]
+        return summary, tail
 
     def taken_call_ids(self) -> set[str]:
         # 包含未生成 Action 的控制调用及校验失败的调用，也保留已压缩历史的 ID。

@@ -745,7 +745,8 @@ class WorkReadModel:
         columns = TASK_VISIBILITY_COLUMNS
         if detail:
             columns = (*columns, AgentTask.title, AgentTask.status,
-                       AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error)
+                       AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error,
+                       AgentTask.parent_task_id)
         task = self.db.query(AgentTask).options(load_only(*columns)).filter(AgentTask.id == task_id).one_or_none()
         if task is None:
             raise TaskContentUnavailable("task_unavailable")
@@ -1050,6 +1051,9 @@ class WorkReadModel:
         continuation = WorkContinuation.from_state(task.task_state)
         source = visible_continuation_parent(TaskReadRepository(self.db), task, continuation) if continuation else None
         preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=2000)
+        from aiive.task_runtime.subagents import list_subagents
+
+        subagents = list_subagents(self.reader, task)
         task_info.update(
             {
                 "goal": task.goal[:2000],
@@ -1084,6 +1088,8 @@ class WorkReadModel:
 
         return {
             "task": task_info,
+            "parent_task_id": task.parent_task_id if task.parent_task_id and self.reader.get_task(task.parent_task_id) else None,
+            "subagents": subagents,
             "github_pr": github_pr,
             "continuation": {
                 "source_task_id": source.id if source is not None else None,

@@ -682,7 +682,10 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
         if name == "task_finish":
             assert any(action.status == "failed" for action in
                        db.query(AgentAction).filter_by(task_id=origin.id))
-            receipt = db.query(TaskEvidence).filter_by(task_id=origin.id).all()[-1]
+            action = db.query(AgentAction).filter_by(
+                task_id=origin.id, capability_id="get_runtime_identity", status="succeeded",
+            ).one()
+            receipt = db.query(TaskEvidence).filter_by(task_id=origin.id, action_id=action.id).one()
             arguments = {"summary": "Runtime identity checked", "verification_claims": [
                 {"criterion_id": "identity", "refs": [receipt.id]}]}
         return AIMessage(content="", tool_calls=[{"name": name, "args": arguments, "id": name}])

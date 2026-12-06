@@ -30,9 +30,12 @@ def _file_owner(reader: TaskReadRepository, task: AgentTask, identity: str, kind
             return parent.id
     from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner
 
-    if conversation_origin(task) or declared_reference(task, kind, identity):
-        owner = file_owner(reader, task, kind, identity)
-        if owner is not None:
+    owner = file_owner(reader, task, kind, identity)
+    if owner and (conversation_origin(task) or declared_reference(task, kind, identity)):
+        return owner
+    if owner and owner != task.id:
+        child = reader.get_task(owner)
+        if child is not None and child.parent_task_id == task.id and child.completed_at is not None:
             return owner
     return task.id
 

@@ -248,8 +248,8 @@ def test_desktop_windows_shell_flags_and_paths_use_the_desktop_scope() -> None:
     ) == (["..\\other.txt"], False)
 
 
-def test_run_shell_is_discovered_on_demand() -> None:
-    assert SHELL_CAPABILITY_ID not in WORKER_RESIDENT_CAPABILITIES
+def test_run_shell_is_a_resident_worker_tool() -> None:
+    assert SHELL_CAPABILITY_ID in WORKER_RESIDENT_CAPABILITIES
     registration = get_tool_registry().get(SHELL_CAPABILITY_ID)
     assert registration is not None
     assert registration.executor_kind == "local"

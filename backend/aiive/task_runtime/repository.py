@@ -189,11 +189,15 @@ class TaskRepository:
         enqueue: bool = True,
         task_id: str | None = None,
         continuation: WorkContinuation | None = None,
+        parent_task: AgentTask | None = None,
+        delegation_id: str | None = None,
     ) -> AgentTask:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
         if self.db.get(Thread, thread_id) is None:
             raise ValueError("thread_not_found")
+        if parent_task is not None and (parent_task.thread_id != thread_id or not delegation_id):
+            raise ValueError("invalid_subagent_parent")
         if source_turn_record_id:
             from aiive.forget.durable_sources import references_visible
             from aiive.db.models import TurnRecord
@@ -229,6 +233,8 @@ class TaskRepository:
             id=task_id,
             thread_id=thread_id,
             source_turn_record_id=source_turn_record_id,
+            parent_task_id=parent_task.id if parent_task is not None else None,
+            delegation_id=delegation_id,
             title=(title or goal.strip().splitlines()[0])[:255],
             goal=goal.strip(),
             status=TaskStatus.QUEUED.value,
@@ -259,6 +265,10 @@ class TaskRepository:
             input_id = record_input_source(self.db, task, {"goal": task.goal, "title": task.title, "task_brief": task.task_brief})
             persist_sources(self.db, "agent_task", task.id, {"source_event_id": input_id})
         persist_sources(self.db, "agent_task", task.id, {"source_event_ids": [row.event_id for row in authorized_attachments]})
+        if parent_task is not None:
+            from aiive.task_runtime.read_repository import inherit_sources
+
+            inherit_sources(self.db, "agent_task", task.id, [("agent_task", parent_task.id)])
         if continuation is not None:
             from aiive.task_runtime.read_repository import inherit_sources
 
@@ -348,7 +358,7 @@ class TaskRepository:
         from aiive.worker.job_types import MAIN_AGENT_TASK_TERMINAL
 
         # 用户主动取消已有同步确认，Forget 取消也无需唤醒 Main Agent。
-        if status != TaskStatus.CANCELLED.value:
+        if status != TaskStatus.CANCELLED.value and task.parent_task_id is None:
             completion = {"task_version": task.version} if (task.task_state or {}).get("reopened") else {}
             self.db.add(OutboxJob(
                 operation_id=f"{MAIN_AGENT_TASK_TERMINAL}:{task.id}:{status}" + (
@@ -396,6 +406,8 @@ class TaskRepository:
         from aiive.task_runtime.read_repository import TaskReadRepository
         source_task = self.db.get(AgentTask, task_id)
         task_visible = source_task is not None and TaskReadRepository(self.db).task_visible(source_task)
+        if source_task is not None and source_task.parent_task_id is not None and visibility == "conversation":
+            visibility = "task"
         if source_task is not None and not task_visible:
             payload = {"source_blocked": True}
         event = AgentTaskEvent(
@@ -767,6 +779,11 @@ class TaskRepository:
 
             cancel_task_sessions(task.id)
         self._settle_cancelled_run(task, reason=reason)
+        for (child_id,) in self.db.query(AgentTask.id).filter(
+            AgentTask.parent_task_id == task.id, AgentTask.status.notin_(TERMINAL_TASK_STATES),
+        ).order_by(AgentTask.id):
+            if self.get_task(child_id) is not None:
+                self.cancel_task(child_id, reason="parent_task_cancelled")
         self.checkpoint(task.id, reason="cancelled")
         return task
 
@@ -883,6 +900,7 @@ class TaskRepository:
         event_limit: int = 500,
     ) -> dict[str, Any]:
         from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
+        from aiive.task_runtime.subagents import list_subagents
         reader = TaskReadRepository(self.db)
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
@@ -902,6 +920,8 @@ class TaskRepository:
             "created_at": task.created_at,
             "updated_at": task.updated_at,
             "completed_at": task.completed_at,
+            "parent_task_id": task.parent_task_id if task.parent_task_id and reader.get_task(task.parent_task_id) else None,
+            "subagents": list_subagents(reader, task),
         }
         result["runs"] = [
             {

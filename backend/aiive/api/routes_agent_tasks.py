@@ -79,13 +79,18 @@ def resolve_task_action(
 @router.post("")
 def create_agent_task(request: CreateAgentTaskRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
+        brief = dict(request.task_brief)
+        scope = dict(brief.get("scope") or {})
+        if not request.target_node_id and not brief.get("workspace_requests") and "allowed_roots" not in scope:
+            scope.setdefault("unrestricted_local", True)
+        brief["scope"] = scope
         task = TaskRepository(db).create_task(
             thread_id=request.thread_id,
             source_turn_record_id=request.source_turn_record_id,
             goal=request.goal,
             title=request.title or None,
             target_node_id=request.target_node_id,
-            task_brief=request.task_brief,
+            task_brief=brief,
             priority=request.priority,
         )
         db.commit()

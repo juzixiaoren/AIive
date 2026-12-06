@@ -79,6 +79,8 @@ class TaskScopeModel(BaseModel):
     read_only: bool = False
     resolve_roots: bool = False
     resolve_network: bool = False
+    unrestricted_local: bool = False
+    approve_outside_workspace: bool = False
 
 
 WorkspaceId = Annotated[str, Field(min_length=1, max_length=36, pattern=r"^[a-z0-9][a-z0-9-]*$")]
@@ -235,6 +237,7 @@ class ControlDecision(BaseModel):
     decision: Literal[
         "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
         "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history", "find_sources",
+        "spawn_subagent", "get_subagent", "list_subagents",
     ]
     capability_id: str = ""
     summary: str = Field(default="", description="task_finish 的结果摘要。")
@@ -259,6 +262,11 @@ class ControlDecision(BaseModel):
     replace_workspace_id: WorkspaceId | None = None
     question: str = ""
     watch: dict[str, Any] = Field(default_factory=dict)
+    goal: str = ""
+    expected_result: str = ""
+    context_refs: list[HandoffReference] = Field(default_factory=list)
+    subagent_id: str = ""
+    read_only: bool = True
 
     @model_validator(mode="after")
     def validate_decision_payload(self) -> "ControlDecision":

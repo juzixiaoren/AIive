@@ -22,6 +22,7 @@ import { ContinuationForm } from "../../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../../shared/work/WorkReport";
 import { WorkPullRequest } from "../../../../shared/work/WorkPullRequest";
 import { WorkResume } from "../../../../shared/work/WorkResume";
+import { Subagents } from "../../../../shared/work/Subagents";
 import WorkFile from "./WorkFile";
 import PlanEditor from "./PlanEditor";
 import "./work.css";
@@ -162,6 +163,7 @@ function WorkDetail({
         {task.last_error && <p role="alert">{task.last_error}</p>}
         <WorkPullRequest pr={view.github_pr} />
         <WorkResume task={view.task} controller={controller} busy={state.busy} />
+        <Subagents view={view} onSelect={(id) => controller.select(id)} statusLabel={statusLabel} />
         {view.data_warning && <p>部分记录未完整读取，请刷新检查。</p>}
       </section>
       {view.attention_items.length > 0 && (

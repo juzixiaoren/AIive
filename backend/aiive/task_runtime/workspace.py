@@ -85,6 +85,41 @@ def configured_local_roots() -> tuple[str, ...]:
                                if (path := Path(value).expanduser()).is_absolute() and path.is_dir()))
 
 
+def default_worker_directory() -> str:
+    roots = configured_local_roots()
+    return roots[0] if len(roots) == 1 else str(Path.home().resolve())
+
+
+def validate_workspace_selection(value: str) -> str:
+    from aiive.control.scope import blocked_local_path
+    from aiive.project_paths import slots_root, source_root
+
+    path = Path(value.strip()).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("workspace_must_be_an_existing_backend_directory")
+    root = path.resolve()
+    source = source_root()
+    if blocked_local_path(root) or root.is_relative_to(slots_root()):
+        raise ValueError("workspace_path_protected")
+    if root != source and (root.is_relative_to(source) or source.is_relative_to(root)):
+        raise ValueError("select_the_aiive_repository_root_for_a_candidate")
+    return str(root)
+
+
+def selected_workspace_brief(path: str, *, read_only: bool = False) -> dict[str, Any]:
+    from aiive.project_paths import source_root
+    from aiive.task_runtime.router import protected_workspace_request
+
+    root = validate_workspace_selection(path)
+    if root == str(source_root()):
+        request = protected_workspace_request()
+    else:
+        request = {"resource": "directory", "root": root, "isolation": "shared", "access": "read_write"}
+    if read_only:
+        request["access"] = "read_only"
+    return request
+
+
 def discover_project_resources(task: AgentTask) -> list[dict[str, str]]:
     from aiive.project_paths import source_root
 
@@ -113,7 +148,8 @@ def effective_scope(
             grants = (*grants, *(root for root in settings.aiive_task_desktop_roots.get(node_id, [])
                                  if PurePosixPath(root).is_absolute() or PureWindowsPath(root).is_absolute()))
         roots = tuple(remote for remote in remote_roots if any(path_within(remote, root) for root in grants))
-        return replace(scope, allowed_roots=roots if remote_roots else grants if scope.resolve_roots else (), env={})
+        return replace(scope, allowed_roots=roots if remote_roots else grants if scope.resolve_roots else (), env={},
+                       unrestricted_local=False, approve_outside_workspace=False)
     workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
     if workspace_id is not None:
         root = workspace.get("request_root") or workspace.get("source_repository") or workspace.get("path")
@@ -125,7 +161,7 @@ def effective_scope(
             authorized = root == str(source_root()) and path_is_managed_candidate(task, workspace_id, workspace)
         path = Path(workspace["path"]) if workspace.get("path") else None
         ready = workspace.get("status", "ready") == "ready" and path and path.is_dir() and path.resolve() == path
-        return replace(scope, allowed_roots=(str(path),) if authorized and ready else ())
+        return replace(scope, allowed_roots=(str(path),) if authorized and ready else (), unrestricted_local=False)
     isolated = [Path(item["root"]).expanduser().resolve() for item in requests
                 if item["isolation"] in {"git_worktree", "snapshot"} and item["resource"] != "desktop_directory"]
     for item in backend_workspaces(task).values():
@@ -261,7 +297,7 @@ class WorkspaceManager:
         )
         if project_selected:
             request = WorkspaceRequest.model_validate(protected_workspace_request())
-        elif not project_operation:
+        elif not project_operation and not scope.unrestricted_local:
             roots = [Path(root).expanduser().resolve() for root in scope.allowed_roots
                      if Path(root).is_absolute()]
             matches = sorted({root for root in roots if operands and all(path.is_relative_to(root) for path in operands)},

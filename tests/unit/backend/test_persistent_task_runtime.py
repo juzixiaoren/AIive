@@ -1100,7 +1100,7 @@ def test_missing_required_tool_allows_discovery_and_user_participation(db_sessio
     assert task.usage["model_calls"] == 2
 
 
-def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> None:
+def test_standard_allows_safe_delete_of_one_workspace_file(db_session, tmp_path) -> None:
     path = tmp_path / "old.txt"
     path.write_text("remove", encoding="utf-8")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
@@ -1111,14 +1111,9 @@ def test_worker_deletes_only_after_standard_approval(db_session, tmp_path) -> No
         ActionProposal(decision="finish", summary="deleted"),
     )
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    pending = runtime.run(task.id)
-    assert pending["status"] == "blocked_approval"
-    assert path.exists()
-    assert TaskApprovalService(db_session).decide(pending["approval_id"], "approve")["ok"]
-    db_session.commit()
-    assert runtime.run(task.id, trigger="approval_granted")["status"] == "succeeded"
+    assert runtime.run(task.id)["status"] == "succeeded"
     assert not path.exists()
-    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).one().status == "succeeded"
+    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
 def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypatch) -> None:
@@ -1199,16 +1194,11 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
     )
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
     result = runtime.run(task.id)
-    if mode == "standard":
-        assert result["status"] == "blocked_approval"
-        TaskApprovalService(db_session).decide(result["approval_id"], "approve")
-        db_session.commit()
-        result = runtime.run(task.id)
     assert result["status"] == "partial"
     edited = Path(task.task_state["workspaces"]["backend"]["path"]) / target.relative_to(source)
     assert edited.read_text(encoding="utf-8") == "patched"
     assert target.read_text(encoding="utf-8") == "original"
-    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == int(mode == "standard")
+    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
 def test_explicit_git_worktree_derives_effective_access_without_rewriting_scope(db_session, tmp_path, monkeypatch) -> None:

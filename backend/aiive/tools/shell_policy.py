@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ntpath
+import glob
 import os
 import posixpath
 import re
@@ -19,6 +20,7 @@ READ_ONLY_COMMANDS: frozenset[str] = frozenset({
     "ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "date", "whoami",
     "id", "uname", "df", "du", "stat", "file", "sort", "uniq", "cut", "tr", "grep",
     "rg", "basename", "dirname", "realpath", "readlink", "which", "ps", "tree", "type", "dir",
+    "cmp", "sha256sum", "sha1sum", "md5sum",
     # git 需再按子命令细分（见 _git_read_only），只有列举/查看类放行。
     "git",
 })
@@ -54,6 +56,9 @@ _READER_EFFECTS = {
     "sort": ("--output", "--compress-program"),
     "git": ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "--paginate", "-O"),
     "file": ("-C", "--compile"),
+    "sha256sum": ("-c", "--check"),
+    "sha1sum": ("-c", "--check"),
+    "md5sum": ("-c", "--check"),
 }
 
 
@@ -63,6 +68,7 @@ class ShellVerdict:
     uses_network: bool
     reason: str
     file_only: bool = False
+    project_command: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,7 +78,7 @@ class _Command:
     separator: str
 
 
-def _commands(command: str, *, windows_shell: bool) -> tuple[list[_Command], bool]:
+def _commands(command: str, *, windows_shell: bool, allow_read_globs: bool = False) -> tuple[list[_Command], bool]:
     parts: list[_Command] = []
     words: list[str] = []
     redirects: list[tuple[str, str]] = []
@@ -106,7 +112,8 @@ def _commands(command: str, *, windows_shell: bool) -> tuple[list[_Command], boo
             unquoted = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\[\s\S]""", "", raw)
             expandable = re.sub(r"""("(?:\\.|[^"\\])*")|'[^']*'|\\[\s\S]""",
                                 lambda m: m[1] or "", raw)
-            dynamic |= bool(re.search(r"[$`]", expandable) or re.search(r"[(){}*!?\[\]]|^~", unquoted)
+            patterns = r"[(){}!]|^~" if allow_read_globs else r"[(){}*!?\[\]]|^~"
+            dynamic |= bool(re.search(r"[$`]", expandable) or re.search(patterns, unquoted)
                             or "\\\n" in raw or (windows_shell and re.search(r"[%^!]", raw)))
             if pending:
                 redirects.append((pending, word))
@@ -122,9 +129,10 @@ def _commands(command: str, *, windows_shell: bool) -> tuple[list[_Command], boo
 
 def classify_shell_command(command: str, *, windows_shell: bool = False) -> ShellVerdict:
     """Recognize scoped file commands, including pipelines and file redirects."""
-    parts, dynamic = _commands(command.strip(), windows_shell=windows_shell)
+    parts, dynamic = _commands(command.strip(), windows_shell=windows_shell, allow_read_globs=True)
     if not any(part.words or part.redirects for part in parts) and not dynamic:
         return ShellVerdict(False, False, "empty_command")
+    project_command = len(parts) == 1 and not parts[0].redirects and _project_command(parts[0].words)
     file_only = True
     read_only = all(
         op == "<" or op in {"<&", ">&"} and (target.isdecimal() or target == "-")
@@ -138,7 +146,7 @@ def classify_shell_command(command: str, *, windows_shell: bool = False) -> Shel
         executable = posixpath.basename(command_name)
         args = part.words[1:]
         _, opaque, expressions = _operands(executable, args, windows_shell=windows_shell)
-        dynamic |= opaque
+        dynamic |= opaque and not project_command
         network = executable in NETWORK_COMMANDS or executable == "npx" or (
             executable == "npm" and any(a in {"install", "i", "ci", "exec", "view", "info", "search", "publish", "update", "add"} for a in args)
         ) or (
@@ -173,9 +181,24 @@ def classify_shell_command(command: str, *, windows_shell: bool = False) -> Shel
         return ShellVerdict(False, uses_network, "dynamic_path_requires_approval")
     if file_only and read_only:
         return ShellVerdict(True, False, "read_only_command", file_only=True)
+    if project_command and not dynamic:
+        return ShellVerdict(False, uses_network, "project_test_or_build", project_command=True)
     if file_only:
         return ShellVerdict(False, False, "filesystem_command", file_only=True)
     return ShellVerdict(False, uses_network, "unclassified_command_requires_approval")
+
+
+def _project_command(words: list[str]) -> bool:
+    if not words or any(re.search(r"[*?\[\]]", word) for word in words):
+        return False
+    executable, *args = words
+    if executable in {"python", "python3", "python.exe"} and args[:2] == ["-m", "pytest"]:
+        executable, args = "pytest", args[2:]
+    if executable == "pytest":
+        return all(arg in {"-q", "-v", "-x", "--verbose", "--quiet", "--tb=short", "--disable-warnings"}
+                   or (not arg.startswith("-") and "=" not in arg) for arg in args)
+    return (executable in {"npm", "pnpm", "yarn"} and args in (["test"], ["run", "test"], ["run", "build"])
+            or executable == "make" and args in (["test"], ["build"]))
 
 
 def _git_read_only(args: list[str]) -> bool:
@@ -397,7 +420,8 @@ def shell_path_violations(
 ) -> tuple[list[str], bool]:
     """Check explicit arguments, including relative paths and redirect targets."""
     windows_shell = remote and bool(ntpath.splitdrive(cwd)[0])
-    parts, dynamic = _commands(command.strip(), windows_shell=windows_shell)
+    verdict = classify_shell_command(command, windows_shell=windows_shell)
+    parts, dynamic = _commands(command.strip(), windows_shell=windows_shell, allow_read_globs=verdict.read_only)
 
     def excluded(path: str) -> bool:
         if not excluded_root or (workspace_exception and path_within(path, workspace_exception)):
@@ -416,11 +440,34 @@ def shell_path_violations(
                 paths.append(command_word)
             operands, opaque, _ = _operands(executable, part.words[1:], windows_shell=windows_shell)
             paths.extend(operands)
-            dynamic |= opaque
+            if verdict.project_command and executable in {"pytest", "python", "python3", "python.exe"}:
+                operands = [arg.split("::", 1)[0] for arg in (
+                    part.words[3:] if executable != "pytest" else part.words[1:]
+                ) if not arg.startswith("-")]
+                opaque = False
+            dynamic |= opaque and not verdict.project_command
         cd_target = ""
         for token in paths:
             if token == "-" or token == "/dev/null" and not windows_shell:
                 continue
+            if verdict.read_only and any(character in token for character in "*?["):
+                parent, pattern = posixpath.split(token)
+                if remote or glob.has_magic(parent) or "**" in pattern:
+                    dynamic = True
+                    continue
+                candidates = glob.iglob(token, root_dir=cwd, include_hidden=True)
+                from itertools import islice
+                matches = list(islice(candidates, 1001))
+                if len(matches) > 1000:
+                    dynamic = True
+                for match in matches[:1000]:
+                    path = str((Path(cwd) / match).resolve())
+                    if observed_paths is not None:
+                        observed_paths.append(path)
+                    if excluded(path) or allowed_roots is not None and not any(path_within(path, root) for root in allowed_roots):
+                        violations.append(match)
+                # Check the fixed parent even when the pattern has no matches.
+                token = parent or "."
             resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
             dynamic |= is_dynamic
             if resolved and observed_paths is not None:

@@ -486,10 +486,12 @@ class MCPRuntimeClient:
         )
         tools: list[dict[str, Any]] = []
         for tool in result.tools:
+            annotations = getattr(tool, "annotations", None)
             tools.append({
                 "name": tool.name,
                 "description": tool.description or "",
                 "input_schema": tool.inputSchema or {},
+                **({"annotations": annotations.model_dump(exclude_none=True)} if annotations else {}),
             })
         return tools
 

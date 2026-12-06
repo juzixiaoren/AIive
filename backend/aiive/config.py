@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     # 通过 task_find_sources / task_read_handoff_message 按需读取。
     aiive_worker_handoff_chars: int = Field(default=24000, ge=1000)
     aiive_worker_handoff_messages: int = Field(default=8, ge=1, le=50)
+    aiive_task_denied_paths: list[str] | None = None
+    aiive_shell_session_max_seconds: int = Field(default=3600, ge=300, le=86400)
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)
     # 当前 Segment 历史量的密封阈值，实际取与全局输入上限一半的较小值。
     aiive_segment_seal_token_threshold: int = 64000

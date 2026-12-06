@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
-from aiive.db.models import AgentTask, AgentTaskEvent, TaskEvidence
+from aiive.db.models import AgentRun, AgentTask, AgentTaskEvent, TaskEvidence
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
@@ -28,6 +29,12 @@ from aiive.task_runtime.workspace import backend_workspaces, discover_project_re
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
+
+
+def worker_environment() -> dict[str, str | None]:
+    from aiive.tools.local_shell import resolve_bash
+
+    return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash()}
 
 
 def bounded_value(value: Any, max_chars: int) -> Any:
@@ -54,6 +61,7 @@ class ContextEngine:
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
         from aiive.task_runtime.continuation import continuation_context
+        from aiive.task_runtime.project_guidance import project_guidance
 
         continuation = continuation_context(reader, task)
         brief = dict(task.task_brief or {})
@@ -79,13 +87,17 @@ class ContextEngine:
             if node is not None:
                 desktop = [{"node_id": node.id, "root": root, "access": "read_write"}
                            for root in effective_scope(task, desktop=True, node_id=node.id).allowed_roots]
-        now = datetime.now(timezone.utc)
+        run = self.db.get(AgentRun, task.current_run_id) if task.current_run_id else None
+        now = as_utc(run.started_at) if run and run.started_at else datetime.now(timezone.utc)
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "workspace": local_workspace(task) or None,
             "workspaces": list(backend_workspaces(task).values()),
             "desktop_workspaces": desktop,
             "project_resources": discover_project_resources(task),
+            "project_guidance": project_guidance(task),
+            "skills": [skill.as_dict() for skill in SkillService(self.db).list()][:64],
+            "runtime": worker_environment(),
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),
@@ -180,12 +192,37 @@ class ContextEngine:
         conversation = store.load(events)
         return [*prefix, *conversation], prompt_refs, events, experience
 
+    def record_configuration(self, task: AgentTask, tools: list[dict[str, Any]]) -> None:
+        from aiive.control.tool_trust import ToolTrustPolicy
+        from aiive.task_runtime.repository import TaskRepository, sha256_json
+
+        if task.current_run_id is None:
+            return
+        context = self.task_context(task)
+        configuration = {key: context[key] for key in ("workspace", "workspaces", "desktop_workspaces", "runtime")}
+        configuration["scope"] = context["task"]["scope"]
+        trust = ToolTrustPolicy.load(self.db)
+        configuration["approval"] = {"mode": trust.mode, "exemptions": sorted(
+            sha256_json(item.model_dump(mode="json")) for item in trust.approval_exempt_capabilities
+        )}
+        configuration["timezone"] = context["temporal"]["timezone"]
+        configuration["tools"] = [{"name": item["function"]["name"], "definition_hash": sha256_json(item)}
+                                  for item in tools if isinstance(item.get("function"), dict)]
+        fingerprint = sha256_json(configuration)
+        previous = self.db.query(AgentTaskEvent.payload).filter_by(
+            task_id=task.id, event_type="context_updated",
+        ).order_by(AgentTaskEvent.sequence.desc()).first()
+        if previous is None or previous[0].get("fingerprint") != fingerprint:
+            TaskRepository(self.db).append_event(
+                task.id, "context_updated", {"fingerprint": fingerprint, "configuration": configuration},
+                visibility="internal", run_id=task.current_run_id,
+            )
+
     # ------------------------------------------------------------------ 报告
     def report_context(self, task: AgentTask, outcome: dict[str, Any]) -> dict[str, Any]:
         reader = TaskReadRepository(self.db)
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
-        context = self.task_context(task, reporting=True)
         brief = dict(task.task_brief or {})
         actions = reader.actions(task.id)
         recent = reader.recent_evidence(task.id, 20)
@@ -197,7 +234,9 @@ class ContextEngine:
                 "id": task.id, "goal": task.goal, "status": task.status,
                 "constraints": brief.get("constraints", []),
                 "acceptance_criteria": brief.get("acceptance_criteria", []),
-                "verification_contract": context.get("verification_contract"),
+                "verification_contract": brief.get("verification_contract"),
+                **({"expected_result": (brief.get("initial_input") or {}).get("expected_result")}
+                   if task.parent_task_id else {}),
                 "usage": task.usage or {},
             },
             "outcome": outcome,
@@ -211,7 +250,7 @@ class ContextEngine:
                 for item in reversed(actions)
             ],
             "evidence": [
-                {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary}
+                {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary[:1000]}
                 for item in reversed(recent)
             ],
             "artifacts": [

@@ -46,6 +46,8 @@ class WatcherService:
             target = self.repo.get_task(parsed.config.task_id, for_update=True)
             if target is None or target.id == task.id or target.thread_id != task.thread_id:
                 raise ValueError("event_watch_target_unavailable")
+            if target.parent_task_id and target.parent_task_id != task.id:
+                raise ValueError("event_watch_target_unavailable")
             if target.completed_at is not None:
                 raise ValueError(f"event_watch_target_already_terminal:{target.status}")
         if isinstance(parsed, TimeWatch):
@@ -152,6 +154,11 @@ class WatcherService:
         )
         if event.thread_id:
             watches = watches.filter(AgentTask.thread_id == event.thread_id)
+        if event.source == "subagent":
+            watches = watches.filter(
+                AgentTaskWatch.task_id == event.payload.get("parent_task_id"),
+                AgentTaskWatch.config["task_id"].as_string() == event.payload.get("task_id"),
+            )
         delivered = 0
         identities = watches.with_entities(AgentTaskWatch.task_id, AgentTaskWatch.id).order_by(AgentTaskWatch.task_id).all()
         for task_id, watch_id in identities:

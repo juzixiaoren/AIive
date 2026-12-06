@@ -94,11 +94,17 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
     from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
 
     monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)
+    selected = tmp_path / "selected"
+    selected.mkdir()
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
-        task = _task(db, _thread(db), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+        task = _task(db, _thread(db), task_brief={
+            "scope": {"allowed_roots": [str(selected)], "approve_outside_workspace": True},
+            "workspace_requests": [request(selected, "selected")],
+        })
         task_id = task.id
         pending = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
-            ActionProposal(decision="action", capability_id="write_file", arguments={"path": "only.txt", "content": "once"}),
+            ActionProposal(decision="action", capability_id="write_file",
+                           arguments={"path": str(tmp_path / "only.txt"), "content": "once"}),
         )).run(task_id)
         assert pending["status"] == "blocked_approval"
         ToolTrustPolicy.save(db, "full_trust", None)

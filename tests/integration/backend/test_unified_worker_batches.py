@@ -188,10 +188,13 @@ def malformed_feedback(db, task):
 
 @pytest.mark.parametrize("choice", ["approve", "deny", "cancel"])
 def test_batch_preserves_individual_approval_and_pending_work(db_session, tmp_path, choice):
-    task = make_task(db_session, (tmp_path,), (request(tmp_path, "files"),))
-    (tmp_path / "readable.txt").write_text("remaining", encoding="utf-8")
+    root = tmp_path / "selected"
+    root.mkdir()
+    task = make_task(db_session, (root,), (request(root, "files"),),
+                     scope={"allowed_roots": [str(root)], "approve_outside_workspace": True})
+    (root / "readable.txt").write_text("remaining", encoding="utf-8")
     worker = runtime(db_session, *describe("write_file", "read_file"), [
-        call("write_file", path="first.txt", content="approved"),
+        call("write_file", path=str(tmp_path / "first.txt"), content="approved"),
         call("read_file", path="readable.txt"),
     ], FINISH)
     pending = worker.run(task.id)

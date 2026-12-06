@@ -12,7 +12,7 @@ from aiive.project_paths import slots_root, source_root
 def _namespace_args(*, network: bool) -> list[str]:
     bubblewrap = shutil.which("bwrap") if sys.platform.startswith("linux") else None
     if not bubblewrap:
-        raise ValueError("requires Linux with Bubblewrap (bwrap)")
+        raise ValueError("Protected source shell execution requires Linux with Bubblewrap (bwrap)")
     return [
         bubblewrap, "--unshare-all", *(["--share-net"] if network else []),
         "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",

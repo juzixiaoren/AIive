@@ -317,7 +317,8 @@ class PersistentTaskRuntime:
             *({"type": "function", "function": {
                 **function_definition(registration), "name": worker_tool_name(registration.safety.capability_id),
             }}
-              for registration in bound_capabilities(execution, discovery_state(task.task_state))),
+              for registration in sorted(bound_capabilities(execution, discovery_state(task.task_state)),
+                                         key=lambda tool: tool.safety.capability_id)),
         ]
 
     def _sync_conversation(self, task: AgentTask) -> bool:
@@ -375,6 +376,8 @@ class PersistentTaskRuntime:
         initial = brief.get("initial_input") or {}
         initial = initial if isinstance(initial, dict) else {}
         lines = [f"【任务】{task.goal}"]
+        if task.parent_task_id and initial.get("expected_result"):
+            lines.append(f"【子任务预期结果】{initial['expected_result']}")
         if brief.get("constraints"):
             lines.append("【约束】\n" + "\n".join(f"- {item}" for item in brief["constraints"]))
         if brief.get("acceptance_criteria"):
@@ -656,6 +659,20 @@ class PersistentTaskRuntime:
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 broker, _, available = self._registries(task)
                 payload = self._record_discovery(task, run, proposal, broker, available)
+            elif proposal.decision in {"spawn_subagent", "get_subagent", "list_subagents"}:
+                from aiive.task_runtime.read_repository import TaskReadRepository
+                from aiive.task_runtime.subagents import list_subagents, spawn_subagent, subagent_result
+
+                if proposal.decision == "spawn_subagent":
+                    payload = spawn_subagent(
+                        self.repo, task, delegation_id=str(call["id"]), goal=proposal.goal,
+                        expected_result=proposal.expected_result, context_refs=proposal.context_refs,
+                        read_only=proposal.read_only,
+                    )
+                elif proposal.decision == "get_subagent":
+                    payload = subagent_result(self.repo, task, proposal.subagent_id)
+                else:
+                    payload = {"ok": True, "subagents": list_subagents(TaskReadRepository(self.db), task)}
             else:
                 payload = self._context_decision(task, run, proposal)
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -710,6 +727,11 @@ class PersistentTaskRuntime:
         )
         key = operation_key(capability_id, arguments, descriptor, preconditions, node, workspace_id)
         path_parameters = registration.definition.path_parameters if registration else ()
+        if block_reason is None and node is None and prepared.workspace_arguments:
+            from aiive.task_runtime.project_guidance import remember_project_paths
+
+            remember_project_paths(task, [value for key, value in prepared.workspace_arguments.items()
+                                          if key in path_parameters and isinstance(value, str)])
         failure = previous_failure(
             self.db, task, key, precondition_arguments, block_reason,
             trust=trust, path_parameters=path_parameters,
@@ -768,7 +790,10 @@ class PersistentTaskRuntime:
             payload = {
                 "ok": True, "summary": summary.get("summary"), "action_id": action.id,
                 "evidence_id": summary.get("evidence_id"), "content_size": summary.get("content_size"),
+                "truncated": summary.get("truncated", False),
             }
+            if payload["truncated"]:
+                payload["instruction"] = "使用 evidence_id 分段续读，已有输出产物时通过其引用读取。"
             for key in ("github_pr", "output_artifacts", "promotion_request_id"):
                 if summary.get(key):
                     payload[key] = summary[key]
@@ -1103,7 +1128,7 @@ class PersistentTaskRuntime:
 
     def _parallel_reads(self, task: AgentTask, run: AgentRun, ready: AgentAction) -> bool:
         """一批只读文件读取复用有界并发；返回 True 表示已并行处理完这一批。"""
-        if ready.capability_id != "read_file" or ready.requires_approval or ready.target_node_id:
+        if ready.requires_approval or ready.target_node_id:
             return False
         return self._dispatch_independent_reads(task, run) > 0
 
@@ -1111,7 +1136,6 @@ class PersistentTaskRuntime:
         from functools import partial
         from pathlib import Path
 
-        from aiive.tools.workspace_files import ReadFileTool
         from aiive.worker.outbox_execution_auth import execute_parallel_reads
 
         bind = self.db.get_bind()
@@ -1127,18 +1151,22 @@ class PersistentTaskRuntime:
         selected: list[tuple[AgentAction, PreparedCapability]] = []
         paths: set[Path] = set()
         for action in self.repo.ready_actions(locked.id)[:2]:
-            if action.capability_id != "read_file" or action.requires_approval or action.target_node_id:
+            if action.requires_approval or action.target_node_id:
                 break
             prepared = broker.prepare(locked, action.capability_id, action.arguments, available=available,
                                       trust=trust, workspace_id=action.workspace_id)
-            if (type(prepared.registration) is not ReadFileTool or prepared.decision.outcome != "allow"
-                    or prepared.registration.safety.descriptor_hash != action.descriptor_hash
-                    or prepared.registration.safety.writes_external_world or prepared.workspace_arguments is None):
+            registration = prepared.registration
+            if (registration is None or not registration.definition.idempotent or prepared.decision.outcome != "allow"
+                    or registration.safety.descriptor_hash != action.descriptor_hash
+                    or registration.safety.writes_external_world or registration.safety.can_delete
+                    or registration.safety.uses_network or registration.safety.can_access_secret
+                    or not prepared.workspace_arguments):
                 break
-            path = Path(prepared.workspace_arguments["path"]).resolve()
-            if path in paths:
+            operands = {Path(prepared.workspace_arguments[name]).resolve() for name in registration.definition.path_parameters
+                        if isinstance(prepared.workspace_arguments.get(name), str)}
+            if not operands or any(p.is_relative_to(other) or other.is_relative_to(p) for p in operands for other in paths):
                 break
-            paths.add(path)
+            paths.update(operands)
             selected.append((action, prepared))
         if len(selected) < 2:
             self.db.commit()

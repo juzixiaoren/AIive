@@ -422,7 +422,7 @@ class TaskReadRepository:
     def tasks(
         self, thread_id: str | None = None, status: str | None = None, limit: int = 100
     ) -> list[AgentTask]:
-        query = self.db.query(AgentTask)
+        query = self.db.query(AgentTask).filter(AgentTask.parent_task_id.is_(None))
         if thread_id:
             query = query.filter_by(thread_id=thread_id)
         if status:
@@ -439,7 +439,7 @@ class TaskReadRepository:
         query = self.db.query(AgentTask).options(load_only(
             *TASK_VISIBILITY_COLUMNS, AgentTask.title,
             AgentTask.status, AgentTask.updated_at, AgentTask.target_node_id,
-        )).filter_by(thread_id=thread_id)
+        )).filter_by(thread_id=thread_id).filter(AgentTask.parent_task_id.is_(None))
         if before is not None:
             stamp, task_id = before
             query = query.filter(or_(AgentTask.updated_at < stamp,

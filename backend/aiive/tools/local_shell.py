@@ -116,16 +116,17 @@ def shell_env(
     return env
 
 
-def shell_timeout(timeout_seconds: float | None = None) -> float:
+def shell_timeout(timeout_seconds: float | None = None, *, background: bool = False) -> float:
+    maximum = settings.aiive_shell_session_max_seconds if background else settings.shell_max_timeout_seconds
     return max(1.0, min(float(timeout_seconds or settings.shell_default_timeout_seconds),
-                        float(settings.shell_max_timeout_seconds)))
+                        float(maximum)))
 
 
 def run_bash(
     command: str, *, cwd: str, timeout_seconds: float | None = None,
     cancel_check: Callable[[], bool] | None = None, env: dict[str, str | None] | None = None,
     keep_logs: bool = False, task_scoped: bool = False, on_start: Callable[[dict[str, str]], None] | None = None,
-    isolation: str = "", network: bool = False, read_only: bool = False,
+    isolation: str = "", network: bool = False, read_only: bool = False, background: bool = False,
 ) -> dict[str, Any]:
     """在真实 bash 中执行单条命令并返回结构化结果。"""
     started = time.monotonic()
@@ -140,7 +141,7 @@ def run_bash(
     if not workdir.is_dir():
         return _failure("cwd_not_found", f"工作目录不存在或不是目录: {cwd}", started)
 
-    timeout = shell_timeout(timeout_seconds)
+    timeout = shell_timeout(timeout_seconds, background=background)
     output_limit = max(1, int(settings.shell_max_output_bytes))
     memory_limit = max(1024, output_limit)
     # 预览同时受 shell_output_preview_chars 与 shell_max_output_bytes 约束：

@@ -21,7 +21,8 @@ _FILE_MUTATIONS = frozenset({
     "desktop_fs_write_text", "desktop_fs_write_binary", "desktop_fs_edit_text", "desktop_fs_mkdir",
     "desktop_fs_copy", "desktop_fs_move", "desktop_fs_delete",
 })
-_APPROVAL_TOOLS = frozenset({"run_selfdev_repair", "forget", "install_mcp_sandbox", "desktop_exec"})
+_APPROVAL_TOOLS = frozenset({"run_selfdev_repair", "forget", "install_mcp_sandbox", "desktop_exec", "publish_task_pr"})
+LOCAL_SCOPED_WRITES = frozenset({"safe_delete", "edit_file", "write_file", "apply_patch"})
 
 
 class ToolIdentity(BaseModel):
@@ -77,7 +78,7 @@ class ToolTrustPolicy(BaseModel):
         statement = insert(ToolTrustSetting).values(id=1, **values)
         db.execute(statement.on_conflict_do_update(index_elements=[ToolTrustSetting.id], set_=values))
 
-    def approval_reason(self, tool: BaseTool, arguments: dict[str, Any]) -> str | None:
+    def approval_reason(self, tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False) -> str | None:
         if self.mode == "full_trust":
             return None
         if (tool.safety.capability_id == "install_mcp_sandbox"
@@ -85,10 +86,10 @@ class ToolTrustPolicy(BaseModel):
             return "mcp_third_party_install_requires_approval"
         if self.mode == "partial_trust" and ToolIdentity.from_tool(tool) in self.approval_exempt_capabilities:
             return None
-        return self.standard_reason(tool, arguments)
+        return self.standard_reason(tool, arguments, scoped=scoped)
 
     @staticmethod
-    def standard_reason(tool: BaseTool, arguments: dict[str, Any]) -> str | None:
+    def standard_reason(tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False) -> str | None:
         safety = tool.safety
         capability_id = safety.capability_id
         if capability_id in {"promote_slot", "rollback_slot"} or (
@@ -96,6 +97,11 @@ class ToolTrustPolicy(BaseModel):
         ):
             return "release_change_requires_approval"
         if capability_id in _FILE_MUTATIONS:
+            if scoped and capability_id in LOCAL_SCOPED_WRITES:
+                from pathlib import Path
+
+                if capability_id != "safe_delete" or Path(str(arguments.get("path", ""))).is_file():
+                    return None
             return "file_mutation_requires_approval"
         if capability_id in _APPROVAL_TOOLS:
             return "tool_requires_approval"
@@ -103,7 +109,7 @@ class ToolTrustPolicy(BaseModel):
             return "remote_mcp_mutation_requires_approval"
         if capability_id == "run_shell":
             verdict = classify_shell_command(str(arguments.get("command") or ""))
-            return None if verdict.read_only else f"shell_{verdict.reason}"
+            return None if verdict.read_only or (scoped and verdict.project_command) else f"shell_{verdict.reason}"
         if safety.requires_confirmation or safety.risk_level in {"high", "critical"}:
             return "high_risk_action_requires_approval"
         return None

@@ -203,8 +203,11 @@ def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path)
     from tests.unit.backend.test_persistent_task_runtime import _task, SequenceAgent
     target = tmp_path / "old.txt"
     target.write_text("fixture", encoding="utf8")
+    workspace = tmp_path / "selected"
+    workspace.mkdir()
     task = _task(db_session, db_session.get(Thread, _thread(db_session)), task_brief={
-        "scope": {"allowed_capabilities": ["safe_delete"], "allowed_roots": [str(tmp_path)]}})
+        "scope": {"allowed_capabilities": ["safe_delete"], "allowed_roots": [str(workspace)],
+                  "approve_outside_workspace": True}})
     agent = SequenceAgent(ActionProposal(decision="action", capability_id="safe_delete", arguments={"path": str(target)}))
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     approval = db_session.query(ApprovalRequest).filter_by(task_id=task.id).one()

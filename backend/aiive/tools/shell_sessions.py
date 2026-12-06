@@ -22,7 +22,7 @@ from aiive.tools.local_shell import run_bash
 # Files let a different Outbox worker poll or cancel the owning process session.
 RETENTION_SECONDS = 7 * 86400
 DEFAULT_WAIT_SECONDS = 15
-MAX_WAIT_SECONDS = 20
+MAX_WAIT_SECONDS = 55
 _POLL_INTERVAL = 0.15
 _LIVE_STATES = {"starting", "running"}
 
@@ -59,7 +59,7 @@ def session_workspace(task_id: str, session_id: str) -> str:
 
 def start_session(
     task_id: str, command: str, cwd: str, timeout: float, env: dict[str, Any], *, workspace_id: str = "backend",
-    isolation: str = "", network: bool = False,
+    isolation: str = "", network: bool = False, read_only: bool = False,
 ) -> dict[str, Any]:
     session_id = str(uuid4())
     directory = _directory(task_id, session_id)
@@ -84,7 +84,7 @@ def start_session(
         stdin = process.stdin
         assert stdin is not None  # Popen was configured with stdin=PIPE.
         stdin.write(json.dumps({"command": command, "cwd": cwd, "timeout": timeout, "env": env,
-                                "isolation": isolation, "network": network}).encode())
+                                "isolation": isolation, "network": network, "read_only": read_only}).encode())
         stdin.close()
     except OSError:
         process.terminate()
@@ -107,6 +107,7 @@ def _run_session(task_id: str, session_id: str) -> None:
             spec["command"], cwd=spec["cwd"], timeout_seconds=spec["timeout"],
             env=spec["env"], keep_logs=True, task_scoped=True,
             isolation=spec.get("isolation", ""), network=spec.get("network", False),
+            read_only=spec.get("read_only", False), background=True,
             cancel_check=lambda: (directory / "cancel").exists(),
             on_start=lambda paths: _save(
                 state_path, {"status": "running", "pid": os.getpid(), "streams": paths},
@@ -187,6 +188,7 @@ def read_session(
             response[f"{stream}_next_offset"] = offset + len(content)
         if result:
             response.update(command_ok=result.get("ok"), exit_code=result.get("exit_code"),
+                            duration_ms=result.get("duration_ms"),
                             timed_out=result.get("timed_out", False), cancelled=result.get("cancelled", False),
                             error=result.get("error"), capture_truncated=result.get("capture_truncated"),
                             stdout_log=result.get("stdout_log"), stderr_log=result.get("stderr_log"))

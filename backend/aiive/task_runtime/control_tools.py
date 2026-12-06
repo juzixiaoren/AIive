@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
-from aiive.task_runtime.schemas import ControlDecision, HandoffContext, ReportNote, VerificationClaim, WorkspaceRequest
+from aiive.task_runtime.schemas import ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkspaceRequest
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.registry import CapabilitySafetySchema
@@ -93,6 +93,17 @@ class ReadHandoffMessageArgs(_Args):
     offset: int = Field(default=0, ge=0, le=100_000)
 
 
+class SpawnSubagentArgs(_Args):
+    goal: str = Field(min_length=1, max_length=4000, description="独立子任务及具体问题")
+    expected_result: str = Field(min_length=1, max_length=2000, description="需要返回的结论、证据或产物")
+    context_refs: list[HandoffReference] = Field(default_factory=list, max_length=12)
+    read_only: bool = Field(default=True, description="只读调查。需要修改时明确设为 false，权限继承父任务")
+
+
+class GetSubagentArgs(_Args):
+    subagent_id: str = Field(min_length=1, max_length=36)
+
+
 # 工具名 -> (内部决策名, 参数模型, 描述)
 CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_finish": ("finish", FinishArgs, "提交任务结果。对照 verification_contract 逐项给出证据或判断依据；复核不通过时会返回具体问题。"),
@@ -109,6 +120,9 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
     "task_read_history": ("read_history", ReadHistoryArgs, "分页读取任务自己的事件历史。"),
     "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),
+    "spawn_subagent": ("spawn_subagent", SpawnSubagentArgs, "委派独立子任务。子 Agent 使用独立对话和继承的权限，返回 ID 后父任务可以继续工作。"),
+    "task_get_subagent": ("get_subagent", GetSubagentArgs, "查询直接子任务状态，完成后读取结论与证据引用。"),
+    "task_list_subagents": ("list_subagents", _Args, "列出当前任务的直接子任务及状态。"),
 }
 CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)
 # 结束当前 Run 的控制调用：必须单独发出。

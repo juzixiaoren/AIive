@@ -40,7 +40,7 @@ def registry():
 
 @pytest.mark.parametrize(("name", "arguments", "approval"), [
     *[(name, {}, True) for name in (
-        "safe_delete", "edit_file", "write_file", "apply_patch", "apply_patch_to_inactive_slot",
+        "safe_delete", "apply_patch_to_inactive_slot", "publish_task_pr",
         "run_selfdev_repair", "forget", "install_mcp_sandbox", "promote_slot", "rollback_slot",
         "desktop_fs_write_text", "desktop_fs_write_binary", "desktop_fs_edit_text", "desktop_fs_mkdir",
         "desktop_fs_copy", "desktop_fs_move", "desktop_fs_delete",
@@ -74,6 +74,18 @@ def test_standard_matrix_shared_by_main_and_worker(registry, tmp_path, name, arg
     worker = TaskPolicyEngine().decide(tool, scope, name, arguments, trust=standard)
     assert main.action == (PolicyAction.CONFIRM if approval else PolicyAction.ALLOW)
     assert worker.outcome == ("approval" if approval else "allow")
+
+
+@pytest.mark.parametrize("name", ["safe_delete", "edit_file", "write_file", "apply_patch"])
+def test_standard_scoped_worker_file_mutations(registry, tmp_path, name):
+    path = tmp_path / "example.txt"
+    path.touch()
+    arguments = {"path": str(path)}
+    scope = TaskScope(frozenset(), (str(tmp_path),), frozenset(), capability_policy="unified")
+    main = check_tool_calls([{"name": name, "args": arguments}], registry, trust=ToolTrustPolicy())
+    worker = TaskPolicyEngine().decide(registry.get(name), scope, name, arguments)
+    assert main.action == PolicyAction.CONFIRM
+    assert worker.outcome == "allow"
 
 
 def test_full_trust_exempts_every_registered_tool(registry):
@@ -116,7 +128,7 @@ def test_workspace_and_desktop_execution_guards_still_apply(db_session, tmp_path
        task_state={"workspaces": {"backend": {"path": str(tmp_path), "isolation": "shared"}}})
     broker = CapabilityBroker(db_session)
     full = ToolTrustPolicy(mode="full_trust")
-    assert broker.prepare(task, "write_file", {"path": "new.txt", "content": "test"}, available=registry).decision.outcome == "approval"
+    assert broker.prepare(task, "write_file", {"path": "new.txt", "content": "test"}, available=registry).decision.outcome == "allow"
     assert broker.prepare(task, "read_file", {"path": "new.txt"}, available=registry).decision.outcome == "allow"
     cases = [
         ("write_file", {"path": "../outside.txt", "content": "test"}, "path_outside_task_workspace"),

@@ -86,7 +86,23 @@ class DelegateTaskTool(BaseTool):
         }
         db = SessionLocal()
         try:
+            from aiive.db.models import Event, TurnRecord
             from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
+            from aiive.task_runtime.workspace import selected_workspace_brief
+
+            if allowed_roots is None and not workspace_requests and not target_node_id:
+                turn = db.get(TurnRecord, run_ctx.turn_record_id) if run_ctx.turn_record_id else None
+                origin = db.get(Event, turn.request_event_id) if (
+                    turn and turn.source == "user" and turn.thread_id == run_ctx.thread_id and turn.request_event_id
+                ) else None
+                selected = (origin.payload or {}).get("workspace_path") if origin else None
+                if isinstance(selected, str):
+                    request = selected_workspace_brief(selected, read_only=read_only)
+                    raw_brief["workspace_requests"] = [request]
+                    raw_brief["scope"]["allowed_roots"] = [request["root"]]
+                    raw_brief["scope"]["approve_outside_workspace"] = True
+                elif not capability_gap_task_id:
+                    raw_brief["scope"]["unrestricted_local"] = True
 
             repair_id = None
             parent = None

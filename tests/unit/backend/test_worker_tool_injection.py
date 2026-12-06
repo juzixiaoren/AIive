@@ -280,12 +280,14 @@ def test_auto_load_budget_and_explicit_oversized_definition() -> None:
         key = f"budget_{index}"
         registry.register(BudgetTool(ToolDefinition(
             CapabilitySafetySchema(key, "local_builtin", "trusted", "low"),
-            parameters={"text": {"type": "str", "description": "x" * (25_000 if index == 0 else 2_000)}},
+            input_schema={"type": "object", "properties": {
+                "text": {"type": "string", "description": "x" * (40_000 if index == 0 else 2_000)},
+            }},
             discovery=DiscoveryMetadata(aliases=("find budget test",)),
         )))
     candidates = DiscoveryService().search(registry, "find budget test", limit=8)["tools"]
     selected = select_search_definitions(registry, [{**item, "in_scope": True} for item in candidates])
-    assert len(selected) == 5
+    assert len(selected) == 7
     assert "budget_0" not in {item["capability_id"] for item in selected}
 
     oversized = registry.definition("budget_0")

@@ -94,6 +94,8 @@ export interface Goal {
 }
 export interface WorkView {
   github_pr?: { repository: string; number: number; head: string; state: string; ci: string } | null;
+  parent_task_id?: string | null;
+  subagents?: { task_id: string; title: string; goal: string; status: string }[];
   task: Pick<
     WorkSummary,
     | "task_id"

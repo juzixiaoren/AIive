@@ -169,7 +169,9 @@ def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset:
     # Traverse the conversation in bounded windows. A window may yield zero visible matches.
     size = 30
     if kind == "task":
-        rows = db.query(AgentTask).filter(AgentTask.thread_id == task.thread_id, AgentTask.id != task.id).order_by(
+        rows = db.query(AgentTask).filter(
+            AgentTask.thread_id == task.thread_id, AgentTask.id != task.id, AgentTask.parent_task_id.is_(None),
+        ).order_by(
             AgentTask.created_at.desc(), AgentTask.id.desc(),
         ).offset(offset).limit(size + 1).all()
         visible = TaskReadRepository(db).task_visible_many(rows[:size])

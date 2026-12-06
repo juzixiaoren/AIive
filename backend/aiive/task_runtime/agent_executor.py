@@ -23,7 +23,6 @@ from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile
 from aiive.task_runtime.context_engine import ContextEngine
-from aiive.task_runtime.errors import TaskModelBudgetError
 from aiive.task_runtime.usage import change_model_calls, record_tokens
 from aiive.tools.registry import ToolRegistry
 
@@ -51,7 +50,7 @@ class TaskAgentExecutor:
         self.db: Session = db
         self.llm: LLMClient = llm_client or default_llm_client()
         self.chat_model: Any = chat_model
-        self.profile: ModelProfile = ModelProfile.from_config("deepseek", self.llm.default_model)
+        self.profile: ModelProfile = ModelProfile.from_config(str(getattr(self.llm, "provider", "deepseek")), self.llm.default_model)
         self.counter: LiteLLMTokenCounter = LiteLLMTokenCounter(profile=self.profile)
 
     def decide(
@@ -62,19 +61,40 @@ class TaskAgentExecutor:
         from aiive.experience.retrieval import context_uses
         from aiive.forget.concurrency import forget_revision
         from aiive.forget.durable_sources import persist_sources
+        from aiive.task_runtime.compaction import fit_conversation
+        from aiive.task_runtime.conversation import ConversationStore
         from aiive.task_runtime.read_repository import TaskContentUnavailable, TaskReadRepository, inherit_sources
+        from aiive.task_runtime.repository import TaskRepository
 
         task_id = task.id
         revision = forget_revision(self.db)
         engine = ContextEngine(self.db)
+        engine.record_configuration(task, tools)
         messages, prompt_refs, events, experience = engine.build(
             task, execution=execution or ToolRegistry(), available=available or ToolRegistry(),
         )
-        wire = self.wire_messages(messages)
-        input_count = self.counter.count_messages(self.profile.full_name, wire, tools)
         budget = ContextBudget.default()
-        if input_count.safe_tokens > budget.hard_input_limit:
-            raise TaskModelBudgetError("worker_context_budget_exceeded")
+        store = ConversationStore(TaskRepository(self.db), task)
+        history = store.load(events)
+        prefix = messages[:-len(history)] if history else messages
+        model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
+
+        def count(current: list[BaseMessage], with_tools: bool):
+            return self.counter.count_messages(
+                self.profile.full_name, self.wire_messages(current), tools if with_tools else [],
+            )
+
+        def summarize(current: list[BaseMessage], output_limit: int, estimated_input: int):
+            response = model.invoke(
+                current, max_tokens=output_limit,
+                config={"metadata": {"task_id": task_id}, "run_name": "task_context_compaction"},
+            )
+            return response, self._response_usage(response, estimated_input)
+
+        messages, input_count, events = fit_conversation(
+            store, prefix, events, budget=budget, revision=revision, count=count,
+            summarize=summarize, model_id=self.llm.default_model,
+        )
         # 后续的模型决策与状态都由这次确切的输入推导而来。
         inherit_sources(
             self.db, "agent_task", task_id,
@@ -99,21 +119,28 @@ class TaskAgentExecutor:
         self.db.commit()
         if forget_revision(self.db) != revision or not TaskReadRepository(self.db).task_visible(task):
             raise TaskContentUnavailable("task_context_source_changed")
-        model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
         bound = model.bind_tools(
             tools, tool_choice="auto", parallel_tool_calls=True, max_tokens=budget.reserved_output_tokens,
         )
-        change_model_calls(task, 1)
-        self.db.commit()
-        try:
-            response = model_decision(
-                bound, messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
-            )
-        except TaskContentUnavailable:
-            raise
-        except Exception as error:
-            self._account_request_failure(task, error)
-            raise normalize_llm_error(error, trace_id=task_id) from error
+        for attempt in range(2):
+            change_model_calls(task, 1)
+            self.db.commit()
+            try:
+                response = model_decision(
+                    bound, messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
+                )
+                break
+            except TaskContentUnavailable:
+                raise
+            except Exception as error:
+                self._account_request_failure(task, error)
+                normalized = normalize_llm_error(error, trace_id=task_id)
+                if normalized.code != "llm_context_window_exceeded" or attempt:
+                    raise normalized from error
+                messages, input_count, events = fit_conversation(
+                    store, prefix, events, budget=budget, revision=revision, count=count,
+                    summarize=summarize, model_id=self.llm.default_model, force=True,
+                )
         if response.additional_kwargs.get("aiive_call_errors") and "tool_calls" in response.additional_kwargs:
             # LangChain may retain invalid raw JSON in parallel with the normalized calls.
             response = response.model_copy(update={"additional_kwargs": {
@@ -138,6 +165,8 @@ class TaskAgentExecutor:
                     {"id": str(call["id"]), "name": str(call["name"])} for call in response.tool_calls
                 ],
                 "experience_uses": uses,
+                "context_input_tokens": input_count.safe_tokens,
+                "context_output_tokens_reserved": budget.reserved_output_tokens,
             },
         )
 
@@ -167,8 +196,7 @@ class TaskAgentExecutor:
         for action in context["actions"]:
             if action["id"] in observed:
                 action.pop("result_summary", None)
-        windows = reader.report_evidence_windows(task_id, context["evidence"], "")
-        context["evidence"] = next(windows)
+        citations = json_dumps(outcome) + str((task.task_state or {}).get("progress_draft") or "")
         budget = ContextBudget.default()
         model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
         prompts = get_prompt_registry()
@@ -188,7 +216,9 @@ class TaskAgentExecutor:
                 ).content), *tail]
 
             # 每段正文生成前重新装填证据窗口：能装下就继续扩展，装不下回到上一个刚好装下的窗口。
-            fitted = self._fit_report_context(context, reader.report_evidence_windows, render, budget)
+            fitted = self._fit_report_context(
+                context, reader.report_evidence_windows, render, budget, citations + "\n".join(parts),
+            )
             if fitted is None:
                 return "".join(parts), usage, True
             messages, input_count = fitted
@@ -227,13 +257,14 @@ class TaskAgentExecutor:
 
     def _fit_report_context(
         self, context: dict[str, Any], make_windows: Callable[..., Any], render: Callable[[dict[str, Any]], list[BaseMessage]],
-        budget: ContextBudget,
+        budget: ContextBudget, citations: str,
     ) -> tuple[list[BaseMessage], Any] | None:
         """把证据窗口扩展到刚好装得下为止；仍装不下时舍弃最旧的材料，装不下任何材料则返回 None。"""
         from aiive.runtime.token_models import TokenCount
 
         while True:
-            windows = make_windows(context["task"]["id"], context["evidence"], "")
+            windows = make_windows(context["task"]["id"], context["evidence"], citations)
+            citations = ""
             context["evidence"] = next(windows)
             last_fit: list[dict[str, Any]] | None = None
             while True:

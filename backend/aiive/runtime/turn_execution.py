@@ -262,8 +262,10 @@ class TurnExecutionService:
         device_timezone: str | None = None,
         *,
         task_terminal_wakeup: bool = False,
+        workspace_path: str | None = None,
     ):
         self._attachment_ids: list[str] = list(attachment_ids or [])
+        self._workspace_path = workspace_path
         from aiive.core.scheduling_time import user_timezone
         self._user_timezone: str | None = user_timezone(device_timezone)
         self._llm_client: LLMClient = llm_client or default_llm_client()
@@ -607,6 +609,8 @@ class TurnExecutionService:
         fingerprint = _compute_request_fingerprint(message, committed_tid)
         if self._attachment_ids:
             fingerprint = hashlib.sha256((fingerprint + _json.dumps(sorted(self._attachment_ids))).encode()).hexdigest()[:16]
+        if self._workspace_path:
+            fingerprint = hashlib.sha256((fingerprint + _json.dumps(self._workspace_path)).encode()).hexdigest()[:16]
         execution_id = str(_uuid.uuid4())
         # 预生成主键：租约 owner_id 必须先于任何持久化确定下来，才能保证
         # “占用成功 → 写 Turn/消息”之间没有第三条路径插入。
@@ -782,6 +786,7 @@ class TurnExecutionService:
                 payload={
                     "content": message,
                     "message_source": self._message_source.value,
+                    **({"workspace_path": self._workspace_path} if self._workspace_path else {}),
                 },
             )
             db.add(turn)

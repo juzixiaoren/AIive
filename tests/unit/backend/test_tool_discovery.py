@@ -130,7 +130,7 @@ def test_exact_matches_precede_bm25_top_k_and_namespace_members():
         assert ids(DiscoveryService().search(registry, query, limit=1)) == expected
     result = DiscoveryService().search(registry, "lookup", limit=99)
     assert set(ids(result)[:2]) == {"zzz", "lookup"}
-    assert len(ids(result)) == 8
+    assert len(ids(result)) == 16
     assert result["namespaces"][0]["namespace_id"] == "lookup"
 
 
