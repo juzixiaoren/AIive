@@ -13,6 +13,7 @@ from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.watchers import WatcherService
 from aiive.task_runtime.work_read_model import WorkReadModel
 from aiive.tools.registry import get_tool_registry
+from tests.support import ScriptedWorkerAgent, isolate_object_store, worker_call
 from tests.tool_helpers import tool_method
 
 
@@ -46,12 +47,12 @@ def test_invalid_watch_is_rejected_or_retired_without_stalling(db_session):
 def test_domain_event_arriving_after_user_input_still_reaches_worker(db_session):
     from aiive.db.models import AgentTaskEvent
     from aiive.task_runtime.goal_events import GoalEvent, KNOWLEDGE_MAINTENANCE_COMPLETED
-    from tests.support import Proposal, SequenceAgent
+    from tests.support import isolate_object_store, ScriptedWorkerAgent, worker_call
 
     task = _task(db_session)
-    proposal = Proposal(decision="watch", watch={"watch_type": "event",
-                                                "config": {"event_type": KNOWLEDGE_MAINTENANCE_COMPLETED}})
-    worker = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(proposal))
+    proposal = worker_call('watch', {'watch': {"watch_type": "event",
+                                                "config": {"event_type": KNOWLEDGE_MAINTENANCE_COMPLETED}}})
+    worker = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(proposal))
     assert worker.run(task.id)["status"] == "blocked_user"
     event = GoalEvent("knowledge-completed", KNOWLEDGE_MAINTENANCE_COMPLETED, "knowledge")
     TaskRepository(db_session).send_input(task.id, "Continue now")
@@ -83,7 +84,6 @@ def test_reverse_history_starts_next_to_the_current_page(db_session):
 def test_shell_log_survives_temporary_file_and_respects_task_boundary(db_session, tmp_path, monkeypatch):
     from aiive.runtime import tool_output_store
     from aiive.tools.task_file_tools import ReadTaskArtifactTool
-    from tests.support import isolate_object_store
 
     monkeypatch.setattr(tool_output_store, "tool_output_root", lambda: tmp_path)
     isolate_object_store(monkeypatch, tmp_path / "objects")
@@ -166,7 +166,7 @@ def test_worker_rejects_a_request_that_cannot_fit_before_contacting_model(db_ses
     from aiive.config import settings
     from aiive.runtime.token_models import TokenCount
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
-    from aiive.task_runtime.errors import TaskModelBudgetError
+    from aiive.task_runtime.errors import ContextCapacityError
     from aiive.tools.registry import ToolRegistry, get_tool_registry
 
     task = _task(db_session)
@@ -177,7 +177,7 @@ def test_worker_rejects_a_request_that_cannot_fit_before_contacting_model(db_ses
     executor = TaskAgentExecutor(db_session, chat_model=model)
     size = Mock(return_value=TokenCount(3500, 500))
     monkeypatch.setattr(executor.counter, "count_messages", size)
-    with pytest.raises(TaskModelBudgetError, match="worker_context_budget_exceeded"):
+    with pytest.raises(ContextCapacityError, match="context_capacity_unrecoverable"):
         executor.decide(task, definitions, execution=ToolRegistry(), available=ToolRegistry())
     model.bind_tools.assert_not_called()
     assert size.call_args.args[2]
@@ -211,17 +211,16 @@ def test_finish_recovers_when_process_stops_before_the_report_starts(db_session,
     from unittest.mock import Mock
 
     from aiive.task_runtime.repository import recover_stale_tasks
-    from tests.support import Proposal, SequenceAgent
 
     task = _task(db_session)
-    worker = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(Proposal(decision="finish", summary="done")))
+    worker = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call('finish', {'summary': "done"})))
     monkeypatch.setattr(worker, "_finish_report", Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         worker.run(task.id)
     db_session.rollback()
     assert task.task_state["pending_report"]["summary"] == "done"
     assert recover_stale_tasks(db_session, now=utcnow() + timedelta(minutes=4)) == 1
-    restarted_agent = SequenceAgent()
+    restarted_agent = ScriptedWorkerAgent()
     monkeypatch.setattr(restarted_agent, "decide", Mock(side_effect=AssertionError("finish must not be requested again")))
     assert PersistentTaskRuntime(db_session, agent_executor=restarted_agent).run(task.id)["status"] == "succeeded"
 
@@ -303,10 +302,9 @@ def test_report_request_accounting_with_transport_errors(db_session, monkeypatch
 
 def test_provider_quota_pause_does_not_schedule_utc_budget_reset(db_session, monkeypatch):
     from aiive.core.llm_client import LLMClientError
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
 
     task = _task(db_session)
-    agent = SequenceAgent()
+    agent = ScriptedWorkerAgent()
 
     def quota(*_, **__):
         raise LLMClientError("Quota exhausted", status_code=429, code="llm_quota_exhausted")

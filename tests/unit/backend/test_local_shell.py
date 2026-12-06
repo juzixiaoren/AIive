@@ -20,8 +20,7 @@ from aiive.tools import local_shell
 from aiive.tools.local_shell import bash_version, resolve_bash, run_bash
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.shell_policy import SHELL_CAPABILITY_ID, classify_shell_command
-from tests.support import Proposal as ActionProposal
-from tests.support import SequenceAgent as _ScriptedAgent
+from tests.support import ScriptedWorkerAgent as _ScriptedAgent, worker_call
 
 
 def _task(db_session, scope: dict, goal: str = "执行本机命令"):
@@ -260,12 +259,8 @@ def test_task_executes_read_only_shell_without_desktop_node(db_session, tmp_path
     _require_bash()
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action",
-            capability_id="run_shell",
-            arguments={"command": "echo from-bash", "cwd": str(tmp_path)},
-        ),
-        ActionProposal(decision="finish", summary="done"),
+        worker_call("run_shell", {"command": "echo from-bash", "cwd": str(tmp_path)}),
+        worker_call('finish', {'summary': "done"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -282,14 +277,11 @@ def test_full_trust_shell_creates_overwrites_moves_and_deletes(db_session, tmp_p
     ToolTrustPolicy.save(db_session, "full_trust", None)
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action", capability_id="run_shell",
-            arguments={
+        worker_call("run_shell", {
                 "command": "mkdir build && printf old > build/a && printf new > build/a && mv build/a build/b && rm build/b",
                 "cwd": str(tmp_path),
-            },
-        ),
-        ActionProposal(decision="finish", summary="done"),
+            }),
+        worker_call('finish', {'summary': "done"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -307,12 +299,8 @@ def test_shell_cwd_outside_allowed_roots_is_blocked(db_session, tmp_path) -> Non
     outside = "C:/" if sys.platform.startswith("win") else "/"
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action",
-            capability_id="run_shell",
-            arguments={"command": "ls", "cwd": outside},
-        ),
-        ActionProposal(decision="finish", summary="blocked"),
+        worker_call("run_shell", {"command": "ls", "cwd": outside}),
+        worker_call('finish', {'summary': "blocked"}),
     )
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 

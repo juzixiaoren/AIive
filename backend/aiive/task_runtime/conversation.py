@@ -31,8 +31,6 @@ CONVERSATION_EVENT_TYPES: tuple[str, ...] = (
 )
 # 模型消息不是工作时间线内容，不向会话广播。
 CONVERSATION_VISIBILITY = "internal"
-# 工具 ID 在单个 Task 内必须唯一：Assistant 消息里的调用与 Tool 结果、AgentAction 靠它配对。
-CALL_ID_LENGTH = 128
 
 
 def message_event_type(message: BaseMessage) -> str:
@@ -47,35 +45,65 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex}"
 
 
-def unique_call_ids(message: AIMessage, taken: set[str]) -> AIMessage:
-    """保证 tool_call_id 在 Task 内唯一且非空；原始 provider 载荷同步改写。"""
+def unique_call_ids(message: AIMessage) -> AIMessage:
+    """为每次调用生成 Task 内唯一 ID，不用扫描历史；provider 原始载荷同步改写。"""
     calls: list[dict[str, Any]] = []
-    renamed: dict[str, str] = {}
+    renamed: list[tuple[str, str]] = []
     for call in message.tool_calls:
-        item = dict(call)
-        original = str(item.get("id") or "")
-        identity = original if 0 < len(original) <= CALL_ID_LENGTH and original not in taken else new_call_id()
-        if identity != original:
-            renamed[original] = identity
-        taken.add(identity)
-        item["id"] = identity
-        calls.append(item)
+        identity = new_call_id()
+        renamed.append((str(call.get("id") or ""), identity))
+        calls.append({**call, "id": identity})
     if not renamed:
         return message
-    raw = message.additional_kwargs.get("tool_calls")
     kwargs = dict(message.additional_kwargs)
+    raw = kwargs.get("tool_calls")
     if isinstance(raw, list):
         kwargs["tool_calls"] = [
-            {**entry, "id": renamed[str(entry.get("id") or "")]}
-            if isinstance(entry, dict) and str(entry.get("id") or "") in renamed else entry
-            for entry in raw
+            {**entry, "id": renamed[index][1]} if isinstance(entry, dict) and index < len(renamed) else entry
+            for index, entry in enumerate(raw)
         ]
     if errors := kwargs.get("aiive_call_errors"):
-        kwargs["aiive_call_errors"] = {renamed.get(key, key): value for key, value in errors.items()}
+        mapping: dict[str, str] = {}
+        for original, identity in renamed:
+            mapping.setdefault(original, identity)
+        kwargs["aiive_call_errors"] = {mapping.get(str(key), str(key)): value for key, value in errors.items()}
+    kwargs["aiive_provider_call_ids"] = {identity: original for original, identity in renamed if original}
     return message.model_copy(update={
         "tool_calls": calls,
         "additional_kwargs": kwargs,
     })
+
+
+def provider_wire_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """仅在发往模型时把内部 Tool Call ID 还原成 Provider 原始 ID。"""
+    mapping: dict[str, str] = {}
+    for message in messages:
+        if isinstance(message, AIMessage):
+            mapping.update(message.additional_kwargs.get("aiive_provider_call_ids") or {})
+    if not mapping:
+        return messages
+    result: list[BaseMessage] = []
+    for message in messages:
+        if isinstance(message, AIMessage) and message.tool_calls:
+            kwargs = dict(message.additional_kwargs)
+            raw = kwargs.get("tool_calls")
+            if isinstance(raw, list):
+                kwargs["tool_calls"] = [
+                    {**entry, "id": mapping.get(str(entry.get("id")), str(entry.get("id")))}
+                    if isinstance(entry, dict) else entry for entry in raw
+                ]
+            result.append(message.model_copy(update={
+                "tool_calls": [{**call, "id": mapping.get(str(call["id"]), str(call["id"]))}
+                               for call in message.tool_calls],
+                "additional_kwargs": kwargs,
+            }))
+        elif isinstance(message, ToolMessage):
+            result.append(message.model_copy(update={
+                "tool_call_id": mapping.get(message.tool_call_id, message.tool_call_id),
+            }))
+        else:
+            result.append(message)
+    return result
 
 
 def pending_calls(messages: list[BaseMessage]) -> list[dict[str, Any]]:
@@ -146,13 +174,47 @@ class ConversationStore:
         )
 
     def events(self) -> list[AgentTaskEvent]:
+        """只返回最新有效 Compaction Checkpoint 及其之后的增量事件。"""
         from aiive.task_runtime.read_repository import TaskReadRepository
 
+        reader = TaskReadRepository(self.db)
+        checkpoints = self.db.query(AgentTaskEvent).filter(
+            AgentTaskEvent.task_id == self.task.id,
+            AgentTaskEvent.event_type == "context_compacted",
+        ).order_by(AgentTaskEvent.sequence.desc())
+        checkpoint: AgentTaskEvent | None = None
+        batch: list[AgentTaskEvent] = []
+        for row in checkpoints.yield_per(64):
+            batch.append(row)
+            if len(batch) < 64:
+                continue
+            checkpoint = next((item for item in reader.filter_children("agent_task_event", batch)
+                               if self._valid_checkpoint(item)), None)
+            if checkpoint is not None:
+                break
+            batch.clear()
+        if checkpoint is None and batch:
+            checkpoint = next((item for item in reader.filter_children("agent_task_event", batch)
+                               if self._valid_checkpoint(item)), None)
+        if checkpoint is None:
+            rows = self.db.query(AgentTaskEvent).filter(
+                AgentTaskEvent.task_id == self.task.id,
+                AgentTaskEvent.event_type.in_(CONVERSATION_EVENT_TYPES),
+            ).order_by(AgentTaskEvent.sequence.asc()).all()
+            return list(reader.filter_children("agent_task_event", rows))
         rows = self.db.query(AgentTaskEvent).filter(
             AgentTaskEvent.task_id == self.task.id,
             AgentTaskEvent.event_type.in_(CONVERSATION_EVENT_TYPES),
+            AgentTaskEvent.sequence > checkpoint.payload["through_sequence"],
         ).order_by(AgentTaskEvent.sequence.asc()).all()
-        return list(TaskReadRepository(self.db).filter_children("agent_task_event", rows))
+        return [checkpoint, *reader.filter_children("agent_task_event", rows)]
+
+    @staticmethod
+    def _valid_checkpoint(row: AgentTaskEvent) -> bool:
+        return (
+            isinstance((row.payload or {}).get("through_sequence"), int)
+            and ConversationStore.decode(row) is not None
+        )
 
     def load(self, events: list[AgentTaskEvent] | None = None) -> list[BaseMessage]:
         """读取最近摘要和覆盖范围之外的原始消息。"""
@@ -180,10 +242,3 @@ class ConversationStore:
         tail = [row for row in events if row.sequence > through
                 and row.event_type not in {"context_compacted", "context_updated"}]
         return summary, tail
-
-    def taken_call_ids(self) -> set[str]:
-        # 包含未生成 Action 的控制调用及校验失败的调用，也保留已压缩历史的 ID。
-        rows = self.db.query(AgentTaskEvent.payload).filter(
-            AgentTaskEvent.task_id == self.task.id, AgentTaskEvent.event_type == "assistant_message",
-        ).all()
-        return {str(call["id"]) for (payload,) in rows for call in (payload or {}).get("tool_calls", [])}

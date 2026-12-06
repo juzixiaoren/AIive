@@ -6,6 +6,7 @@
 - 通过 default_llm_client() 工厂函数从项目配置创建统一的客户端实例
 """
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -59,6 +60,65 @@ class LLMClientError(Exception):
         self.retry_after_seconds: int | None = retry_after_seconds
 
 
+_CONTEXT_CAPACITY_CODES = frozenset({
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "maximum_context_length_exceeded",
+    "context_size_exceeded",
+})
+_CONTEXT_CAPACITY_PATTERNS = (
+    re.compile(r"maximum context (?:length|window)", re.IGNORECASE),
+    re.compile(r"context (?:length|window|size) exceed", re.IGNORECASE),
+    re.compile(r"exceeds? the .{0,40}context (?:length|window|size)", re.IGNORECASE),
+    re.compile(r"token count exceeds", re.IGNORECASE),
+)
+
+
+def _looks_like_context_capacity(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _CONTEXT_CAPACITY_PATTERNS)
+
+
+def context_capacity_code(payload: Any) -> str | None:
+    """只在结构化字段或明确文案中识别上下文容量超限，不猜测普通 400。"""
+    if isinstance(payload, str):
+        return "llm_context_window_exceeded" if _looks_like_context_capacity(payload) else None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("code", "type", "error_code", "error_type"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip().casefold() in _CONTEXT_CAPACITY_CODES:
+            return "llm_context_window_exceeded"
+    message = payload.get("message")
+    if isinstance(message, str) and _looks_like_context_capacity(message):
+        return "llm_context_window_exceeded"
+    for key in ("error", "body"):
+        nested = payload.get(key)
+        if isinstance(nested, (dict, str)) and (code := context_capacity_code(nested)):
+            return code
+    return None
+
+
+def _context_capacity_from_response(response: Any) -> str | None:
+    if response is None:
+        return None
+    text = getattr(response, "text", "") or ""
+    payload: Any = text
+    try:
+        payload = response.json()
+    except (ValueError, TypeError, AttributeError):
+        pass
+    body = getattr(response, "body", None)
+    return context_capacity_code(payload) or context_capacity_code(body) or context_capacity_code(text)
+
+
+def _context_capacity_error(error: Exception) -> str | None:
+    return (
+        _context_capacity_from_response(getattr(error, "response", None))
+        or context_capacity_code(getattr(error, "body", None))
+        or context_capacity_code(str(error))
+    )
+
+
 def normalize_llm_error(error: Exception, trace_id: str | None = None) -> LLMClientError:
     """将不同 LLM SDK 的异常归一化为安全、稳定的错误契约。"""
     if isinstance(error, LLMClientError):
@@ -69,6 +129,14 @@ def normalize_llm_error(error: Exception, trace_id: str | None = None) -> LLMCli
     response = getattr(error, "response", None)
     status_code = getattr(error, "status_code", None) or getattr(response, "status_code", None)
     error_name = type(error).__name__.lower()
+    if _context_capacity_error(error):
+        return LLMClientError(
+            "模型上下文容量超限，请缩短输入或更换模型",
+            status_code=status_code,
+            trace_id=trace_id,
+            code="llm_context_window_exceeded",
+            retryable=False,
+        )
     if status_code == 429 or "ratelimit" in error_name:
         return LLMClientError(
             "模型服务请求过于频繁，请稍后重试",
@@ -231,8 +299,16 @@ class LLMClient:
                 break
             elapsed = (time.monotonic() - start) * 1000
 
-            # 非正常响应：抛出 LLMClientError
+            # 非正常响应：先识别上下文容量超限，不把供应商原始响应暴露给用户。
             if response.status_code != 200:
+                if capacity_code := _context_capacity_from_response(response):
+                    raise LLMClientError(
+                        "模型上下文容量超限，请缩短输入或更换模型",
+                        status_code=response.status_code,
+                        trace_id=trace_id,
+                        code=capacity_code,
+                        retryable=False,
+                    )
                 raise LLMClientError(
                     message=f"LLM API error: {response.status_code} - {response.text[:500]}",
                     status_code=response.status_code,

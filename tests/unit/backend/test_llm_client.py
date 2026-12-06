@@ -5,6 +5,8 @@
 - 生产 LLMClient 的真实请求构造、响应解析与错误归一化（不访问外网、
   不需要 API Key、不消耗第三方额度）。
 """
+
+import json
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -283,6 +285,32 @@ class TestLLMClientErrorHandling:
         assert "rate limited" in str(excinfo.value)
 
     @patch("aiive.core.llm_client.httpx.post")
+    def test_structured_context_overflow_is_classified_without_leaking_body(self, post: MagicMock):
+        body = {"error": {"code": "context_length_exceeded", "message": "maximum context length is 8192"}}
+        response = self._response(400, text=json.dumps(body))
+        response.json.return_value = body
+        post.return_value = response
+        client = LLMClient("https://provider.example/v1", "k", "m")
+
+        with pytest.raises(LLMClientError) as excinfo:
+            client.chat([{"role": "user", "content": "hi"}], trace_id="t-ctx")
+
+        assert excinfo.value.code == "llm_context_window_exceeded"
+        assert excinfo.value.retryable is False
+        assert excinfo.value.trace_id == "t-ctx"
+        assert "context_length_exceeded" not in str(excinfo.value)
+
+    @patch("aiive.core.llm_client.httpx.post")
+    def test_generic_400_is_not_context_overflow(self, post: MagicMock):
+        post.return_value = self._response(400, text='{"error":{"code":"invalid_request_error"}}')
+        client = LLMClient("https://provider.example/v1", "k", "m")
+
+        with pytest.raises(LLMClientError) as excinfo:
+            client.chat([{"role": "user", "content": "hi"}])
+
+        assert excinfo.value.code != "llm_context_window_exceeded"
+
+    @patch("aiive.core.llm_client.httpx.post")
     def test_timeout_raises_llmclienterror_without_status(self, post: MagicMock):
         post.side_effect = httpx.TimeoutException("read timeout")
         client = LLMClient("https://provider.example/v1", "k", "m", timeout_seconds=7)
@@ -363,6 +391,26 @@ class TestNormalizeLLMError:
         error = normalize_llm_error(_WithResponse())
         assert error.code == "llm_unavailable"
         assert error.retryable is True
+
+    def test_sdk_context_overflow_uses_response_metadata(self):
+        class _BadRequest(Exception):
+            pass
+
+        error = _BadRequest("BadRequestError: something failed")
+        error.response = MagicMock(status_code=400, text=json.dumps({
+            "error": {"code": "context_length_exceeded", "message": "maximum context length is 8192"},
+        }))
+        normalized = normalize_llm_error(error, trace_id="t-sdk")
+        assert normalized.code == "llm_context_window_exceeded"
+        assert normalized.retryable is False
+        assert normalized.trace_id == "t-sdk"
+
+    def test_ordinary_sdk_400_is_not_context_overflow(self):
+        class _BadRequest(Exception):
+            status_code = 400
+
+        normalized = normalize_llm_error(_BadRequest("invalid function call"))
+        assert normalized.code == "llm_request_failed"
 
     def test_existing_error_gets_trace_id_backfilled(self):
         original = LLMClientError("already normalized", code="custom", retryable=False)

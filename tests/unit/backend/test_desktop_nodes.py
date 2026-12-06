@@ -135,10 +135,9 @@ def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch
         goal="交付指定文件", target_node_id=hello.node_id, enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
         "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
                           "arguments": {"path": r"D:\报表\报告.bin"}}}})
-    from tests.support import Proposal as ActionProposal
-    from tests.support import SequenceAgent
+    from tests.support import ScriptedWorkerAgent, worker_call
     action = task.task_brief["initial_input"]["deterministic_action"]
-    agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="delivered"))
+    agent = ScriptedWorkerAgent(worker_call(action["capability_id"], action.get("arguments") or {}), worker_call('finish', {'summary': "delivered"}))
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     artifact = db_session.query(TaskArtifact).filter_by(task_id=task.id, artifact_type="desktop_file").one()
     assert ArtifactStore.read(db_session, artifact, 0, 10) == (bytes([0, 65, 255]), False)

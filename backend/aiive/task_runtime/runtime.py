@@ -11,6 +11,7 @@ import logging
 import subprocess
 import uuid
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -41,7 +42,7 @@ from aiive.task_runtime.conversation import (
     unique_call_ids,
 )
 from aiive.task_runtime.control_tools import CONTROL_NAMES, TERMINAL_CONTROLS, ControlRegistry
-from aiive.task_runtime.errors import TaskModelBudgetError, TaskNotRunnableError
+from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
@@ -222,13 +223,15 @@ class PersistentTaskRuntime:
             names = {worker_tool_name(capability_id): capability_id for capability_id in descriptors}
             try:
                 decision = self.agent.decide(task, definitions, execution=execution, available=available)
-            except TaskModelBudgetError as error:
-                return {"next_node": "end", "outcome": self._pause(task, run, str(error))}
+            except ContextCapacityError as error:
+                return {"next_node": "end", "outcome": self._context_capacity_end(task, run, str(error))}
             except LLMClientError as error:
-                if error.code not in {"llm_rate_limited", "llm_quota_exhausted", "llm_context_window_exceeded"}:
+                if error.code == "llm_context_window_exceeded":
+                    return {"next_node": "end", "outcome": self._context_capacity_end(task, run, error.code)}
+                if error.code not in {"llm_rate_limited", "llm_quota_exhausted"}:
                     raise
                 wake = (utcnow() + timedelta(seconds=error.retry_after_seconds)
-                        if error.code != "llm_context_window_exceeded" and error.retry_after_seconds is not None else None)
+                        if error.retry_after_seconds is not None else None)
                 return {"next_node": "end", "outcome": self._pause(task, run, error.code, wake=wake)}
             self.repo.renew_run(run, lease_seconds=180)
             last_model = decision.model
@@ -310,12 +313,25 @@ class PersistentTaskRuntime:
         available = broker.available_registry(task)
         return broker, available, broker.registry_for(task, available=available)
 
+    @staticmethod
+    def _worker_function(registration: Any) -> dict[str, Any]:
+        definition = function_definition(registration)
+        if registration.safety.capability_id != "run_selfdev_repair":
+            return definition
+        definition = deepcopy(definition)
+        parameters = definition.get("parameters") or {}
+        properties = parameters.get("properties") or {}
+        properties.pop("max_rounds", None)
+        if isinstance(parameters.get("required"), list):
+            parameters["required"] = [item for item in parameters["required"] if item != "max_rounds"]
+        return definition
+
     def _definitions(self, task: AgentTask, execution: ToolRegistry) -> list[dict[str, Any]]:
         """本轮绑定给模型的工具：控制调用 + 常驻能力 + 已加载定义（原生 Schema）。"""
         return [
             *self.controls.definitions(),
             *({"type": "function", "function": {
-                **function_definition(registration), "name": worker_tool_name(registration.safety.capability_id),
+                **self._worker_function(registration), "name": worker_tool_name(registration.safety.capability_id),
             }}
               for registration in sorted(bound_capabilities(execution, discovery_state(task.task_state)),
                                          key=lambda tool: tool.safety.capability_id)),
@@ -485,7 +501,7 @@ class PersistentTaskRuntime:
             raise TaskNotRunnableError("action_batch_owner_changed")
         task = locked
         store = ConversationStore(self.repo, task)
-        message = unique_call_ids(decision.message, store.taken_call_ids())
+        message = unique_call_ids(decision.message)
         audit = [{"id": str(call["id"]), "name": str(call["name"])} for call in message.tool_calls]
         # Assistant 消息与其调用先落库；之后每个调用的结果各自追加一条 Tool 消息。
         assistant_event = store.append(message, meta={"tool_calls": audit})
@@ -821,6 +837,21 @@ class PersistentTaskRuntime:
             "fingerprint": failure["fingerprint"], "action_id": failure["action_id"],
             "retry_after": failure.get("retry_after"),
         }, visibility="internal", run_id=run.id)
+
+    def _context_capacity_end(self, task: AgentTask, run: AgentRun | None, reason: str) -> dict[str, Any]:
+        succeeded = self.db.query(AgentAction.id).filter(
+            AgentAction.task_id == task.id, AgentAction.status == ActionStatus.SUCCEEDED.value,
+        ).first()
+        evidence = self.db.query(TaskEvidence.id).filter(TaskEvidence.task_id == task.id).first()
+        status = "partial" if succeeded is not None or evidence is not None else "failed"
+        return self._complete(
+            task, run, status=status,
+            summary="模型上下文容量不可恢复，已保留现有工作记录。",
+            unresolved=[reason], stop_reason=reason,
+            model=run.model if run is not None else None,
+            token_usage=run.token_usage if run is not None else None,
+            failed_run=True,
+        )
 
     def _pause(self, task: AgentTask, run: AgentRun | None, reason: str, *, wake: datetime | None = None) -> dict[str, Any]:
         from aiive.task_runtime.watchers import WatcherService

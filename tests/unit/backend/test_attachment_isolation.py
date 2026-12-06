@@ -1,6 +1,6 @@
 """Explicit Worker grants, cache correctness and the real Vision transaction boundary."""
 
-from tests.support import isolate_object_store
+from tests.support import isolate_object_store, ScriptedWorkerAgent, worker_call
 from tests.tool_helpers import invoke_test_tool
 
 from concurrent.futures import ThreadPoolExecutor
@@ -332,8 +332,6 @@ def test_vision_has_no_transaction_and_discards_changed_sources(
 @pytest.mark.parametrize("finish_all", [False, True])
 def test_structured_required_ids_drive_full_completion(files, db_session, finish_all):
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.support import SequenceAgent
 
     (a, b), main = files
     task, worker = task_for(
@@ -352,12 +350,7 @@ def test_structured_required_ids_drive_full_completion(files, db_session, finish
             )
     result = PersistentTaskRuntime(
         db_session,
-        agent_executor=SequenceAgent(
-            ActionProposal(
-                decision="finish", report_status="succeeded", summary="完整分析"
-            ),
-            ActionProposal(decision="finish", report_status="partial", summary="还有附件待处理。"),
-        ),
+        agent_executor=ScriptedWorkerAgent(worker_call('finish', {'report_status': "succeeded", 'summary': "完整分析"}), worker_call('finish', {'report_status': "partial", 'summary': "还有附件待处理。"})),
     ).run(task.id)
     assert result["status"] == ("succeeded" if finish_all else "partial")
 
@@ -370,8 +363,6 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     from aiive.task_runtime.conversation import ConversationStore
     from aiive.task_runtime.handoff import origin_context
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.support import SequenceAgent
 
     (earlier, current), main = files
     turn = db_session.get(TurnRecord, current.turn_record_id)
@@ -404,14 +395,7 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert origin["user_message"] == "Use B and save a one-line result."
     assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
     assert task.task_state["required_attachment_ids"] == []
-    agent = SequenceAgent(
-        ActionProposal(decision="find_sources", query="heading"),
-        ActionProposal(decision="read_handoff_message", reference_id=earlier.event_id),
-        ActionProposal(decision="read_handoff_message", reference_id=hidden.id),
-        ActionProposal(decision="action", capability_id="read_attachment", arguments={"attachment_id": current.id}),
-        ActionProposal(decision="action", capability_id="write_file", arguments={"path": "result.txt", "content": "Result"}),
-        ActionProposal(decision="finish", summary="Result saved"),
-    )
+    agent = ScriptedWorkerAgent(worker_call('find_sources', {'query': "heading"}), worker_call('read_handoff_message', {'reference_id': earlier.event_id}), worker_call('read_handoff_message', {'reference_id': hidden.id}), worker_call("read_attachment", {"attachment_id": current.id}), worker_call("write_file", {"path": "result.txt", "content": "Result"}), worker_call('finish', {'summary': "Result saved"}))
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "Result"
     messages = ConversationStore(TaskRepository(db_session), task).load()

@@ -277,6 +277,28 @@ def test_finish_requires_ci_of_the_published_workspace(repo):
     assert _resource_issues(task) == ["workspace_candidate_unverified:run_selfdev_repair"]
 
 
+def test_publish_gate_uses_candidate_validation_not_user_flag(repo, db_session):
+    import uuid
+
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.db.models import AgentTask
+    from aiive.tools.registry import get_tool_registry
+
+    workspace, _ = create_workspace("publish-gate", repo, selfdev=True)
+    selected = {"path": str(workspace), "protected_source": True, "isolation": "git_worktree"}
+    task = AgentTask(
+        id=str(uuid.uuid4()),
+        task_brief={"initial_input": {}},
+        task_state={"workspaces": {"backend": selected}},
+    )
+    registration = get_tool_registry().get("publish_task_pr")
+    reason = CapabilityBroker(db_session)._lifecycle_block(
+        task, registration, "publish_task_pr", {}, selected, None,
+    )
+    assert reason == "candidate_requires_passing_isolated_evaluation"
+    assert reason != "publication_not_requested"
+
+
 def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, monkeypatch):
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.db.models import TaskArtifact, Thread

@@ -395,8 +395,6 @@ class CapabilityBroker:
                 ):
                     return "protected_source_requires_candidate_tools"
         initial = (task.task_brief or {}).get("initial_input") or {}
-        if capability_id == "publish_task_pr" and not initial.get("publish_pr_requested"):
-            return "publication_not_requested"
         promotes = capability_id == "promote_slot" or (
             capability_id == "run_selfdev_repair" and arguments.get("promote") is True
         )

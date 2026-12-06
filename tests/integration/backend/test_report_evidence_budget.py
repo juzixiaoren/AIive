@@ -16,13 +16,14 @@ from aiive.task_runtime.agent_executor import TaskAgentExecutor
 from tests.unit.backend.test_agent_runtime_review import _task
 
 
-def test_long_report_keeps_draft_citations_without_loading_all_payloads(
+def test_long_report_keeps_legacy_progress_draft_citations_without_loading_all_payloads(
     db_session, monkeypatch
 ):
     from aiive.config import settings
 
     db = db_session
     task = _task(db)
+    # 历史兼容：progress_draft 是旧提案协议字段，新 Worker 不再生产，报告生成仍可读取。
     task.task_state = {
         **task.task_state,
         "progress_draft": "验收引用 ev-0000 和 ev-0320。",

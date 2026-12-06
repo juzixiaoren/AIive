@@ -9,10 +9,11 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 
 from aiive.db.models import AgentAction, AgentTaskEvent
 from aiive.forget.concurrency import forget_revision
+from aiive.core.llm_client import LLMClientError, normalize_llm_error
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_models import TokenCount
 from aiive.task_runtime.conversation import CONVERSATION_VISIBILITY, MESSAGE_SCHEMA_VERSION, ConversationStore
-from aiive.task_runtime.errors import TaskModelBudgetError
+from aiive.task_runtime.errors import ContextCapacityError
 from aiive.task_runtime.read_repository import TaskContentUnavailable, inherit_sources
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
 from aiive.task_runtime.usage import change_model_calls, record_tokens
@@ -127,8 +128,13 @@ def fit_conversation(
             response, usage = summarize(prompt, max_output, input_tokens)
         except TaskContentUnavailable:
             raise
-        except Exception:
-            logger.warning("Worker compaction failed for task %s", store.task.id, exc_info=True)
+        except Exception as error:
+            normalized = normalize_llm_error(error, trace_id=store.task.id)
+            if normalized.code != "llm_context_window_exceeded":
+                if isinstance(error, LLMClientError) or getattr(error, "response", None) is not None:
+                    raise normalized from error
+                raise
+            logger.warning("Worker compaction input exceeded model capacity for task %s", store.task.id)
             if end > boundaries[0]:
                 max_chunk = max(boundaries[0], end // 2)
                 continue
@@ -164,5 +170,5 @@ def fit_conversation(
         max_chunk = COMPACTION_CHUNK
         force = False
     if force or measured.safe_tokens > budget.hard_input_limit:
-        raise TaskModelBudgetError("worker_context_budget_exceeded")
+        raise ContextCapacityError("context_capacity_unrecoverable")
     return projected, measured, events

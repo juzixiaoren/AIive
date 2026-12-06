@@ -23,6 +23,7 @@ from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile
 from aiive.task_runtime.context_engine import ContextEngine
+from aiive.task_runtime.conversation import provider_wire_messages
 from aiive.task_runtime.usage import change_model_calls, record_tokens
 from aiive.tools.registry import ToolRegistry
 
@@ -127,7 +128,8 @@ class TaskAgentExecutor:
             self.db.commit()
             try:
                 response = model_decision(
-                    bound, messages, config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
+                    bound, provider_wire_messages(messages),
+                    config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
                 )
                 break
             except TaskContentUnavailable:

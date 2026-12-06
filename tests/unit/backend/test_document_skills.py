@@ -17,7 +17,7 @@ from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.tools import build_main_agent_registry
 from aiive.tools.registry import ToolRegistry, get_tool_registry
-from tests.support import Proposal, SequenceAgent
+from tests.support import ScriptedWorkerAgent, worker_call
 
 
 def _write_docx(path, paragraphs: list[str]) -> None:
@@ -136,8 +136,7 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
     assert scope["allowed_capabilities"] == []
     assert scope["capability_policy"] == "unified"
     assert task.task_brief["skill_ids"] == []
-    agent = SequenceAgent(Proposal(decision="load_skill", skill_id="web_research"),
-                          Proposal(decision="ask_user", question="要查哪个主题？"))
+    agent = ScriptedWorkerAgent(worker_call('load_skill', {'skill_id': "web_research"}), worker_call('ask_user', {'question': "要查哪个主题？"}))
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "blocked_user"
     messages, _refs, _, _ = ContextEngine(db_session).build(task, execution=ToolRegistry(), available=ToolRegistry())
     assert any("联网研究" in str(message.content) for message in messages)

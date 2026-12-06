@@ -13,7 +13,7 @@ from aiive.db.models import AgentAction, AgentRun, AgentTask, AgentTaskWatch, Ev
 from aiive.forget.durable_sources import persist_sources
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from tests.support import Proposal, SequenceAgent
+from tests.support import ScriptedWorkerAgent, worker_call
 
 
 def test_goal_schema_upgrade_and_resume(pg_engine, monkeypatch):
@@ -81,13 +81,12 @@ def test_goal_schema_upgrade_and_resume(pg_engine, monkeypatch):
                 with pytest.raises(ValueError, match="migration_confirmations_required"):
                     repo.resume(key, task.version, [])
                 repo.resume(key, task.version, [required])
-            actor = SequenceAgent(Proposal(decision="update_plan", plan=["new notes"]),
-                                  Proposal(decision="ask_user", question="ready?"))
+            actor = ScriptedWorkerAgent(worker_call('update_plan', {'plan': ["new notes"]}), worker_call('ask_user', {'question': "ready?"}))
             assert PersistentTaskRuntime(db, agent_executor=actor).run("active")["status"] == "blocked_user"
             task = db.get(AgentTask, "active")
             assert task.task_state["interrupted_goal_steps"] == ["step1"]
             assert task.task_state["plan"] == ["new notes"] and task.task_state["imported_goal"] == plans["active"]
-            assert PersistentTaskRuntime(db, agent_executor=SequenceAgent()).run("unknown")["status"] == "reconciling"
+            assert PersistentTaskRuntime(db, agent_executor=ScriptedWorkerAgent()).run("unknown")["status"] == "reconciling"
             assert [a.status for a in db.query(AgentAction).order_by(AgentAction.sequence)] == ["unknown", "ready"]
     finally:
         engine.dispose()

@@ -467,7 +467,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {
              "goal": {"type": "str", "minLength": 1, "required": True},
              "workspace": {"type": "str", "description": "当前任务工作区根，省略时自动选择"},
-             "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 使用任务预算"},
+             "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 不使用"},
              "files": {"type": "list", "items": {"type": "string"}, "description": "已知相关文件的项目相对路径"},
              "promote": {"type": "bool", "description": "默认 false；true 时仍走安全门"},
          }, "medium", True, False),

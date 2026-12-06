@@ -199,8 +199,8 @@ def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path)
     from aiive.control.approval_service import TaskApprovalService
     from aiive.db.models import ApprovalRequest, Thread
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import _task, SequenceAgent
+    from tests.support import ScriptedWorkerAgent, worker_call
+    from tests.unit.backend.test_persistent_task_runtime import _task
     target = tmp_path / "old.txt"
     target.write_text("fixture", encoding="utf8")
     workspace = tmp_path / "selected"
@@ -208,7 +208,7 @@ def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path)
     task = _task(db_session, db_session.get(Thread, _thread(db_session)), task_brief={
         "scope": {"allowed_capabilities": ["safe_delete"], "allowed_roots": [str(workspace)],
                   "approve_outside_workspace": True}})
-    agent = SequenceAgent(ActionProposal(decision="action", capability_id="safe_delete", arguments={"path": str(target)}))
+    agent = ScriptedWorkerAgent(worker_call("safe_delete", {"path": str(target)}))
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     approval = db_session.query(ApprovalRequest).filter_by(task_id=task.id).one()
 

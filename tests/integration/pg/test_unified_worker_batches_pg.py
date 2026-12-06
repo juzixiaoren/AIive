@@ -90,8 +90,8 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.db.models import ApprovalRequest
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
+    from tests.support import ScriptedWorkerAgent, worker_call
+    from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
     monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)
     selected = tmp_path / "selected"
@@ -102,10 +102,7 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
             "workspace_requests": [request(selected, "selected")],
         })
         task_id = task.id
-        pending = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
-            ActionProposal(decision="action", capability_id="write_file",
-                           arguments={"path": str(tmp_path / "only.txt"), "content": "once"}),
-        )).run(task_id)
+        pending = PersistentTaskRuntime(db, agent_executor=ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "only.txt"), "content": "once"}))).run(task_id)
         assert pending["status"] == "blocked_approval"
         ToolTrustPolicy.save(db, "full_trust", None)
         db.commit()
@@ -131,9 +128,7 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
 
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         assert TaskApprovalService(db).wake_for_full_trust() == 0
-        result = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
-            ActionProposal(decision="finish", summary="Completed"),
-        )).run(task_id)
+        result = PersistentTaskRuntime(db, agent_executor=ScriptedWorkerAgent(worker_call('finish', {'summary': "Completed"}))).run(task_id)
         assert result["status"] == "succeeded"
         actions = db.query(AgentAction).filter_by(task_id=task_id).all()
         assert len(actions) == 1 and actions[0].status == "succeeded"

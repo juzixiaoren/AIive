@@ -145,27 +145,6 @@ def _object_session(obj) -> object:
     return sa_inspect(obj).session
 
 
-class Proposal(dict):
-    """沿用旧提案写法的测试兼容层，把 `ActionProposal(decision=..., ...)` 转成一条原生工具调用。
-
-    ``decision="action"`` 映射为对 ``capability_id`` 的调用；其余 decision 映射为同名 ``task_*`` 控制调用。
-    新测试请直接用 ``worker_call``。
-    """
-
-    def __init__(self, decision: str, **fields) -> None:
-        if decision == "action":
-            super().__init__(worker_call(fields["capability_id"], fields.get("arguments") or {}))
-        else:
-            super().__init__(worker_call(decision, fields))
-
-
-class SequenceAgent(ScriptedWorkerAgent):
-    """每个旧式提案对应一次只含单个工具调用的 Assistant 消息。"""
-
-    def __init__(self, *proposals) -> None:
-        super().__init__(*proposals)
-
-
 def persist_running_job(
     db: Session,
     *,

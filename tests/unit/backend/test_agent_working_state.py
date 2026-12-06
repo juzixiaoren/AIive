@@ -15,8 +15,8 @@ from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.tool_injection import worker_tool_name
 from aiive.task_runtime.watchers import WatcherService
-from tests.support import Proposal as ActionProposal
-from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
+from tests.support import ScriptedWorkerAgent, worker_call
+from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
 
 def chat_model(respond):
@@ -66,7 +66,7 @@ def test_agent_changes_optional_plan_and_resumes_after_timed_wait(db_session):
 
 def test_failed_task_resume_requires_the_current_version(db_session):
     task = _task(db_session, _thread(db_session))
-    model = SequenceAgent(ActionProposal(decision="finish", report_status="failed", summary="attempt failed"))
+    model = ScriptedWorkerAgent(worker_call('finish', {'report_status': "failed", 'summary': "attempt failed"}))
     assert PersistentTaskRuntime(db_session, agent_executor=model).run(task.id)["status"] == "failed"
 
     repo = TaskRepository(db_session)

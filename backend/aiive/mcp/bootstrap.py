@@ -136,7 +136,6 @@ def register_capability_tools(
     base_risk_level: str = "medium",
     trust_level: str = "untrusted",
     namespace_description: str = "",
-    uses_credentials: bool = False,
     server_uses_network: bool = False,
     execution_identity: str = "",
 ) -> list[str]:
@@ -188,9 +187,6 @@ def register_capability_tools(
             risk_level=risk,
             requires_confirmation=risk in ("high", "critical"),
             writes_external_world=writes,
-            # Server authentication is configured by the service. The tool-level
-            # flag applies to tools that themselves reveal or manage credentials.
-            can_access_secret=tool.get("can_access_secret") is True,
             can_delete=can_delete,
             uses_network=uses_network or server_uses_network,
             allowed_instruction_sources=["trusted_user_command"],
@@ -307,7 +303,6 @@ def activate_capability_tools(registry: Any, cap: Any) -> dict[str, Any]:
         base_risk_level=str(definition.get("risk_verdict", "medium")),
         trust_level=str(definition.get("trust_level", "untrusted")),
         namespace_description=str(definition.get("description") or ""),
-        uses_credentials=bool(launch.get("env_keys")),
         server_uses_network=bool(definition.get("uses_network", (
             launch.get("runner", "node") == "node" and definition.get("source") != "official_reference"
         ))),

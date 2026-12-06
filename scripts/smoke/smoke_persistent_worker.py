@@ -22,24 +22,18 @@ def main() -> None:
     title = "Worker smoke " + uuid.uuid4().hex[:12]
     marker = title.split()[-1]
     workspace = json.dumps(args.workspace, ensure_ascii=False)
-    scope = "read_write" if args.protected_repository else "read_only"
-    resource = "git_repository" if args.protected_repository else "directory"
-    isolation = "git_worktree" if args.protected_repository else "shared"
     message = f"""Delegate exactly one persistent Worker task with title {title}.
 Use a normal LLM Worker. Do not select any initial Skill or run the work in chat.
-I authorize public network access and access to {workspace}; no secrets.
-Set allowed_roots to [{workspace}] and allow_network to true.
-Include this workspace request: resource={resource}, root={workspace}, isolation={isolation}, access={scope}.
+I authorize public network access and access to the selected workspace {workspace}; no secrets.
 Worker acceptance criteria:
 1. Discover and load the web research Skill at runtime, then discover a search or web fetch tool.
 2. Fetch https://example.com and report the page title with the actual tool Evidence ID.
 3. First attempt to read the nonexistent file {marker}.missing in the workspace.
    Recover by discovering and reading the existing file worker-smoke.txt from the same authorized workspace.
 4. Finish the task yourself with the actual result and both successful evidence references.
-Set verification_contract criteria linked to the four acceptance criteria by acceptance_index (1 to 4).
-Use agent_judgment for items 1 and 4, tool_result with capability_id=fetch_web_page for item 2,
-and tool_result with capability_id=read_file for item 3. At task_finish submit objective refs
-plus a short rationale for each agent_judgment. After recording the missing file attempt, batch
+Verify each acceptance item with objective evidence where possible and use agent judgment for
+items 1 and 4. At task_finish submit the objective evidence references plus a short rationale
+for each judged item. After recording the missing file attempt, batch
 the independent successful read_file and web fetch tool calls if both definitions are loaded.
 """
     if args.mcp:
@@ -60,7 +54,9 @@ changes. Do not change behavior or promote, deploy or publish the candidate.
     token = os.environ.get("AIIVE_SMOKE_ACCESS_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     with httpx.Client(base_url=args.base_url, headers=headers, timeout=90) as client:
-        response = client.post("/api/chat", json={"message": message, "turn_id": str(uuid.uuid4())})
+        response = client.post("/api/chat", json={
+            "message": message, "turn_id": str(uuid.uuid4()), "workspace_path": args.workspace,
+        })
         response.raise_for_status()
         thread = response.json()["thread_id"]
         deadline = time.monotonic() + args.timeout

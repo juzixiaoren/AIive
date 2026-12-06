@@ -66,11 +66,13 @@ def test_cancelled_recovery_commits_terminal_states_on_postgres(pg_sessionmaker)
         assert task.status == TaskStatus.CANCELLED.value
         assert run.status == RunStatus.INTERRUPTED.value
         assert action.status == ActionStatus.UNKNOWN.value
-        assert action.cancel_requested_at is not None
-        assert db.query(AgentTaskEvent).filter(
+        assert action.error_message == "cancelled_worker_lease_expired"
+        recovered = db.query(AgentTaskEvent).filter(
             AgentTaskEvent.task_id == task_id,
             AgentTaskEvent.event_type == "cancelled_execution_recovered",
-        ).count() == 1
+        ).one()
+        assert recovered.payload["run_id"] == run_id
+        assert action_id in recovered.payload["action_ids"]
         assert db.query(OutboxJob).filter(OutboxJob.job_type == "agent_task_run").count() == 0
 
     with pg_sessionmaker() as db:

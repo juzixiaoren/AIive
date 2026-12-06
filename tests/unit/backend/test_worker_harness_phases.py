@@ -1,15 +1,18 @@
 """Worker context budgets, workspace scope and isolated child execution."""
 import json
+from unittest.mock import Mock
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, message_to_dict
 
 from aiive.control.capability_broker import CapabilityBroker
+from aiive.core.llm_client import LLMClientError
 from aiive.db.models import AgentTask, AgentTaskEvent, OutboxJob, Thread
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_models import TokenCount
 from aiive.task_runtime.compaction import eligible_boundaries, fit_conversation, clear_tool_results
-from aiive.task_runtime.conversation import ConversationStore
+from aiive.task_runtime.conversation import ConversationStore, unique_call_ids
+from aiive.task_runtime.errors import ContextCapacityError
 from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
@@ -112,25 +115,26 @@ def test_long_line_pages_and_stale_edit_precondition(tmp_path):
     assert rejected["error_type"] == "edit_conflict" and path.read_bytes().endswith(b"second\n")
 
 
-def test_mcp_tool_hints_distinguish_auth_from_tool_level_secret_access():
+def test_mcp_tool_hints_use_real_tools_list_contract():
     from aiive.mcp.bootstrap import register_capability_tools
     from aiive.tools.registry import ToolRegistry
 
     registry = ToolRegistry()
     register_capability_tools(
-        registry, capability_name="fixture", db_capability_id="mcp:fixture", uses_credentials=True,
+        registry, capability_name="fixture", db_capability_id="mcp:fixture",
         tools=[
-            {"name": "search_address", "input_schema": {"type": "object"}},
-            {"name": "update_preview", "annotations": {"readOnlyHint": True}},
-            {"name": "remove_record", "annotations": {"readOnlyHint": False}},
-            {"name": "get_secret", "can_access_secret": True},
+            {"name": "search_address", "description": "search", "input_schema": {"type": "object"}},
+            {"name": "update_preview", "description": "preview", "input_schema": {"type": "object"},
+             "annotations": {"readOnlyHint": True}},
+            {"name": "remove_record", "description": "remove", "input_schema": {"type": "object"},
+             "annotations": {"readOnlyHint": False}},
         ],
     )
     search = registry.get("mcp_fixture_search_address").safety
     assert not search.writes_external_world and not search.can_access_secret
     assert not registry.get("mcp_fixture_update_preview").safety.writes_external_world
     assert registry.get("mcp_fixture_remove_record").safety.can_delete
-    assert registry.get("mcp_fixture_get_secret").safety.can_access_secret
+    assert all(not item.safety.can_access_secret for item in registry.registrations())
 
 
 def test_subagent_runs_in_isolation_and_returns_owned_result(db_session):
@@ -203,3 +207,177 @@ def test_child_cannot_read_a_sibling_result_and_parent_cancel_stops_children(db_
         subagent_result(repo, child, second["task_id"])
     repo.cancel_task(parent.id)
     assert all(row.status == "cancelled" for row in db_session.query(AgentTask).filter_by(parent_task_id=parent.id))
+
+
+def test_decision_forces_compaction_and_retries_once_after_context_overflow(db_session, monkeypatch):
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+    from aiive.tools.registry import ToolRegistry
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    model = Mock()
+    bound = Mock()
+    bound.invoke.side_effect = [
+        LLMClientError("ctx", code="llm_context_window_exceeded"),
+        AIMessage(content="ok"),
+    ]
+    model.bind_tools.return_value = bound
+    forced: list[bool] = []
+
+    def fake_fit(store, prefix, events, **kwargs):
+        forced.append(bool(kwargs.get("force")))
+        return [], TokenCount(10, 0), events
+
+    monkeypatch.setattr("aiive.task_runtime.compaction.fit_conversation", fake_fit)
+    decision = TaskAgentExecutor(db_session, chat_model=model).decide(
+        task, [], execution=ToolRegistry(), available=ToolRegistry(),
+    )
+    assert decision.message.content == "ok"
+    assert forced == [False, True]
+    assert bound.invoke.call_count == 2
+
+
+def test_decision_does_not_retry_a_second_context_overflow(db_session, monkeypatch):
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+    from aiive.tools.registry import ToolRegistry
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    model = Mock()
+    bound = Mock()
+    bound.invoke.side_effect = [
+        LLMClientError("ctx", code="llm_context_window_exceeded"),
+        LLMClientError("ctx", code="llm_context_window_exceeded"),
+    ]
+    model.bind_tools.return_value = bound
+    forced: list[bool] = []
+
+    def fake_fit(store, prefix, events, **kwargs):
+        forced.append(bool(kwargs.get("force")))
+        return [], TokenCount(10, 0), events
+
+    monkeypatch.setattr("aiive.task_runtime.compaction.fit_conversation", fake_fit)
+    with pytest.raises(LLMClientError):
+        TaskAgentExecutor(db_session, chat_model=model).decide(
+            task, [], execution=ToolRegistry(), available=ToolRegistry(),
+        )
+    assert forced == [False, True]
+    assert bound.invoke.call_count == 2
+
+
+def test_compaction_propagates_transient_model_error(db_session):
+    from aiive.forget.concurrency import forget_revision
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    for index in range(13):
+        store.note(f"Observation {index} " + "detail " * 100)
+    events = store.events()
+    db_session.commit()
+
+    def count(messages, with_tools):
+        return TokenCount(sum(len(str(message.content)) for message in messages) // 4, 0)
+
+    def summarize(*_args):
+        raise LLMClientError("timeout", code="llm_timeout")
+
+    with pytest.raises(LLMClientError) as excinfo:
+        fit_conversation(
+            store, [], events, budget=ContextBudget(2000, 300), revision=forget_revision(db_session),
+            count=count, summarize=summarize, model_id="test",
+        )
+    assert excinfo.value.code == "llm_timeout"
+
+
+def test_conversation_events_read_checkpoint_plus_increment_only(db_session):
+    repo, task = task_for(db_session)
+    task, run = repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    old = store.note("older message")
+    checkpoint = repo.append_event(
+        task.id, "context_compacted",
+        {"through_sequence": old.sequence, "message": message_to_dict(HumanMessage("summary"))},
+        visibility="internal", run_id=run.id,
+    )
+    newer = store.note("newer message")
+    db_session.commit()
+
+    ids = [row.id for row in store.events()]
+    assert old.id not in ids
+    assert checkpoint.id in ids
+    assert newer.id in ids
+
+
+def test_context_updated_tracks_configuration_change_and_prefix_uses_latest(db_session):
+    from copy import deepcopy
+
+    from aiive.task_runtime.context_engine import ContextEngine
+
+    repo, task = task_for(db_session)
+    task, _run = repo.start_run(task.id, trigger="test")
+    engine = ContextEngine(db_session)
+    configuration = {
+        "workspace": None, "workspaces": [], "desktop_workspaces": [],
+        "runtime": {"os": "Linux"}, "task": {"scope": {"read_only": True}},
+        "temporal": {"timezone": "Asia/Shanghai"},
+    }
+    engine.task_context = lambda _task, reporting=False: deepcopy(configuration)
+
+    engine.record_configuration(task, [])
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_updated").count() == 1
+    configuration["runtime"]["os"] = "Windows"
+    engine.record_configuration(task, [])
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_updated").count() == 2
+    messages, _refs, _context = engine.prefix(task)
+    assert '"os": "Windows"' in messages[1].content
+
+
+def test_worker_visible_schema_hides_legacy_max_rounds():
+    from aiive.core.function_calling import function_definition
+    from aiive.tools.registry import get_tool_registry
+
+    registration = get_tool_registry().get("run_selfdev_repair")
+    assert "max_rounds" in function_definition(registration)["parameters"]["properties"]
+    visible = PersistentTaskRuntime._worker_function(registration)
+    assert "max_rounds" not in visible["parameters"]["properties"]
+
+
+def test_worker_prompt_allows_combining_non_terminal_controls():
+    from aiive.prompts import get_prompt_registry
+
+    content = get_prompt_registry().render("task_runtime.worker_system").content
+    assert "其余控制调用可以与互不依赖的工具调用同批" in content
+    assert "必须单独调用" in content
+
+
+def test_context_capacity_failure_completes_task_without_model_report(db_session):
+    _repo, task = task_for(db_session)
+    agent = Mock()
+    agent.decide.side_effect = ContextCapacityError("context_capacity_unrecoverable")
+
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+
+    assert result["status"] in {"failed", "partial"}
+    db_session.refresh(task)
+    assert task.status in {"failed", "partial"}
+    assert task.report["stop_reason"] == "context_capacity_unrecoverable"
+    assert not hasattr(agent, "generate_report") or not agent.generate_report.called
+
+
+def test_tool_call_ids_are_unique_across_runs_with_provider_metadata_preserved():
+    message = AIMessage(
+        content="",
+        tool_calls=[{"id": "wire-1", "name": "echo", "args": {}}],
+        additional_kwargs={
+            "tool_calls": [{"id": "wire-1"}],
+            "aiive_call_errors": {"wire-1": {"issue": "bad"}},
+        },
+    )
+    first = unique_call_ids(message)
+    second = unique_call_ids(message)
+    first_id = first.tool_calls[0]["id"]
+    assert first_id != second.tool_calls[0]["id"]
+    assert first.additional_kwargs["tool_calls"][0]["id"] == first_id
+    assert next(iter(first.additional_kwargs["aiive_call_errors"])) == first_id
+    assert first.additional_kwargs["aiive_provider_call_ids"][first_id] == "wire-1"

@@ -1,5 +1,5 @@
 
-from tests.support import isolate_object_store
+from tests.support import isolate_object_store, ScriptedWorkerAgent, worker_call
 from tests.tool_helpers import invoke_test_tool
 import uuid
 from contextlib import contextmanager
@@ -211,8 +211,6 @@ def test_image_calls_vision_without_persisting_base64(
     assert "base64" not in str([e.payload for e in db_session.query(Event)])
     from aiive.task_runtime.repository import TaskRepository
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.support import SequenceAgent
 
     task = TaskRepository(db_session).create_task(
         thread_id=ctx.thread_id, goal="process image", enqueue=False,
@@ -222,10 +220,7 @@ def test_image_calls_vision_without_persisting_base64(
         },
     )
     ctx.task_id = task.id
-    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
-        ActionProposal(decision="action", capability_id="read_attachment", arguments={"attachment_id": row.id}),
-        ActionProposal(decision="finish", summary="red square"),
-    ))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call("read_attachment", {"attachment_id": row.id}), worker_call('finish', {'summary': "red square"})))
     assert runtime.run(task.id)["status"] == "succeeded"
     assert task.task_state["attachment_image_receipts"][row.id]["sha256"] == digest
     ctx.task_id = ""
@@ -258,8 +253,6 @@ def test_runtime_full_processing_and_partial_guard(
         utcnow,
     )
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from tests.support import Proposal as ActionProposal
-    from tests.support import SequenceAgent
     from datetime import timedelta
 
     row, ctx = attachment
@@ -289,30 +282,20 @@ def test_runtime_full_processing_and_partial_guard(
         []
         if finish_early
         else [
-            ActionProposal(
-                decision="action",
-                capability_id="read_attachment",
-                arguments={"attachment_id": row.id, "chunk_index": 1},
-            ),
-            ActionProposal(
-                decision="action",
-                capability_id="record_attachment_progress",
-                arguments={
+            worker_call("read_attachment", {"attachment_id": row.id, "chunk_index": 1}),
+            worker_call("record_attachment_progress", {
                     "attachment_id": row.id,
                     "next_chunk_index": 2,
                     "total_chunks": 2,
                     "rolling_summary": "First payment lines 3; Second liability lines 7",
-                },
-            ),
+                }),
         ]
     )
     proposals.append(
-        ActionProposal(
-            decision="finish", summary="Processed document", report_status="succeeded"
-        )
+        worker_call('finish', {'summary': "Processed document", 'report_status': "succeeded"})
     )
     result = PersistentTaskRuntime(
-        db_session, agent_executor=SequenceAgent(*proposals, ActionProposal(decision="finish", summary="Incomplete", report_status="partial"))
+        db_session, agent_executor=ScriptedWorkerAgent(*proposals, worker_call('finish', {'summary': "Incomplete", 'report_status': "partial"}))
     ).run(task.id)
     assert result["status"] == ("partial" if finish_early else "succeeded")
     if not finish_early:

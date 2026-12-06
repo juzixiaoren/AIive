@@ -22,10 +22,10 @@ from aiive.runtime.turn_tool_surface import build_turn_tool_registry
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
-from tests.support import Proposal as ActionProposal
+from tests.support import ScriptedWorkerAgent, worker_call
+from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.langchain_adapter import build_langchain_tools
-from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
 
 
 def test_setting_is_shared_by_clients_and_survives_database_reopen(tmp_path, monkeypatch):
@@ -108,11 +108,7 @@ def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monk
         "scope": {"allowed_roots": [str(source)], "approve_outside_workspace": True},
         "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}],
     })
-    agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="write_file",
-                       arguments={"path": str(tmp_path / "new.txt"), "content": "approved"}),
-        ActionProposal(decision="finish", summary="done"),
-    )
+    agent = ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "new.txt"), "content": "approved"}), worker_call('finish', {'summary': "done"}))
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
     pending = runtime.run(task.id)
     assert pending["status"] == "blocked_approval"
@@ -155,7 +151,7 @@ def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected
     ToolTrustPolicy.save(db_session, mode, None)
     db_session.commit()
 
-    agent = SequenceAgent(ActionProposal(decision="finish", summary="done"))
+    agent = ScriptedWorkerAgent(worker_call('finish', {'summary': "done"}))
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert result["status"] == expected
     if mode == "standard":
@@ -178,11 +174,7 @@ def test_switch_requeues_pending_action_and_dispatches_once(db_session, tmp_path
         "scope": {"allowed_roots": [str(selected)], "approve_outside_workspace": True},
         "workspace_requests": [{"resource": "directory", "root": str(selected), "access": "read_write"}],
     })
-    agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="write_file",
-                       arguments={"path": str(tmp_path / "new.txt"), "content": "once"}),
-        ActionProposal(decision="finish", summary="done"),
-    )
+    agent = ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "new.txt"), "content": "once"}), worker_call('finish', {'summary': "done"}))
     pending = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert pending["status"] == "blocked_approval"
     assert put_tool_trust(ToolTrustUpdate(mode="full_trust"), db_session).mode == "full_trust"

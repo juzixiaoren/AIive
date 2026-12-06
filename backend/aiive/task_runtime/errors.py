@@ -14,8 +14,8 @@ class TaskNotRunnableError(ValueError):
     pass
 
 
-class TaskModelBudgetError(ValueError):
-    """Worker 请求在调用模型前被拒绝；目前只用于上下文窗口超限（worker_context_budget_exceeded）。"""
+class ContextCapacityError(ValueError):
+    """模型上下文容量不可恢复；不是任务预算错误。"""
 
 
 class AgentOutputValidationError(Exception):
