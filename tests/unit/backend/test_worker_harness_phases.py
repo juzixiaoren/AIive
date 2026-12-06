@@ -294,19 +294,22 @@ def test_conversation_events_read_checkpoint_plus_increment_only(db_session):
     repo, task = task_for(db_session)
     task, run = repo.start_run(task.id, trigger="test")
     store = ConversationStore(repo, task)
-    old = store.note("older message")
+    original = store.note("original message A")
+    during = store.note("new message B")
     checkpoint = repo.append_event(
         task.id, "context_compacted",
-        {"through_sequence": old.sequence, "message": message_to_dict(HumanMessage("summary"))},
+        {"through_sequence": original.sequence, "message": message_to_dict(HumanMessage("summary"))},
         visibility="internal", run_id=run.id,
     )
-    newer = store.note("newer message")
+    after = store.note("new message C")
     db_session.commit()
 
-    ids = [row.id for row in store.events()]
-    assert old.id not in ids
-    assert checkpoint.id in ids
-    assert newer.id in ids
+    events = store.events()
+    ids = [row.id for row in events]
+    assert original.id not in ids
+    assert ids.count(checkpoint.id) == 1
+    assert during.id in ids and after.id in ids
+    assert [message.content for message in store.load(events)] == ["summary", "new message B", "new message C"]
 
 
 def test_context_updated_tracks_configuration_change_and_prefix_uses_latest(db_session):

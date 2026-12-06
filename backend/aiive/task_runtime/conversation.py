@@ -206,6 +206,7 @@ class ConversationStore:
             AgentTaskEvent.task_id == self.task.id,
             AgentTaskEvent.event_type.in_(CONVERSATION_EVENT_TYPES),
             AgentTaskEvent.sequence > checkpoint.payload["through_sequence"],
+            AgentTaskEvent.id != checkpoint.id,
         ).order_by(AgentTaskEvent.sequence.asc()).all()
         return [checkpoint, *reader.filter_children("agent_task_event", rows)]
 

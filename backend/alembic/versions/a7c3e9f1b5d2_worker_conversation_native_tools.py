@@ -1,7 +1,10 @@
 """Worker 对话与原生工具调用：移除任务级预算，Action 与 tool_call 配对。
 
 - agent_tasks.budgets 删除；用量统计（usage）保留。
-- 旧的预算暂停 / 模型执行暂停任务回到队列，由调度器补发唤醒。
+- budget_pause / quota_window 与旧上下文容量暂停（worker_context_budget_exceeded、
+  llm_context_window_exceeded）清除；清除后无待确认项的 blocked_user 任务回到队列。
+- 供应商限流/额度暂停（llm_rate_limited / llm_quota_exhausted）及未知原因的
+  execution_pause 原样保留，包括 task_state、wake_at 和已有 Watch。
 - agent_actions 增加 tool_call_id（Task 内唯一），删除无人读取的 cancel_requested_at。
 """
 import sqlalchemy as sa
@@ -17,7 +20,10 @@ tasks = sa.table(
     sa.column("task_state", sa.JSON), sa.column("version", sa.Integer),
     sa.column("wake_at", sa.DateTime(timezone=True)),
 )
-PAUSE_KEYS = ("budget_pause", "execution_pause")
+LEGACY_CONTEXT_PAUSE_REASONS = frozenset({
+    "worker_context_budget_exceeded",
+    "llm_context_window_exceeded",
+})
 
 
 def upgrade():
@@ -29,13 +35,18 @@ def upgrade():
     while rows := conn.execute(query.where(tasks.c.id > cursor).limit(200)).mappings().all():
         for row in rows:
             state = dict(row["task_state"] or {})
-            paused = any(key in state for key in PAUSE_KEYS)
-            if not paused and "quota_window" not in state:
+            pause = state.get("execution_pause")
+            legacy_pause = isinstance(pause, dict) and pause.get("reason") in LEGACY_CONTEXT_PAUSE_REASONS
+            cleared = "budget_pause" in state or legacy_pause
+            if not cleared and "quota_window" not in state:
                 continue
-            for key in (*PAUSE_KEYS, "quota_window"):
-                state.pop(key, None)
+            state.pop("budget_pause", None)
+            state.pop("quota_window", None)
+            if legacy_pause:
+                state.pop("execution_pause")
             changes = {"task_state": state}
-            if paused and row["status"] == "blocked_user" and not state.get("resume_requirements"):
+            if (cleared and "execution_pause" not in state and row["status"] == "blocked_user"
+                    and not state.get("resume_requirements")):
                 changes.update(status="queued", version=(row["version"] or 0) + 1, wake_at=None)
             conn.execute(tasks.update().where(tasks.c.id == row["id"]).values(**changes))
         cursor = rows[-1]["id"]

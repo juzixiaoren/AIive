@@ -56,6 +56,24 @@ def test_goal_schema_upgrade_and_resume(pg_engine, monkeypatch):
                 db.flush()
                 persist_sources(db, "agent_task", key, {"source_event_id": origin.id})
                 db.add(AgentTaskWatch(task_id=key, watch_type="time", status="active", config={"goal_step_id": "step1"}))
+            wake = datetime(2029, 12, 1, tzinfo=UTC)
+            pause_cases = (
+                ("rate-limited", {"execution_pause": {"reason": "llm_rate_limited"}}, wake),
+                ("quota-exhausted", {"execution_pause": {"reason": "llm_quota_exhausted"}}, None),
+                ("context-budget", {"execution_pause": {"reason": "worker_context_budget_exceeded"}}, wake),
+                ("context-window", {"execution_pause": {"reason": "llm_context_window_exceeded"}}, wake),
+                ("held-context", {"execution_pause": {"reason": "llm_context_window_exceeded"},
+                                  "resume_requirements": ["input:step1"]}, wake),
+                ("unknown-pause", {"execution_pause": {"reason": "future_provider_reason"}}, wake),
+            )
+            for key, state, wake_at in pause_cases:
+                db.execute(tasks.insert().values(
+                    id=key, thread_id="t", goal="pause migration", title=key,
+                    status="blocked_user", executor_type="agent", priority=50, version=1,
+                    task_brief={}, task_state=state, budgets={}, usage={}, wake_at=wake_at,
+                    created_at=now, updated_at=now,
+                ))
+            db.add(AgentTaskWatch(task_id="rate-limited", watch_type="time", status="active", config={"at": wake.isoformat()}))
             run = AgentRun(task_id="unknown", run_index=1)
             db.add(run)
             db.flush()
@@ -76,6 +94,23 @@ def test_goal_schema_upgrade_and_resume(pg_engine, monkeypatch):
                 assert task.task_state["imported_goal"] == plan
                 assert "quota_window" not in task.task_state and task.usage["actions"] == 41
                 assert db.query(AgentTaskWatch).filter_by(task_id=key).one().status == "paused"
+            for key, reason in (("rate-limited", "llm_rate_limited"),
+                                ("quota-exhausted", "llm_quota_exhausted"),
+                                ("unknown-pause", "future_provider_reason")):
+                task = db.get(AgentTask, key)
+                assert task.status == "blocked_user" and task.version == 1
+                assert task.task_state["execution_pause"] == {"reason": reason}
+            assert db.get(AgentTask, "rate-limited").wake_at == wake
+            assert db.get(AgentTask, "quota-exhausted").wake_at is None
+            assert db.query(AgentTaskWatch).filter_by(task_id="rate-limited").one().status == "active"
+            for key in ("context-budget", "context-window"):
+                task = db.get(AgentTask, key)
+                assert task.status == "queued" and task.version == 2 and task.wake_at is None
+                assert "execution_pause" not in task.task_state
+            held = db.get(AgentTask, "held-context")
+            assert held.status == "blocked_user" and held.version == 1 and held.wake_at == wake
+            assert "execution_pause" not in held.task_state
+            assert held.task_state["resume_requirements"] == ["input:step1"]
             for key, required in (("input", "input:step1"), ("paused", "goal:paused"), ("approval", "approval:step1")):
                 task = db.get(AgentTask, key)
                 with pytest.raises(ValueError, match="migration_confirmations_required"):
