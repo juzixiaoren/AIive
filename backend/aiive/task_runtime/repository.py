@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import event as sa_event, func
 from sqlalchemy.orm import Session
 
+from aiive.core.message_time import as_utc
 from aiive.db.models import (
     AgentAction,
     AgentRun,
@@ -23,7 +24,7 @@ from aiive.db.models import (
     TaskEvidence,
     Thread,
 )
-from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskBudget, TaskStatus, WorkContinuation
+from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskReport, TaskStatus, WorkContinuation
 from aiive.task_runtime.state_machine import ensure_transition
 from aiive.task_runtime.errors import TaskNotFoundError, TaskTerminalError, TaskNotRunnableError
 
@@ -184,7 +185,6 @@ class TaskRepository:
         source_turn_record_id: str | None = None,
         target_node_id: str | None = None,
         task_brief: dict[str, Any] | None = None,
-        budgets: dict[str, Any] | None = None,
         priority: int = 50,
         enqueue: bool = True,
         task_id: str | None = None,
@@ -224,7 +224,6 @@ class TaskRepository:
             raise ValueError("publish_pr_requires_merge_before_promotion")
         if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network and not brief.scope.resolve_network:
             raise ValueError("publish_pr_conflicts_with_offline_scope")
-        budget = TaskBudget.for_new_task(budgets)
 
         task = AgentTask(
             id=task_id,
@@ -236,7 +235,6 @@ class TaskRepository:
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
             task_state={"plan": [], "inputs": [], "last_decision": None},
-            budgets=budget.to_stored(),
             usage={
                 "runs": 0,
                 "model_calls": 0,
@@ -245,7 +243,6 @@ class TaskRepository:
                 "discovery_queries": 0,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
-                "cost_usd": 0.0,
             },
             priority=max(0, min(100, priority)),
         )
@@ -466,8 +463,7 @@ class TaskRepository:
         state = task.task_state or {}
         # Audit only the working state needed to identify and resume this boundary.
         # The Task owns the edit, discovery, validation and attachment history.
-        resume_state = {key: state[key] for key in ("attachment_processing", "resume_requirements", "budget_pause")
-                        if key in state}
+        resume_state = {key: state[key] for key in ("attachment_processing", "resume_requirements") if key in state}
         snapshot = {
             "format_version": 2,
             "task_status": task.status,
@@ -498,8 +494,16 @@ class TaskRepository:
         return checkpoint
 
     def enqueue_run(self, task: AgentTask, *, trigger: str, available_at: datetime | None = None) -> OutboxJob:
-        operation_id = f"agent_task_run:{task.id}:v{task.version}:{trigger}"
+        # 同一 (task, version, trigger) 的唤醒是幂等的；但同名 Job 已进入终态（例如重试耗尽
+        # 进入 deadletter）时必须换新 key，否则 queued Task 永远等不到唤醒。
+        base = f"agent_task_run:{task.id}:v{task.version}:{trigger}"
+        operation_id = base
+        attempt = 0
         existing = self.db.query(OutboxJob).filter(OutboxJob.operation_id == operation_id).one_or_none()
+        while existing is not None and existing.status not in {"pending", "running"}:
+            attempt += 1
+            operation_id = f"{base}:r{attempt}"
+            existing = self.db.query(OutboxJob).filter(OutboxJob.operation_id == operation_id).one_or_none()
         if existing is not None:
             return existing
         job = OutboxJob(
@@ -574,6 +578,7 @@ class TaskRepository:
         error: str | None = None,
         token_usage: dict[str, Any] | None = None,
         model: str | None = None,
+        preserve_lease: bool = False,
     ) -> None:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
@@ -588,7 +593,8 @@ class TaskRepository:
         run.token_usage = token_usage or {}
         run.model = model
         run.completed_at = utcnow()
-        run.lease_expires_at = None
+        if not preserve_lease:
+            run.lease_expires_at = None
         self.db.flush()
 
     def renew_run(self, run: AgentRun, *, lease_seconds: int = 180) -> None:
@@ -614,6 +620,7 @@ class TaskRepository:
         target_node_id: str | None = None,
         workspace_id: str | None = None,
         summary: str = "",
+        tool_call_id: str | None = None,
     ) -> AgentAction:
         from aiive.forget.concurrency import acquire_forget_shared_lock
         acquire_forget_shared_lock(self.db)
@@ -627,6 +634,7 @@ class TaskRepository:
             task_id=task.id,
             run_id=run.id,
             sequence=sequence,
+            tool_call_id=(tool_call_id or None),
             capability_id=capability_id,
             target_node_id=target_node_id,
             workspace_id=workspace_id,
@@ -728,11 +736,6 @@ class TaskRepository:
             event_payload={"reason": reason},
             visibility="conversation",
         )
-        self.db.query(AgentAction).filter(
-            AgentAction.task_id == task.id,
-            AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value]),
-            AgentAction.cancel_requested_at.is_(None),
-        ).update({AgentAction.cancel_requested_at: utcnow()}, synchronize_session=False)
         pending_actions = self.db.query(AgentAction).filter(
             AgentAction.task_id == task.id,
             AgentAction.status.in_([
@@ -763,8 +766,24 @@ class TaskRepository:
             from aiive.tools.shell_sessions import cancel_task_sessions
 
             cancel_task_sessions(task.id)
+        self._settle_cancelled_run(task, reason=reason)
         self.checkpoint(task.id, reason="cancelled")
         return task
+
+    def _settle_cancelled_run(self, task: AgentTask, *, reason: str) -> None:
+        """立即结束 Run；在途动作仍可在原租约内上报结果。"""
+        run = self.db.get(AgentRun, task.current_run_id) if task.current_run_id else None
+        if run is None or run.status != RunStatus.RUNNING.value:
+            return
+        in_flight = self.db.query(AgentAction.id).filter(
+            AgentAction.task_id == task.id,
+            AgentAction.status.in_((ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value)),
+        ).first()
+        self.finish_run(
+            run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
+            summary={"cancelled": reason}, token_usage=run.token_usage, model=run.model,
+            preserve_lease=in_flight is not None,
+        )
 
     def send_input(self, task_id: str, content: str, *, user_event_id: str = "") -> AgentTask:
         task = self.get_task(task_id, for_update=True)
@@ -779,7 +798,8 @@ class TaskRepository:
         self.db.flush()
         state = dict(task.task_state or {})
         inputs = list(state.get("inputs") or [])
-        inputs.append({"content": content, "created_at": utcnow().isoformat()})
+        arrived_at = utcnow().isoformat()
+        inputs.append({"content": content, "created_at": arrived_at})
         state["inputs"] = inputs[-50:]
         task.task_state = state
         self.append_event(
@@ -787,11 +807,13 @@ class TaskRepository:
         )
         # 用户文本只能解除明确的 user-input 阻塞。尤其不能把 unknown Action
         # 从 reconciling 提前改回 queued，否则可能与仍在 Node 执行的副作用并发。
-        if task.status == TaskStatus.BLOCKED_USER.value and not (state.get("resume_requirements") or state.get("budget_pause") or state.get("execution_pause")):
+        if task.status == TaskStatus.BLOCKED_USER.value and not state.get("resume_requirements"):
             from aiive.db.models import AgentTaskWatch
 
             for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
                 watch.status = "paused"
+                if watch.watch_type == "event":
+                    watch.cursor = {**(watch.cursor or {}), "paused_by_input_at": arrived_at}
             task.wake_at = None
             self.transition_task(task, TaskStatus.QUEUED.value)
             self.enqueue_run(task, trigger="user_input")
@@ -800,8 +822,7 @@ class TaskRepository:
         self.checkpoint(task.id, reason="user_input")
         return task
 
-    def resume(self, task_id: str, version: int, confirmations: list[str],
-               budgets: dict[str, Any] | None = None) -> AgentTask:
+    def resume(self, task_id: str, version: int, confirmations: list[str]) -> AgentTask:
         task = self.get_task(task_id, for_update=True)
         if task is None:
             raise TaskNotFoundError("task_not_found")
@@ -812,24 +833,11 @@ class TaskRepository:
         state = dict(task.task_state or {})
         if set(confirmations) != set(state.get("resume_requirements") or []):
             raise ValueError("migration_confirmations_required")
-        if budgets is not None:
-            previous_period = (task.budgets or {}).get("period")
-            task.budgets = TaskBudget.for_new_task(budgets).to_stored()
-            if task.budgets.get("period") != "day":
-                state.pop("quota_window", None)
-            elif previous_period != "day":
-                from aiive.task_runtime.budget import COUNTERS
-
-                state["quota_window"] = {
-                    "day": utcnow().date().isoformat(),
-                    "baseline": {key: (task.usage or {}).get(key, 0) for key in COUNTERS},
-                }
         from aiive.db.models import AgentTaskWatch
         for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):
             watch.status = "paused"
-        state.pop("resume_requirements", None)
-        state.pop("budget_pause", None)
-        state.pop("execution_pause", None)
+        for key in ("resume_requirements", "budget_pause", "execution_pause", "quota_window"):
+            state.pop(key, None)
         if task.status in {"failed", "partial"}:
             state["reopened"] = True
             for key in ("pending_report", "validation_failures", "validation_feedback", "validation_messages"):
@@ -840,7 +848,7 @@ class TaskRepository:
         task.wake_at = None
         task.task_state = state
         self.transition_task(task, TaskStatus.QUEUED.value, event_type="task_resumed",
-                             event_payload={"confirmed": confirmations, "budgets": task.budgets}, visibility="conversation")
+                             event_payload={"confirmed": confirmations}, visibility="conversation")
         self.enqueue_run(task, trigger="user_resume")
         self.checkpoint(task.id, reason="user_resume")
         return task
@@ -888,7 +896,6 @@ class TaskRepository:
             "target_node_id": task.target_node_id,
             "task_brief": task.task_brief or {},
             "task_state": task.task_state or {},
-            "budgets": task.budgets or {},
             "usage": task.usage or {},
             "report": task.report,
             "last_error": task.last_error,
@@ -946,9 +953,11 @@ class TaskRepository:
             if item.action_id in visible_action_ids
         ]
         if include_events:
+            from aiive.task_runtime.conversation import CONVERSATION_EVENT_TYPES
             event_limit = max(1, min(2000, event_limit))
             events = self.db.query(AgentTaskEvent).filter(
                 AgentTaskEvent.task_id == task.id,
+                AgentTaskEvent.event_type.notin_(CONVERSATION_EVENT_TYPES),
             ).order_by(AgentTaskEvent.sequence.desc()).limit(event_limit).all()
             result["events"] = [
                 {
@@ -988,20 +997,24 @@ def _recover_stale_active_tasks(db: Session, *, now: datetime) -> int:
             lease = lease.replace(tzinfo=timezone.utc)
         if run is not None and run.status == RunStatus.RUNNING.value and lease and lease > now:
             continue
-        unknown = db.query(AgentAction).filter(
+        uncertain = db.query(AgentAction).filter(
             AgentAction.task_id == task.id,
             AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value, ActionStatus.UNKNOWN.value]),
-        ).first()
+        ).order_by(AgentAction.sequence).all()
         if run is not None and run.status == RunStatus.RUNNING.value:
-            repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="worker_lease_expired")
-        if unknown is not None:
-            if unknown.status != ActionStatus.UNKNOWN.value:
-                repo.transition_action(unknown, ActionStatus.UNKNOWN.value, error="worker_lease_expired")
+            repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="worker_lease_expired",
+                            preserve_lease=bool(uncertain))
+        if uncertain:
+            for action in uncertain:
+                if action.status != ActionStatus.UNKNOWN.value:
+                    repo.transition_action(action, ActionStatus.UNKNOWN.value, error="worker_lease_expired")
             if task.status != TaskStatus.RECONCILING.value:
                 if task.status == TaskStatus.DISPATCHING.value:
                     repo.transition_task(task, TaskStatus.RUNNING.value)
                 repo.transition_task(task, TaskStatus.RECONCILING.value)
-            repo.append_event(task.id, "task_reconciliation_required", {"action_id": unknown.id})
+            repo.append_event(task.id, "task_reconciliation_required", {
+                "action_id": uncertain[0].id, "action_ids": [action.id for action in uncertain],
+            })
         else:
             # dispatching/running/reconciling -> queued；reconciling 可直接 queued。
             if task.status == TaskStatus.DISPATCHING.value:
@@ -1053,13 +1066,9 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
         active_run = (
             run if run is not None and run.status == RunStatus.RUNNING.value else None
         )
-        if active_run is not None:
-            lease = active_run.lease_expires_at
-            if lease is not None and lease.tzinfo is None:
-                lease = lease.replace(tzinfo=timezone.utc)
-            if lease is not None and lease > now:
-                # Worker 仍持有租约：等待它自己收敛，避免与在途执行竞争。
-                continue
+        if run is not None and run.lease_expires_at is not None and as_utc(run.lease_expires_at) > now:
+            # 已取消的 Run 可处于 interrupted，但在途动作仍可在租约内回报。
+            continue
         if not unsettled and active_run is None:
             continue
         # 已有 UNKNOWN Action 保持 UNKNOWN，只收敛仍在执行中的那些。
@@ -1075,6 +1084,7 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
                 status=RunStatus.INTERRUPTED.value,
                 summary={"cancelled_with_unconfirmed_actions": unknown_ids},
                 error="cancelled_worker_lease_expired",
+                preserve_lease=bool(unsettled),
             )
         repo.append_event(
             task.id,
@@ -1097,12 +1107,15 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
 
 def reconcile_queued_tasks(db: Session, *, limit: int = 100) -> int:
     """为没有活跃 Outbox 唤醒的 queued Task 补发新 Job。"""
-    tasks = db.query(AgentTask).filter(
+    candidates = db.query(AgentTask.id).filter(
         AgentTask.status == TaskStatus.QUEUED.value,
     ).order_by(AgentTask.priority.desc(), AgentTask.updated_at.asc()).limit(limit).all()
     repo = TaskRepository(db)
     enqueued = 0
-    for task in tasks:
+    for (task_id,) in candidates:
+        task = repo.get_task(task_id, for_update=True)
+        if task is None or task.status != TaskStatus.QUEUED.value:
+            continue
         active = db.query(OutboxJob.id).filter(
             OutboxJob.job_type == "agent_task_run",
             OutboxJob.status.in_(["pending", "running"]),
@@ -1111,6 +1124,66 @@ def reconcile_queued_tasks(db: Session, *, limit: int = 100) -> int:
         if active is not None:
             continue
         repo.enqueue_run(task, trigger=f"reconcile_v{task.version}")
-        repo.append_event(task.id, "task_wakeup_reconciled", {"version": task.version})
+        # 每个版本只留一条补发记录，避免同一 Task 的事件流被重复唤醒淹没。
+        repo.append_event(task.id, "task_wakeup_reconciled", {"version": task.version},
+                          dedupe_key=f"task_wakeup_reconciled:v{task.version}")
         enqueued += 1
     return enqueued
+
+
+def fail_exhausted_task(db: Session, task_id: str, *, error: str, job_id: str) -> AgentTask | None:
+    """唤醒重试耗尽：任务进入失败终态，并走正常的终态通知（Main Agent 唤醒）。
+
+    只有仍处于可执行状态的任务会被终止；已阻塞、已终结或来源不可见的任务保持原状。
+    """
+    repo = TaskRepository(db)
+    task = repo.get_task(task_id, for_update=True)
+    if task is None or task.status not in {
+        TaskStatus.QUEUED.value, TaskStatus.DISPATCHING.value, TaskStatus.RUNNING.value,
+    }:
+        return None
+    run = db.get(AgentRun, task.current_run_id) if task.current_run_id else None
+    if (run is not None and run.status == RunStatus.RUNNING.value
+            and run.lease_expires_at is not None and as_utc(run.lease_expires_at) > utcnow()):
+        return None
+    if db.query(OutboxJob.id).filter(
+        OutboxJob.id != job_id, OutboxJob.job_type == "agent_task_run",
+        OutboxJob.status.in_(("pending", "running")), OutboxJob.payload["task_id"].as_string() == task_id,
+    ).first():
+        return None
+    unsettled = db.query(AgentAction).filter(
+        AgentAction.task_id == task.id,
+        AgentAction.status.in_([
+            ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value, ActionStatus.UNKNOWN.value,
+        ]),
+    ).first()
+    if unsettled is not None:
+        # 存在副作用未确认的动作：不能宣布失败终态，交给对账流程。
+        return None
+    for action in db.query(AgentAction).filter(
+        AgentAction.task_id == task.id,
+        AgentAction.status.in_([
+            ActionStatus.PLANNED.value, ActionStatus.VALIDATED.value,
+            ActionStatus.AWAITING_APPROVAL.value, ActionStatus.READY.value,
+        ]),
+    ).all():
+        repo.transition_action(action, ActionStatus.CANCELLED.value, error="run_retries_exhausted")
+    if run is not None and run.status == RunStatus.RUNNING.value:
+        repo.finish_run(run, status=RunStatus.FAILED.value, error=error[:8000])
+    report = TaskReport(
+        status="failed",
+        summary="任务唤醒连续失败，已停止自动重试。",
+        unresolved=["run_retries_exhausted"],
+        stop_reason="run_retries_exhausted",
+    ).model_dump(mode="json", exclude_none=True)
+    if task.status == TaskStatus.DISPATCHING.value:
+        repo.transition_task(task, TaskStatus.RUNNING.value)
+    repo.transition_task(task, TaskStatus.VERIFYING.value)
+    repo.transition_task(
+        task, TaskStatus.FAILED.value, report=report, error=error[:8000],
+        event_type="task_completed", event_payload=report, visibility="conversation",
+    )
+    repo.append_event(task.id, "run_retries_exhausted", {"job_id": job_id, "error": error[:1000]},
+                      visibility="conversation")
+    repo.checkpoint(task.id, reason="run_retries_exhausted")
+    return task

@@ -24,6 +24,9 @@ from aiive.tools.registry import ToolRegistry
 from aiive.tools.tool_validation import canonical_tool_schema, validate_tool_params
 
 
+FUNCTION_NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
 def build_chat_model(client: LLMClient, *, streaming: bool = False) -> ChatOpenAI | AIiveChatDeepSeek:
     if client.provider == "deepseek":
         return AIiveChatDeepSeek(
@@ -83,7 +86,7 @@ def normalize_calls(message: AIMessage) -> AIMessage:
         call.pop("error", None)
         call.update(id=call_id, type="tool_call")
         name = call.get("name")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        if not isinstance(name, str) or FUNCTION_NAME_PATTERN.fullmatch(name) is None:
             call["name"] = "invalid_function"
             errors[call_id] = output_error("invalid_function_name", path="name", expected="function name",
                                            received=type(name).__name__)

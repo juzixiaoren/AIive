@@ -22,7 +22,8 @@ from aiive.runtime.agent_graph import AgentGraph
 from aiive.runtime.turn_tool_surface import build_turn_tool_registry
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, ActionStatus, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from tests.support import Proposal as ActionProposal
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.langchain_adapter import build_langchain_tools
 from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread

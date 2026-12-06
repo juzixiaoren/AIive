@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import aiive.db.base as _db_base
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from aiive.worker.outbox_dto import ClaimedJob
 
 _real_session_local = _db_base.SessionLocal
 _current_test_session: Session | None = None
@@ -59,6 +63,107 @@ def isolate_object_store(monkeypatch, root: Path) -> Path:
     monkeypatch.setattr(object_store, "ROOT", root)
     monkeypatch.setattr(safe_delete, "_default_registry", safe_delete._build_default_registry())
     return root
+
+
+# 控制调用的简写：finish -> task_finish 等。
+WORKER_CONTROL_SHORTCUTS = frozenset({
+    "finish", "ask_user", "watch", "search_capabilities", "describe_capability", "search_skills",
+    "load_skill", "unload_skill", "update_plan", "update_handoff", "request_workspace",
+    "find_sources", "read_history", "read_handoff_message",
+})
+
+
+def worker_call(name: str, args: dict | None = None, *, call_id: str | None = None) -> dict:
+    """一条原生工具调用；控制调用可用简写（finish、ask_user 等）。"""
+    import uuid
+
+    full_name = f"task_{name}" if name in WORKER_CONTROL_SHORTCUTS else name
+    return {"id": call_id or f"call_{uuid.uuid4().hex[:12]}", "name": full_name, "args": dict(args or {})}
+
+
+class ScriptedWorkerAgent:
+    """按脚本返回模型响应的 Worker 替身（原生工具调用协议）。
+
+    每个脚本步骤对应一次 Assistant 消息：``worker_call(...)`` 是单次调用，
+    ``[worker_call(...), ...]`` 是同批多次调用，``AIMessage`` 原样返回（无调用即纯文本）。
+    ``contexts`` 记录每次调用时模型看到的完整消息，供断言对话内容。
+    """
+
+    def __init__(self, *steps, report: str | None = None) -> None:
+        self.steps = list(steps)
+        self.report_text = report
+        self.contexts: list[list[object]] = []
+        self.tools: list[list[dict]] = []
+        self.report_outcomes: list[dict] = []
+
+    def decide(self, task, tools, *, execution=None, available=None):
+        from langchain_core.messages import AIMessage
+
+        from aiive.task_runtime.agent_executor import AgentDecision
+        from aiive.task_runtime.context_engine import ContextEngine
+        from aiive.task_runtime.usage import change_model_calls, record_tokens
+
+        assert self.steps, "脚本已用完：模型又被调用了一次"
+        step = self.steps.pop(0)
+        self.tools.append(tools)
+        change_model_calls(task, 1)
+        self.contexts.append(ContextEngine(_object_session(task)).build(
+            task, execution=execution, available=available,
+        )[0])
+        if hasattr(step, "tool_calls"):
+            message = step
+        else:
+            calls = step if isinstance(step, (list, tuple)) else [step]
+            message = AIMessage(
+                content="", id=f"ai_{len(self.contexts)}",
+                tool_calls=[dict(call) for call in calls],
+            )
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        record_tokens(task, usage)
+        _object_session(task).commit()
+        return AgentDecision(
+            message=message, model="fake-task-model", token_usage=usage,
+            prompt_refs=["task_runtime.worker_system@test"], input_snapshot={"task_id": task.id},
+        )
+
+    def generate_report(self, task, outcome, *, renew) -> tuple[str, dict, bool]:
+        from aiive.task_runtime.usage import change_model_calls, record_tokens
+
+        self.report_outcomes.append(dict(outcome))
+        if not renew():
+            return self.report_text or str(outcome.get("summary") or ""), {}, True
+        change_model_calls(task, 1)
+        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        record_tokens(task, usage)
+        _object_session(task).commit()
+        return self.report_text or str(outcome.get("summary") or "任务报告正文。"), usage, False
+
+
+def _object_session(obj) -> object:
+    from sqlalchemy import inspect as sa_inspect
+
+    return sa_inspect(obj).session
+
+
+class Proposal(dict):
+    """沿用旧提案写法的测试兼容层，把 `ActionProposal(decision=..., ...)` 转成一条原生工具调用。
+
+    ``decision="action"`` 映射为对 ``capability_id`` 的调用；其余 decision 映射为同名 ``task_*`` 控制调用。
+    新测试请直接用 ``worker_call``。
+    """
+
+    def __init__(self, decision: str, **fields) -> None:
+        if decision == "action":
+            super().__init__(worker_call(fields["capability_id"], fields.get("arguments") or {}))
+        else:
+            super().__init__(worker_call(decision, fields))
+
+
+class SequenceAgent(ScriptedWorkerAgent):
+    """每个旧式提案对应一次只含单个工具调用的 Assistant 消息。"""
+
+    def __init__(self, *proposals) -> None:
+        super().__init__(*proposals)
 
 
 def persist_running_job(

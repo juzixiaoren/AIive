@@ -19,7 +19,7 @@ from aiive.runtime.turn_events import INTERNAL_CONTEXT_HEADER, claim_pending_eve
 from aiive.runtime.turn_execution import TurnExecutionService
 from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.schemas import ActionProposal, TaskStatus, VerificationClaim
+from aiive.task_runtime.schemas import TaskStatus, VerificationClaim
 from aiive.task_runtime.tools import GetTaskStatusTool
 from aiive.worker.handler_registry import HandlerRegistry
 from aiive.worker.job_types import MAIN_AGENT_TASK_TERMINAL
@@ -75,7 +75,7 @@ class ReportReviewer:
         for view in selected:
             assert view["goal"].startswith("原始目标")
             assert view["acceptance_criteria"] == ["报告清楚说明交付结果"]
-            assert view["usage"]["model_calls"] == 1 and view["budgets"] == {}
+            assert view["usage"]["model_calls"] == 1 and "budgets" not in view
         self.reports.append(selected)
         return AIMessage(content="\n".join(
             f"{view['status']} | {view['report']['summary']} | {view['report']['unresolved']}" for view in selected
@@ -93,13 +93,22 @@ def reviewer(monkeypatch):
 
 @pytest.fixture
 def finish_worker_task(db, monkeypatch):
-    def decide(_executor, task, _capabilities):
+    def decide(_executor, task, tools, *, execution=None, available=None):
+        from aiive.task_runtime.usage import change_model_calls
+
+        change_model_calls(task, 1)
+        _executor.db.commit()
         status = task.task_brief["initial_input"]["result"]
-        claims = [VerificationClaim(criterion_id="acceptance-1", rationale="报告说明了本次交付结果。")] if status == "succeeded" else []
-        return AgentDecision(ActionProposal(decision="finish", report_status=status, summary="已运行",
-                                            verification_claims=claims,
-                                            unresolved=["证据缺失"] if status != "succeeded" else []),
-                             "offline", {"prompt_tokens": 20, "completion_tokens": 5}, {}, [])
+        claims = [VerificationClaim(criterion_id="acceptance-1", rationale="报告说明了本次交付结果。")
+                  .model_dump(mode="json")] if status == "succeeded" else []
+        args = {"summary": "已运行", "report_status": status, "verification_claims": claims,
+                "unresolved": ["证据缺失"] if status != "succeeded" else []}
+        message = AIMessage(content="", tool_calls=[{
+            "id": "finish", "name": "task_finish", "args": args,
+        }])
+        return AgentDecision(message=message, model="offline",
+                             token_usage={"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+                             prompt_refs=[], input_snapshot={})
 
     monkeypatch.setattr(TaskAgentExecutor, "decide", decide)
     monkeypatch.setattr(TaskAgentExecutor, "generate_report", lambda _self, task, _outcome, **_:

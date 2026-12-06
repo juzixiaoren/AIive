@@ -199,7 +199,7 @@ def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path)
     from aiive.control.approval_service import TaskApprovalService
     from aiive.db.models import ApprovalRequest, Thread
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
+    from tests.support import Proposal as ActionProposal
     from tests.unit.backend.test_persistent_task_runtime import _task, SequenceAgent
     target = tmp_path / "old.txt"
     target.write_text("fixture", encoding="utf8")

@@ -80,8 +80,7 @@ def test_evidence_artifact_and_task_copies_block_before_object_reads(
 ):
     from aiive.task_runtime import evidence as module
     from aiive.api.routes_agent_tasks import read_task_artifact, read_task_evidence
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
-    from aiive.tools.registry import ToolRegistry
+    from aiive.task_runtime.context_engine import ContextEngine
 
     db = db_session
     repo, task, action, evidence, artifact, event, origin, task_event = task_result(
@@ -115,9 +114,7 @@ def test_evidence_artifact_and_task_copies_block_before_object_reads(
     assert task_event.id not in [
         row.id for row in TaskReadRepository(db).events(task.id)
     ]
-    snapshot = TaskContextAssembler(db).snapshot(
-        task, [], registry=ToolRegistry(), discovery_registry=ToolRegistry()
-    )
+    snapshot = ContextEngine(db).task_context(task)
     assert "INDEPENDENT_PRIVATE_CONTENT" not in str(snapshot)
     from aiive.runtime.turn_events import _task_snapshot
     assert "INDEPENDENT_PRIVATE_CONTENT" not in str(_task_snapshot(db, task.id))
@@ -160,27 +157,37 @@ def test_cascade_discovers_and_scrubs_independent_result_copies(
 
 
 def test_task_snapshot_invalidated_before_model_send(db_session, monkeypatch):
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from aiive.task_runtime.context_engine import ContextEngine
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
+    from aiive.task_runtime.conversation import ConversationStore
     from aiive.tools.registry import ToolRegistry
 
     db = db_session
-    _, task, _, _, _, event, _, _ = task_result(db, monkeypatch)
-    original = TaskContextAssembler.render
-    monkeypatch.setattr(TaskContextAssembler, "_registries", lambda *a: (ToolRegistry(), ToolRegistry()))
+    repo, task, action, evidence, _, event, _, _ = task_result(db, monkeypatch)
+    store = ConversationStore(repo, task)
+    store.append(AIMessage(content="", tool_calls=[{
+        "id": "private-call", "name": action.capability_id, "args": {},
+    }]))
+    store.append(ToolMessage(content=evidence.summary, tool_call_id="private-call"), action_id=action.id)
+    db.commit()
+    original = ContextEngine.build
 
-    def render_then_forget(assembler, *args, **kwargs):
-        result = original(assembler, *args, **kwargs)
-        assert "INDEPENDENT_PRIVATE_CONTENT" in str(result)
+    def render_then_forget(engine, current, *args, **kwargs):
+        result = original(engine, current, *args, **kwargs)
+        assert "INDEPENDENT_PRIVATE_CONTENT" in str(result[0])
         shield(db, event)
         return result
 
-    monkeypatch.setattr(TaskContextAssembler, "render", render_then_forget)
+    monkeypatch.setattr(ContextEngine, "build", render_then_forget)
     llm = Mock()
     llm.default_model = "deepseek-chat"
     model = Mock()
     with pytest.raises(TaskContentUnavailable):
-        TaskAgentExecutor(db, llm, chat_model=model).decide(task, [])
+        TaskAgentExecutor(db, llm, chat_model=model).decide(
+            task, [], execution=ToolRegistry(), available=ToolRegistry(),
+        )
     model.bind_tools.assert_not_called()
 
 
@@ -188,7 +195,6 @@ def test_goal_question_modify_keeps_real_input_proof_and_blocks_current_plan(
     db_session,
 ):
     from aiive.task_runtime.goal_service import GoalService
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
     from tests.unit.backend.test_long_term_goal import _plan, _propose
 
@@ -228,11 +234,16 @@ def test_goal_question_modify_keeps_real_input_proof_and_blocks_current_plan(
     shield(db, edit)
     assert goals.load_plan(task) is None
     assert TaskReadRepository(db).get_task(task.id) is None
+    from aiive.task_runtime.context_engine import ContextEngine
+    from aiive.tools.registry import ToolRegistry
+
     with pytest.raises(TaskContentUnavailable):
-        TaskContextAssembler(db).snapshot(task, [])
+        ContextEngine(db).task_context(task)
     llm = Mock()
     with pytest.raises(TaskContentUnavailable):
-        TaskAgentExecutor(db, llm).decide(task, [])
+        TaskAgentExecutor(db, llm).decide(
+            task, [], execution=ToolRegistry(), available=ToolRegistry(),
+        )
     llm.chat.assert_not_called()
     assert db.get(Event, original.id).payload
 

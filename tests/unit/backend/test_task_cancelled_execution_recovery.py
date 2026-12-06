@@ -54,7 +54,7 @@ def _cancelled_task_with_dispatched_action(db_session, *, lease_seconds: float =
     repo.transition_action(action, ActionStatus.DISPATCHED.value)
     repo.cancel_task(task.id, reason="user_cancelled")
     db_session.flush()
-    # cancel_task 用批量 UPDATE 设置 cancel_requested_at（synchronize_session=False）。
+    # cancel_task 结束 Run 并写入取消事件；Action 的执行身份保持原样。
     db_session.refresh(action)
     run.lease_expires_at = utcnow() + timedelta(seconds=lease_seconds)
     db_session.flush()
@@ -71,9 +71,8 @@ def _event_types(db_session, task_id: str) -> list[str]:
 
 def test_expired_cancelled_execution_is_recovered_without_restart(db_session) -> None:
     task, run, action = _cancelled_task_with_dispatched_action(db_session)
-    requested_at = action.cancel_requested_at
     token = action.execution_token
-    assert requested_at is not None and token
+    assert token
 
 
     recovered = recover_stale_tasks(db_session)
@@ -85,7 +84,6 @@ def test_expired_cancelled_execution_is_recovered_without_restart(db_session) ->
     stored_action = db_session.get(AgentAction, action.id)
     assert stored_action.status == ActionStatus.UNKNOWN.value
     # 取消证据与 Action 参数、执行身份必须原样保留。
-    assert stored_action.cancel_requested_at == requested_at
     assert stored_action.arguments == {}
     assert stored_action.execution_run_id == run.id
     assert stored_action.execution_token == token
@@ -124,9 +122,24 @@ def test_live_worker_lease_is_not_recovered(db_session) -> None:
     assert recover_stale_tasks(db_session) == 0
 
     db_session.expire_all()
-    assert db_session.get(AgentRun, run.id).status == RunStatus.RUNNING.value
+    assert db_session.get(AgentRun, run.id).status == RunStatus.INTERRUPTED.value
     assert db_session.get(AgentAction, action.id).status == ActionStatus.DISPATCHED.value
     assert "cancelled_execution_recovered" not in _event_types(db_session, task.id)
+
+
+def test_expired_local_lock_waits_for_the_execution_lease(db_session) -> None:
+    from aiive.task_runtime.resource_locks import ResourceLockService
+
+    task, run, action = _cancelled_task_with_dispatched_action(db_session, lease_seconds=300)
+    locks = ResourceLockService()
+    locks.acquire(db_session, task_id=task.id, action_id=action.id, resource_keys=["server:test"], lease_seconds=-1)
+    assert locks.expire(db_session) == 0
+    run.lease_expires_at = utcnow() - timedelta(seconds=1)
+    db_session.flush()
+    assert recover_stale_tasks(db_session) == 1
+    assert locks.expire(db_session) == 1
+    assert locks.expire(db_session) == 0
+    assert _event_types(db_session, task.id).count("resource_lock_awaiting_reconciliation") == 1
 
 
 def test_existing_successful_action_is_preserved(db_session) -> None:

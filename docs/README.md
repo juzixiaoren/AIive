@@ -4,6 +4,7 @@
 | --- | --- |
 | 产品与启动 | [项目 README](../README.md) |
 | 入口和调用链 | [代码图谱](CODE_MAP.md) |
+| 审查与改进 | [Worker Harness 重构审查报告（2026-12-05）](reviews/2026-12-05-agent-review.md) |
 | 统一 Agent Runtime、Harness、任务与历史恢复 | [持久任务 Agent](architecture/persistent_worker.md) |
 | HTTP 与持久对象 | [接口与数据契约](architecture/interfaces.md) |
 | 工具协议和能力生命周期 | [Agent 工具契约](architecture/agent_tool_contract.md) · [能力生命周期](architecture/capability_生命周期.md) |

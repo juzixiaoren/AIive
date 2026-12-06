@@ -313,7 +313,7 @@ def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, mon
                     "workspace_requests": [{"resource": "git_repository", "root": str(repo),
                                             "isolation": "git_worktree", "access": "read_write"}],
                     "initial_input": {"publish_pr_requested": True}},
-        budgets={"max_model_calls": 28}, enqueue=False)
+        enqueue=False)
     task_id = task.id
     assert task.task_brief["scope"]["allow_network"] is False
     trees = []

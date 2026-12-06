@@ -4,31 +4,17 @@ from __future__ import annotations
 import uuid
 
 from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent, TaskEvidence, Thread
-from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, ActionStatus, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from tests.support import Proposal as ActionProposal
+from tests.support import SequenceAgent
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import (
     CapabilitySafetySchema,
     ToolDefinition,
     get_tool_registry,
 )
-
-
-class SequenceAgent:
-    def __init__(self, *proposals: ActionProposal):
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):  # noqa: ANN001 - 测试替身
-        proposal = self.proposals.pop(0)
-        return AgentDecision(
-            proposal=proposal,
-            model="fake-task-model",
-            token_usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            input_snapshot={"task_id": task.id, "capabilities": capabilities},
-            prompt_refs=[],
-        )
 
 
 def _thread(db_session) -> Thread:

@@ -32,8 +32,8 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         task = make_task(db, roots, [request(root, root.name) for root in roots])
         worker = runtime(db, *describe("read_file"), [
-            call("read_file", "alpha", path="item.txt"),
-            call("read_file", "beta", path="item.txt"),
+            call("read_file", path=str(roots[0] / "item.txt")),
+            call("read_file", path=str(roots[1] / "item.txt")),
         ], FINISH)
         result = worker.run(task.id)
         task_id = task.id
@@ -90,7 +90,7 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.db.models import ApprovalRequest
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
+    from tests.support import Proposal as ActionProposal
     from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
 
     monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)

@@ -135,8 +135,8 @@ def test_desktop_delivery_creates_downloadable_task_file(db_session, monkeypatch
         goal="交付指定文件", target_node_id=hello.node_id, enqueue=False, task_brief={"scope": {"allowed_roots": [r"D:\报表"]},
         "initial_input": {"deterministic_action": {"capability_id": "desktop_fs_deliver",
                           "arguments": {"path": r"D:\报表\报告.bin"}}}})
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
-    from aiive.task_runtime.schemas import ActionProposal
+    from tests.support import Proposal as ActionProposal
+    from tests.support import SequenceAgent
     action = task.task_brief["initial_input"]["deterministic_action"]
     agent = SequenceAgent(ActionProposal(decision="action", **action), ActionProposal(decision="finish", summary="delivered"))
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"

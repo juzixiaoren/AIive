@@ -127,7 +127,7 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
     worker = TaskAgentExecutor(db_session, chat_model=UseInstalledDependencies(steps))
     runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
     result = runtime.run(task.id)
-    for _ in range(4):
+    for _ in range(20):
         if not result.get("continued"):
             break
         result = runtime.run(task.id)
@@ -309,7 +309,7 @@ with Path("logs/marker.txt").open("a") as stream:
     worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps()))
     runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
     result = runtime.run(task.id)
-    for _ in range(4):
+    for _ in range(20):
         if not result.get("continued"):
             break
         result = runtime.run(task.id)

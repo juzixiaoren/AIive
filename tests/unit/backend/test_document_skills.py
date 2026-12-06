@@ -13,9 +13,11 @@ from aiive.knowledge.access import allowed_knowledge_roots, resolve_knowledge_pa
 from aiive.knowledge.document_reader import DocumentReadError, extract_document
 from aiive.knowledge.ingestor import KnowledgeIngestor
 from aiive.skills import get_skill, list_skills
-from aiive.task_runtime.context_assembler import TaskContextAssembler
+from aiive.task_runtime.context_engine import ContextEngine
+from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.tools import build_main_agent_registry
-from aiive.tools.registry import get_tool_registry
+from aiive.tools.registry import ToolRegistry, get_tool_registry
+from tests.support import Proposal, SequenceAgent
 
 
 def _write_docx(path, paragraphs: list[str]) -> None:
@@ -121,7 +123,7 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
 
     result = registry.execute(
         "delegate_task",
-        {"goal": "研究公开资料", "skill_id": "web_research"},
+        {"goal": "研究公开资料"},
         "trusted_user_command",
         run_context=RunContext(thread_id=thread.id, trace_id="trace"),
     )
@@ -133,9 +135,10 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
     assert scope["allow_network"] is False
     assert scope["allowed_capabilities"] == []
     assert scope["capability_policy"] == "unified"
-    messages, snapshot, _refs = TaskContextAssembler(db_session).messages(
-        task, [{"capability_id": "web_search"}],
-    )
-    assert snapshot["skills"][0]["skill_id"] == "web_research"
-    assert "联网研究" in messages[1]["content"]
-    assert "Active Skill" not in messages[0]["content"]
+    assert task.task_brief["skill_ids"] == []
+    agent = SequenceAgent(Proposal(decision="load_skill", skill_id="web_research"),
+                          Proposal(decision="ask_user", question="要查哪个主题？"))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "blocked_user"
+    messages, _refs, _, _ = ContextEngine(db_session).build(task, execution=ToolRegistry(), available=ToolRegistry())
+    assert any("联网研究" in str(message.content) for message in messages)
+    assert "Active Skill" not in messages[0].content

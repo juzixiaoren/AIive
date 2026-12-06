@@ -555,7 +555,7 @@ def _seed_running_action(db, capability_id: str):
         title="running task", goal="use capability", status="running",
         executor_type="agent", priority=0,
         task_brief={"allowed_capabilities": [capability_id]},
-        task_state={}, budgets={}, usage={}, version=1,
+        task_state={}, usage={}, version=1,
     )
     db.add(task)
     run = AgentRun(id="run-lifecycle", task_id="task-lifecycle", run_index=1, status="running")

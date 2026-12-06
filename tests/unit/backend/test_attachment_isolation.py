@@ -215,7 +215,7 @@ def test_delegate_persists_structured_grant(files, db_session, monkeypatch):
     assert task.task_brief["initial_input"]["attachment_ids"] == [a.id]
     assert (
         "attachment_ids"
-        in meta.build_main_agent_registry().definition("delegate_task")["parameters"]
+        not in meta.build_main_agent_registry().definition("delegate_task")["parameters"]
     )
 
 
@@ -332,8 +332,8 @@ def test_vision_has_no_transaction_and_discards_changed_sources(
 @pytest.mark.parametrize("finish_all", [False, True])
 def test_structured_required_ids_drive_full_completion(files, db_session, finish_all):
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+    from tests.support import Proposal as ActionProposal
+    from tests.support import SequenceAgent
 
     (a, b), main = files
     task, worker = task_for(
@@ -367,24 +367,29 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     from aiive.config import settings
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.task_runtime import tools as meta
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.handoff import origin_context
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
+    from tests.support import Proposal as ActionProposal
+    from tests.support import SequenceAgent
 
     (earlier, current), main = files
     turn = db_session.get(TurnRecord, current.turn_record_id)
     turn.request_event_id = current.event_id
     main.turn_record_id = turn.id
-    db_session.get(Event, current.event_id).payload = {"content": "Use B and save a one-line result."}
-    db_session.get(Event, earlier.event_id).payload = {"content": "Keep the heading in English."}
+    previous = db_session.get(Event, earlier.event_id)
+    anchor = db_session.get(Event, current.event_id)
+    previous.payload = {"content": "Keep the heading in English."}
+    anchor.payload = {"content": "Use B and save a one-line result."}
+    question = Event(thread_id=main.thread_id, trace_id="clarification", event_type="llm_response",
+                     payload={"content": "Use A or B?"}, created_at=previous.created_at + (anchor.created_at - previous.created_at) / 2)
     extra = Attachment(
         thread_id=main.thread_id, event_id=current.event_id, turn_record_id=turn.id,
         filename="unrelated.md", mime=current.mime, size=current.size, sha256=current.sha256,
         object_key=current.object_key,
     )
     foreign = Thread()
-    db_session.add_all([extra, foreign])
+    db_session.add_all([extra, foreign, question])
     db_session.flush()
     hidden = Event(thread_id=foreign.id, trace_id="other", event_type="user_message", payload={"content": "private"})
     db_session.add(hidden)
@@ -395,7 +400,7 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     ToolTrustPolicy.save(db_session, "full_trust", None)
     result = invoke_test_tool(meta.DelegateTaskTool, goal="Complete the file request", ctx=main)
     task = db_session.get(AgentTask, result["task_id"])
-    origin = TaskContextAssembler(db_session).snapshot(task, [], reporting=True)["conversation_origin"]
+    origin = origin_context(db_session, task)
     assert origin["user_message"] == "Use B and save a one-line result."
     assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
     assert task.task_state["required_attachment_ids"] == []
@@ -409,6 +414,11 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "Result"
+    messages = ConversationStore(TaskRepository(db_session), task).load()
+    handoff, instruction = messages[:2]
+    assert handoff.content.index(previous.id) < handoff.content.index(question.id) < handoff.content.index(anchor.id)
+    assert "Use A or B?" in handoff.content
+    assert all(attachment.id in instruction.content for attachment in (earlier, current, extra))
     from aiive.db.models import AgentAction, AgentTaskEvent, ApprovalRequest
 
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0

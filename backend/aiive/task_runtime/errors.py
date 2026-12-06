@@ -15,7 +15,7 @@ class TaskNotRunnableError(ValueError):
 
 
 class TaskModelBudgetError(ValueError):
-    """The Worker request was rejected before contacting the model."""
+    """Worker 请求在调用模型前被拒绝；目前只用于上下文窗口超限（worker_context_budget_exceeded）。"""
 
 
 class AgentOutputValidationError(Exception):

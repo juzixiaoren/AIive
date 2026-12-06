@@ -1,11 +1,18 @@
-"""Worker 工具注入策略：常驻核心能力 + 按需发现，不注入全量 Schema。"""
+"""Worker 工具注入策略：常驻核心能力 + 按需发现，不注入全量 Schema。
+
+模型以工具的原生名称和原生输入 Schema 调用；这里只决定“本轮绑定哪些定义”。
+"""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import unicodedata
 from typing import Any
 
+from aiive.core.function_calling import FUNCTION_NAME_PATTERN
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
+from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
 
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
@@ -17,6 +24,15 @@ MAX_LOADED_DEFINITIONS = 6
 # Bound only the results shown in Context. The deduplication index and event history survive across Runs.
 RECENT_QUERY_RESULTS = 6
 STATE_KEY = "tool_discovery"
+
+
+def worker_tool_name(capability_id: str) -> str:
+    """Provider-compatible function name for capability IDs containing namespaces or versions."""
+    if FUNCTION_NAME_PATTERN.fullmatch(capability_id):
+        return capability_id
+    stem = re.sub(r"[^a-zA-Z0-9_-]", "_", capability_id)[:47]
+    suffix = hashlib.sha256(capability_id.encode("utf-8")).hexdigest()[:16]
+    return f"{stem}_{suffix}"
 
 
 def normalize_query(query: str) -> str:
@@ -75,7 +91,7 @@ def record_search(
 def record_definition(
     task_state: dict[str, Any] | None, capability_id: str, descriptor_hash: str,
 ) -> dict[str, Any]:
-    """记录已加载定义，只保存 id 与指纹；Schema 在注入时按当前注册表重建。"""
+    """记录已加载定义，只保存 id 与指纹；Schema 在绑定时按当前注册表重建。"""
     state = discovery_state(task_state)
     _update_loaded(state, [{"capability_id": capability_id, "descriptor_hash": descriptor_hash}])
     return state
@@ -133,133 +149,41 @@ def select_search_definitions(
     return selected
 
 
-def build_tool_view(
+def bound_capabilities(
     execution: ToolRegistry,
-    capabilities: list[dict[str, Any]],
     discovery: dict[str, Any],
     *,
-    discovery_registry: ToolRegistry | None = None,
-) -> dict[str, Any]:
-    """从执行视图重建所有 Schema；发现视图只提供摘要。"""
-    catalog = execution.catalog()
-    executable_ids = frozenset(entry["capability_id"] for entry in catalog)
-    mode = "discovery"
-    discovery_registry = discovery_registry or execution
-    resident = []
-    for item in capabilities:
-        capability_id = str(item.get("capability_id", ""))
-        definition = execution.definition(capability_id)
-        if definition is not None:
-            resident.append({**definition, "in_scope": True})
-        elif (summary := discovery_registry.summary(capability_id)) is not None:
-            resident.append({**summary, "description": summary["description"][:500], "in_scope": False})
-    loaded = _resolve_loaded(discovery, execution, discovery_registry)
-    view: dict[str, Any] = {
-        "mode": mode,
-        "resident": resident,
-        "available": [],
-        "discovered": _resolve_queries(discovery, discovery_registry, executable_ids),
-        "loaded": loaded,
-    }
-    _fit_definitions(view)
-    return view
+    resident_ids: tuple[str, ...] = WORKER_RESIDENT_CAPABILITIES,
+) -> list[BaseTool]:
+    """本轮直接绑定给模型的工具：常驻能力 + 已加载定义，按当前注册表重建。
 
-
-def _fit_definitions(view: dict[str, Any]) -> None:
-    omitted = []
-    latest = view["loaded"][-1] if view["loaded"] else {}
-    # A definition this large can reach loaded only through an explicit describe
-    # (or if the task predates batch loading). Give it a dedicated binding round.
-    explicit_large = latest if "input_schema" in latest and _definition_size(latest) > FULL_INJECTION_MAX_CHARS else None
+    已加载项只保存 id 与定义指纹；工具被卸载或定义变化时不绑定旧 Schema，
+    模型需要重新 task_describe_capability。最近显式加载的一个定义总是绑定，
+    其余按剩余空间装填。
+    """
+    selected: list[BaseTool] = []
+    seen: set[str] = set()
     remaining = FULL_INJECTION_MAX_CHARS
-    selected = set()
-    for group in ("resident", "loaded", "available"):
-        entries = list(reversed(view[group])) if group == "loaded" else view[group]
-        kept = []
-        for entry in entries:
-            key = entry["capability_id"]
-            if "input_schema" not in entry:
-                kept.append(entry)
-                continue
-            size = 0 if key in selected else _definition_size(entry)
-            fits = key == explicit_large["capability_id"] if explicit_large else size <= remaining
-            if fits:
-                remaining -= size
-                selected.add(key)
-                kept.append(entry)
-                continue
-            omitted.append(key)
-            if group == "loaded":
-                kept.append({"capability_id": key, "status": "budget_exceeded", "in_scope": True})
-        view[group] = list(reversed(kept)) if group == "loaded" else kept
-    if omitted:
-        view["mode"] = "discovery"
-    view["omitted_capability_ids"] = list(dict.fromkeys(omitted))
-
-
-def _resolve_queries(
-    discovery: dict[str, Any],
-    registry: ToolRegistry,
-    executable_ids: frozenset[str],
-) -> list[dict[str, Any]]:
-    """把历史检索结果对账到当前目录，已卸载的工具显式列为 removed。"""
-    resolved: list[dict[str, Any]] = []
-    groups = registry.discovery_index().groups if discovery.get("queries") else {}
-    for item in discovery.get("queries") or []:
-        results: list[dict[str, Any]] = []
-        removed: list[str] = []
-        for capability_id in item.get("capability_ids") or []:
-            entry = registry.summary(str(capability_id))
-            if entry is None:
-                removed.append(str(capability_id))
-            else:
-                results.append({
-                    **entry, "description": entry["description"][:500],
-                    "in_scope": str(capability_id) in executable_ids,
-                })
-        resolved.append({
-            "query": item.get("query", ""),
-            "namespace_ids": item.get("namespace_ids") or [],
-            "namespaces": [
-                groups[key].summary(key) for key in (item.get("matched_namespace_ids") or []) if key in groups
-            ],
-            "results": results,
-            "removed": removed,
-        })
-    return resolved
-
-
-def _resolve_loaded(
-    discovery: dict[str, Any],
-    execution: ToolRegistry,
-    discovery_registry: ToolRegistry,
-) -> list[dict[str, Any]]:
-    """按当前注册表重建已加载定义；指纹不一致时不返回旧 Schema。"""
-    resolved: list[dict[str, Any]] = []
-    for item in discovery.get("loaded") or []:
+    for capability_id in resident_ids:
+        registration = execution.get(capability_id)
+        definition = execution.definition(capability_id)
+        if registration is None or definition is None:
+            continue
+        seen.add(capability_id)
+        remaining -= _definition_size(definition)
+        selected.append(registration)
+    loaded = list(discovery.get("loaded") or [])
+    for index, item in enumerate(loaded):
         capability_id = str(item.get("capability_id") or "")
         expected = str(item.get("descriptor_hash") or "")
-        definition = execution.definition(capability_id) if capability_id else None
-        if definition is None:
-            summary = discovery_registry.summary(capability_id)
-            if summary is not None:
-                resolved.append({
-                    **summary, "description": summary["description"][:500],
-                    "in_scope": False, "status": "out_of_scope",
-                })
-            else:
-                resolved.append({"capability_id": capability_id, "status": "unavailable"})
+        registration = execution.get(capability_id) if capability_id else None
+        definition = execution.definition(capability_id) if registration is not None else None
+        if registration is None or definition is None or definition["descriptor_hash"] != expected or capability_id in seen:
             continue
-        if definition["descriptor_hash"] != expected:
-            resolved.append({
-                "capability_id": capability_id,
-                "status": "definition_changed",
-                "hint": "定义已变化，请重新 describe_capability 获取最新 Schema",
-            })
+        size = _definition_size(definition)
+        if size > remaining and index != len(loaded) - 1:
             continue
-        resolved.append({
-            **definition,
-            "in_scope": True,
-            "status": "ready",
-        })
-    return resolved
+        seen.add(capability_id)
+        remaining -= size
+        selected.append(registration)
+    return selected

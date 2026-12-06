@@ -396,6 +396,8 @@ class TaskReadRepository:
     def events(
         self, task_id: str, after_sequence: int = 0, limit: int = 200
     ) -> list[AgentTaskEvent]:
+        from aiive.task_runtime.conversation import CONVERSATION_EVENT_TYPES
+
         result: list[AgentTaskEvent] = []
         cursor = after_sequence
         scanned = 0
@@ -403,7 +405,8 @@ class TaskReadRepository:
             batch = (
                 self.db.query(AgentTaskEvent)
                 .filter(
-                    AgentTaskEvent.task_id == task_id, AgentTaskEvent.sequence > cursor
+                    AgentTaskEvent.task_id == task_id, AgentTaskEvent.sequence > cursor,
+                    AgentTaskEvent.event_type.notin_(CONVERSATION_EVENT_TYPES),
                 )
                 .order_by(AgentTaskEvent.sequence)
                 .limit(128)

@@ -148,9 +148,8 @@ TIMELINE_TITLES = {
     "task_reconciling": "执行核对中",
     "task_cancelled": "任务已取消",
     "task_blocked_user": "等待用户回答",
-    "task_budget_paused": "额度已用尽",
-    "task_execution_paused": "模型执行已暂停",
     "task_resumed": "已恢复执行",
+    "resource_lock_awaiting_reconciliation": "资源仍被结果未确认的动作占用，等待对账",
     "task_watching": "等待事件",
     "user_input_received": "收到用户补充信息",
     "watch_triggered": "等待条件已满足",
@@ -1062,10 +1061,9 @@ class WorkReadModel:
                         for step in ((task.task_state or {}).get("plan", {}).get("steps") or [])
                         if isinstance(step, dict) and step.get("id")
                     ] if isinstance((task.task_state or {}).get("plan"), dict) else [],
-                    "budget_pause": (task.task_state or {}).get("budget_pause"),
                 } if task.status in {"failed", "partial"} or (
                     task.status == "blocked_user" and (
-                        (task.task_state or {}).get("resume_requirements") or (task.task_state or {}).get("budget_pause")
+                        (task.task_state or {}).get("resume_requirements")
                         or (task.task_state or {}).get("execution_pause")
                     )
                 ) else None,

@@ -1,9 +1,8 @@
 """Persistent Task 的稳定 API、事件和 Agent 输出契约。"""
 from __future__ import annotations
 
-from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -65,56 +64,6 @@ class ActionStatus(StrEnum):
     CANCELLED = "cancelled"
     UNKNOWN = "unknown"
     INVALIDATED = "invalidated"
-
-
-class TaskBudget(BaseModel):
-    """任务创建者明确提供的资源上限。省略或传空对象表示无任务级预算。"""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
-
-    period: Literal["day", "lifetime"] | None = Field(
-        default=None, description="计数预算省略周期时累计整个任务；day 使用 UTC 日窗口。",
-    )
-    max_model_calls: int | None = Field(
-        default=None, ge=0, description="模型调用上限，含决策、格式纠错及最终报告。",
-    )
-    max_total_tokens: int | None = Field(
-        default=None, ge=0, description="模型输入及输出 Token 上限，含最终报告。",
-    )
-    max_actions: int | None = Field(
-        default=None, ge=0, description="新建 Action 上限，含随后被拦截或进入审批的 Action。",
-    )
-    max_tool_failures: int | None = Field(
-        default=None, ge=0, description="工具执行失败次数上限，拦截、取消和结果未知不计入。",
-    )
-    max_cost_usd: float | None = Field(
-        default=None, ge=0, allow_inf_nan=False, description="任务累计模型费用上限，含报告。须配置模型单价。",
-    )
-    deadline_at: str | None = Field(
-        default=None, description="ISO 8601 绝对截止时间，无时区按 UTC。",
-    )
-
-    @model_validator(mode="after")
-    def validate_period_and_deadline(self) -> Self:
-        if self.period is not None and all(value is None for value in (
-            self.max_model_calls, self.max_total_tokens, self.max_actions, self.max_tool_failures,
-        )):
-            raise ValueError("budget_period_requires_counter")
-        if self.deadline_at is not None:
-            datetime.fromisoformat(self.deadline_at.replace("Z", "+00:00"))
-        return self
-
-    @classmethod
-    def for_new_task(cls, supplied: dict[str, Any] | None) -> "TaskBudget":
-        return cls.model_validate(supplied or {})
-
-    def to_stored(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude_none=True)
-
-    @classmethod
-    def from_stored(cls, stored: dict[str, Any] | None) -> "TaskBudget":
-        # Keep historical records intact and interpret only the current fields.
-        return cls.model_construct(**{key: val for key, val in (stored or {}).items() if key in cls.model_fields})
 
 
 class TaskScopeModel(BaseModel):
@@ -274,30 +223,22 @@ class WorkContinuation(BaseModel):
         return cls.model_validate(value) if value is not None else None
 
 
-MAX_PROGRESS_DRAFT_CHARS = 8000
+class ControlDecision(BaseModel):
+    """服务端内部的标准化控制决策；由已校验的原生工具调用转换，不暴露给模型。
 
-
-class ActionProposal(BaseModel):
-    """服务端内部标准化决策 DTO；由已校验 Function Calling 转换，不直接暴露给模型。"""
+    能力调用不再经过这个 DTO：模型直接按工具自己的输入 Schema 调用，
+    Runtime 据此创建 AgentAction。这里只保留由 Runtime 直接处理的控制调用。
+    """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
     decision: Literal[
-        "action", "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
+        "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
         "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history", "find_sources",
     ]
     capability_id: str = ""
-    descriptor_hash: str = ""
-    workspace_id: WorkspaceId | None = None
-    arguments: dict[str, Any] = Field(default_factory=dict)
-    preconditions: dict[str, Any] = Field(default_factory=dict)
-    effects: dict[str, Any] = Field(default_factory=dict)
-    summary: str = Field(default="", description="For a capability, summarize this Action only. For task_finish, summarize the outcome.")
+    summary: str = Field(default="", description="task_finish 的结果摘要。")
     plan: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=32)
-    progress_draft: str = Field(
-        default="", max_length=MAX_PROGRESS_DRAFT_CHARS,
-        description="Optional checkpoint fragment. The nonblank fragments in one Action batch form a single new task draft, in call order.",
-    )
     # search_capabilities 的检索关键词；发现类决策只读，不产生 Action。
     query: str = Field(default="", max_length=MAX_QUERY_CHARS)
     namespace_ids: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(
@@ -320,13 +261,7 @@ class ActionProposal(BaseModel):
     watch: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_decision_payload(self) -> "ActionProposal":
-        if self.decision == "action" and not self.capability_id:
-            raise ValueError("action decision requires capability_id")
-        if self.preconditions:
-            if not (self.arguments.get("path") or self.arguments.get("source") or self.arguments.get("file_path")):
-                raise ValueError("file preconditions require a file path or source")
-            self.preconditions = FilePreconditions.model_validate(self.preconditions, strict=True).model_dump(exclude_none=True)
+    def validate_decision_payload(self) -> "ControlDecision":
         if self.decision == "ask_user" and not self.question.strip():
             raise ValueError("ask_user decision requires question")
         if self.decision == "watch" and not self.watch:
@@ -357,7 +292,6 @@ class TaskReport(BaseModel):
     risks: list[str] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
     stop_reason: str | None = None
-    budget_exhausted: bool | None = None
     report_usage: dict[str, int] | None = None
     report_incomplete: bool | None = None
     verification: list[dict[str, Any]] | None = None

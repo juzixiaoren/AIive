@@ -13,11 +13,10 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.db.models import AgentAction, Capability
+from aiive.db.models import AgentAction, Capability, TaskEvidence
 from aiive.mcp import bootstrap, community, installer, official_registry, runtime_client
 from aiive.mcp.discovery import DiscoveryResult
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
-from aiive.task_runtime.function_decisions import proposal_function_name
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from tests.unit.backend.test_agent_working_state import chat_model, database_tools  # noqa: F401
 from tests.unit.backend.test_coding_workspace import _result
@@ -115,17 +114,17 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
             nonlocal cursor
             if tools is None:
                 return AIMessage(content="Echo receipt")
-            view = json.loads(messages[1].content)
-            assert not [a for a in view["actions"] if a["status"] == "failed"], view["actions"]
+            assert not [a for a in db.query(AgentAction).filter_by(task_id=task.id) if a.status == "failed"]
             capability, args = steps[cursor]
             if capability == "install_mcp_sandbox" and "candidate" not in capabilities:
-                raw = next(e["summary"] for e in reversed(view["evidence"]) if local_npm in e["summary"])
+                raw = next(e.summary for e in reversed(
+                    db.query(TaskEvidence).filter_by(task_id=task.id).all()) if local_npm in e.summary)
                 receipt = json.loads(raw)
                 catalog = receipt.get("result", receipt)
                 chosen = next(c for c in catalog["candidates"] if c["name"] == "npm:" + local_npm)
                 capabilities["candidate"] = {"candidate_name": chosen["name"], "version": chosen["version"],
                                              "candidate_descriptor_hash": chosen["descriptor_hash"]}
-            name = capability if capability.startswith("task_") else proposal_function_name(capability)
+            name = capability
             if name not in {tool["function"]["name"] for tool in tools}:
                 name, args = "task_describe_capability", {"capability_id": capability}
             else:
@@ -134,8 +133,6 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
                     args = capabilities["candidate"]
                 if capability == "manage_mcp_capability":
                     args = {"capability_id": "mcp:npm:" + local_npm, "action": args}
-                if not capability.startswith("task_"):
-                    args = {"arguments": args}
             return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": "call-" + str(cursor)}])
 
         worker = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(decide)))

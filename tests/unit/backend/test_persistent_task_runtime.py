@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker
@@ -36,8 +37,8 @@ from aiive.db.models import (
 from aiive.desktop.reconciliation import _hash_result, desktop_reconciliation_service
 from aiive.desktop.connection_manager import DesktopDispatchError, desktop_connection_manager
 from aiive.selfdev.trusted_core import invalid_path_reason, validate_operations
-from aiive.task_runtime.agent_executor import AgentDecision
-from aiive.task_runtime.context_assembler import TaskContextAssembler
+from aiive.task_runtime.context_engine import ContextEngine
+from aiive.task_runtime.conversation import ConversationStore
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import (
     TaskRepository,
@@ -47,25 +48,12 @@ from aiive.task_runtime.repository import (
 )
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, ActionStatus, TaskBudget, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, TaskStatus
 from aiive.task_runtime.tools import build_main_agent_registry
 from aiive.task_runtime.watchers import WatcherService
 from aiive.task_runtime.worktree import WorktreeIsolation
-
-
-class SequenceAgent:
-    def __init__(self, *proposals: ActionProposal):
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):
-        proposal = self.proposals.pop(0)
-        return AgentDecision(
-            proposal=proposal,
-            model="fake-task-model",
-            token_usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            input_snapshot={"task_id": task.id, "capabilities": capabilities},
-            prompt_refs=["task_runtime.worker_system@test"],
-        )
+from tests.support import Proposal as ActionProposal
+from tests.support import ScriptedWorkerAgent, SequenceAgent, worker_call
 
 
 def _thread(db_session) -> Thread:
@@ -186,7 +174,7 @@ def test_task_status_large_details_paginate_within_the_same_thread(db_session) -
     task = _task(db_session, thread)
     task.status = "partial"
     task.report = {"status": "partial", "summary": '长报告\n含引号"🙂' * 600,
-                   "budget_exhausted": True, "stop_reason": "token_budget_exhausted"}
+                   "stop_reason": "agent_validation_exhausted"}
     db_session.flush()
     registry = build_main_agent_registry()
     status_tool = build_langchain_tools(
@@ -206,8 +194,8 @@ def test_task_status_large_details_paginate_within_the_same_thread(db_session) -
     while True:
         page = response["details_page"]
         assert response["status"] == "partial"
-        assert response["budget_exhausted"] is True
-        assert response["stop_reason"] == "token_budget_exhausted"
+        assert response["stop_reason"] == "agent_validation_exhausted"
+        assert "budgets" not in response and "budget_exhausted" not in response
         assert "usage" in response
         assert len(page["content"]) <= 1800
         assert page["offset"] == sum(len(part) for part in fragments)
@@ -226,59 +214,49 @@ def test_task_status_large_details_paginate_within_the_same_thread(db_session) -
     assert "task_details_changed" in stale["error"]
 
 
-@pytest.mark.parametrize("budget_args", [{}, {"budgets": None}, {"budgets": {}}, {"budgets": {"max_model_calls": None}}])
-def test_create_without_budget_via_api_and_main_agent(db_session, budget_args) -> None:
+def test_create_task_via_api_and_main_agent_has_no_budget(db_session) -> None:
     from aiive.api.routes_agent_tasks import CreateAgentTaskRequest, create_agent_task
     from aiive.context.run_context import RunContext
     from aiive.tools.langchain_adapter import build_langchain_tools
 
     thread = _thread(db_session)
-    request = CreateAgentTaskRequest(thread_id=thread.id, goal="完成测试任务", **budget_args)
-    assert create_agent_task(request, db_session)["budgets"] == {}
+    created = create_agent_task(CreateAgentTaskRequest(thread_id=thread.id, goal="完成测试任务"), db_session)
+    assert "budgets" not in created and "budget_pause" not in (created.get("task_state") or {})
     delegate = build_langchain_tools(
-        build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="budget-delegate"), ["delegate_task"],
+        build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="delegate"), ["delegate_task"],
     )[0]
-    delegated = json.loads(delegate.invoke({"goal": "完成测试任务", **budget_args}))
+    delegated = json.loads(delegate.invoke({"goal": "完成测试任务"}))
     task = db_session.get(AgentTask, delegated["task_id"])
-    assert task.budgets == {}
     assert "budget_pause" not in task.task_state
+    assert not hasattr(task, "budgets")
 
 
-def test_legacy_sparse_budget_keeps_original_record(db_session) -> None:
+def test_delegate_task_exposes_only_user_intent_parameters() -> None:
+    """主 Agent 可见的委派参数只含用户意图类（target_node_id / capability_gap_task_id 暂留，见评审 1.11）。"""
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    delegate = build_langchain_tools(build_main_agent_registry(), visible_tool_ids=["delegate_task"])[0]
+    parameters = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]
+    assert set(parameters) == {
+        "goal", "constraints", "acceptance_criteria", "read_only", "publish_pr", "promote", "rollback",
+        "target_node_id", "capability_gap_task_id",
+    }
+
+
+def test_usage_is_pure_statistics_and_never_stops_the_task(db_session) -> None:
     task = _task(db_session, _thread(db_session))
-    task.budgets = {"max_actions_per_run": 1, "max_runs": 1, "max_wall_time_seconds": 1}
-    task.usage = {**task.usage, "runs": 20, "model_calls": 30, "actions": 50,
+    task.usage = {**task.usage, "runs": 200, "model_calls": 300, "actions": 500,
                   "tool_failures": 10, "prompt_tokens": 300_000}
+    db_session.flush()
     result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
         ActionProposal(decision="action", capability_id="get_runtime_identity"),
         ActionProposal(decision="finish", summary="已取得结果"),
     )).run(task.id)
     assert result["status"] == "succeeded"
-    assert task.usage["actions"] == 51 and task.usage["runs"] == 21
-    assert task.budgets == {"max_actions_per_run": 1, "max_runs": 1, "max_wall_time_seconds": 1}
-
-
-def test_openai_delegate_budget_schema_matches_limits_and_persisted_values(db_session) -> None:
-    from langchain_core.utils.function_calling import convert_to_openai_tool
-    from pydantic import ValidationError
-
-    from aiive.tools.langchain_adapter import build_langchain_tools
-
-    delegate = build_langchain_tools(build_main_agent_registry(), visible_tool_ids=["delegate_task"])[0]
-    budget = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]["budgets"]
-    assert budget["additionalProperties"] is False
-    fields = budget["properties"]
-    assert fields.keys() == TaskBudget.model_fields.keys()
-    for key, field in fields.items():
-        assert field["description"] and field["default"] == getattr(TaskBudget(), key)
-        assert "maximum" not in field["anyOf"][0]
-    thread = _thread(db_session)
-    task = _task(db_session, thread, budgets={"max_total_tokens": 100_000_000})
-    assert task.budgets == {"max_total_tokens": 100_000_000}
-    for supplied in ({"max_total_tokens": -1}, {"max_cost_usd": float("inf")}, {"period": "day"},
-                     {"period": "lifetime", "max_cost_usd": 1}, {"max_runs": 4}, {"deadline_at": "tomorrow"}):
-        with pytest.raises(ValidationError):
-            TaskBudget.for_new_task(supplied)
+    assert task.usage["actions"] == 501 and task.usage["runs"] == 201 and task.usage["model_calls"] == 303
+    assert "cost_usd" not in task.usage
 
 
 def test_main_agent_can_read_own_task_evidence_only(db_session) -> None:
@@ -417,7 +395,7 @@ def test_legacy_deterministic_input_is_context_for_the_same_agent(db_session) ->
     db_session.refresh(task)
     assert result["status"] == TaskStatus.SUCCEEDED.value
     assert task.executor_type == "agent"
-    assert task.usage["model_calls"] == 2
+    assert task.usage["model_calls"] == 3  # 动作决策 + finish + 报告生成
     assert db_session.query(AgentAction).filter(AgentAction.task_id == task.id).count() == 1
 
 
@@ -483,70 +461,51 @@ def test_simple_desktop_file_read_stays_inside_task_context(
     assert all(not event.startswith("action_") for event in conversation_events)
 
 
-def test_task_context_never_loads_conversation_history(db_session) -> None:
+def test_worker_context_carries_only_delegated_conversation_material(db_session) -> None:
     thread = _thread(db_session)
     db_session.add(Event(
         trace_id="trace", thread_id=thread.id, event_type="user_message",
         payload={"content": "CONVERSATION_SECRET_MUST_NOT_ENTER_TASK"},
     ))
     task = _task(db_session, thread)
-    snapshot = TaskContextAssembler(db_session).snapshot(task, [{"capability_id": "get_runtime_identity"}])
+    agent = SequenceAgent(ActionProposal(decision="finish", summary="done", report_status="succeeded"))
 
-    assert "CONVERSATION_SECRET_MUST_NOT_ENTER_TASK" not in str(snapshot)
-    assert snapshot["task"]["goal"] == task.goal
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+
+    model_input = str(agent.contexts[0])
+    assert "CONVERSATION_SECRET_MUST_NOT_ENTER_TASK" not in model_input
+    assert f"【任务】{task.goal}" in model_input
 
 
-def test_task_context_bounds_large_state_and_exposes_capability_schema(db_session) -> None:
+def test_task_context_bounds_large_state_and_tools_are_bound_natively(db_session) -> None:
     task = _task(db_session, _thread(db_session))
-    task.task_state = {
-        "inputs": [{"content": f"input-{index}-" + "x" * 10_000} for index in range(20)],
-        "plan": ["p" * 20_000],
-    }
-    capabilities = CapabilityBroker(db_session).list_capabilities(task)
-    snapshot = TaskContextAssembler(db_session).snapshot(task, capabilities)
+    task.task_state = {"plan": ["p" * 20_000]}
+    db_session.flush()
+    agent = SequenceAgent(ActionProposal(decision="finish", summary="done"))
 
-    assert len(str(snapshot["task"]["state"])) < 40_000
-    assert snapshot["task"]["state"]["older_input_count"] == 10
-    current_time = next(item for item in capabilities if item["capability_id"] == "get_runtime_identity")
-    assert "parameters" in current_time and "input_schema" in current_time
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+
+    db_session.expire_all()
+    stored = db_session.get(type(task), task.id)
+    context = json.dumps(ContextEngine(db_session).task_context(stored), ensure_ascii=False, default=str)
+    assert len(context) < 10_000
+    assert context.count("p" * 5000) == 1
+    names = {definition["function"]["name"] for definition in agent.tools[0]}
+    assert {"read_task_evidence", "task_finish", "task_ask_user", "task_search_capabilities"} <= names
 
 
-def test_worker_model_context_uses_task_time_and_completed_runs(db_session, monkeypatch) -> None:
+def test_worker_model_context_uses_user_timezone(db_session, monkeypatch) -> None:
     from aiive.config import settings
 
     monkeypatch.setattr(settings, "aiive_user_timezone", "")
     task = _task(db_session, _thread(db_session), task_brief={"initial_input": {"user_timezone": "Asia/Shanghai"}})
-    start = datetime(2026, 11, 25, 11)
-    task.created_at = start
-    previous = AgentRun(task_id=task.id, run_index=1, status="completed", created_at=start,
-                        started_at=start, completed_at=start + timedelta(minutes=5))
-    current = AgentRun(task_id=task.id, run_index=2, status="running", created_at=start + timedelta(minutes=8),
-                       started_at=start + timedelta(minutes=8))
-    db_session.add_all([previous, current])
-    db_session.flush()
-    task.current_run_id = current.id
-    repo = TaskRepository(db_session)
-    action = repo.create_action(
-        task=task, run=current, capability_id="get_runtime_identity", arguments={},
-        descriptor_hash="", risk_level="low", requires_approval=False,
-    )
-    signal = repo.append_event(task.id, "user_input_received", {"content": "继续"})
-    action.created_at = start + timedelta(minutes=9)
-    signal.created_at = start + timedelta(minutes=10)
+    task.created_at = datetime(2026, 11, 25, 11)
     db_session.flush()
 
-    assembler = TaskContextAssembler(db_session)
-    messages, snapshot, _ = assembler.messages(task, [])
-    temporal = snapshot["temporal"]
+    temporal = ContextEngine(db_session).task_context(task)["temporal"]
+
     assert temporal["task_created_at"] == "2026-11-25T19:00:00+08:00"
     assert temporal["current_time"].endswith("+08:00")
-    assert temporal["current_run"]["run_index"] == 2
-    assert temporal["current_run"]["completed_at"] == "unknown"
-    assert temporal["completed_runs"][0]["completed_at"] == "2026-11-25T19:05:00+08:00"
-    assert temporal["completed_runs"][0]["duration_seconds"] == 300
-    assert snapshot["actions"][-1]["created_at"] == "2026-11-25T19:09:00+08:00"
-    assert snapshot["signals"][-1]["created_at"] == "2026-11-25T19:10:00+08:00"
-    assert json.dumps(temporal, ensure_ascii=False) in messages[-1]["content"]
 
 
 @pytest.fixture
@@ -1033,22 +992,27 @@ def test_complex_task_keeps_multiple_actions_in_task_timeline(db_session) -> Non
     assert any(item["event_type"] == "task_completed" for item in detail["events"])
 
 
-def test_action_budget_stops_new_action_without_losing_completed_evidence(db_session) -> None:
-    task = _task(db_session, _thread(db_session), budgets={"max_actions": 1, "period": "day"})
+def test_worker_sees_real_tool_results_in_its_conversation(db_session) -> None:
+    task = _task(db_session, _thread(db_session))
     agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="get_runtime_identity", summary="first",
-                       progress_draft="此前已记录的用户要求"),
-        ActionProposal(decision="action", capability_id="get_runtime_identity", summary="over budget"),
+        ActionProposal(decision="action", capability_id="get_runtime_identity"),
+        ActionProposal(decision="action", capability_id="get_runtime_identity"),
+        ActionProposal(decision="finish", summary="多阶段任务完成", report_status="succeeded"),
     )
 
-    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    actions = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).all()
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
-    assert result["status"] == "blocked_user"
-    assert result["reason"] == "action_budget_exhausted" and result["wake_at"]
-    assert len(actions) == 1 and actions[0].status == "succeeded"
-    assert db_session.query(TaskEvidence).filter_by(task_id=task.id).count() == 1
-    assert task.task_state["progress_draft"] == "此前已记录的用户要求"
+    conversation = ConversationStore(TaskRepository(db_session), db_session.get(type(task), task.id)).load()
+    kinds = [type(message).__name__ for message in conversation]
+    assert kinds.count("AIMessage") == 3 and kinds.count("ToolMessage") == 3  # 含 finish 的结果
+    assert kinds[:4] == ["HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
+    actions = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).order_by(AgentAction.sequence).all()
+    calls = [call for message in conversation if isinstance(message, AIMessage) for call in message.tool_calls]
+    assert [call["id"] for call in calls[:2]] == [action.tool_call_id for action in actions]
+    # 第二次模型调用看到的是自己上一轮的调用与真实结果，而不是重新拼装的快照。
+    second = agent.contexts[1]
+    assert isinstance(second[-1], ToolMessage) and second[-1].tool_call_id == calls[0]["id"]
+    assert json.loads(second[-1].content)["evidence_id"]
 
 
 def test_selfdev_path_validation_accepts_core_code_and_rejects_invalid_paths() -> None:
@@ -1064,23 +1028,43 @@ def test_selfdev_path_validation_accepts_core_code_and_rejects_invalid_paths() -
         assert invalid_path_reason(target) == "invalid_or_parent_traversal_path"
 
 
-@pytest.mark.parametrize(("capability_id", "outcome"), [
-    ("missing_action_probe", "capability_unavailable"),
-    ("web_search", "policy_denied"),
-])
-def test_repeated_broker_rejections_block_replay_and_continue(db_session, capability_id, outcome) -> None:
+def test_repeated_broker_rejection_blocks_replay_and_continues(db_session) -> None:
     task = _task(db_session, _thread(db_session))
-    proposal = ActionProposal(decision="action", capability_id=capability_id, arguments={"query": "blocked"})
+    proposal = ActionProposal(decision="action", capability_id="web_search", arguments={"query": "blocked"})
     agent = SequenceAgent(proposal, proposal, ActionProposal(decision="finish", summary="Tried alternatives.",
                                                             report_status="partial"))
-    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    result = runtime.run(task.id)
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert result["status"] == "partial" and not result["report"].get("stop_reason")
-    assert task.usage["model_calls"] == 3
-    replay = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_replay_blocked").one()
-    assert replay.payload["outcome"] == outcome
-    assert len(task.task_state["action_failures"]) == 1
-    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 1
+    assert task.usage["model_calls"] == 4  # 两次被拒决策 + finish + 报告生成
+    # 两次越权调用都在对应调用上得到可操作的失败结果，且不会执行任何操作。
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 0
+    replies = [json.loads(message.content) for message in agent.contexts[2] if type(message).__name__ == "ToolMessage"]
+    assert [item["error_type"] for item in replies[:2]] == ["policy_denied", "policy_denied"]
+    assert all(item["instruction"] for item in replies[:2])
+
+
+def test_unknown_tool_call_is_returned_without_action(db_session) -> None:
+    task = _task(db_session, _thread(db_session))
+    proposal = ActionProposal(decision="action", capability_id="missing_action_probe", arguments={"query": "blocked"})
+    agent = SequenceAgent(proposal, ActionProposal(decision="finish", summary="Tried alternatives.", report_status="partial"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == "partial"
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 0
+    error = next(json.loads(message.content) for message in agent.contexts[1] if type(message).__name__ == "ToolMessage")
+    assert error["error_type"] == "unknown_tool" and error["instruction"]
+
+
+def test_invalid_tool_arguments_return_actionable_errors(db_session) -> None:
+    task = _task(db_session, _thread(db_session))
+    proposal = ActionProposal(decision="action", capability_id="get_runtime_identity", arguments={"unexpected": 1})
+    agent = SequenceAgent(proposal, ActionProposal(decision="finish", summary="corrected"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+
+    assert result["status"] == "succeeded"
+    error = next(json.loads(message.content) for message in agent.contexts[1]
+                 if type(message).__name__ == "ToolMessage")
+    assert error["error_type"] == "argument_validation_error"
+    assert error["issues"][0]["path"] == "unexpected" and error["issues"][0]["code"] == "extra_forbidden"
 
 
 def test_denied_action_can_recover_with_different_resource(db_session, tmp_path) -> None:
@@ -1106,7 +1090,6 @@ def test_denied_action_can_recover_with_different_resource(db_session, tmp_path)
 
 def test_missing_required_tool_allows_discovery_and_user_participation(db_session) -> None:
     task = _task(db_session, _thread(db_session), task_brief={
-        "initial_input": {"deterministic_action": {"capability_id": "missing_action_probe"}},
         "required_capabilities": ["missing_action_probe"],
         "scope": {"capability_policy": "unified"},
     })
@@ -1208,7 +1191,6 @@ def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkey
     )
     task = db_session.get(AgentTask, delegated["result"]["task_id"])
     assert task.task_brief["workspace_requests"] == []
-    assert "max_tool_failures" not in task.budgets
     agent = SequenceAgent(
         ActionProposal(decision="action", capability_id="edit_file", arguments={
             "path": str(target), "old_text": "original", "new_text": "patched",
@@ -1282,6 +1264,7 @@ def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path,
 
     if not resolve_bash():
         pytest.skip("Bash is required")
+    # 每个 Run 只做一轮模型决策，用多次 Run 验证重放与恢复。
     monkeypatch.setattr("aiive.task_runtime.runtime.MAX_RUN_WORK_CYCLES", 1)
     task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
     read = ActionProposal(decision="action", capability_id="run_shell",
@@ -1291,124 +1274,65 @@ def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path,
     ))
     assert runtime.run(task.id)["status"] == "queued"
     assert runtime.run(task.id)["status"] == "queued"
-    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 1
+    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 2  # 执行失败 + 同样参数被拦截
     (tmp_path / "probe.txt").write_text("ready", encoding="utf8")
     assert runtime.run(task.id)["status"] == "queued"
     assert runtime.run(task.id)["status"] == "succeeded"
     assert [action.status for action in db_session.query(AgentAction).filter_by(task_id=task.id)
-            .order_by(AgentAction.sequence)] == ["failed", "succeeded"]
+            .order_by(AgentAction.sequence)] == ["failed", "failed", "succeeded"]
 
 
-def test_worker_requeues_nine_slices_without_implicit_budgets(db_session):
+def test_worker_requeues_after_run_cycle_limit_without_losing_conversation(db_session):
     task = _task(db_session, _thread(db_session))
     agent = SequenceAgent(
-        *(ActionProposal(decision="update_plan", plan=[]) for _ in range(72)),
-        ActionProposal(decision="finish", summary="Made it through every slice"),
+        *(ActionProposal(decision="update_plan", plan=["step"]) for _ in range(8)),
+        ActionProposal(decision="finish", summary="Continued in a new run"),
     )
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    for index in range(9):
-        assert runtime.run(task.id)["continued"]
-        assert TaskRepository(db_session).latest_checkpoint(task.id).reason == "run_work_cycle_limit"
-        assert task.usage["model_calls"] == (index + 1) * 8
-        assert "budget_pause" not in task.task_state
+
+    assert runtime.run(task.id)["continued"] is True
+    assert TaskRepository(db_session).latest_checkpoint(task.id).reason == "run_work_cycle_limit"
+    assert task.usage["model_calls"] == 8 and task.status == TaskStatus.QUEUED.value
+    # 新 Run 不重建上下文：模型仍看到上一段对话里的全部调用与结果。
     assert runtime.run(task.id)["status"] == "succeeded"
-    assert task.usage["runs"] == 10 and task.usage["model_calls"] == 73
-    assert db_session.query(OutboxJob).filter(OutboxJob.job_type == "agent_task_run").count() == 9
+    first_round = [message for message in agent.contexts[8] if type(message).__name__ in {"AIMessage", "ToolMessage"}]
+    assert len(first_round) == 16 and task.usage["runs"] == 2 and task.usage["model_calls"] == 10
+    assert db_session.query(OutboxJob).filter(OutboxJob.job_type == "agent_task_run").count() == 1
 
 
-def test_ready_action_executes_when_model_and_token_budget_reach_limit(db_session):
-    task = _task(db_session, _thread(db_session), budgets={"max_model_calls": 1, "max_total_tokens": 15})
-    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
-        ActionProposal(decision="action", capability_id="get_runtime_identity"),
-    )).run(task.id)
-    assert result["reason"] == "model_call_budget_exhausted"
-    action = db_session.query(AgentAction).filter_by(task_id=task.id).one()
-    assert action.status == "succeeded"
-    assert db_session.query(TaskEvidence).filter_by(action_id=action.id).count() == 1
-    assert task.usage["model_calls"] == 1 and task.usage["prompt_tokens"] == 10
-
-
-@pytest.mark.parametrize("limit", [0, 1])
-def test_finish_survives_last_action_and_token_allowance(db_session, limit):
-    task = _task(db_session, _thread(db_session), budgets={"max_actions": limit, "max_total_tokens": 15 * (limit + 1)})
-    proposals = [ActionProposal(decision="action", capability_id="get_runtime_identity")] * limit
-    allowances = []
-
-    class ObserveAllowance(SequenceAgent):
-        def decide(self, task, capabilities):
-            run = db_session.get(AgentRun, task.current_run_id)
-            allowances.append(run.input_snapshot["action_batch_limit"])
-            return super().decide(task, capabilities)
-
-    result = PersistentTaskRuntime(db_session, agent_executor=ObserveAllowance(
-        *proposals, ActionProposal(decision="finish", summary="The work is complete"),
-    )).run(task.id)
-    assert result["status"] == "succeeded"
-    assert task.usage["actions"] == limit and task.usage["model_calls"] == limit + 1
-    assert allowances == ([1, 0] if limit else [0])
-    assert "budget_pause" not in task.task_state
-
-
-def test_deadline_during_decision_preserves_ready_action_for_resume(db_session, monkeypatch):
-    now = utcnow()
-    deadline = now + timedelta(seconds=10)
-    task = _task(db_session, _thread(db_session), budgets={"deadline_at": deadline.isoformat()})
-    monkeypatch.setattr("aiive.task_runtime.runtime.utcnow", lambda: now)
-    agent = SequenceAgent(ActionProposal(decision="action", capability_id="get_runtime_identity"))
-    decide = agent.decide
-
-    def response(*args):
-        nonlocal now
-        now = deadline
-        return decide(*args)
-
-    monkeypatch.setattr(agent, "decide", response)
-    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert result["reason"] == "deadline_exceeded" and result["wake_at"] is None
-    action = db_session.query(AgentAction).filter_by(task_id=task.id).one()
-    assert action.status == "ready"
-    TaskRepository(db_session).resume(task.id, task.version, [], {})
-    result = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
-        ActionProposal(decision="finish", summary="Continued after clearing deadline"),
-    )).run(task.id)
-    assert result["status"] == "succeeded" and action.status == "succeeded"
-
-
-def test_tool_failure_limit_preserves_ready_actions(db_session, monkeypatch, tmp_path):
+def test_tool_failure_in_batch_does_not_block_sibling_call(db_session, monkeypatch, tmp_path):
     readme = tmp_path / "README.md"
     readme.write_text("fixture", encoding="utf-8")
     dispatch = CapabilityBroker.dispatch
 
     def fail_first(broker, task, run, action, **kwargs):
-        if action.sequence == 1:
+        if action.capability_id == "get_runtime_identity":
             return {"ok": False, "error_type": "execution_failed", "error": "tool error"}
         return dispatch(broker, task, run, action, **kwargs)
 
-    task = _task(db_session, _thread(db_session), budgets={"max_tool_failures": 1})
+    task = _task(db_session, _thread(db_session))
     monkeypatch.setattr(CapabilityBroker, "dispatch", fail_first)
-    agent = SequenceAgent()
-    monkeypatch.setattr(agent, "decide", lambda *_: AgentDecision(
-        ActionProposal(decision="action", capability_id="get_runtime_identity"), "fake", {}, {}, [],
-        additional_proposals=(ActionProposal(decision="action", capability_id="read_text_file",
-                                              arguments={"path": str(readme)}),),
-    ))
+    agent = ScriptedWorkerAgent([
+        worker_call("get_runtime_identity"),
+        worker_call("read_text_file", {"path": str(readme)}),
+    ], ActionProposal(decision="finish", summary="One failed, one read"))
     task.task_brief = {**task.task_brief, "scope": {"allowed_roots": [str(tmp_path)]}}
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert result["reason"] == "tool_failure_budget_exhausted"
+    assert result["status"] == "succeeded"
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
-    assert [action.status for action in actions] == ["failed", "ready"]
+    assert [action.status for action in actions] == ["failed", "succeeded"]
     assert task.usage["tool_failures"] == 1
     assert db_session.query(TaskEvidence).filter_by(action_id=actions[0].id).count() == 1
+    replies = [message for message in agent.contexts[1] if type(message).__name__ == "ToolMessage"]
+    assert [message.status for message in replies] == ["error", "success"]
 
 
-@pytest.mark.parametrize(("replacement", "expected"), [
-    (None, {"max_runs": 8, "max_model_calls": 10, "period": "day"}),
-    ({}, {}),
-    ({"max_actions": 0}, {"max_actions": 0}),
-])
-def test_resume_preserves_clears_or_replaces_budget(db_session, replacement, expected):
+def test_resume_moves_blocked_task_back_to_queue_without_budget(db_session):
     repo = TaskRepository(db_session)
     task = _task(db_session, _thread(db_session))
-    task.budgets = {"max_runs": 8, "max_model_calls": 10, "period": "day"}
+    task.task_state = {**task.task_state, "budget_pause": {"reason": "legacy"}, "execution_pause": {"reason": "x"}}
+    db_session.flush()
     repo.transition_task(task, "blocked_user")
-    assert repo.resume(task.id, task.version, [], replacement).budgets == expected
+    resumed = repo.resume(task.id, task.version, [])
+    assert resumed.status == TaskStatus.QUEUED.value
+    assert "budget_pause" not in resumed.task_state and "execution_pause" not in resumed.task_state

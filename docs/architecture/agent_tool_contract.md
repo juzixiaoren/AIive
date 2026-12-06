@@ -18,7 +18,7 @@ DeepSeek 在带工具的请求中遇到缺失推理字段的 Thinking 历史、�
 
 ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包括 MCP/Desktop 原始定义）优先；否则从已有 Pydantic 参数模型、handler 类型注解和 parameters 元数据派生 Canonical JSON Schema。领域模型的 `model_json_schema()` 可作为嵌套字段来源，本地 `$defs` 引用随包装提升到根节点。
 
-`delegate_task.budgets` 复用 TaskBudget，校验创建者明确提供的上限，省略预算时允许任务按需执行。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性、可信路径参数与执行节点。MCP 的第三方 Schema 仅提供参数校验契约。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
+`delegate_task` 对主 Agent 只暴露用户意图类参数（目标、约束、验收、只读、PR/晋升/回滚）；目录、能力、网络、凭据、环境、Skill 和附件由 Runtime / Worker 侧处理，保留在内部接口。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性、可信路径参数与执行节点。MCP 的第三方 Schema 仅提供参数校验契约。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
 
 统一 `validate_tool_params` 使用 Draft 2020-12；整数严格检查，不转换字符串，也不把 bool/float 当成整数。错误只返回路径、期望约束和实际值类型。default 是 Schema 注释，handler 与领域模型继续应用原有默认值。
 
@@ -26,11 +26,11 @@ ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包�
 
 Main 的 `build_langchain_tools` 从共享 `function_definition` 获取 Schema，生成 StructuredTool。模型返回的有效调用经过本地校验与策略处理后，继续由既有 ToolNode/Registry 执行。普通文本回答合法；批量参数无效时整批不执行。真实 ToolCall ID 与业务参数分离，执行结果保留 error_type、execution_status、operation_id、retryable 和 issues。
 
-Worker 的 `WorkerFunctions` 从当前 TaskContext 选中的 resident、available、ready-loaded 定义生成提案函数，每组都要求 `in_scope=true`。模型只接收原生函数定义字典，真实 handler 由 Broker 与 ToolExecutor 调度。
+Worker 使用原生工具调用：本轮绑定控制工具、常驻能力和已加载定义（只保存 id 与定义指纹，Schema 每次按当前注册表重建）。模型直接看到原始工具 Schema，函数名就是 `capability_id`，参数就是工具参数，不再有 `propose_*` 包装层。调用是否受理由授权执行视图和 Broker 策略决定，不由模型可见性决定；越界或未加载的调用返回带 `error_type` 与 `instruction` 的 Tool 消息。
 
-每个能力有一个稳定的 `propose_<能力前缀>_<哈希>` 函数，函数描述包含真实 capability_id。其参数为 `{arguments: 原始完整工具Schema, preconditions, effects, summary}`，包装层禁止额外字段。真实参数与决策元数据隔离，不维护第二份工具定义。函数名限定于供应商允许的字符与长度，并检查映射冲突。
+Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才执行工具；每个调用的结果作为独立 Tool 消息按 `tool_call_id` 回到对话。`task_finish`、`task_ask_user`、`task_watch` 会结束当前执行，必须单独调用。
 
-Worker 控制函数为 `task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`。控制字段从 ActionProposal 的字段 Schema 派生；watch 具有额外结构契约。函数调用只生成内部 ActionProposal DTO，具体完成、提问、观察与发现操作仍由 Runtime 处理。
+控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`，以及计划、Skill、笔记、来源查阅、工作区与 Handoff 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ActionProposal` DTO，具体完成、提问、观察与发现仍由 Runtime 处理。
 
 ActionProposal 不再是模型输出协议。Worker 不使用 JSON mode、文本 JSON 解析或 JSON Repair，不保留旧 JSON 协议回退。模型必须支持 Function Calling；协议不合法时给出结构化纠错，耗尽后安全收敛。
 

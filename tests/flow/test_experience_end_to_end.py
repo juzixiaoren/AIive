@@ -26,12 +26,13 @@ from aiive.runtime.turn_execution import TurnExecutionService
 from aiive.runtime.working_state import WorkingStateService
 from aiive.memory.extraction_policy import MessageSource
 from aiive.skills.catalog import SkillService
-from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
+from aiive.task_runtime.agent_executor import TaskAgentExecutor
 from langchain_core.messages import AIMessage
-from aiive.task_runtime.context_assembler import TaskContextAssembler
+from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal
+from aiive.tools.registry import ToolRegistry
+from tests.support import ScriptedWorkerAgent, worker_call
 from aiive.tool_discovery.service import DiscoveryService
 from aiive.tools.registry import get_tool_registry
 from aiive.worker.handler_registry import HandlerRegistry
@@ -80,16 +81,17 @@ def _poll():
     return OutboxWorker("test", registry, ActiveClaimRegistry()).poll(only_types=frozenset({JOB_CAPTURE}))
 
 
-class _Finish:
-    def __init__(self, status="succeeded"):
-        self.status = status
+def _Finish(status="succeeded"):
+    return ScriptedWorkerAgent(worker_call(
+        "finish", {"summary": "Done", "report_status": status},
+    ))
 
-    def decide(self, task, capabilities):
-        return AgentDecision(
-            proposal=ActionProposal(decision="finish", summary="Done", report_status=self.status),
-            model="fixture", token_usage={"prompt_tokens": 20, "completion_tokens": 5},
-            input_snapshot={}, prompt_refs=[],
-        )
+
+def _worker_context(db, task):
+    engine = ContextEngine(db)
+    experience = engine.experience(task, ToolRegistry(), ToolRegistry())
+    messages, _refs, context = engine.prefix(task, experience=experience)
+    return messages, context
 
 
 @pytest.fixture
@@ -140,7 +142,7 @@ def test_atomic_turn_and_task_capture_and_cancel(experience_db, api):
     child = db.query(ExperienceEpisode).filter_by(kind="task").one()
     assert child.parent_id == stable_id("turn", turn.id)
     assert child.outcome == "agent_reported_success"
-    assert child.metrics["tokens"] == 25
+    assert child.metrics["tokens"] >= 25
     assert api.get("/api/experience").json()["episodes"][0]["title"] == task.title
     detail = api.get(f"/api/experience/episodes/{child.id}").json()
     assert detail["result_preview"] == task.report["summary"]
@@ -359,14 +361,14 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
         thread_id=thread.id, goal="Summarize a PDF document", enqueue=False,
     )
     db.commit()
-    messages, snapshot, _ = TaskContextAssembler(db).messages(task, [])
+    messages, snapshot = _worker_context(db, task)
     assert snapshot["experience"][0]["version"] == 1
-    assert "Check PDF coverage" not in messages[0]["content"]
-    assert json.loads(messages[1]["content"])["experience"] == snapshot["experience"]
+    assert "Check PDF coverage" not in messages[0].content
+    assert json.loads(messages[1].content)["experience"] == snapshot["experience"]
     assert snapshot["experience"][0]["title"] == "Check PDF coverage"
     db.commit()
     assert api.post(f"{prefix}/disable").json()["status"] == "disabled"
-    assert not TaskContextAssembler(db).snapshot(task, [])["experience"]
+    assert not _worker_context(db, task)[1]["experience"]
     db.commit()
     assert api.post(f"{prefix}/enable").json()["status"] == "active"
 
@@ -404,8 +406,8 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
 def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch):
     from aiive.context.run_context import RunContext
     from aiive.db.models import AgentTask, ExperienceInsight
-    from aiive.task_runtime.agent_executor import _compact_history
-    from aiive.task_runtime.tools import build_main_agent_registry
+    from aiive.task_runtime.tools import DelegateTaskTool
+    from tests.tool_helpers import invoke_test_tool
 
     db = experience_db
     monkeypatch.setattr("aiive.task_runtime.tools.SessionLocal", db.info["session_factory"])
@@ -428,22 +430,19 @@ def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch)
                   "steps": [identity], "expected_result": identity, "verification": identity, "recovery": identity},
         ))
     db.commit()
-    result = build_main_agent_registry().execute(
-        "delegate_task", {"goal": "Summarize this PDF document", "skill_id": "appendix"}, "trusted_user_command",
-        run_context=RunContext(thread_id=turn.thread_id, trace_id=turn.id),
+    # skill_id 属于内部接口：由服务端调用方传入，主 Agent 只能描述任务，Worker 自行发现 Skill。
+    result = invoke_test_tool(DelegateTaskTool,
+        goal="Summarize this PDF document", skill_id="appendix",
+        ctx=RunContext(thread_id=turn.thread_id, trace_id=turn.id),
     )
-    assert result["ok"], result
-    task = db.get(AgentTask, result["result"]["task_id"])
-    assembler = TaskContextAssembler(db)
-    messages, snapshot, _ = assembler.messages(task, [])
+    task = db.get(AgentTask, result["task_id"])
+    messages, snapshot = _worker_context(db, task)
     assert snapshot["experience"][0]["id"] == "appendix"
     assert len(snapshot["experience"]) == 2
-    assert json.loads(messages[1]["content"])["experience"][0]["id"] == "appendix"
-    assert _compact_history(snapshot)
-    assert [item["id"] for item in snapshot["experience"]] == ["appendix"]
+    assert json.loads(messages[1].content)["experience"][0]["id"] == "appendix"
 
     def selected_ids():
-        return [item["id"] for item in assembler.snapshot(task, [])["experience"]]
+        return [item["id"] for item in _worker_context(db, task)[1]["experience"]]
 
     selected = db.get(ExperienceInsight, "appendix")
     selected.body = {**selected.body, "required_capabilities": ["web_search"]}
@@ -640,14 +639,13 @@ def test_forget_scrubs_experience_text_and_evidence(experience_db, api):
 def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, monkeypatch, tmp_path):
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.core.llm_client import FakeLLMClient
-    from aiive.db.models import AgentAction, ExperienceInsight, RetrievalIndexEntry
+    from aiive.db.models import AgentAction, AgentTaskEvent, ExperienceInsight, RetrievalIndexEntry, TaskEvidence
     from aiive.experience.episodes import recall
     from aiive.experience.forget import scrub_experience
     from aiive.forget.content_scope import load_scope
     from aiive.forget.phase_a_shield import execute_phase_a_shield
     from aiive.retrieval.retrieval_index import RetrievalIndexManager
     from aiive.runtime.agent_graph import AgentGraph
-    from aiive.task_runtime.function_decisions import proposal_function_name
     from tests.unit.backend.test_agent_working_state import chat_model
 
     db = experience_db
@@ -668,24 +666,25 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
     steps = iter([
         ("task_describe_capability", {"capability_id": "read_nonexistent_heliotrope_identity"}),
         ("task_describe_capability", {"capability_id": "read_file"}),
-        (proposal_function_name("read_file"), {"arguments": {"path": "missing.txt"}}),
+        ("read_file", {"path": "missing.txt"}),
         ("task_describe_capability", {"capability_id": "get_runtime_identity"}),
-        (proposal_function_name("get_runtime_identity"), {"arguments": {}}),
+        ("get_runtime_identity", {}),
         ("task_finish", {}),
     ])
 
     def verified(messages, tools=None, **_):
         if tools is None:
             return AIMessage(content="Runtime identity checked")
-        view = json.loads(messages[1].content)
         name, arguments = next(steps)
-        if name == proposal_function_name("read_file"):
-            assert any(event["payload"].get("experience_classification") == "capability_missing_from_catalog"
-                       for event in view["signals"] if event["event_type"] == "tool_describe")
+        if name == "read_file":
+            assert any(event.payload.get("experience_classification") == "capability_missing_from_catalog"
+                       for event in db.query(AgentTaskEvent).filter_by(task_id=origin.id, event_type="tool_describe"))
         if name == "task_finish":
-            assert any(action["status"] == "failed" for action in view["actions"])
+            assert any(action.status == "failed" for action in
+                       db.query(AgentAction).filter_by(task_id=origin.id))
+            receipt = db.query(TaskEvidence).filter_by(task_id=origin.id).all()[-1]
             arguments = {"summary": "Runtime identity checked", "verification_claims": [
-                {"criterion_id": "identity", "refs": [view["evidence"][-1]["id"]]}]}
+                {"criterion_id": "identity", "refs": [receipt.id]}]}
         return AIMessage(content="", tool_calls=[{"name": name, "args": arguments, "id": name}])
 
     runtime = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(verified)))
@@ -703,16 +702,16 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
     def learned(messages, tools=None, **_):
         if tools is None:
             return AIMessage(content="Used the earlier receipt")
-        item = next(item for item in json.loads(messages[1].content)["experience"] if item["id"] == key)
+        item = next(item for item in _worker_context(db, later)[1]["experience"] if item["id"] == key)
         trace = json.loads(item["text"])
         assert any(a["tool"] == "read_file" and a["result"] == "failed" for a in trace["attempts"])
         assert any(a["tool"] == "get_runtime_identity" and a["result"] == "succeeded" for a in trace["attempts"])
-        if proposal_function_name("get_runtime_identity") not in {tool["function"]["name"] for tool in tools}:
+        if "get_runtime_identity" not in {tool["function"]["name"] for tool in tools}:
             return AIMessage(content="", tool_calls=[{"name": "task_describe_capability",
                              "args": {"capability_id": "get_runtime_identity"}, "id": "reuse"}])
         return AIMessage(content="", tool_calls=[
-            {"name": proposal_function_name("get_runtime_identity"), "args": {"arguments": {}}, "id": "immediate"},
-        ]) if not json.loads(messages[1].content)["evidence"] else AIMessage(content="", tool_calls=[
+            {"name": "get_runtime_identity", "args": {}, "id": "immediate"},
+        ]) if not db.query(TaskEvidence).filter_by(task_id=later.id).count() else AIMessage(content="", tool_calls=[
             {"name": "task_finish", "args": {"summary": "Done using earlier method"}, "id": "finish"},
         ])
 
@@ -885,12 +884,11 @@ def test_parallel_receipts_and_unknown_are_not_recovery(experience_db, foregroun
 
 def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_db, api, foreground_tool_experience):
     from aiive.db.forget_models import ContentProvenanceRef
-    from aiive.db.models import ExperienceInsight, RetrievalIndexEntry
+    from aiive.db.models import ExperienceInsight, RetrievalIndexEntry, TaskEvidence
     from aiive.experience.forget import scrub_experience
     from aiive.forget.content_scope import load_scope
     from aiive.forget.phase_a_shield import execute_phase_a_shield
     from aiive.retrieval.retrieval_index import RetrievalIndexManager
-    from aiive.task_runtime.function_decisions import proposal_function_name
     from tests.unit.backend.test_agent_working_state import chat_model
     from langchain_core.messages import ToolMessage
 
@@ -990,16 +988,16 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
         def respond(messages, tools=None, **kwargs):
             if tools is None:
                 return AIMessage(content="Done")
-            view = json.loads(messages[1].content)
+            view = _worker_context(db, task)[1]
             seen = any(item["id"] == key and "Catalog shard throttled" in item["text"]
                        and "alternative" in item["text"] for item in view["experience"])
             assert seen is expected
             if next(steps) == "read":
-                name = proposal_function_name("read_experience_episode")
                 return AIMessage(content="", tool_calls=[
-                    {"name": name, "args": {"arguments": {"episode_id": key}}, "id": "details"}])
+                    {"name": "read_experience_episode", "args": {"episode_id": key}, "id": "details"}])
             if expected:
-                assert any(recovered["source"] in item["summary"] for item in view["evidence"])
+                assert any(recovered["source"] in item.summary for item in
+                           db.query(TaskEvidence).filter_by(task_id=task.id))
             return AIMessage(content="", tool_calls=[
                 {"name": "task_finish", "args": {"summary": "Done"}, "id": "finish"}])
         assert PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(respond))).run(task.id)["status"] == "succeeded"

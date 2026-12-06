@@ -35,7 +35,6 @@ class CreateAgentTaskRequest(BaseModel):
     source_turn_record_id: str | None = None
     target_node_id: str | None = None
     task_brief: dict[str, Any] = Field(default_factory=dict)
-    budgets: dict[str, Any] | None = Field(default=None, description="省略、null 或 {} 表示不设任务预算。")
     priority: int = Field(default=50, ge=0, le=100)
 
 
@@ -87,7 +86,6 @@ def create_agent_task(request: CreateAgentTaskRequest, db: Session = Depends(get
             title=request.title or None,
             target_node_id=request.target_node_id,
             task_brief=request.task_brief,
-            budgets=request.budgets,
             priority=request.priority,
         )
         db.commit()
@@ -249,13 +247,12 @@ class ResumeTaskRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     version: int = Field(ge=1)
     confirmations: list[str] = Field(default_factory=list, max_length=64)
-    budgets: dict[str, Any] | None = Field(default=None, description="省略或 null 保留预算，{} 清除预算，非空对象完整替换。")
 
 
 @router.post("/{task_id}/resume")
 def resume_task(task_id: str, request: ResumeTaskRequest, db: Session = Depends(get_db)):
     try:
-        task = TaskRepository(db).resume(task_id, request.version, request.confirmations, request.budgets)
+        task = TaskRepository(db).resume(task_id, request.version, request.confirmations)
         db.commit()
         return {"task_id": task.id, "status": task.status}
     except ValueError as error:

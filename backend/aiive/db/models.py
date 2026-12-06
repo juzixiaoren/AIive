@@ -1774,7 +1774,6 @@ class AgentTask(Base):
     task_state: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     report: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     current_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    budgets: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     usage: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     version: Mapped[int] = mapped_column(nullable=False, default=1)
     wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1870,7 +1869,8 @@ class AgentAction(Base):
     execution_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 对应 Assistant 消息里的 tool_call_id；Tool 结果、对话消息与 Action 靠它配对。旧 Action 为空。
+    tool_call_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -1879,6 +1879,7 @@ class AgentAction(Base):
 
     __table_args__: tuple[UniqueConstraint | Index | CheckConstraint, ...] = (
         UniqueConstraint("task_id", "sequence", name="uq_agent_action_task_sequence"),
+        UniqueConstraint("task_id", "tool_call_id", name="uq_agent_action_task_tool_call"),
         Index("ix_agent_actions_task_status", "task_id", "status"),
         Index("ix_agent_actions_node_status", "target_node_id", "status"),
         CheckConstraint(

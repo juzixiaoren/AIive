@@ -268,31 +268,62 @@ def _poll_tool_operations() -> None:
         )
 
 
+def _scan_recover(db: Session) -> None:
+    from aiive.task_runtime.repository import recover_stale_tasks
+
+    recover_stale_tasks(db)
+
+
+def _scan_reconcile(db: Session) -> None:
+    from aiive.task_runtime.repository import reconcile_queued_tasks
+
+    reconcile_queued_tasks(db)
+
+
+def _scan_workspaces(db: Session) -> None:
+    from aiive.task_runtime.workspace import reap_workspaces
+
+    reap_workspaces(db)
+
+
+def _scan_approvals(db: Session) -> None:
+    from aiive.control.approval_service import TaskApprovalService
+
+    approvals = TaskApprovalService(db)
+    approvals.expire_due()
+    approvals.wake_for_full_trust()
+
+
+def _scan_locks(db: Session) -> None:
+    from aiive.task_runtime.resource_locks import ResourceLockService
+
+    ResourceLockService().expire(db)
+
+
+def _scan_watchers(db: Session) -> None:
+    from aiive.task_runtime.watchers import WatcherService
+
+    WatcherService(db).poll_due()
+
+
 def _agent_task_scanner_job() -> None:
-    """恢复过期 Run、清理资源锁并轮询确定性 Watcher。"""
-    db = SessionLocal()
-    try:
-        from aiive.task_runtime.repository import reconcile_queued_tasks, recover_stale_tasks
-        from aiive.task_runtime.resource_locks import ResourceLockService
-        from aiive.task_runtime.watchers import WatcherService
-        from aiive.control.approval_service import TaskApprovalService
+    """恢复过期 Run、补发唤醒、清理资源锁并轮询确定性 Watcher。
 
-        recover_stale_tasks(db)
-        reconcile_queued_tasks(db)
-        from aiive.task_runtime.workspace import reap_workspaces
-
-        reap_workspaces(db)
-        approvals = TaskApprovalService(db)
-        approvals.expire_due()
-        approvals.wake_for_full_trust()
-        ResourceLockService().expire(db)
-        WatcherService(db).poll_due()
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception("Persistent Agent Task scanner 异常")
-    finally:
-        db.close()
+    每个步骤使用独立事务：一处异常只回滚该步骤，不拖垮其余维护工作。
+    """
+    for name, step in (
+        ("recover", _scan_recover), ("reconcile", _scan_reconcile), ("workspaces", _scan_workspaces),
+        ("approvals", _scan_approvals), ("locks", _scan_locks), ("watchers", _scan_watchers),
+    ):
+        db = SessionLocal()
+        try:
+            step(db)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Persistent Agent Task scanner 步骤失败: %s", name)
+        finally:
+            db.close()
 
 
 def _release_monitor_job() -> None:

@@ -164,8 +164,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     from aiive.forget.phase_a_shield import execute_phase_a_shield
     from aiive.storage.object_store import put_content_addressed
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
-    from aiive.task_runtime.function_decisions import proposal_function_name
+    from aiive.task_runtime.context_engine import ContextEngine
     from aiive.task_runtime.repository import TaskRepository
     from aiive.task_runtime.runtime import PersistentTaskRuntime
     from aiive.tools.registry import get_tool_registry
@@ -222,8 +221,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     assert not scope.allow_network and not scope.allow_secrets and not scope.allowed_roots
     assert child.goal == request["instruction"] and parent.report["summary"] == original
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").json()["continuation"]["source_task_id"] == parent.id
-    assembler = TaskContextAssembler(db)
-    snapshot = assembler.snapshot(child, [], reporting=True)
+    snapshot = ContextEngine(db).task_context(child, reporting=True)
     assert snapshot["continuation"]["report"] == original[:8000]
     assert snapshot["continuation"]["source_status"] == "partial"
     assert snapshot["continuation"]["unresolved"] == ["Review appendix"]
@@ -257,8 +255,8 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     model = Mock()
     model.bind_tools.return_value.invoke.side_effect = [
         AIMessage(content="", tool_calls=[{
-            "id": "read-source", "name": proposal_function_name("read_continuation_report"),
-            "args": {"arguments": {"cursor": snapshot["continuation"]["report_next_cursor"]}},
+            "id": "read-source", "name": "read_continuation_report",
+            "args": {"cursor": snapshot["continuation"]["report_next_cursor"]},
         }]),
         AIMessage(content="", tool_calls=[{
             "id": "finish", "name": "task_finish", "args": {"summary": "Updated risks", "report_status": "succeeded"},

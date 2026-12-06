@@ -41,7 +41,7 @@ def test_new_raw_memory_readers_require_boundary_review():
 def test_task_consumers_use_domain_read_boundaries():
     root = Path(__file__).resolve().parents[3] / "backend/aiive"
     for name in ("api/routes_agent_tasks.py", "control/capability_broker.py",
-                 "task_runtime/context_assembler.py", "task_runtime/goal_decision.py", "runtime/turn_events.py"):
+                 "task_runtime/context_engine.py", "task_runtime/goal_decision.py", "runtime/turn_events.py"):
         tree = ast.parse((root / name).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"query", "get"}:

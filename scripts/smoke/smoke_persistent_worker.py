@@ -25,12 +25,10 @@ def main() -> None:
     scope = "read_write" if args.protected_repository else "read_only"
     resource = "git_repository" if args.protected_repository else "directory"
     isolation = "git_worktree" if args.protected_repository else "shared"
-    max_tokens = 1_500_000 if args.mcp or args.protected_repository else 512_000
     message = f"""Delegate exactly one persistent Worker task with title {title}.
 Use a normal LLM Worker. Do not select any initial Skill or run the work in chat.
 I authorize public network access and access to {workspace}; no secrets.
 Set allowed_roots to [{workspace}] and allow_network to true.
-Set budgets to max_model_calls=80, max_actions=48, max_total_tokens={max_tokens}.
 Include this workspace request: resource={resource}, root={workspace}, isolation={isolation}, access={scope}.
 Worker acceptance criteria:
 1. Discover and load the web research Skill at runtime, then discover a search or web fetch tool.
@@ -42,7 +40,7 @@ Set verification_contract criteria linked to the four acceptance criteria by acc
 Use agent_judgment for items 1 and 4, tool_result with capability_id=fetch_web_page for item 2,
 and tool_result with capability_id=read_file for item 3. At task_finish submit objective refs
 plus a short rationale for each agent_judgment. After recording the missing file attempt, batch
-the independent successful read_file and web fetch proposals if both definitions are loaded.
+the independent successful read_file and web fetch tool calls if both definitions are loaded.
 """
     if args.mcp:
         message += """
@@ -89,8 +87,7 @@ changes. Do not change behavior or promote, deploy or publish the candidate.
     actions = task["actions"]
     successful = {item["capability_id"] for item in actions if item["status"] == "succeeded"}
     events = task["events"]
-    loaded = {event["payload"].get("skill", {}).get("skill_id") for event in events
-              if event["event_type"] == "worker_context" and event["payload"].get("decision") == "load_skill"}
+    loaded = set((task.get("task_state") or {}).get("loaded_skill_ids") or [])
     file_reads = [item for item in actions if item["capability_id"] in {"read_file", "read_text_file"}]
     failures = [item["sequence"] for item in file_reads if item["status"] == "failed" and
                 str(item["arguments"].get("path", "")).endswith(f"{marker}.missing")]

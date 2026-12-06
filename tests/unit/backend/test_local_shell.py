@@ -12,29 +12,16 @@ from aiive.control.scope import TaskScope
 from aiive.control.task_policy import TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, Thread
-from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, TaskStatus
+from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.tool_injection import WORKER_RESIDENT_CAPABILITIES
 from aiive.tools import local_shell
 from aiive.tools.local_shell import bash_version, resolve_bash, run_bash
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.shell_policy import SHELL_CAPABILITY_ID, classify_shell_command
-
-
-class _ScriptedAgent:
-    def __init__(self, *proposals: ActionProposal) -> None:
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):
-        return AgentDecision(
-            proposal=self.proposals.pop(0),
-            model="fake-task-model",
-            token_usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            input_snapshot={"task_id": task.id},
-            prompt_refs=["task_runtime.worker_system@test"],
-        )
+from tests.support import Proposal as ActionProposal
+from tests.support import SequenceAgent as _ScriptedAgent
 
 
 def _task(db_session, scope: dict, goal: str = "执行本机命令"):

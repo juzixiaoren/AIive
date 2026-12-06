@@ -349,21 +349,21 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         assert "workspace_id" in Base.metadata.tables["agent_actions"].c
         assert rows["repair"]["task_brief"]["scope"] == {"allowed_roots": [source], "allow_network": True}
         assert rows["repair"]["task_brief"]["skill_ids"] == ["mcp_management"]
-        assert rows["repair"]["budgets"]["max_tool_failures"] == 9
+        assert "budgets" not in rows["repair"] and "budgets" not in rows["desktop"]
         assert rows["desktop"]["target_node_id"] == "node" and rows["desktop"]["status"] == "blocked_node"
-        assert "max_tool_failures" not in rows["desktop"]["budgets"]
         desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
         assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
         assert "goal" not in rows["goal"]["task_state"]
         assert rows["goal"]["task_state"]["imported_goal"]["steps"] == plan["steps"]
-        assert rows["goal"]["budgets"]["period"] == "day"
+        assert "budgets" not in rows["goal"]
         assert conn.execute(select(events.c.payload)).scalar_one() == {"task_type": "selfdev"}
     engine.dispose()
 
 
 def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
+    from sqlalchemy import MetaData, Table
     from sqlalchemy.orm import Session
-    from aiive.db.models import AgentTask, AgentTaskWatch, Thread
+    from aiive.db.models import AgentTask, AgentTaskWatch
     from aiive.task_runtime.repository import TaskRepository
 
     url = f"sqlite:///{tmp_path / 'goal-migration.db'}"
@@ -371,23 +371,38 @@ def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
     config = Config(str(_PROJECT_ROOT / "alembic.ini"))
     command.upgrade(config, "21c785dab4e9")
     engine = create_engine(url)
+    now = datetime.now(timezone.utc)
+    state = {
+        "goal": {"status": "paused", "revision": 1, "steps": [
+            {"id": "done", "title": "Done", "status": "done", "evidence_refs": ["historic"]},
+            {"id": "waiting", "title": "Publish", "status": "waiting_user", "kind": "approval_required"},
+            {"id": "running", "title": "Draft", "status": "running"},
+        ]},
+        "progress_draft": "Preserved",
+    }
     try:
-        with Session(engine) as db:
-            db.add(Thread(id="thread"))
-            db.flush()
-            task = AgentTask(id="legacy", thread_id="thread", goal="Continue recurring work", title="legacy",
-                             status="blocked_user", budgets={"max_runs": 4}, usage={"runs": 29}, task_state={
-                "goal": {"status": "paused", "revision": 1, "steps": [
-                    {"id": "done", "title": "Done", "status": "done", "evidence_refs": ["historic"]},
-                    {"id": "waiting", "title": "Publish", "status": "waiting_user", "kind": "approval_required"},
-                    {"id": "running", "title": "Draft", "status": "running"},
-                ]},
-                "progress_draft": "Preserved",
-            })
-            db.add(task)
-            db.flush()
-            db.add(AgentTaskWatch(task_id=task.id, watch_type="time", status="active", config={"goal_step_id": "waiting"}))
-            db.commit()
+        with engine.begin() as conn:
+            metadata = MetaData()
+            threads = Table("threads", metadata, autoload_with=conn)
+            tasks = Table("agent_tasks", metadata, autoload_with=conn)
+            watches = Table("agent_task_watches", metadata, autoload_with=conn)
+            conn.execute(threads.insert().values(id="thread", title="legacy", created_at=now, updated_at=now))
+            conn.execute(tasks.insert().values(
+                id="legacy", thread_id="thread", goal="Continue recurring work", title="legacy",
+                status="blocked_user", executor_type="agent", priority=50, version=1,
+                task_brief={}, budgets={"max_runs": 4}, usage={"runs": 29}, task_state=state,
+                created_at=now, updated_at=now,
+            ))
+            conn.execute(tasks.insert().values(
+                id="budget-paused", thread_id="thread", goal="Continue after upgrade", title="budget-paused",
+                status="blocked_user", executor_type="agent", priority=50, version=1, task_brief={},
+                budgets={"max_runs": 1}, usage={"runs": 1}, task_state={"budget_pause": {"reason": "run_limit"}},
+                wake_at=now, created_at=now, updated_at=now,
+            ))
+            conn.execute(watches.insert().values(
+                id="watch", task_id="legacy", watch_type="time", status="active",
+                config={"goal_step_id": "waiting"}, cursor={}, created_at=now, updated_at=now,
+            ))
 
         command.upgrade(config, "head")
         with Session(engine) as db:
@@ -397,7 +412,10 @@ def test_legacy_goal_migration_preserves_explicit_holds(monkeypatch, tmp_path):
             assert task.task_state["interrupted_goal_steps"] == ["running"]
             assert all(isinstance(note, str) for note in task.task_state["plan"])
             assert task.task_state["progress_draft"] == "Preserved"
-            assert task.task_state["quota_window"]["baseline"]["runs"] == task.usage["runs"] == 29
+            assert "quota_window" not in task.task_state and task.usage["runs"] == 29
+            budget_paused = db.get(AgentTask, "budget-paused")
+            assert budget_paused.status == "queued" and budget_paused.version == 2 and budget_paused.wake_at is None
+            assert "budget_pause" not in budget_paused.task_state and budget_paused.usage["runs"] == 1
             assert db.query(AgentTaskWatch).one().status == "paused"
             repo = TaskRepository(db)
             with pytest.raises(ValueError, match="migration_confirmations_required"):

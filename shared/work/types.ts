@@ -109,7 +109,6 @@ export interface WorkView {
       version: number;
       confirmations: string[];
       legacy_steps?: { id: string; title: string }[];
-      budget_pause?: { reason: string; wake_at: string | null } | null;
     } | null;
   };
   bucket: Bucket;

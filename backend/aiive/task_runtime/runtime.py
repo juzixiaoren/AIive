@@ -1,4 +1,8 @@
-"""Persistent Task Runtime：每次 wake 创建 AgentRun，并推进有界 Action 循环。"""
+"""Persistent Task Runtime：每次 wake 创建 AgentRun，并推进“模型对话 + 工具执行”循环。
+
+模型以原生工具调用工作：稳定前缀 + 持久化对话 + 本轮绑定的工具定义。每次响应先和
+对应的 AgentAction 在同一事务落库，提交后才开始执行；工具结果作为 Tool 消息回到对话。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -6,50 +10,94 @@ import json
 import logging
 import subprocess
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from langchain_core.messages import ToolMessage
 from sqlalchemy import func
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from aiive.core.llm_client import LLMClientError
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker, PreparedCapability
+from aiive.control.task_policy import ActionPolicyDecision
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.control.scope import TaskScope
+from aiive.core.function_calling import correction_allowed, function_definition
+from aiive.core.llm_client import LLMClientError
 from aiive.core.message_time import as_utc
-from aiive.db.models import AgentAction, AgentRun, AgentTask, TaskArtifact, TaskEvidence
-from aiive.task_runtime.agent_executor import TaskAgentExecutor
-from aiive.task_runtime.budget import change_model_calls, consumed, deadline_exceeded, model_budget_issue, open_window, record_tokens
-from aiive.task_runtime.errors import AgentOutputValidationError, TaskModelBudgetError, TaskNotRunnableError
-from aiive.tools.tool_validation import validate_tool_params
-from aiive.core.function_calling import CallValidation, correction_allowed, output_error
+from aiive.db.models import (
+    AgentAction, AgentRun, AgentTask, AgentTaskEvent, TaskArtifact, TaskEvidence,
+)
+from aiive.runtime.agent_core import compile_agent
+from aiive.task_runtime.action_failures import operation_key, previous_failure
+from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
+from aiive.task_runtime.context_engine import bounded_value
+from aiive.task_runtime.conversation import (
+    ConversationStore,
+    pending_calls,
+    tool_error,
+    tool_result,
+    unique_call_ids,
+)
+from aiive.task_runtime.control_tools import CONTROL_NAMES, TERMINAL_CONTROLS, ControlRegistry
+from aiive.task_runtime.errors import TaskModelBudgetError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, utcnow
-from aiive.task_runtime.schemas import (
-    MAX_PROGRESS_DRAFT_CHARS,
-    ActionProposal,
-    ActionStatus,
-    RunStatus,
-    TaskBudget,
-    TaskReport,
-    TaskStatus,
-)
+from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
 from aiive.task_runtime.tool_injection import (
-    WORKER_RESIDENT_CAPABILITIES,
-    build_tool_view,
-    discovery_state,
-    merge_state,
-    normalize_query,
-    record_definition,
-    record_search,
+    bound_capabilities, discovery_state, merge_state, normalize_query, record_definition, record_search, worker_tool_name,
 )
-from aiive.task_runtime.workspace import WorkspaceManager, local_workspace
+from aiive.task_runtime.usage import record_tokens
+from aiive.task_runtime.workspace import WorkspaceManager
 from aiive.tools.base import outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
+from aiive.tools.tool_validation import validate_tool_params
 
 logger = logging.getLogger(__name__)
+
+SETTLED_ACTION_STATES = frozenset({
+    ActionStatus.SUCCEEDED.value, ActionStatus.FAILED.value,
+    ActionStatus.CANCELLED.value, ActionStatus.INVALIDATED.value,
+})
+# 需要进入对话的外部信号：用户补充、监听触发、审批被拒、恢复等。
+SIGNAL_EVENT_TYPES = (
+    "user_input_received", "watch_triggered", "watch_failed", "approval_denied",
+    "task_recovered", "action_invalidated", "legacy_trigger_received",
+)
+SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
+NO_TOOL_CALL_NOTE = (
+    "你没有调用任何工具。请通过工具继续推进任务：读取或修改文件、执行命令，"
+    "或用 task_finish 提交结果 / task_ask_user 向用户提问 / task_watch 等待事件。"
+)
+# 单个 Run 内的模型轮数上限；用完后 checkpoint 并以新 Run 继续。
+MAX_RUN_WORK_CYCLES = 8
+
+
+def derived_preconditions(arguments: dict[str, Any], *, local: bool, destructive: bool) -> dict[str, Any]:
+    """为审批中的本地破坏性文件操作冻结 TOCTOU 前置条件（远程节点由 Node 侧重验）。
+
+    原生工具调用不向模型暴露 preconditions；服务端按工具类型推导，避免审批后目标被调包。
+    """
+    if not local or not destructive:
+        return {}
+    from pathlib import Path
+
+    path = next((arguments[key] for key in ("path", "target", "source")
+                 if isinstance(arguments.get(key), str) and arguments[key]), None)
+    if path is None:
+        return {}
+    target = Path(path).expanduser()
+    try:
+        if not target.exists():
+            return {"exists": False}
+        info = target.stat()
+        preconditions: dict[str, Any] = {"exists": True, "mtime_ns": info.st_mtime_ns, "size": info.st_size}
+        if target.is_file():
+            preconditions["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+        return preconditions
+    except OSError:
+        return {}
 
 
 def action_outcome(result: dict[str, Any]) -> str:
@@ -70,9 +118,6 @@ def action_outcome(result: dict[str, Any]) -> str:
     return "failed"
 
 
-MAX_RUN_WORK_CYCLES = 8
-
-
 class PersistentTaskRuntime:
     def __init__(
         self,
@@ -85,8 +130,10 @@ class PersistentTaskRuntime:
         self.repo: TaskRepository = TaskRepository(db)
         self.agent: TaskAgentExecutor = agent_executor or TaskAgentExecutor(db)
         self.evidence: EvidenceStore = evidence_store or EvidenceStore()
+        self.controls: ControlRegistry = ControlRegistry()
         self.active_run_id: str | None = None
 
+    # ------------------------------------------------------------------ 入口
     def run(self, task_id: str, *, trigger: str = "dispatch") -> dict[str, Any]:
         candidate = self.repo.get_task(task_id, for_update=True)
         pending_report = ((candidate.task_state or {}).get("pending_report")
@@ -117,422 +164,631 @@ class PersistentTaskRuntime:
         if not task_sources_visible(self.db, task.id):
             return self._complete(task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
                                   unresolved=["forget_source_blocked"])
-        if {"budget_pause", "execution_pause"} & (task.task_state or {}).keys():
-            task.task_state = {k: v for k, v in task.task_state.items() if k not in {"budget_pause", "execution_pause"}}
+        if (task.task_state or {}).get("execution_pause"):
+            task.task_state = {k: v for k, v in task.task_state.items() if k != "execution_pause"}
             task.wake_at = None
         locked = self.repo.get_task(task.id, for_update=True)
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
             raise TaskNotRunnableError("workspace_request_owner_changed")
         WorkspaceManager(self.db).ensure(locked, run.id)
         self.db.commit()
-        budget = TaskBudget.from_stored(task.budgets)
 
         correction_failures = int((task.task_state or {}).get("validation_failures", 0))
-        completed_cycles = 0
+        cycles = 0
         last_model: str | None = None
         run_tokens: dict[str, int] = {}
 
-        from aiive.runtime.agent_core import compile_agent
-        from aiive.task_runtime.agent_executor import DurableCycleState
-
-        def prepare(_: DurableCycleState) -> dict[str, Any]:
-            nonlocal ready
-            if completed_cycles >= MAX_RUN_WORK_CYCLES:
-                return {"next_node": "end"}
-            from aiive.worker.outbox_execution_auth import require_execution_authorization
-            from aiive.worker.job_source_guard import task_sources_visible
-
-            require_execution_authorization()
-            if not task_sources_visible(self.db, task.id):
-                return {"next_node": "end", "outcome": self._complete(
-                    task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
-                    unresolved=["forget_source_blocked"],
-                )}
+        def cancelled() -> dict[str, Any] | None:
             self.db.refresh(task)
-            if task.status == TaskStatus.CANCELLED.value:
-                self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled")
-                self.db.commit()
-                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
+            if task.status != TaskStatus.CANCELLED.value:
+                return None
+            self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
+                                 token_usage=run.token_usage, model=run.model)
+            self.db.commit()
+            return {"status": task.status, "task_id": task.id}
+
+        def source_lost() -> dict[str, Any] | None:
+            require_execution_authorization()
+            if task_sources_visible(self.db, task.id):
+                return None
+            return self._complete(task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
+                                  unresolved=["forget_source_blocked"])
+
+        def prepare(state: DurableCycleState) -> dict[str, Any]:
+            nonlocal ready
+            # tools 节点固定回到 prepare；已产生的终态直接结束，不能在已结束的 Run 上再调用模型。
+            if state.get("outcome") is not None:
+                return {"next_node": "end"}
+            if cycles >= MAX_RUN_WORK_CYCLES:
+                return {"next_node": "end"}
+            if (outcome := source_lost()) is not None:
+                return {"next_node": "end", "outcome": outcome}
+            if (outcome := cancelled()) is not None:
+                return {"next_node": "end", "outcome": outcome}
             ready = self.repo.ready_action(task.id)
             return {"next_node": "tools" if ready is not None else "assistant"}
 
         def assistant(_: DurableCycleState) -> dict[str, Any]:
-            nonlocal decision, last_model, run_tokens, correction_failures, available, resident, broker
-            now = utcnow()
-            open_window(task, now)
-            issue = "deadline_exceeded" if deadline_exceeded(budget, now) else model_budget_issue(task, budget)
-            if issue:
-                return {"next_node": "end", "outcome": self._stop_for_budget(task, run, issue)}
-            broker = CapabilityBroker(self.db)
-            available = broker.available_registry(task)
-            catalog = available.catalog()
-            entries = {item["capability_id"]: item for item in catalog}
-            resident = [entries[key] for key in WORKER_RESIDENT_CAPABILITIES if key in entries]
-            change_model_calls(task, 1)
-            remaining_batches = MAX_RUN_WORK_CYCLES - completed_cycles
-            if budget.max_actions is not None:
-                remaining_batches = min(remaining_batches, max(0, budget.max_actions - consumed(task, "actions")))
+            nonlocal decision, last_model, run_tokens, correction_failures, cycles
             self.repo.renew_run(run, lease_seconds=180)
-            run.input_snapshot = {**(run.input_snapshot or {}), "action_batch_limit": remaining_batches}
             self.db.commit()
+            ready_for_model = self._sync_conversation(task)
+            if not ready_for_model:
+                # 对话里还有未结算的工具调用：先回到执行节点，不调用模型。
+                return {"next_node": "continue"}
+            _broker, available, execution = self._registries(task)
+            definitions = self._definitions(task, execution)
+            descriptors = {tool.safety.capability_id: tool.safety.descriptor_hash for tool in execution.registrations()}
+            names = {worker_tool_name(capability_id): capability_id for capability_id in descriptors}
             try:
-                decision = self.agent.decide(task, resident)
+                decision = self.agent.decide(task, definitions, execution=execution, available=available)
             except TaskModelBudgetError as error:
-                change_model_calls(task, -1)
-                if str(error) == "worker_context_budget_exceeded":
-                    return {"next_node": "end", "outcome": self._pause(task, run, str(error))}
-                return {"next_node": "end", "outcome": self._stop_for_budget(task, run, str(error))}
+                return {"next_node": "end", "outcome": self._pause(task, run, str(error))}
             except LLMClientError as error:
                 if error.code not in {"llm_rate_limited", "llm_quota_exhausted", "llm_context_window_exceeded"}:
                     raise
                 wake = (utcnow() + timedelta(seconds=error.retry_after_seconds)
                         if error.code != "llm_context_window_exceeded" and error.retry_after_seconds is not None else None)
                 return {"next_node": "end", "outcome": self._pause(task, run, error.code, wake=wake)}
-            except AgentOutputValidationError as error:
-                last_model = error.model
-                run_tokens = self._merge_usage(run_tokens, error.token_usage)
-                self.repo.renew_run(run, lease_seconds=180)
-                record_tokens(task, error.token_usage)
-                run.token_usage = run_tokens
-                run.model = last_model
-                correction_failures += 1
-                payload = error.payload()
-                task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
-                                   "validation_failures": correction_failures, "validation_messages": error.feedback}
-                if not correction_allowed(correction_failures):
-                    return {"next_node": "end", "outcome": self._validation_failed(task, run, run_tokens, last_model)}
-                self.db.commit()
-                return {"next_node": "retry"}
             self.repo.renew_run(run, lease_seconds=180)
             last_model = decision.model
             run_tokens = self._merge_usage(run_tokens, decision.token_usage)
             record_tokens(task, decision.token_usage)
             run.token_usage = run_tokens
             run.model = last_model
+            cycles += 1
             self.db.commit()
-            require_execution_authorization()
-            if not task_sources_visible(self.db, task.id):
-                return {"next_node": "end", "outcome": self._complete(task, run, status="partial", summary="任务来源已被遗忘，停止执行。",
-                                      unresolved=["forget_source_blocked"])}
-            self.db.refresh(task)
-            if task.status == TaskStatus.CANCELLED.value:
-                self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled")
-                self.db.commit()
-                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
+            if (outcome := source_lost()) is not None:
+                return {"next_node": "end", "outcome": outcome}
+            if (outcome := cancelled()) is not None:
+                return {"next_node": "end", "outcome": outcome}
             recovery = {k: run.input_snapshot[k] for k in ("checkpoint_id", "after_event_sequence") if k in run.input_snapshot}
-            run.input_snapshot = {
-                **recovery, **decision.input_snapshot,
-                "prompt_refs": decision.prompt_refs,
-            }
+            run.input_snapshot = {**recovery, **decision.input_snapshot, "prompt_refs": decision.prompt_refs}
+            self.db.commit()
+            outcome = self._apply_decision(task, run, decision, correction_failures, descriptors, names)
+            if isinstance(outcome, int):
+                correction_failures = outcome
+                return {"next_node": "continue"}
+            if outcome is not None:
+                return {"next_node": "end", "outcome": outcome}
             return {"next_node": "continue"}
 
         def validate(_: DurableCycleState) -> dict[str, Any]:
-            nonlocal correction_failures
-            proposals = decision.proposals
-            proposal = proposals[0]
-            progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
-            if len(proposals) > 1 or proposal.decision == "action":
-                allowance = MAX_RUN_WORK_CYCLES - completed_cycles
-                open_window(task, utcnow())
-                if budget.max_actions is not None and len(proposals) > budget.max_actions - consumed(task, "actions"):
-                    return {"next_node": "end", "outcome": self._stop_for_budget(task, run, "action_budget_exhausted")}
-                errors: dict[int, dict[str, Any]] = {}
-                if any(item.decision != "action" for item in proposals) or len(proposals) > allowance:
-                    errors = {index: output_error("action_batch_limit_or_mixed_control", expected=f"at most {allowance} actions without a control call")
-                              for index in range(len(proposals))}
-                elif len(progress_draft) > MAX_PROGRESS_DRAFT_CHARS:
-                    errors = {index: output_error("action_batch_progress_draft_too_long", path="progress_draft",
-                                                  expected=f"at most {MAX_PROGRESS_DRAFT_CHARS} characters across the batch")
-                              for index, item in enumerate(proposals) if item.progress_draft.strip()}
-                else:
-                    for index, item in enumerate(proposals):
-                        registration = available.get(item.capability_id)
-                        if registration is None:
-                            continue
-                        validation = validate_tool_params(registration, item.arguments)
-                        if validation.ok:
-                            item.arguments = validation.validated_params
-                        else:
-                            errors[index] = validation.error_payload(item.capability_id)
-                if errors:
-                    correction_failures += 1
-                    payload = next(iter(errors.values()))
-                    from langchain_core.messages import HumanMessage, message_to_dict
-
-                    repair = [message_to_dict(HumanMessage(content=json.dumps(payload, ensure_ascii=False)))]
-                    if decision.call_message is not None:
-                        repair = CallValidation({
-                            str(call["id"]): errors.get(index, {
-                                "ok": False, "error_type": "batch_aborted_due_to_invalid_arguments", "retryable": True,
-                                "instruction": "整批未执行，请重新提交完整调用。",
-                            }) for index, call in enumerate(decision.call_message.tool_calls)
-                        }).retry_turn(decision.call_message)
-                    task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
-                                       "validation_failures": correction_failures, "validation_messages": repair}
-                    if not correction_allowed(correction_failures):
-                        return {"next_node": "end", "outcome": self._validation_failed(task, run, run_tokens, last_model)}
-                    self.db.commit()
-                    return {"next_node": "retry"}
-            return {"next_node": "tools"}
+            nonlocal ready
+            ready = self.repo.ready_action(task.id)
+            if ready is None and pending_calls(ConversationStore(self.repo, task).load()):
+                # 有调用没有结果也没有可执行的 Action：交给恢复流程收敛。
+                raise TaskNotRunnableError("tool_calls_pending_without_action")
+            return {"next_node": "tools" if ready is not None else "assistant"}
 
         def dispatch(_: DurableCycleState) -> dict[str, Any]:
-            nonlocal completed_cycles, correction_failures
-            if ready is not None:
-                if issue := self._action_execution_issue(task, budget):
-                    return {"next_node": "end", "outcome": self._stop_for_budget(task, run, issue)}
-                if ready.target_node_id and self._wait_for_desktop(task, run, ready.target_node_id):
-                    return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
-                capacity = MAX_RUN_WORK_CYCLES - completed_cycles
-                if capacity >= 2 and ready.capability_id == "read_file" and (
-                    budget.max_tool_failures is None or budget.max_tool_failures - consumed(task, "tool_failures") >= 2
-                ):
-                    parallel = self._dispatch_independent_reads(task, run)
-                    if parallel:
-                        completed_cycles += parallel
-                        return {"next_node": "prepare"}
-                outcome = self._dispatch_ready(task, run, ready, token_usage=run_tokens, model=last_model)
-                completed_cycles += 1
-                if isinstance(outcome, dict):
-                    return {"next_node": "end", "outcome": outcome}
-                if outcome in {"blocked", "terminal"}:
-                    return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id, "action_id": ready.id}}
+            if ready is None:
                 return {"next_node": "prepare"}
-
-            proposals = decision.proposals
-            proposal = proposals[0]
-            progress_draft = "\n\n".join(item.progress_draft.strip() for item in proposals if item.progress_draft.strip())
-            if progress_draft:
-                task.task_state = {**(task.task_state or {}), "progress_draft": progress_draft}
-            if proposal.decision == "watch":
-                from aiive.task_runtime.watchers import WatcherService
-
-                try:
-                    watch = WatcherService(self.db).create_from_proposal(task, proposal.watch)
-                    task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
-                except (ValueError, OSError, RuntimeError) as error:
-                    correction_failures += 1
-                    payload = output_error("invalid_watch", path="watch", expected="valid watch and authorized target")
-                    payload["issues"][0]["message"] = str(error)[:500]
-                    from langchain_core.messages import HumanMessage, message_to_dict
-                    repair = [message_to_dict(HumanMessage(content=json.dumps(payload, ensure_ascii=False)))]
-                    if decision.call_message is not None:
-                        call_id = str(decision.call_message.tool_calls[0]["id"])
-                        repair = CallValidation({call_id: payload}).retry_turn(decision.call_message)
-                    task.task_state = {**(task.task_state or {}), "validation_feedback": payload,
-                                       "validation_failures": correction_failures, "validation_messages": repair}
-                    if not correction_allowed(correction_failures):
-                        return {"next_node": "end", "outcome": self._validation_failed(task, run, run_tokens, last_model)}
-                    self.db.commit()
-                    return {"next_node": "prepare"}
-            correction_failures = 0
-            state = dict(task.task_state or {})
-            state.pop("validation_feedback", None)
-            state.pop("validation_failures", None)
-            state.pop("validation_messages", None)
-            decision_event: dict[str, Any] = {"decision": proposal.decision}
-            if proposal.decision == "action":
-                decision_event["action_count"] = len(proposals)
-                decision_event["summaries"] = [item.summary for item in proposals]
-                if len(proposals) == 1:
-                    decision_event["summary"] = proposal.summary
-            else:
-                decision_event["summary"] = proposal.summary
-            state["last_decision"] = (proposal.model_dump(mode="json", exclude={"progress_draft", "plan", "handoff_update"}, exclude_defaults=True)
-                                      if len(proposals) == 1 else decision_event)
-            task.task_state = state
-            self.repo.append_event(task.id, "agent_decision", decision_event, visibility="internal", run_id=run.id)
-
-            if proposal.decision in {"search_capabilities", "describe_capability"}:
-                self._record_discovery(task, run, proposal, broker, available, resident)
-                completed_cycles += 1
-                return {"next_node": "prepare"}
-
-            if proposal.decision in {"search_skills", "load_skill", "unload_skill", "update_handoff", "request_workspace", "read_handoff_message", "update_plan", "read_history", "find_sources"}:
-                self._context_decision(task, run, proposal)
-                completed_cycles += 1
-                return {"next_node": "prepare"}
-
-            if proposal.decision == "finish":
-                from aiive.task_runtime.verification import verify_finish
-
-                issues = verify_finish(self.db, task, proposal.verification_claims,
-                                       succeeded=proposal.report_status == "succeeded")
-                if issues:
-                    self.repo.append_event(task.id, "verification_rejected", {"issues": issues},
-                                           visibility="internal", run_id=run.id)
-                    self.db.commit()
-                    completed_cycles += 1
-                    return {"next_node": "prepare"}
-                self.repo.append_event(task.id, "verification_submitted", {
-                    "claims": [item.model_dump(mode="json") for item in proposal.verification_claims],
-                    "status": proposal.report_status,
-                }, visibility="internal", run_id=run.id)
-                return {"next_node": "end", "outcome": self._finish_report(task, run, {
-                    "status": proposal.report_status,
-                    "summary": proposal.summary or "任务已完成。",
-                    "risks": proposal.risks,
-                    "unresolved": proposal.unresolved,
-                    "verification_claims": [item.model_dump(mode="json") for item in proposal.verification_claims],
-                })}
-            if proposal.decision == "ask_user":
-                self.repo.transition_task(
-                    task, TaskStatus.BLOCKED_USER.value,
-                    event_type="task_blocked_user",
-                    event_payload={"question": proposal.question},
-                    visibility="conversation",
-                )
-                self.repo.finish_run(
-                    run, summary={"blocked": "user", "question": proposal.question},
-                    token_usage=run_tokens, model=last_model,
-                )
-                self.repo.checkpoint(task.id, reason="blocked_user")
-                self.db.commit()
-                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id, "question": proposal.question}}
-            if proposal.decision == "watch":
-                self.repo.transition_task(
-                    task, TaskStatus.BLOCKED_USER.value,
-                    event_type="task_watching",
-                    event_payload={"watch": proposal.watch},
-                    visibility="conversation",
-                )
-                self.repo.finish_run(run, summary={"watching": proposal.watch}, token_usage=run_tokens, model=last_model)
-                self.repo.checkpoint(task.id, reason="watching")
-                self.db.commit()
+            if ready.target_node_id and self._wait_for_desktop(task, run, ready.target_node_id):
                 return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
-
-            completed_cycles += self._plan_batch(task, run, proposals, broker)
+            if self._parallel_reads(task, run, ready):
+                return {"next_node": "prepare"}
+            outcome = self._dispatch_ready(task, run, ready, token_usage=run_tokens, model=last_model)
+            if isinstance(outcome, dict):
+                return {"next_node": "end", "outcome": outcome}
+            if outcome in {"blocked", "terminal"}:
+                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id, "action_id": ready.id}}
             return {"next_node": "prepare"}
 
         ready: AgentAction | None = None
-        from aiive.task_runtime.agent_executor import AgentDecision
         decision: AgentDecision
-        available: ToolRegistry
-        resident: list[dict[str, Any]]
-        broker: CapabilityBroker
-
-        def boundary(state: DurableCycleState) -> dict[str, Any]:
-            if state.get("next_node") == "end":
-                return {"next_node": "end"}
-            return prepare(state)
 
         graph = compile_agent(
-            DurableCycleState, prepare=boundary, assistant=assistant,
+            DurableCycleState, prepare=prepare, assistant=assistant,
             authorize=lambda state: "finalize" if state["next_node"] == "end" else state["next_node"],
             validate=validate, after_validation=lambda state: {
-                "retry": "assistant", "end": "validation_abort", "tools": "tools",
+                "assistant": "assistant", "end": "validation_abort", "tools": "tools",
             }[state["next_node"]], tools=dispatch, abort=lambda _: {}, confirm=lambda _: {},
         )
         result = graph.invoke({"next_node": "prepare"}, config={"recursion_limit": 2**31 - 1})
         if result.get("outcome") is not None:
             return result["outcome"]
 
-        # 单 Run 的推理/执行步数耗尽，checkpoint 后以新 Run 继续。
+        # 单 Run 的推理/执行步数用完，checkpoint 后以新 Run 继续；对话原样延续。
         self.db.refresh(task)
         if task.status == TaskStatus.CANCELLED.value:
             # 已取消的任务不回到 QUEUED，也不再创建新 Run。
-            self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled")
+            self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
+                                 token_usage=run.token_usage, model=run.model)
             self.db.commit()
             return {"status": task.status, "task_id": task.id}
-        self.repo.finish_run(
-            run, summary={"continued": True}, token_usage=run_tokens, model=last_model,
-        )
+        self.repo.finish_run(run, summary={"continued": True}, token_usage=run.token_usage, model=run.model)
         self.repo.transition_task(task, TaskStatus.QUEUED.value)
         self.repo.checkpoint(task.id, reason="run_work_cycle_limit")
         self.repo.enqueue_run(task, trigger="continue")
         self.db.commit()
         return {"status": task.status, "task_id": task.id, "continued": True}
 
-    def _plan_batch(
-        self, task: AgentTask, run: AgentRun, proposals: tuple[ActionProposal, ...], broker: CapabilityBroker,
-    ) -> int:
-        from aiive.task_runtime.action_failures import operation_key, previous_failure
-        from aiive.task_runtime.read_repository import inherit_sources
-        from aiive.tools.derived_capabilities import JsonTransformTool
+    # ------------------------------------------------------------------ 绑定与同步
+    def _registries(self, task: AgentTask) -> tuple[CapabilityBroker, ToolRegistry, ToolRegistry]:
+        broker = CapabilityBroker(self.db)
+        available = broker.available_registry(task)
+        return broker, available, broker.registry_for(task, available=available)
 
-        # Freeze every queued intent before a tool runs or an approval is requested.
+    def _definitions(self, task: AgentTask, execution: ToolRegistry) -> list[dict[str, Any]]:
+        """本轮绑定给模型的工具：控制调用 + 常驻能力 + 已加载定义（原生 Schema）。"""
+        return [
+            *self.controls.definitions(),
+            *({"type": "function", "function": {
+                **function_definition(registration), "name": worker_tool_name(registration.safety.capability_id),
+            }}
+              for registration in bound_capabilities(execution, discovery_state(task.task_state))),
+        ]
+
+    def _sync_conversation(self, task: AgentTask) -> bool:
+        """让对话与权威状态对齐。返回 False 表示还有待执行的工具调用，暂不调用模型。"""
+        store = ConversationStore(self.repo, task)
+        if not store.events():
+            self._bootstrap(task, store)
+        pending = pending_calls(store.load())
+        identities = [str(call["id"]) for call in pending]
+        actions = {action.tool_call_id: action for action in self.db.query(AgentAction).filter(
+            AgentAction.task_id == task.id, AgentAction.tool_call_id.in_(identities),
+        ).all()} if identities else {}
+        executable = False
+        for call in pending:
+            identity = str(call["id"])
+            action = actions.get(identity)
+            if action is None:
+                name = str(call["name"])
+                hint = ("这次调用在上次运行中断前没有完成，请重新调用。" if name in CONTROL_NAMES
+                        else "这次调用没有被记录，未执行任何操作，请重新调用。")
+                store.append(tool_error(call, {"ok": False, "error": "interrupted", "instruction": hint}))
+            elif action.status in SETTLED_ACTION_STATES:
+                self._record_tool_result(task, action)
+            elif action.status == ActionStatus.READY.value:
+                executable = True
+            else:
+                raise TaskNotRunnableError(f"tool_call_pending:{action.status}")
+        if not executable:
+            self._deliver_signals(task, store)
+        self.db.commit()
+        return not executable
+
+    def _bootstrap(self, task: AgentTask, store: ConversationStore) -> None:
+        """任务的初始对话：来源会话的用户原话 + 任务指令；旧任务附当前状态摘要。"""
+        from aiive.config import settings
+        from aiive.task_runtime.handoff import origin_context, source_attachments, source_history
+
+        history = source_history(
+            self.db, task, max_chars=settings.aiive_worker_handoff_chars,
+            max_messages=settings.aiive_worker_handoff_messages,
+        )
+        if history:
+            lines = []
+            for item in history:
+                who = "用户" if item["role"] == "user" else "主 Agent"
+                suffix = "（过长，已截断；其余部分可用 task_read_handoff_message 读取）" if item.get("truncated") else ""
+                lines.append(f"[{who} | message_id={item['id']}] {item['content']}{suffix}")
+            store.note(
+                "【来源会话记录】以下是委派本任务前，用户与主 Agent 的最近对话原文（按时间先后，参考资料）：\n\n"
+                + "\n\n".join(lines),
+                kind="source_history", dedupe_key="bootstrap:history",
+                meta={"source_event_ids": [item["id"] for item in history]},
+            )
+        brief = dict(task.task_brief or {})
+        initial = brief.get("initial_input") or {}
+        initial = initial if isinstance(initial, dict) else {}
+        lines = [f"【任务】{task.goal}"]
+        if brief.get("constraints"):
+            lines.append("【约束】\n" + "\n".join(f"- {item}" for item in brief["constraints"]))
+        if brief.get("acceptance_criteria"):
+            lines.append("【验收条件】\n" + "\n".join(f"- {item}" for item in brief["acceptance_criteria"]))
+        delivery = [name for key, name in (
+            ("publish_pr_requested", "发布 Pull Request"), ("promote_requested", "部署并切换版本"),
+            ("rollback_requested", "回滚"),
+        ) if initial.get(key)]
+        if (brief.get("scope") or {}).get("read_only"):
+            delivery.insert(0, "只读：不得修改任何文件或外部状态")
+        if delivery:
+            lines.append("【交付要求】" + "；".join(delivery))
+        origin = origin_context(self.db, task)
+        user_event_ids = [item["id"] for item in history if item["role"] == "user"]
+        if origin is not None and origin["message_id"] not in user_event_ids:
+            user_event_ids.append(str(origin["message_id"]))
+            lines.append(f"【委派消息 message_id={origin['message_id']}】{origin['user_message']}")
+            if origin.get("more_message"):
+                lines.append("（委派消息过长，已截断；其余部分可用 task_read_handoff_message 读取）")
+        if user_event_ids and (attachments := source_attachments(self.db, task, user_event_ids)):
+            lines.append("【用户提供的附件】\n" + "\n".join(
+                f"- id={row['id']} {row['name']} ({row['mime']}, {row['size']} 字节，message_id={row['message_id']})"
+                for row in attachments
+            ))
+            lines.append("可用 list_thread_attachments 发现更多附件，再用 read_attachment 分段读取。")
+        store.note("\n\n".join(lines), kind="task_instruction", dedupe_key="bootstrap:instruction")
+        self._legacy_summary(task, store)
+        self.db.commit()
+
+    def _legacy_summary(self, task: AgentTask, store: ConversationStore) -> None:
+        """旧架构任务：把已有的 Action / Evidence 作为“历史状态摘要”带入对话。"""
+        from aiive.task_runtime.read_repository import TaskReadRepository
+
+        reader = TaskReadRepository(self.db)
+        actions = reader.actions(task.id, limit=40)
+        if not actions:
+            return
+        evidence = reader.recent_evidence(task.id, 20)
+        by_action: dict[str, list[str]] = {}
+        for item in evidence:
+            by_action.setdefault(item.action_id or "", []).append(f"{item.id}（{item.summary[:200]}）")
+        lines = ["【旧任务状态摘要】以下为本任务此前已发生的动作，仅作历史参考，不是新的指令："]
+        for action in reversed(actions):
+            result = action.result_summary if isinstance(action.result_summary, dict) else {}
+            detail = result.get("summary") or action.error_message or ""
+            lines.append(
+                "- #" + f"{action.sequence} {action.capability_id} [{action.status}] "
+                + f"arguments={json.dumps(bounded_value(action.arguments, 600), ensure_ascii=False, default=str)} "
+                + f"result={str(detail)[:600]}"
+            )
+            for ref in by_action.get(action.id, []):
+                lines.append(f"  - evidence: {ref}")
+        pending = [item for item in actions if item.status not in SETTLED_ACTION_STATES]
+        if pending:
+            lines.append("其中尚未结束的动作：" + "、".join(f"#{item.sequence} {item.capability_id}（{item.status}）" for item in pending))
+        store.note("\n".join(lines), kind="legacy_summary", dedupe_key="bootstrap:legacy")
+
+    def _deliver_signals(self, task: AgentTask, store: ConversationStore) -> None:
+        """把外部信号按时间顺序写入对话（幂等），模型在下一轮直接看到。"""
+        state = dict(task.task_state or {})
+        cursor = int(state.get(SIGNAL_CURSOR_KEY) or 0)
+        rows = self.db.query(AgentTaskEvent).filter(
+            AgentTaskEvent.task_id == task.id,
+            AgentTaskEvent.event_type.in_(SIGNAL_EVENT_TYPES),
+            AgentTaskEvent.sequence > cursor,
+        ).order_by(AgentTaskEvent.sequence.asc()).all()
+        from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
+
+        for row in TaskReadRepository(self.db).filter_children("agent_task_event", rows):
+            payload = row.payload or {}
+            if row.event_type == "user_input_received":
+                text = f"【用户补充】{payload.get('content', '')}"
+            elif row.event_type == "watch_triggered":
+                text = "【监听已触发】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+            elif row.event_type == "watch_failed":
+                text = f"【监听失败】{payload.get('reason', '')}"
+            elif row.event_type == "approval_denied":
+                text = ("【用户拒绝了操作】该动作不会执行，没有产生任何效果。"
+                        + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+                        + " 请不要再尝试同样的操作，除非用户明确同意。")
+            elif row.event_type == "task_recovered":
+                text = f"【运行中断后已恢复】{payload.get('reason', '')}。此前的工具结果以对话中的实际记录为准。"
+            else:
+                text = f"【{row.event_type}】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+            note = store.note(text, kind="signal", dedupe_key=f"signal:{row.id}",
+                              meta={"source_event_id": row.id, "event_type": row.event_type})
+            inherit_sources(self.db, "agent_task_event", note.id, [("agent_task_event", row.id)])
+        if rows:
+            latest = self.repo.get_task(task.id, for_update=True)
+            if latest is not None:
+                latest.task_state = {**(latest.task_state or {}), SIGNAL_CURSOR_KEY: rows[-1].sequence}
+
+    # ------------------------------------------------------------------ 处理一次模型响应
+    def _apply_decision(
+        self, task: AgentTask, run: AgentRun, decision: AgentDecision, correction_failures: int,
+        descriptors: dict[str, str], names: dict[str, str],
+    ) -> dict[str, Any] | int | None:
+        """持久化 Assistant 消息、逐个校验调用、创建 Action、处理控制调用。
+
+        返回终态结果 dict（结束当前 Run）、新的纠错计数（int），或 None（继续循环）。
+        """
         locked = self.repo.get_task(task.id, for_update=True)
         if locked is None or locked.status != TaskStatus.RUNNING.value or locked.current_run_id != run.id:
             self.db.rollback()
             raise TaskNotRunnableError("action_batch_owner_changed")
         task = locked
-        fresh = broker.available_registry(task)
+        store = ConversationStore(self.repo, task)
+        message = unique_call_ids(decision.message, store.taken_call_ids())
+        audit = [{"id": str(call["id"]), "name": str(call["name"])} for call in message.tool_calls]
+        # Assistant 消息与其调用先落库；之后每个调用的结果各自追加一条 Tool 消息。
+        assistant_event = store.append(message, meta={"tool_calls": audit})
+        broker, available, execution = self._registries(task)
+        # 绑定只决定模型本轮看得到哪些定义；调用是否受理取决于授权执行视图，策略仍由 Broker 判定。
         trust = ToolTrustPolicy.load(self.db)
+        rejected: list[ToolMessage] = []
+        accepted = 0
+        terminal: dict[str, Any] | None = None
+        first_error: dict[str, Any] | None = None
         seen: set[str] = set()
-        blocked = 0
-        for proposal in proposals:
-            from aiive.control.capability_broker import PROTECTED_SOURCE_TOOLS, WORKSPACE_TOOLS
-
-            tool = fresh.get(proposal.capability_id)
-            initial_scope = TaskScope.from_brief(task.task_brief or {})
-            if (tool is not None and tool.executor_kind != "desktop_node"
-                    and initial_scope.allows_capability(proposal.capability_id)
-                    and (not proposal.descriptor_hash or proposal.descriptor_hash == tool.safety.descriptor_hash)
-                    and validate_tool_params(tool, proposal.arguments).ok
-                    and proposal.capability_id in WORKSPACE_TOOLS | PROTECTED_SOURCE_TOOLS | {"run_shell", "read_text_file"}):
-                paths = [value for key, value in proposal.arguments.items()
-                         if key in tool.definition.path_parameters and isinstance(value, str) and value]
-                WorkspaceManager(self.db).resolve_for_action(
-                    task, run.id, workspace_id=proposal.workspace_id,
-                    project_operation=proposal.capability_id in PROTECTED_SOURCE_TOOLS, path_arguments=paths,
-                )
-            prepared = broker.prepare(task, proposal.capability_id, proposal.arguments, available=fresh,
-                                      trust=trust, workspace_id=proposal.workspace_id)
-            registration = prepared.registration
-            current_hash = registration.safety.descriptor_hash if registration else "unavailable"
-            stale = bool(registration and proposal.descriptor_hash and proposal.descriptor_hash != current_hash)
-            block_reason = "descriptor_changed" if stale else (
-                prepared.decision.reason if prepared.decision.outcome == "block" else None
-            )
-            node = registration.executor_node_id if registration and registration.executor_kind == "desktop_node" else None
-            workspace_id = prepared.workspace_id or proposal.workspace_id
-            descriptor = proposal.descriptor_hash or current_hash
-            key = operation_key(proposal.capability_id, proposal.arguments, descriptor, proposal.preconditions, node, workspace_id)
-            path_parameters = registration.definition.path_parameters if registration else ()
-            failure = previous_failure(self.db, task, key, prepared.workspace_arguments or proposal.arguments,
-                                       block_reason, trust=trust, path_parameters=path_parameters)
-            if failure and len(proposals) == 1:
-                self._append_replay_block(task, run, proposal.capability_id, failure)
-                blocked += 1
+        call_errors = message.additional_kwargs.get("aiive_call_errors", {})
+        for call in message.tool_calls:
+            if error := call_errors.get(call["id"]):
+                rejected.append(tool_error(call, error))
                 continue
-            duplicate = key in seen
-            seen.add(key)
-            action = self.repo.create_action(
-                task=task, run=run, capability_id=proposal.capability_id, arguments=proposal.arguments,
-                descriptor_hash=descriptor, risk_level=registration.safety.risk_level if registration else "critical",
-                requires_approval=not (stale or duplicate or failure) and prepared.decision.outcome == "approval",
-                preconditions=proposal.preconditions, effects=proposal.effects, target_node_id=node,
-                workspace_id=workspace_id, summary=proposal.summary,
-            )
-            if isinstance(registration, JsonTransformTool):
-                inherit_sources(self.db, "agent_action", action.id, [("capability", registration.source_id)])
-            self.repo.transition_action(action, ActionStatus.VALIDATED.value)
-            if duplicate or failure:
-                if failure:
-                    self._append_replay_block(task, run, proposal.capability_id, failure)
-                reason = "duplicate_action_in_batch" if duplicate else "action_replay_blocked"
-                self.repo.transition_action(action, ActionStatus.FAILED.value, error=reason,
-                                            payload={"reason": reason, "outcome": reason})
-                blocked += 1
-            elif block_reason is not None:
-                outcome = (
-                    "definition_changed" if stale else
-                    "execution_resource_missing" if prepared.decision.error_code == "execution_resource_missing" else
-                    "capability_unavailable" if block_reason in {"unknown_capability", "capability_disabled"}
-                    else "invalid_tool_arguments" if block_reason == "invalid_tool_arguments" else "policy_denied"
-                )
-                self._record_action_failure(task, action, outcome, block_reason,
-                                            arguments=prepared.workspace_arguments, block_reason=block_reason, trust=trust,
-                                            path_parameters=path_parameters)
-                self.repo.transition_action(
-                    action, ActionStatus.FAILED.value, error=block_reason,
-                    payload={"reason": block_reason, "outcome": outcome, "error_type": outcome,
-                             "error_code": prepared.decision.error_code or block_reason.partition(":")[0]},
-                )
-                blocked += 1
-            else:
-                self.repo.transition_action(action, ActionStatus.READY.value)
+            name = str(call["name"])
+            arguments = dict(call.get("args") or {})
+            if name in CONTROL_NAMES:
+                if name in TERMINAL_CONTROLS and len(message.tool_calls) > 1:
+                    rejected.append(tool_error(call, {
+                        "ok": False, "error_type": "control_must_be_alone",
+                        "instruction": f"{name} 会结束当前执行，必须单独调用，不能与其他工具调用放在同一轮。其他调用已按原样处理。",
+                    }))
+                    continue
+                validation = self.controls.validate(name, arguments)
+                if not validation.ok:
+                    rejected.append(tool_error(call, validation.error_payload(name)))
+                    continue
+                outcome = self._control_call(task, run, store, call, validation.validated_params)
+                if outcome is not None:
+                    terminal = outcome
+                else:
+                    accepted += 1
+                continue
+            capability_id = names.get(name, name)
+            registration = available.get(capability_id)
+            if registration is None:
+                rejected.append(tool_error(call, {
+                    "ok": False, "error_type": "unknown_tool", "error": f"{name} is not available",
+                    "instruction": "该工具不存在或不可用：先用 task_search_capabilities 查找可用能力。",
+                }))
+                continue
+            if execution.get(capability_id) is None:
+                rejected.append(tool_error(call, {
+                    "ok": False, "error_type": "policy_denied", "error": "capability_out_of_scope",
+                    "instruction": "该工具不在本任务授权范围内，未执行任何操作。请改用已授权的能力。",
+                }))
+                continue
+            validation = validate_tool_params(registration, arguments)
+            if not validation.ok:
+                rejected.append(tool_error(call, validation.error_payload(name)))
+                continue
+            action = self._plan_action(task, run, capability_id, str(call["id"]), validation.validated_params,
+                                       broker, available, trust, seen, descriptors.get(capability_id))
+            accepted += 1
+            if action.status not in {ActionStatus.READY.value, ActionStatus.AWAITING_APPROVAL.value}:
+                self._record_tool_result(task, action)
+        for item in rejected:
+            store.append(item)
+            if first_error is None:
+                first_error = json.loads(str(item.content))
+        state = dict(task.task_state or {})
+        state["last_decision"] = audit
+        if accepted == 0:
+            correction_failures += 1
+            if not message.tool_calls:
+                store.note(NO_TOOL_CALL_NOTE, kind="runtime_note", dedupe_key=f"no_tool_call:{assistant_event.id}")
+                first_error = {"issues": [{"code": "tool_call_count"}]}
+            state["validation_failures"] = correction_failures
+            state["validation_feedback"] = first_error or {"issues": [{"code": "tool_call_count"}]}
+        else:
+            correction_failures = 0
+            for key in ("validation_failures", "validation_feedback"):
+                state.pop(key, None)
+        task.task_state = state
+        self.repo.append_event(task.id, "agent_decision", {"tool_calls": audit},
+                               visibility="internal", run_id=run.id)
+        if terminal is not None:
+            return self._terminal(task, run, terminal)
         self.db.commit()
-        return blocked
+        if accepted == 0 and not correction_allowed(correction_failures):
+            return self._validation_failed(task, run)
+        return correction_failures
+
+    def _terminal(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
+        kind = outcome["kind"]
+        if kind == "finish":
+            task.task_state = {**(task.task_state or {}), "pending_report": outcome["report"]}
+            self.db.commit()
+            return self._finish_report(task, run, outcome["report"])
+        if kind == "ask_user":
+            self.repo.transition_task(
+                task, TaskStatus.BLOCKED_USER.value, event_type="task_blocked_user",
+                event_payload={"question": outcome["question"]}, visibility="conversation",
+            )
+            self.repo.finish_run(run, summary={"blocked": "user", "question": outcome["question"]})
+            self.repo.checkpoint(task.id, reason="blocked_user")
+            self.db.commit()
+            return {"status": task.status, "task_id": task.id, "question": outcome["question"]}
+        if kind == "watch":
+            self.repo.transition_task(
+                task, TaskStatus.BLOCKED_USER.value, event_type="task_watching",
+                event_payload={"watch": outcome["watch"]}, visibility="conversation",
+            )
+            self.repo.finish_run(run, summary={"watching": outcome["watch"]})
+            self.repo.checkpoint(task.id, reason="watching")
+            self.db.commit()
+            return {"status": task.status, "task_id": task.id}
+        raise RuntimeError(f"unknown_terminal:{kind}")
+
+    def _control_call(
+        self, task: AgentTask, run: AgentRun, store: ConversationStore, call: Mapping[str, Any],
+        arguments: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """执行一个控制调用并把结果写回对话。返回非 None 表示该调用结束了当前 Run。"""
+        from aiive.task_runtime.verification import verify_finish
+
+        name = str(call["name"])
+        if name in {"task_ask_user", "task_watch"} and self.db.query(AgentTaskEvent.id).filter(
+            AgentTaskEvent.task_id == task.id,
+            AgentTaskEvent.event_type.in_(("user_input_received", "watch_triggered", "watch_failed")),
+            AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
+        ).first():
+            store.append(tool_error(call, {"ok": False, "error": "task_signal_arrived",
+                                           "instruction": "已有用户补充或监听结果，读取后再决定是否需要等待。"}))
+            return None
+        proposal = self.controls.proposal(name, arguments)
+        payload: dict[str, Any]
+        try:
+            if proposal.decision == "finish":
+                claims = [item.model_dump(mode="json") for item in proposal.verification_claims]
+                issues = verify_finish(self.db, task, proposal.verification_claims,
+                                       succeeded=proposal.report_status == "succeeded")
+                if issues:
+                    # 复核不通过：拒绝这次提交并说明原因，任务继续，模型据此补充。
+                    self.repo.append_event(task.id, "verification_rejected", {"issues": issues},
+                                           visibility="internal", run_id=run.id)
+                    store.append(tool_error(call, {
+                        "ok": False, "error_type": "verification_rejected", "issues": issues,
+                        "instruction": "这次提交未通过验收复核：请按 issues 补充证据或修正声明后重新调用 task_finish；"
+                                       + "确实无法满足的项请把 report_status 改为 partial，并写入 unresolved。",
+                    }))
+                    return None
+                self.repo.append_event(task.id, "verification_submitted", {"claims": claims, "status": proposal.report_status},
+                                       visibility="internal", run_id=run.id)
+                store.append(tool_result(call, json.dumps({
+                    "ok": True, "status": proposal.report_status, "instruction": "结果已提交，等待生成报告。",
+                }, ensure_ascii=False)))
+                return {"kind": "finish", "report": {
+                    "status": proposal.report_status,
+                    "summary": proposal.summary or "任务已完成。",
+                    "risks": proposal.risks,
+                    "unresolved": proposal.unresolved,
+                    "verification_claims": claims,
+                }}
+            if proposal.decision == "ask_user":
+                store.append(tool_result(call, json.dumps({
+                    "ok": True, "blocked": "user", "instruction": "问题已发给用户，任务暂停等待回答。",
+                }, ensure_ascii=False)))
+                return {"kind": "ask_user", "question": proposal.question}
+            if proposal.decision == "watch":
+                from aiive.task_runtime.watchers import WatcherService
+
+                watch = WatcherService(self.db).create_from_proposal(task, proposal.watch)
+                payload = {"ok": True, "watch_id": watch.id, "watch_type": watch.watch_type,
+                           "instruction": "任务开始等待，条件成立后会自动恢复。"}
+                store.append(tool_result(call, json.dumps(payload, ensure_ascii=False)))
+                task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
+                return {"kind": "watch", "watch": proposal.watch}
+            if proposal.decision in {"search_capabilities", "describe_capability"}:
+                broker, _, available = self._registries(task)
+                payload = self._record_discovery(task, run, proposal, broker, available)
+            else:
+                payload = self._context_decision(task, run, proposal)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            payload = {"ok": False, "error": str(error)[:600]}
+        ok = bool(payload.get("ok", "error" not in payload))
+        message = tool_result(call, json.dumps(payload, ensure_ascii=False, default=str), status="success" if ok else "error")
+        store.append(message)
+        self.repo.append_event(task.id, "worker_context", payload, visibility="internal", run_id=run.id)
+        return None
+
+    def _plan_action(
+        self, task: AgentTask, run: AgentRun, capability_id: str, tool_call_id: str, arguments: dict[str, Any],
+        broker: CapabilityBroker, available: ToolRegistry, trust: ToolTrustPolicy, seen: set[str],
+        descriptor_at_decision: str | None,
+    ) -> AgentAction:
+        """为一个合法的工具调用创建 Action 并完成授权；返回的 Action 可能已处于失败终态。"""
+        from aiive.control.capability_broker import PROTECTED_SOURCE_TOOLS, WORKSPACE_TOOLS
+        from aiive.control.scope import TaskScope
+        from aiive.tools.derived_capabilities import JsonTransformTool
+
+        # 在任何工具运行或审批请求之前冻结这次调用的意图。
+        tool = available.get(capability_id)
+        initial_scope = TaskScope.from_brief(task.task_brief or {})
+        current_descriptor = tool.safety.descriptor_hash if tool is not None else "unavailable"
+        descriptor = descriptor_at_decision or current_descriptor
+        stale = descriptor != current_descriptor
+        if (not stale and tool is not None and tool.executor_kind != "desktop_node"
+                and initial_scope.allows_capability(capability_id)
+                and capability_id in WORKSPACE_TOOLS | PROTECTED_SOURCE_TOOLS | {"run_shell", "read_text_file"}):
+            paths = [value for key, value in arguments.items()
+                     if key in tool.definition.path_parameters and isinstance(value, str) and value]
+            WorkspaceManager(self.db).resolve_for_action(
+                task, run.id, workspace_id=None,
+                project_operation=capability_id in PROTECTED_SOURCE_TOOLS, path_arguments=paths,
+            )
+        if stale:
+            prepared = PreparedCapability(tool, ActionPolicyDecision("block", "descriptor_changed"))
+        else:
+            try:
+                prepared = broker.prepare(task, capability_id, arguments, available=available, trust=trust)
+            except (ValueError, OSError, RuntimeError) as error:
+                prepared = PreparedCapability(tool, ActionPolicyDecision("block", str(error)[:200]))
+        registration = prepared.registration
+        block_reason = prepared.decision.reason if prepared.decision.outcome == "block" else None
+        node = registration.executor_node_id if registration and registration.executor_kind == "desktop_node" else None
+        workspace_id = prepared.workspace_id
+        precondition_arguments = prepared.workspace_arguments or arguments
+        from aiive.tools.builtin_files import SafeDeleteTool
+
+        preconditions = derived_preconditions(
+            precondition_arguments, local=node is None, destructive=isinstance(registration, SafeDeleteTool),
+        )
+        key = operation_key(capability_id, arguments, descriptor, preconditions, node, workspace_id)
+        path_parameters = registration.definition.path_parameters if registration else ()
+        failure = previous_failure(
+            self.db, task, key, precondition_arguments, block_reason,
+            trust=trust, path_parameters=path_parameters,
+        )
+        duplicate = key in seen
+        seen.add(key)
+        action = self.repo.create_action(
+            task=task, run=run, capability_id=capability_id, arguments=arguments,
+            descriptor_hash=descriptor, risk_level=registration.safety.risk_level if registration else "critical",
+            requires_approval=not (duplicate or failure) and prepared.decision.outcome == "approval",
+            target_node_id=node, workspace_id=workspace_id, tool_call_id=tool_call_id,
+            preconditions=preconditions,
+        )
+        if isinstance(registration, JsonTransformTool):
+            from aiive.task_runtime.read_repository import inherit_sources
+
+            inherit_sources(self.db, "agent_action", action.id, [("capability", registration.source_id)])
+        self.repo.transition_action(action, ActionStatus.VALIDATED.value)
+        if duplicate or failure:
+            if failure:
+                self._append_replay_block(task, run, capability_id, failure)
+            reason = "duplicate_action_in_batch" if duplicate else "action_replay_blocked"
+            self.repo.transition_action(action, ActionStatus.FAILED.value, error=reason,
+                                        payload={"reason": reason, "outcome": reason})
+        elif block_reason is not None:
+            outcome = (
+                "definition_changed" if registration is None or registration.safety.descriptor_hash != descriptor else
+                "execution_resource_missing" if prepared.decision.error_code == "execution_resource_missing" else
+                "capability_unavailable" if block_reason in {"unknown_capability", "capability_disabled"} else
+                "invalid_tool_arguments" if block_reason == "invalid_tool_arguments" else "policy_denied"
+            )
+            self._record_action_failure(task, action, outcome, block_reason,
+                                        arguments=prepared.workspace_arguments, block_reason=block_reason, trust=trust,
+                                        path_parameters=path_parameters)
+            self.repo.transition_action(
+                action, ActionStatus.FAILED.value, error=block_reason,
+                payload={"reason": block_reason, "outcome": outcome, "error_type": outcome,
+                         "error_code": prepared.decision.error_code or block_reason.partition(":")[0]},
+            )
+        else:
+            self.repo.transition_action(action, ActionStatus.READY.value)
+        return action
+
+    def _record_tool_result(self, task: AgentTask, action: AgentAction) -> None:
+        """把 Action 的终态作为 Tool 消息写回对话（幂等）。
+
+        成功结果沿用 Evidence 摘要（带 evidence_id 可续读）；没有 Evidence 的失败
+        用状态与错误说明。动作没有 tool_call_id（旧协议）时不写入对话。
+        """
+        if not action.tool_call_id:
+            return
+        summary = action.result_summary if isinstance(action.result_summary, dict) else {}
+        succeeded = action.status == ActionStatus.SUCCEEDED.value
+        payload: dict[str, Any]
+        if succeeded:
+            payload = {
+                "ok": True, "summary": summary.get("summary"), "action_id": action.id,
+                "evidence_id": summary.get("evidence_id"), "content_size": summary.get("content_size"),
+            }
+            for key in ("github_pr", "output_artifacts", "promotion_request_id"):
+                if summary.get(key):
+                    payload[key] = summary[key]
+        else:
+            payload = {
+                "ok": False, "status": action.status, "error": action.error_message or action.status,
+                "action_id": action.id,
+            }
+            if summary.get("summary"):
+                payload["summary"] = summary["summary"]
+            if action.evidence_refs:
+                payload["evidence_id"] = action.evidence_refs[-1].get("evidence_id")
+        message = ToolMessage(
+            content=json.dumps(payload, ensure_ascii=False, default=str),
+            tool_call_id=action.tool_call_id, name=worker_tool_name(action.capability_id),
+            status="success" if succeeded else "error",
+        )
+        ConversationStore(self.repo, task).append(
+            message, action_id=action.id,
+        )
 
     def _append_replay_block(self, task: AgentTask, run: AgentRun, capability_id: str, failure: dict[str, Any]) -> None:
         self.repo.append_event(task.id, "action_replay_blocked", {
@@ -541,30 +797,15 @@ class PersistentTaskRuntime:
             "retry_after": failure.get("retry_after"),
         }, visibility="internal", run_id=run.id)
 
-    def _stop_for_budget(self, task: AgentTask, run: AgentRun | None, reason: str) -> dict[str, Any]:
-        renewable = reason in {
-            "action_budget_exhausted", "model_call_budget_exhausted",
-            "token_budget_exhausted", "tool_failure_budget_exhausted",
-        } and (task.budgets or {}).get("period") == "day"
-        wake = None
-        if renewable:
-            day = task.task_state["quota_window"]["day"]
-            wake = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
-        return self._pause(task, run, reason, wake=wake, budget_pause=True)
-
-    def _pause(
-        self, task: AgentTask, run: AgentRun | None, reason: str, *,
-        wake: datetime | None = None, budget_pause: bool = False,
-    ) -> dict[str, Any]:
+    def _pause(self, task: AgentTask, run: AgentRun | None, reason: str, *, wake: datetime | None = None) -> dict[str, Any]:
         from aiive.task_runtime.watchers import WatcherService
 
         if wake:
             WatcherService(self.db).create_from_proposal(task, {"watch_type": "time", "config": {"at": wake.isoformat()}})
         payload = {"reason": reason, "wake_at": wake.isoformat() if wake else None}
         task.wake_at = wake
-        key = "budget_pause" if budget_pause else "execution_pause"
-        task.task_state = {**(task.task_state or {}), key: payload}
-        self.repo.transition_task(task, TaskStatus.BLOCKED_USER.value, event_type=f"task_{key}d",
+        task.task_state = {**(task.task_state or {}), "execution_pause": payload}
+        self.repo.transition_task(task, TaskStatus.BLOCKED_USER.value, event_type="task_execution_paused",
                                   event_payload=payload, visibility="conversation")
         if run is not None:
             self.repo.finish_run(run, summary=payload, token_usage=run.token_usage, model=run.model)
@@ -588,93 +829,174 @@ class PersistentTaskRuntime:
             usage["tool_failures"] = int(usage.get("tool_failures", 0)) + 1
             task.usage = usage
 
-    def _context_decision(self, task: AgentTask, run: AgentRun, proposal: ActionProposal) -> None:
+    def _context_decision(self, task: AgentTask, run: AgentRun, proposal: ControlDecision) -> dict[str, Any]:
         from aiive.skills.catalog import SkillService, selected_skill_ids
         from aiive.task_runtime.handoff import bind_references, conversation_origin, declared_reference, find_sources, visible_message
         from aiive.task_runtime.schemas import HandoffReference
 
         state = dict(task.task_state or {})
-        payload: dict[str, Any] = {"decision": proposal.decision}
-        try:
-            if proposal.decision == "update_plan":
-                task.task_state = {**state, "plan": proposal.plan}
-            elif proposal.decision == "search_skills":
-                payload["results"] = [skill.as_dict() for skill in SkillService(self.db).search(proposal.query, proposal.limit)]
-            elif proposal.decision in {"load_skill", "unload_skill"}:
-                ids = selected_skill_ids(task)
-                if proposal.decision == "load_skill":
-                    skill = SkillService(self.db).get(proposal.skill_id)
-                    if skill is None:
-                        raise ValueError("skill_not_found")
-                    ids = list(dict.fromkeys([*ids, skill.skill_id]))
-                    if len(ids) > 6:
-                        raise ValueError("loaded_skill_limit")
-                    payload["skill"] = skill.as_dict()
-                else:
-                    ids = [key for key in ids if key != proposal.skill_id]
-                task.task_state = {**state, "loaded_skill_ids": ids}
-            elif proposal.decision == "read_history":
-                from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
+        payload: dict[str, Any] = {}
+        if proposal.decision == "update_plan":
+            task.task_state = {**state, "plan": proposal.plan}
+            payload = {"ok": True, "plan": proposal.plan}
+        elif proposal.decision == "search_skills":
+            payload = {"ok": True, "results": [skill.as_dict() for skill in SkillService(self.db).search(proposal.query, proposal.limit)]}
+        elif proposal.decision in {"load_skill", "unload_skill"}:
+            ids = selected_skill_ids(task)
+            if proposal.decision == "load_skill":
+                skill = SkillService(self.db).get(proposal.skill_id)
+                if skill is None:
+                    raise ValueError("skill_not_found")
+                ids = list(dict.fromkeys([*ids, skill.skill_id]))
+                if len(ids) > 6:
+                    raise ValueError("loaded_skill_limit")
+                payload = {"ok": True, "skill": skill.as_dict(include_instructions=True)}
+            else:
+                ids = [key for key in ids if key != proposal.skill_id]
+                payload = {"ok": True}
+            task.task_state = {**state, "loaded_skill_ids": ids}
+        elif proposal.decision == "read_history":
+            from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 
-                rows = TaskReadRepository(self.db).events(task.id, proposal.after_sequence, limit=7)
-                page = rows[:6]
-                inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id) for row in page])
-                payload["events"] = [
-                    {"sequence": row.sequence, "event_type": row.event_type,
-                     "preview": json.dumps(row.payload or {}, ensure_ascii=False, default=str)[:500]}
-                    for row in page
-                ]
-                payload["next_sequence"] = page[-1].sequence if len(rows) > len(page) else None
-            elif proposal.decision == "find_sources":
-                payload.update(find_sources(self.db, task, kind=proposal.source_kind, query=proposal.query, offset=proposal.offset))
-            elif proposal.decision == "read_handoff_message":
-                from aiive.forget.concurrency import acquire_forget_shared_lock
-                from aiive.forget.durable_sources import persist_sources
+            rows = TaskReadRepository(self.db).events(task.id, proposal.after_sequence, limit=7)
+            page = rows[:6]
+            inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id) for row in page])
+            payload = {"ok": True, "events": [
+                {"sequence": row.sequence, "event_type": row.event_type,
+                 "preview": json.dumps(row.payload or {}, ensure_ascii=False, default=str)[:500]}
+                for row in page
+            ], "next_sequence": page[-1].sequence if len(rows) > len(page) else None}
+        elif proposal.decision == "find_sources":
+            payload = {"ok": True, **find_sources(self.db, task, kind=proposal.source_kind, query=proposal.query, offset=proposal.offset)}
+        elif proposal.decision == "read_handoff_message":
+            from aiive.forget.concurrency import acquire_forget_shared_lock
+            from aiive.forget.durable_sources import persist_sources
 
-                acquire_forget_shared_lock(self.db)
+            acquire_forget_shared_lock(self.db)
+            reference = HandoffReference(kind="message", id=proposal.reference_id)
+            authorized = conversation_origin(task) or declared_reference(task, "message", reference.id)
+            event = visible_message(self.db, task, reference) if authorized else None
+            if event is None:
+                raise ValueError("handoff_message_unavailable")
+            persist_sources(self.db, "agent_task", task.id, {"event_ids": [event.id]})
+            content = str(event.payload.get("content") or "")
+            end = proposal.offset + 2000
+            payload = {"ok": True, "reference_id": reference.id, "content": content[proposal.offset:end],
+                       "next_offset": end if end < len(content) else None}
+        elif proposal.decision == "update_handoff" and proposal.handoff_update:
+            bind_references(self.db, task, proposal.handoff_update)
+            task.task_state = {**state, "worker_handoff": proposal.handoff_update.model_dump(mode="json")}
+            payload = {"ok": True}
+        elif proposal.decision == "request_workspace" and proposal.workspace_request:
+            current = self.repo.get_task(task.id, for_update=True)
+            if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
+                raise TaskNotRunnableError("workspace_request_owner_changed")
+            workspaces = WorkspaceManager(self.db)
+            request = workspaces.register_request(current, proposal.workspace_request, replace_id=proposal.replace_workspace_id)
+            payload = {"ok": True, "workspace_request": request.model_dump(mode="json")}
+            # 恢复流程可以在本 Run 于创建前停止时补建已登记的资源。
+            self.db.commit()
+            current = self.repo.get_task(task.id, for_update=True)
+            if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
+                raise TaskNotRunnableError("workspace_request_owner_changed")
+            workspaces.ensure(current, run.id, request.workspace_id)
+            from aiive.task_runtime.workspace import local_workspace
 
-                reference = HandoffReference(kind="message", id=proposal.reference_id)
-                authorized = conversation_origin(task) or declared_reference(task, "message", reference.id)
-                event = visible_message(self.db, task, reference) if authorized else None
-                if event is None:
-                    raise ValueError("handoff_message_unavailable")
-                persist_sources(self.db, "agent_task", task.id, {"event_ids": [event.id]})
-                content = str(event.payload.get("content") or "")
-                end = proposal.offset + 2000
-                payload.update(reference_id=reference.id, content=content[proposal.offset:end],
-                               next_offset=end if end < len(content) else None)
-            elif proposal.decision == "update_handoff" and proposal.handoff_update:
-                bind_references(self.db, task, proposal.handoff_update)
-                task.task_state = {**state, "worker_handoff": proposal.handoff_update.model_dump(mode="json")}
-            elif proposal.decision == "request_workspace" and proposal.workspace_request:
-                current = self.repo.get_task(task.id, for_update=True)
-                if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
-                    raise TaskNotRunnableError("workspace_request_owner_changed")
-                workspaces = WorkspaceManager(self.db)
-                request = workspaces.register_request(current, proposal.workspace_request,
-                                                      replace_id=proposal.replace_workspace_id)
-                payload["workspace_request"] = request.model_dump(mode="json")
-                # Recovery can provision the registered resource if this Run stops before creation.
-                self.db.commit()
-                current = self.repo.get_task(task.id, for_update=True)
-                if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
-                    raise TaskNotRunnableError("workspace_request_owner_changed")
-                workspaces.ensure(current, run.id, request.workspace_id)
-                payload["workspace"] = local_workspace(current, request.workspace_id) or None
-        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-            payload["error"] = str(error)[:600]
-        self.repo.append_event(task.id, "worker_context", payload, visibility="internal", run_id=run.id)
-        self.db.commit()
+            payload["workspace"] = local_workspace(current, request.workspace_id) or None
+        else:
+            raise ValueError("unsupported_control_decision")
+        return payload
 
+    def _record_discovery(
+        self, task: AgentTask, run: AgentRun, proposal: ControlDecision, broker: CapabilityBroker, available: ToolRegistry,
+    ) -> dict[str, Any]:
+        """只读的能力发现：不创建 Action、不调用任何工具 handler，结果直接返回给模型。"""
+        state = dict(task.task_state or {})
+        discovery = discovery_state(state)
+        usage = dict(task.usage or {})
+        execution = broker.registry_for(task, available=available)
+        payload: dict[str, Any]
+        event_type = "tool_search"
+        if proposal.decision == "search_capabilities":
+            namespace_ids = sorted(set(proposal.namespace_ids))
+            query = normalize_query(proposal.query)
+            fingerprint = hashlib.sha256(json.dumps(
+                sorted((item["capability_id"], item["descriptor_hash"], execution.get(item["capability_id"]) is not None)
+                       for item in available.catalog()),
+                ensure_ascii=False,
+            ).encode()).hexdigest()
+            searched = dict(state.get("searched_tool_queries") or {})
+            key = json.dumps([query, namespace_ids], ensure_ascii=False)
+            already_searched = key not in searched and any(
+                normalize_query(str(item.get("query") or "")) == query
+                and (item.get("namespace_ids") or []) == namespace_ids for item in discovery["queries"]
+            )
+            payload = {"ok": True, "query": query, "namespace_ids": namespace_ids}
+            if searched.get(key) == fingerprint or already_searched:
+                payload.update(reason="duplicate_query", instruction="同样的搜索最近已做过，结果与上次相同。")
+            else:
+                search = broker.search_capabilities(task, query, namespace_ids=namespace_ids, limit=proposal.limit, available=available)
+                usage["discovery_queries"] = int(usage.get("discovery_queries", 0)) + 1
+                searched[key] = fingerprint
+                state["searched_tool_queries"] = searched
+                matched = [item["capability_id"] for item in search["tools"]]
+                namespaces = [item["namespace_id"] for item in search["namespaces"]]
+                discovery = record_search(
+                    state, query, matched, namespace_ids=namespace_ids, matched_namespace_ids=namespaces,
+                    loaded=search["loaded"],
+                )
+                payload.update(
+                    matched=matched,
+                    matched_tools=[{
+                        "capability_id": item["capability_id"], "in_scope": item["in_scope"],
+                        "function_name": worker_tool_name(item["capability_id"]),
+                        "description": str(item.get("description", ""))[:300],
+                    } for item in search["tools"]],
+                    matched_namespace_ids=namespaces, mode=search["mode"], status=search["status"],
+                    any_in_scope=any(item["in_scope"] for item in search["tools"]),
+                    loaded=[item["capability_id"] for item in search["loaded"]],
+                )
+                if search.get("experience_uses"):
+                    payload["uses"] = search["experience_uses"]
+                if not matched:
+                    payload["instruction"] = "没有匹配的工具。"
+                elif not any(item["in_scope"] for item in search["tools"]):
+                    payload["instruction"] = "匹配的工具都不在本任务的授权范围内。"
+        else:
+            capability_id = proposal.capability_id.strip()
+            definition = broker.describe_capability(task, capability_id, available=available)
+            in_scope = bool(definition and definition.get("in_scope"))
+            event_type = "tool_describe"
+            if definition is not None and in_scope:
+                discovery = record_definition(state, capability_id, definition["descriptor_hash"])
+                name = worker_tool_name(capability_id)
+                payload = {"ok": True, "capability_id": capability_id, "function_name": name, "loaded": True,
+                           "instruction": f"{name} 的定义已加载，下一轮可以直接调用。"}
+            elif definition is not None:
+                payload = {"ok": False, "error": "capability_not_in_task_scope", "summary": definition}
+            else:
+                payload = {"ok": False, "error": "unknown_capability"}
+        from aiive.experience.capture import discovery_classification
+
+        payload["experience_classification"] = discovery_classification(self.db, event_type, payload)
+        task.task_state = merge_state(state, discovery)
+        usage["discovery_steps"] = int(usage.get("discovery_steps", 0)) + 1
+        task.usage = usage
+        self.repo.append_event(task.id, event_type, payload, visibility="internal", run_id=run.id)
+        return payload
+
+    # ------------------------------------------------------------------ 报告与收尾
     def _finish_report(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
         from aiive.task_runtime.read_repository import TaskReadRepository
         from aiive.worker.outbox_execution_auth import require_execution_authorization
 
         def renew() -> bool:
             require_execution_authorization()
-            self.repo.renew_run(run, lease_seconds=180)
             self.db.refresh(task)
-            return task.status != TaskStatus.CANCELLED.value
+            if task.status == TaskStatus.CANCELLED.value:
+                return False
+            self.repo.renew_run(run, lease_seconds=180)
+            return True
 
         self.db.flush()  # Persist the final execution accounting before renew_run refreshes the row.
         active = renew()
@@ -693,7 +1015,6 @@ class PersistentTaskRuntime:
                                  token_usage=run.token_usage, model=run.model)
             self.db.commit()
             return {"status": task.status, "task_id": task.id}
-
         state = dict(task.task_state or {})
         state.pop("pending_report", None)
         task.task_state = state
@@ -706,6 +1027,11 @@ class PersistentTaskRuntime:
             if issues:
                 self.repo.append_event(task.id, "verification_rejected", {"issues": issues},
                                        visibility="internal", run_id=run.id)
+                ConversationStore(self.repo, task).note(
+                    "【验收状态已变更】提交的结果未通过最终复核，请补充证据或修正完成状态。\n"
+                    + json.dumps(issues, ensure_ascii=False),
+                    kind="verification_changed",
+                )
                 self.repo.finish_run(run, summary={"verification_rejected": issues}, token_usage=run.token_usage, model=run.model)
                 self.repo.transition_task(task, TaskStatus.QUEUED.value)
                 self.repo.enqueue_run(task, trigger="verification_changed")
@@ -728,12 +1054,8 @@ class PersistentTaskRuntime:
                             *(completed or ["- 暂无可列出的成功动作。"]), "### 未完成或待核实",
                             *unfinished, "- 任务目标仍待完整验收。"]
                 fallback.extend(f"- 待验收：{item}" for item in (task.task_brief or {}).get("acceptance_criteria", []))
-                draft = state.get("progress_draft", "")
-                if draft:
-                    fallback.extend(["### 保存的草稿", str(draft)])
                 summary = "\n\n".join(filter(None, [summary, "\n".join(fallback)]))
-            suffix = "预算已达上限终止" if outcome.get("budget_exhausted") else "任务执行已终止"
-            summary = f"{summary.rstrip()}\n\n{suffix}"
+            summary = f"{summary.rstrip()}\n\n任务执行已终止"
         else:
             summary = "\n\n".join(filter(None, [summary, outcome["summary"]])) if report_incomplete else summary
 
@@ -741,129 +1063,18 @@ class PersistentTaskRuntime:
             task, run, status=outcome["status"], summary=summary,
             unresolved=outcome.get("unresolved"), risks=outcome.get("risks"),
             model=run.model, token_usage=run.token_usage, stop_reason=outcome.get("stop_reason"),
-            budget_exhausted=outcome.get("budget_exhausted"), report_usage=usage or None,
-            report_incomplete=True if report_incomplete and writer else None,
+            report_usage=usage or None,
+            report_incomplete=report_incomplete if writer else None,
             verification=verification_report(task, claims),
         )
 
-    def _validation_failed(self, task: AgentTask, run: AgentRun, tokens: dict[str, int], model: str | None) -> dict[str, Any]:
+    def _validation_failed(self, task: AgentTask, run: AgentRun) -> dict[str, Any]:
         issues = ((task.task_state or {}).get("validation_feedback") or {}).get("issues", [])
         unresolved = ["agent_validation_exhausted", *[issue["code"] for issue in issues if "code" in issue]]
-        summary = "模型输出或工具参数校验纠错已耗尽。"
-        run.token_usage = tokens
-        run.model = model
         return self._finish_report(task, run, {
-            "status": "partial", "summary": summary, "unresolved": unresolved,
+            "status": "partial", "summary": "模型输出或工具参数校验纠错已耗尽。", "unresolved": unresolved,
             "stop_reason": "agent_validation_exhausted",
         })
-
-    def _record_discovery(
-        self,
-        task: AgentTask,
-        run: AgentRun,
-        proposal: ActionProposal,
-        broker: CapabilityBroker,
-        available: ToolRegistry,
-        resident: list[dict[str, Any]],
-    ) -> None:
-        """处理只读的能力发现决策：不创建 Action、不调用任何工具 handler。
-
-        发现结果只写入 task_state（id + 定义指纹），下一次组装上下文时按当前
-        注册表重新解析；因此注册、卸载或定义变化会立刻反映到注入结果里。
-        """
-        state = dict(task.task_state or {})
-        discovery = discovery_state(state)
-        usage = dict(task.usage or {})
-        execution = broker.registry_for(task, available=available)
-        seen = dict(state.get("seen_tool_definitions") or {})
-
-        def bound_definitions() -> dict[str, str]:
-            view = build_tool_view(execution, resident, discovery, discovery_registry=available)
-            return {
-                item["capability_id"]: item["descriptor_hash"]
-                for group in ("resident", "available", "loaded")
-                for item in view[group] if "input_schema" in item
-            }
-
-        seen.update(bound_definitions())
-        outcome = "observed"
-        payload: dict[str, Any]
-        if proposal.decision == "search_capabilities":
-            namespace_ids = sorted(set(proposal.namespace_ids))
-            query = normalize_query(proposal.query)
-            count = int(usage.get("discovery_queries", len(discovery["queries"])))
-            fingerprint = hashlib.sha256(json.dumps(
-                sorted((item["capability_id"], item["descriptor_hash"], execution.get(item["capability_id"]) is not None)
-                       for item in available.catalog()),
-            ).encode()).hexdigest()
-            searched = dict(state.get("searched_tool_queries") or {})
-            key = json.dumps([query, namespace_ids], ensure_ascii=False)
-            already_searched = key not in searched and any(
-                normalize_query(str(item.get("query") or "")) == query
-                and (item.get("namespace_ids") or []) == namespace_ids for item in discovery["queries"]
-            )
-            payload = {"query": query, "namespace_ids": namespace_ids}
-            if searched.get(key) == fingerprint or already_searched:
-                reason = "duplicate_query"
-            else:
-                search = broker.search_capabilities(
-                    task, query, namespace_ids=namespace_ids, limit=proposal.limit, available=available,
-                )
-                usage["discovery_queries"] = count + 1
-                searched[key] = fingerprint
-                state["searched_tool_queries"] = searched
-                matched = [item["capability_id"] for item in search["tools"]]
-                namespaces = [item["namespace_id"] for item in search["namespaces"]]
-                discovery = record_search(
-                    state, query, matched, namespace_ids=namespace_ids, matched_namespace_ids=namespaces,
-                    loaded=search["loaded"],
-                )
-                payload.update(matched=matched, matched_namespace_ids=namespaces, mode=search["mode"],
-                               status=search["status"], any_in_scope=any(item["in_scope"] for item in search["tools"]))
-                if search.get("experience_uses"):
-                    payload["uses"] = search["experience_uses"]
-                if not matched:
-                    outcome, reason = "capability_unavailable", "no_search_results"
-                elif not any(item["in_scope"] for item in search["tools"]):
-                    outcome, reason = "policy_denied", "search_results_out_of_scope"
-                else:
-                    reason = "no_new_definition"
-            event_type = "tool_search"
-        else:
-            capability_id = proposal.capability_id.strip()
-            definition = broker.describe_capability(task, capability_id, available=available)
-            in_scope = bool(definition and definition.get("in_scope"))
-            if definition is not None and in_scope:
-                discovery = record_definition(state, capability_id, definition["descriptor_hash"])
-                reason = "no_new_definition"
-            elif definition is not None:
-                outcome, reason = "policy_denied", "capability_not_in_task_scope"
-            else:
-                outcome, reason = "capability_unavailable", "unknown_capability"
-            payload = {
-                "capability_id": capability_id,
-                "found": definition is not None,
-                "in_scope": in_scope,
-            }
-            if definition is not None and not in_scope:
-                payload["summary"] = definition
-            event_type = "tool_describe"
-        bound = bound_definitions()
-        loaded = [key for key, descriptor in bound.items() if seen.get(key) != descriptor]
-        state["seen_tool_definitions"] = {**seen, **bound}
-        if loaded:
-            outcome, reason = "succeeded", "new_definition_loaded"
-        payload.update(outcome=outcome, reason=reason, loaded=loaded)
-        from aiive.experience.capture import discovery_classification
-
-        payload["experience_classification"] = discovery_classification(self.db, event_type, payload)
-        task.task_state = merge_state(state, discovery)
-        usage["discovery_steps"] = int(usage.get("discovery_steps", 0)) + 1
-        task.usage = usage
-        self.repo.append_event(
-            task.id, event_type, payload, visibility="internal", run_id=run.id,
-        )
-        self.db.commit()
 
     def _request_approval(
         self, task: AgentTask, run: AgentRun, action: AgentAction, *,
@@ -885,11 +1096,16 @@ class PersistentTaskRuntime:
             visibility="conversation", run_id=run.id, action_id=action.id,
         )
         self.repo.finish_run(
-            run, summary={"blocked": "approval", "approval_id": approval.id},
-            token_usage=token_usage, model=model,
+            run, summary={"blocked": "approval", "approval_id": approval.id}, token_usage=token_usage, model=model,
         )
         self.db.commit()
         return {"status": task.status, "task_id": task.id, "approval_id": approval.id, "action_id": action.id}
+
+    def _parallel_reads(self, task: AgentTask, run: AgentRun, ready: AgentAction) -> bool:
+        """一批只读文件读取复用有界并发；返回 True 表示已并行处理完这一批。"""
+        if ready.capability_id != "read_file" or ready.requires_approval or ready.target_node_id:
+            return False
+        return self._dispatch_independent_reads(task, run) > 0
 
     def _dispatch_independent_reads(self, task: AgentTask, run: AgentRun) -> int:
         from functools import partial
@@ -911,7 +1127,7 @@ class PersistentTaskRuntime:
         selected: list[tuple[AgentAction, PreparedCapability]] = []
         paths: set[Path] = set()
         for action in self.repo.ready_actions(locked.id)[:2]:
-            if action.capability_id != "read_file" or action.requires_approval or action.preconditions or action.target_node_id:
+            if action.capability_id != "read_file" or action.requires_approval or action.target_node_id:
                 break
             prepared = broker.prepare(locked, action.capability_id, action.arguments, available=available,
                                       trust=trust, workspace_id=action.workspace_id)
@@ -925,9 +1141,6 @@ class PersistentTaskRuntime:
             paths.add(path)
             selected.append((action, prepared))
         if len(selected) < 2:
-            self.db.commit()
-            return 0
-        if deadline_exceeded(TaskBudget.from_stored(locked.budgets), utcnow()):
             self.db.commit()
             return 0
         for action, _ in selected:
@@ -976,6 +1189,9 @@ class PersistentTaskRuntime:
         task = locked_task
         self.db.refresh(action)
         if task.status == TaskStatus.CANCELLED.value or action.status == ActionStatus.CANCELLED.value:
+            # 派发时遇到已取消的路径：同样立即收尾，不留运行中的 Run。
+            self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
+                                 token_usage=run.token_usage, model=run.model)
             self.db.commit()
             return "terminal"
         if task.current_run_id != run.id or action.status != ActionStatus.READY.value:
@@ -999,6 +1215,7 @@ class PersistentTaskRuntime:
                 action, ActionStatus.INVALIDATED.value,
                 error=";".join(issues), payload={"issues": issues, "outcome": "precondition_failed"},
             )
+            self._record_tool_result(task, action)
             self.db.commit()
             return "continue"
         if (
@@ -1008,8 +1225,6 @@ class PersistentTaskRuntime:
             and not broker.has_approval(action)
         ):
             return self._request_approval(task, run, action, token_usage=token_usage, model=model)
-        if issue := self._action_execution_issue(task, TaskBudget.from_stored(task.budgets)):
-            return self._stop_for_budget(task, run, issue)
         if pending is not None:
             error = "" if (prepared.decision.outcome == "allow" and prepared.registration is not None
                            and prepared.registration.safety.descriptor_hash == action.descriptor_hash) else "approval_invalidated"
@@ -1081,14 +1296,14 @@ class PersistentTaskRuntime:
                 action, ActionStatus.SUCCEEDED.value,
                 payload={"evidence_id": evidence.id, "summary": evidence.summary},
             )
+            self._record_tool_result(task, action)
             self.repo.checkpoint(task.id, reason="action_succeeded")
             self.db.commit()
             return "continue"
         if outcome == "unknown":
             if action.capability_id == "run_shell":
                 self.evidence.capture_result(
-                    self.db, task_id=task.id, run_id=run.id, action=action, result=result,
-                    kind="tool_error",
+                    self.db, task_id=task.id, run_id=run.id, action=action, result=result, kind="tool_error",
                 )
             self.repo.transition_action(
                 action, ActionStatus.UNKNOWN.value,
@@ -1098,8 +1313,7 @@ class PersistentTaskRuntime:
             if task.status == TaskStatus.CANCELLED.value:
                 self.repo.finish_run(
                     run, status=RunStatus.INTERRUPTED.value,
-                    summary={"cancelled_with_unknown_action": action.id},
-                    error="task_cancelled",
+                    summary={"cancelled_with_unknown_action": action.id}, error="task_cancelled",
                 )
                 self.repo.checkpoint(
                     task.id, reason="cancelled_execution_unknown", pending_action_refs=[action.id],
@@ -1107,8 +1321,7 @@ class PersistentTaskRuntime:
                 self.db.commit()
                 return "terminal"
             self.repo.transition_task(
-                task, TaskStatus.RECONCILING.value,
-                event_type="task_reconciling",
+                task, TaskStatus.RECONCILING.value, event_type="task_reconciling",
                 event_payload={"action_id": action.id, "node_id": action.target_node_id},
                 visibility="conversation",
             )
@@ -1118,8 +1331,7 @@ class PersistentTaskRuntime:
             return "blocked"
         if outcome == "cancelled":
             self.repo.transition_action(
-                action, ActionStatus.CANCELLED.value,
-                error=str(result.get("error") or "execution_cancelled"),
+                action, ActionStatus.CANCELLED.value, error=str(result.get("error") or "execution_cancelled"),
             )
         elif outcome == "invalidated":
             self._record_action_failure(task, action, "precondition_failed", str(result.get("error", "")),
@@ -1143,21 +1355,19 @@ class PersistentTaskRuntime:
                 trust=trust, path_parameters=path_parameters,
             )
             evidence = self.evidence.capture_result(
-                self.db, task_id=task.id, run_id=run.id, action=action, result=result,
-                kind="tool_error",
+                self.db, task_id=task.id, run_id=run.id, action=action, result=result, kind="tool_error",
             )
             self.repo.transition_action(
                 action, ActionStatus.FAILED.value,
                 error=str(result.get("error", "execution_failed")),
                 payload={
-                    "evidence_id": evidence.id,
-                    "error_type": error_type,
-                    "outcome": category,
+                    "evidence_id": evidence.id, "error_type": error_type, "outcome": category,
                     # 失败与"是否已产生外部影响"是两个独立事实，事件里都要保留。
                     "outcome_known": bool(result.get("outcome_known", True)),
                     "side_effect_started": bool(result.get("side_effect_started", False)),
                 },
             )
+        self._record_tool_result(task, action)
         self.repo.checkpoint(task.id, reason="action_failed")
         self.db.commit()
         return "continue"
@@ -1175,7 +1385,6 @@ class PersistentTaskRuntime:
         token_usage: dict[str, int] | None = None,
         failed_run: bool = False,
         stop_reason: str | None = None,
-        budget_exhausted: bool | None = None,
         report_usage: dict[str, int] | None = None,
         report_incomplete: bool | None = None,
         verification: list[dict[str, Any]] | None = None,
@@ -1245,15 +1454,11 @@ class PersistentTaskRuntime:
             AgentAction.task_id == task.id, AgentAction.status == ActionStatus.SUCCEEDED.value,
         ).count()
         report = TaskReport(
-            status=status,
-            summary=summary,
-            completed_actions=succeeded,
-            evidence_refs=evidence_ids,
-            artifact_refs=artifact_ids,
+            status=status, summary=summary, completed_actions=succeeded,
+            evidence_refs=evidence_ids, artifact_refs=artifact_ids,
             risks=list(dict.fromkeys(risks or [])),
             unresolved=list(dict.fromkeys(unresolved or [])),
             stop_reason=stop_reason,
-            budget_exhausted=budget_exhausted,
             report_usage=report_usage,
             report_incomplete=report_incomplete,
             verification=verification or [],
@@ -1266,17 +1471,13 @@ class PersistentTaskRuntime:
         }[status]
         self.repo.transition_task(
             task, final_status, report=report,
-            event_type="task_completed",
-            event_payload=report,
-            visibility="conversation",
+            event_type="task_completed", event_payload=report, visibility="conversation",
         )
         if run is not None:
             self.repo.finish_run(
                 run,
                 status=RunStatus.FAILED.value if status == "failed" or failed_run else RunStatus.COMPLETED.value,
-                summary=report,
-                token_usage=token_usage,
-                model=model,
+                summary=report, token_usage=token_usage, model=model,
                 error=summary if status == "failed" or failed_run else None,
             )
         if status == "succeeded" and verification:
@@ -1306,16 +1507,6 @@ class PersistentTaskRuntime:
         for key, value in right.items():
             merged[key] = int(merged.get(key, 0)) + int(value or 0)
         return merged
-
-    @staticmethod
-    def _action_execution_issue(task: AgentTask, budget: TaskBudget) -> str | None:
-        now = utcnow()
-        open_window(task, now)
-        if deadline_exceeded(budget, now):
-            return "deadline_exceeded"
-        if budget.max_tool_failures is not None and consumed(task, "tool_failures") >= budget.max_tool_failures:
-            return "tool_failure_budget_exhausted"
-        return None
 
     def _wait_for_desktop(self, task: AgentTask, run: AgentRun, node_id: str) -> bool:
         from aiive.db.models import DesktopNode
