@@ -32,8 +32,8 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         task = make_task(db, roots, [request(root, root.name) for root in roots])
         worker = runtime(db, *describe("read_file"), [
-            call("read_file", "alpha", path="item.txt"),
-            call("read_file", "beta", path="item.txt"),
+            call("read_file", path=str(roots[0] / "item.txt")),
+            call("read_file", path=str(roots[1] / "item.txt")),
         ], FINISH)
         result = worker.run(task.id)
         task_id = task.id
@@ -90,16 +90,19 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.db.models import ApprovalRequest
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
+    from tests.support import ScriptedWorkerAgent, worker_call
+    from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
     monkeypatch.setattr(auth, "get_engine", lambda: pg_engine)
+    selected = tmp_path / "selected"
+    selected.mkdir()
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
-        task = _task(db, _thread(db), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+        task = _task(db, _thread(db), task_brief={
+            "scope": {"allowed_roots": [str(selected)], "approve_outside_workspace": True},
+            "workspace_requests": [request(selected, "selected")],
+        })
         task_id = task.id
-        pending = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
-            ActionProposal(decision="action", capability_id="write_file", arguments={"path": "only.txt", "content": "once"}),
-        )).run(task_id)
+        pending = PersistentTaskRuntime(db, agent_executor=ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "only.txt"), "content": "once"}))).run(task_id)
         assert pending["status"] == "blocked_approval"
         ToolTrustPolicy.save(db, "full_trust", None)
         db.commit()
@@ -125,9 +128,7 @@ def test_simultaneous_approval_and_policy_wake_dispatch_once(pg_sessionmaker, pg
 
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         assert TaskApprovalService(db).wake_for_full_trust() == 0
-        result = PersistentTaskRuntime(db, agent_executor=SequenceAgent(
-            ActionProposal(decision="finish", summary="Completed"),
-        )).run(task_id)
+        result = PersistentTaskRuntime(db, agent_executor=ScriptedWorkerAgent(worker_call('finish', {'summary': "Completed"}))).run(task_id)
         assert result["status"] == "succeeded"
         actions = db.query(AgentAction).filter_by(task_id=task_id).all()
         assert len(actions) == 1 and actions[0].status == "succeeded"

@@ -4,6 +4,7 @@
 monkeypatch 无法撤销这种 from-import 绑定。因此在 conftest 加载时（先于任何
 aiive 业务模块 import）安装一个稳定的分发函数：运行期查当前测试会话，无测试
 会话时回退真实 SessionLocal。
+- 另提供 FakeLLMClient 测试替身，供需要固定 LLM 响应的用例复用。
 
 分层使用约定：
 - 单元/流程测试：经 autouse fixture 把按用例隔离的 SQLite 会话注册进来
@@ -16,10 +17,17 @@ aiive 业务模块 import）安装一个稳定的分发函数：运行期查当�
 from __future__ import annotations
 
 import sys
+import uuid
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, override
 
 import aiive.db.base as _db_base
+from aiive.core.llm_client import LLMClient, LLMResponse
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from aiive.worker.outbox_dto import ClaimedJob
 
 _real_session_local = _db_base.SessionLocal
 _current_test_session: Session | None = None
@@ -59,6 +67,86 @@ def isolate_object_store(monkeypatch, root: Path) -> Path:
     monkeypatch.setattr(object_store, "ROOT", root)
     monkeypatch.setattr(safe_delete, "_default_registry", safe_delete._build_default_registry())
     return root
+
+
+# 控制调用的简写：finish -> task_finish 等。
+WORKER_CONTROL_SHORTCUTS = frozenset({
+    "finish", "ask_user", "watch", "search_capabilities", "describe_capability", "search_skills",
+    "load_skill", "unload_skill", "update_plan", "update_handoff", "request_workspace",
+    "find_sources", "read_history", "read_handoff_message",
+})
+
+
+def worker_call(name: str, args: dict | None = None, *, call_id: str | None = None) -> dict:
+    """一条原生工具调用；控制调用可用简写（finish、ask_user 等）。"""
+    import uuid
+
+    full_name = f"task_{name}" if name in WORKER_CONTROL_SHORTCUTS else name
+    return {"id": call_id or f"call_{uuid.uuid4().hex[:12]}", "name": full_name, "args": dict(args or {})}
+
+
+class ScriptedWorkerAgent:
+    """按脚本返回模型响应的 Worker 替身（原生工具调用协议）。
+
+    每个脚本步骤对应一次 Assistant 消息：``worker_call(...)`` 是单次调用，
+    ``[worker_call(...), ...]`` 是同批多次调用，``AIMessage`` 原样返回（无调用即纯文本）。
+    ``contexts`` 记录每次调用时模型看到的完整消息，供断言对话内容。
+    """
+
+    def __init__(self, *steps, report: str | None = None) -> None:
+        self.steps = list(steps)
+        self.report_text = report
+        self.contexts: list[list[object]] = []
+        self.tools: list[list[dict]] = []
+        self.report_outcomes: list[dict] = []
+
+    def decide(self, task, tools, *, execution=None, available=None):
+        from langchain_core.messages import AIMessage
+
+        from aiive.task_runtime.agent_executor import AgentDecision
+        from aiive.task_runtime.context_engine import ContextEngine
+        from aiive.task_runtime.usage import change_model_calls, record_tokens
+
+        assert self.steps, "脚本已用完：模型又被调用了一次"
+        step = self.steps.pop(0)
+        self.tools.append(tools)
+        change_model_calls(task, 1)
+        self.contexts.append(ContextEngine(_object_session(task)).build(
+            task, execution=execution, available=available,
+        )[0])
+        if hasattr(step, "tool_calls"):
+            message = step
+        else:
+            calls = step if isinstance(step, (list, tuple)) else [step]
+            message = AIMessage(
+                content="", id=f"ai_{len(self.contexts)}",
+                tool_calls=[dict(call) for call in calls],
+            )
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        record_tokens(task, usage)
+        _object_session(task).commit()
+        return AgentDecision(
+            message=message, model="fake-task-model", token_usage=usage,
+            prompt_refs=["task_runtime.worker_system@test"], input_snapshot={"task_id": task.id},
+        )
+
+    def generate_report(self, task, outcome, *, renew) -> tuple[str, dict, bool]:
+        from aiive.task_runtime.usage import change_model_calls, record_tokens
+
+        self.report_outcomes.append(dict(outcome))
+        if not renew():
+            return self.report_text or str(outcome.get("summary") or ""), {}, True
+        change_model_calls(task, 1)
+        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        record_tokens(task, usage)
+        _object_session(task).commit()
+        return self.report_text or str(outcome.get("summary") or "任务报告正文。"), usage, False
+
+
+def _object_session(obj) -> object:
+    from sqlalchemy import inspect as sa_inspect
+
+    return sa_inspect(obj).session
 
 
 def persist_running_job(
@@ -206,3 +294,84 @@ def create_memory_source_event(db, thread_id=None, text="source fixture"):
     db.add(event)
     db.flush()
     return event
+
+
+class FakeLLMClient(LLMClient):
+    """测试用假 LLM 客户端，不做真实 API 调用，返回预设的固定内容。
+
+    用于单元测试和集成测试，避免依赖外部 LLM 服务。每次调用 chat() 会记录调用历史，
+    便于测试断言。
+    """
+    def __init__(
+        self,
+        fixed_content: str = "Hello from FakeLLM",
+        fixed_model: str = "fake-model",
+        fixed_usage: dict[str, int] | None = None,
+        latency_ms: float = 10.0,
+    ):
+        """初始化假 LLM 客户端。
+
+        参数:
+            fixed_content: 每次调用返回的固定文本内容
+            fixed_model: 模拟的模型名称
+            fixed_usage: 模拟的 token 用量
+            latency_ms: 模拟的调用延迟（毫秒）
+        """
+        super().__init__(
+            base_url="http://fake",
+            api_key="fake-key",
+            default_model=fixed_model,
+            timeout_seconds=1,
+        )
+        self._fixed_content: str = fixed_content
+        self._fixed_model: str = fixed_model
+        self._fixed_usage: dict[str, int] = fixed_usage or {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+        }
+        self._latency_ms: float = latency_ms
+        self._call_history: list[dict[str, Any]] = []
+
+    @override
+    def chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        model: str | None = None,
+        temperature: float | None = None,
+        timeout: int | None = None,
+        trace_id: str | None = None,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        """模拟同步聊天完成，记录调用历史并返回固定的预设内容。
+
+        参数:
+            messages: 对话消息列表
+            model: 模型名称
+            temperature: 温度参数
+            timeout: 超时时间
+            trace_id: 追踪 ID
+
+        返回值:
+            LLMResponse: 包含预设内容和元信息的响应对象
+        """
+        if trace_id is None:
+            trace_id = str(uuid.uuid4())
+
+        self._call_history.append({
+            "messages": list(messages),
+            "model": model,
+            "temperature": temperature,
+            "trace_id": trace_id,
+            "json_mode": json_mode,
+        })
+
+        return LLMResponse(
+            content=self._fixed_content,
+            model=model or self._fixed_model,
+            latency_ms=self._latency_ms,
+            usage=dict(self._fixed_usage),
+            raw_preview='{"choices":[{"message":{"content":"' + self._fixed_content + '"}}]}',
+            trace_id=trace_id,
+            finish_reason="stop",
+        )

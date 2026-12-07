@@ -8,23 +8,7 @@ export function WorkResume({ task, controller, busy }: {
 }) {
   const resume = task.resume;
   if (!resume) return null;
-  const { version, confirmations, budget_pause, legacy_steps } = resume;
-  const wake = budget_pause?.wake_at;
-  if (budget_pause) return (
-    <section>
-      <p role="status">
-        {wake
-          ? `任务额度已用尽，将于 ${new Date(wake).toLocaleString()} 恢复。`
-          : "任务因预算约束暂停。"}
-      </p>
-      <button
-        disabled={busy}
-        onClick={() => void controller.act(() => controller.api.resume(task.task_id, version, confirmations, {}))}
-      >
-        清除预算并继续
-      </button>
-    </section>
-  );
+  const { version, confirmations, legacy_steps } = resume;
 
   return (
     <section>

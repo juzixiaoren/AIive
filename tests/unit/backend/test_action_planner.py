@@ -3,7 +3,7 @@
 import pytest
 
 from aiive.core.action_planner import ActionPlanner
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalAction
 
 

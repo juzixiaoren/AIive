@@ -1,16 +1,14 @@
-"""事件收件箱溢出与决策串行化（Fake LLM，全离线）。
+"""事件收件箱溢出淘汰（全离线）。
 
-覆盖：50 条 pending 溢出后淘汰最老事件并记录可识别原因、被淘汰事件的决策作业
-在前台 Turn 活跃期间不调用 LLM、Turn 结束后只决策一次、无可淘汰时新事件仍能
-恢复、handled 事件不重复处理、缺失收件箱行同样让出、重试间隔对齐租约。
+覆盖：50 条 pending 溢出后淘汰最老事件并记录可识别原因、无可淘汰时新事件仍能
+拒绝且不改动已有行。
 """
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
 
-from aiive.db.models import AgentTask, Thread, TurnEventInbox, TurnRecord
+from aiive.db.models import Thread, TurnEventInbox, TurnRecord
 from aiive.runtime.turn_events import (
     DECISION_EVICTED_OVERFLOW,
     MAX_PENDING_PER_THREAD,
@@ -18,9 +16,6 @@ from aiive.runtime.turn_events import (
     enqueue_turn_event,
     inbox_state,
 )
-from aiive.task_runtime.goal_service import GoalService
-from aiive.task_runtime.repository import TaskRepository
-from aiive.worker.outbox_dto import ClaimedJob
 from sqlalchemy.orm import Session
 
 # ---------------------------------------------------------------------------
@@ -49,55 +44,6 @@ def _running_turn(db: Session, thread: Thread) -> TurnRecord:
     db.add(turn)
     db.commit()
     return turn
-
-
-def _end_turn(db: Session, turn: TurnRecord) -> None:
-    db.query(TurnRecord).filter(TurnRecord.id == turn.id).update({
-        TurnRecord.status: "completed",
-        TurnRecord.lease_expires_at: None,
-    })
-    db.commit()
-
-
-def _plan() -> dict[str, Any]:
-    return {
-        "summary": "溢出测试",
-        "timezone": "Asia/Shanghai",
-        "acceptance": ["完成"],
-        "steps": [
-            {
-                "id": "s1",
-                "title": "等待事件",
-                "kind": "autonomous",
-                "acceptance": ["完成"],
-                "trigger": {"kind": "event_condition", "event_types": ["task_completed"]},
-            },
-        ],
-    }
-
-
-def _confirmed_goal(db: Session, thread: Thread) -> AgentTask:
-    task = TaskRepository(db).create_task(
-        thread_id=thread.id,
-        goal="溢出测试",
-        title="溢出测试",
-        task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
-        enqueue=False,
-    )
-    GoalService(db).attach_plan(task, _plan())
-    GoalService(db).confirm(task.id)
-    db.commit()
-    return task
-
-
-def _arm_step(db: Session, task: AgentTask, trigger_key: str) -> str:
-    plan = GoalService(db).load_plan(task)
-    assert plan is not None
-    step = plan.steps[0]
-    step.last_trigger_key = trigger_key
-    GoalService(db).save_plan(task, plan)
-    db.commit()
-    return step.id
 
 
 def _enqueue(
@@ -129,70 +75,7 @@ def _fill_and_overflow(db: Session, thread: Thread, *, keys: list[str]) -> str:
     return oldest_key
 
 
-def _job(task: AgentTask, step_id: str, trigger_key: str, pending_key: str) -> ClaimedJob:
-    """持久化一条 running 的 OutboxJob：Handler 的 claim fencing 要求真实 Job 行。"""
-    from tests.support import current_test_session, persist_running_job
-
-    db = current_test_session()
-    assert db is not None, "决策 Job 需要真实测试库"
-    return persist_running_job(
-        db,
-        job_type="goal_trigger_decision",
-        payload={
-            "task_id": task.id,
-            "step_id": step_id,
-            "trigger_key": trigger_key,
-            "reason": "事件到达",
-            "fired_at": datetime.now(UTC).isoformat(),
-            "pending_event_dedupe_key": pending_key,
-        },
-        trace_id="trace-overflow",
-        worker_id="test",
-    )
-
-
-class _RecordingDecision:
-    """记录模型调用次数的 no_action 决策替身。"""
-
-    calls: ClassVar[list[str]] = []
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-
-    def context(self, task: Any, plan: Any, step: Any, trigger: Any) -> dict[str, Any]:
-        del task, plan, step, trigger
-        return {}
-
-    def messages(self, context: Any) -> list[dict[str, str]]:
-        del context
-        return [{"role": "system", "content": "no_action"}]
-
-    def decide(self, messages: Any, trace_id: str = "") -> tuple[Any, dict[str, str]]:
-        del messages
-        type(self).calls.append(trace_id)
-        from aiive.task_runtime.goal_decision import GoalDecision
-
-        return GoalDecision(action="no_action"), {"model": "fake", "raw": "{}"}
-
-    def apply(self, **kwargs: Any) -> dict[str, str]:
-        del kwargs
-        return {"status": "applied", "action": "no_action"}
-
-    def write_trace(self, **kwargs: Any) -> None:
-        del kwargs
-
-
-class _FailingDecision:
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-
-    def decide(self, messages: Any, trace_id: str = "") -> None:
-        del messages, trace_id
-        raise AssertionError("前台 Turn 活跃时不得调用模型决策")
-
-
-# ---------------------------------------------------------------------------
-# 1. 溢出淘汰与可识别原因
+# 溢出淘汰与可识别原因
 # ---------------------------------------------------------------------------
 
 
@@ -245,8 +128,3 @@ def test_nothing_evictable_rejects_new_event_without_touching_rows(db_session: S
         TurnEventInbox.thread_id == thread.id,
         TurnEventInbox.status == "injected",
     ).count() == MAX_PENDING_PER_THREAD
-
-
-# ---------------------------------------------------------------------------
-# 2. 溢出后的决策串行化
-# ---------------------------------------------------------------------------

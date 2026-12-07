@@ -84,7 +84,7 @@ def _bounded_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         key: value
         for key, value in data.items()
         if isinstance(value, (str, int, float, bool)) and key in {
-            "task_id", "status", "run_id", "operation_id",
+            "task_id", "parent_task_id", "status", "run_id", "operation_id",
             "request_id", "goal", "title", "failure_reason", "reason",
         }
     }
@@ -198,11 +198,13 @@ def publish_task_terminal_event(db: Session, task: AgentTask, status: str) -> Ou
         db,
         event_type=event_type,
         event_id=f"{task.id}:{status}" + (f":v{task.version}" if (task.task_state or {}).get("reopened") else ""),
-        source="task",
+        source="subagent" if task.parent_task_id else "task",
         thread_id=task.thread_id,
         payload={
             "task_id": task.id,
             "status": status,
             "title": task.title,
+            **({"parent_task_id": task.parent_task_id} if task.parent_task_id else {}),
         },
+        require_subscribers=task.parent_task_id is None,
     )

@@ -12,29 +12,15 @@ from aiive.control.scope import TaskScope
 from aiive.control.task_policy import TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, Thread
-from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, TaskStatus
+from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.tool_injection import WORKER_RESIDENT_CAPABILITIES
 from aiive.tools import local_shell
 from aiive.tools.local_shell import bash_version, resolve_bash, run_bash
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.shell_policy import SHELL_CAPABILITY_ID, classify_shell_command
-
-
-class _ScriptedAgent:
-    def __init__(self, *proposals: ActionProposal) -> None:
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):
-        return AgentDecision(
-            proposal=self.proposals.pop(0),
-            model="fake-task-model",
-            token_usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            input_snapshot={"task_id": task.id},
-            prompt_refs=["task_runtime.worker_system@test"],
-        )
+from tests.support import ScriptedWorkerAgent as _ScriptedAgent, worker_call
 
 
 def _task(db_session, scope: dict, goal: str = "执行本机命令"):
@@ -261,8 +247,8 @@ def test_desktop_windows_shell_flags_and_paths_use_the_desktop_scope() -> None:
     ) == (["..\\other.txt"], False)
 
 
-def test_run_shell_is_discovered_on_demand() -> None:
-    assert SHELL_CAPABILITY_ID not in WORKER_RESIDENT_CAPABILITIES
+def test_run_shell_is_a_resident_worker_tool() -> None:
+    assert SHELL_CAPABILITY_ID in WORKER_RESIDENT_CAPABILITIES
     registration = get_tool_registry().get(SHELL_CAPABILITY_ID)
     assert registration is not None
     assert registration.executor_kind == "local"
@@ -273,12 +259,8 @@ def test_task_executes_read_only_shell_without_desktop_node(db_session, tmp_path
     _require_bash()
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action",
-            capability_id="run_shell",
-            arguments={"command": "echo from-bash", "cwd": str(tmp_path)},
-        ),
-        ActionProposal(decision="finish", summary="done"),
+        worker_call("run_shell", {"command": "echo from-bash", "cwd": str(tmp_path)}),
+        worker_call('finish', {'summary': "done"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -295,14 +277,11 @@ def test_full_trust_shell_creates_overwrites_moves_and_deletes(db_session, tmp_p
     ToolTrustPolicy.save(db_session, "full_trust", None)
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action", capability_id="run_shell",
-            arguments={
+        worker_call("run_shell", {
                 "command": "mkdir build && printf old > build/a && printf new > build/a && mv build/a build/b && rm build/b",
                 "cwd": str(tmp_path),
-            },
-        ),
-        ActionProposal(decision="finish", summary="done"),
+            }),
+        worker_call('finish', {'summary': "done"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -320,12 +299,8 @@ def test_shell_cwd_outside_allowed_roots_is_blocked(db_session, tmp_path) -> Non
     outside = "C:/" if sys.platform.startswith("win") else "/"
     task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
     agent = _ScriptedAgent(
-        ActionProposal(
-            decision="action",
-            capability_id="run_shell",
-            arguments={"command": "ls", "cwd": outside},
-        ),
-        ActionProposal(decision="finish", summary="blocked"),
+        worker_call("run_shell", {"command": "ls", "cwd": outside}),
+        worker_call('finish', {'summary': "blocked"}),
     )
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 

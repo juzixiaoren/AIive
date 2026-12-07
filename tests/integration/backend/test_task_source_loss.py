@@ -1,8 +1,8 @@
 """Real Worker/Task/Forget path also runs in the default SQLite CI job."""
 
-from tests.tool_helpers import invoke_test_tool, tool_method
+from tests.tool_helpers import invoke_test_tool
 
-from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.base import BaseTool
 from unittest.mock import Mock
 
 import pytest
@@ -12,7 +12,6 @@ from aiive.db.models import AgentTaskEvent, TaskEvidence
 from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
 from aiive.task_runtime.read_repository import TaskContentUnavailable
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.schemas import ActionProposal
 from aiive.tools.forget_tool import ForgetTool as handle_forget
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
 from aiive.worker import handlers_agent_tasks
@@ -47,8 +46,14 @@ def test_source_loss_completes_job_without_backfill_or_retry(db, monkeypatch, ph
         if phase == "model":
             forget()
             raise TaskContentUnavailable("task_context_source_changed")
-        return AgentDecision(proposal=ActionProposal(decision="action", capability_id="test_forget"),
-            model="test", token_usage={}, input_snapshot={}, prompt_refs=[])
+        from langchain_core.messages import AIMessage
+
+        return AgentDecision(
+            message=AIMessage(content="", tool_calls=[{
+                "id": "forget-call", "name": "test_forget", "args": {},
+            }]),
+            model="test", token_usage={}, input_snapshot={}, prompt_refs=[],
+        )
 
     model = Mock(side_effect=decide)
     monkeypatch.setattr(TaskAgentExecutor, "decide", model)

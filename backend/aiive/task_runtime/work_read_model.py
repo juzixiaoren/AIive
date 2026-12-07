@@ -148,9 +148,8 @@ TIMELINE_TITLES = {
     "task_reconciling": "执行核对中",
     "task_cancelled": "任务已取消",
     "task_blocked_user": "等待用户回答",
-    "task_budget_paused": "额度已用尽",
-    "task_execution_paused": "模型执行已暂停",
     "task_resumed": "已恢复执行",
+    "resource_lock_awaiting_reconciliation": "资源仍被结果未确认的动作占用，等待对账",
     "task_watching": "等待事件",
     "user_input_received": "收到用户补充信息",
     "watch_triggered": "等待条件已满足",
@@ -746,7 +745,8 @@ class WorkReadModel:
         columns = TASK_VISIBILITY_COLUMNS
         if detail:
             columns = (*columns, AgentTask.title, AgentTask.status,
-                       AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error)
+                       AgentTask.target_node_id, AgentTask.updated_at, AgentTask.goal, AgentTask.last_error,
+                       AgentTask.parent_task_id)
         task = self.db.query(AgentTask).options(load_only(*columns)).filter(AgentTask.id == task_id).one_or_none()
         if task is None:
             raise TaskContentUnavailable("task_unavailable")
@@ -1051,6 +1051,9 @@ class WorkReadModel:
         continuation = WorkContinuation.from_state(task.task_state)
         source = visible_continuation_parent(TaskReadRepository(self.db), task, continuation) if continuation else None
         preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=2000)
+        from aiive.task_runtime.subagents import list_subagents
+
+        subagents = list_subagents(self.reader, task)
         task_info.update(
             {
                 "goal": task.goal[:2000],
@@ -1062,10 +1065,9 @@ class WorkReadModel:
                         for step in ((task.task_state or {}).get("plan", {}).get("steps") or [])
                         if isinstance(step, dict) and step.get("id")
                     ] if isinstance((task.task_state or {}).get("plan"), dict) else [],
-                    "budget_pause": (task.task_state or {}).get("budget_pause"),
                 } if task.status in {"failed", "partial"} or (
                     task.status == "blocked_user" and (
-                        (task.task_state or {}).get("resume_requirements") or (task.task_state or {}).get("budget_pause")
+                        (task.task_state or {}).get("resume_requirements")
                         or (task.task_state or {}).get("execution_pause")
                     )
                 ) else None,
@@ -1086,6 +1088,8 @@ class WorkReadModel:
 
         return {
             "task": task_info,
+            "parent_task_id": task.parent_task_id if task.parent_task_id and self.reader.get_task(task.parent_task_id) else None,
+            "subagents": subagents,
             "github_pr": github_pr,
             "continuation": {
                 "source_task_id": source.id if source is not None else None,

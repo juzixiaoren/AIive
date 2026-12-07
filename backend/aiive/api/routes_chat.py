@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from aiive.core.llm_client import LLMClientError, default_llm_client
+from aiive.core.llm_client import LLMClient, LLMClientError, default_llm_client
 from aiive.runtime.action_cards import ChatResponse
 from aiive.runtime.context_assembler import ContextBudgetExceededError
 from aiive.runtime.turn_execution import TurnExecutionService, TurnConflictError
@@ -104,6 +104,7 @@ class ChatRequest(BaseModel):
     turn_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list, max_length=5)
     timezone: str | None = Field(default=None, max_length=100)
+    workspace_path: str | None = Field(default=None, max_length=4096)
 
 
 class SystemChatRequest(BaseModel):
@@ -115,13 +116,27 @@ class SystemChatRequest(BaseModel):
     thread_id: str
 
 
+def _user_turn_service(client: LLMClient, request: ChatRequest) -> TurnExecutionService:
+    from aiive.task_runtime.workspace import validate_workspace_selection
+
+    workspace = None
+    if request.workspace_path:
+        try:
+            workspace = validate_workspace_selection(request.workspace_path)
+        except (ValueError, OSError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+    return TurnExecutionService(
+        client, message_source="user", attachment_ids=request.attachment_ids, device_timezone=request.timezone,
+        workspace_path=workspace,
+    )
+
 
 
 @router.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
     """同步聊天接口，通过 TurnExecutionService 执行。"""
     client = default_llm_client()
-    service = TurnExecutionService(client, message_source="user", attachment_ids=request.attachment_ids, device_timezone=request.timezone)
+    service = _user_turn_service(client, request)
     try:
         result = service.execute_turn(
             message=request.message,
@@ -168,7 +183,7 @@ def chat_system(request: SystemChatRequest) -> ChatResponse:
 async def chat_stream(request: ChatRequest):
     """流式聊天接口，通过 TurnExecutionService 执行。"""
     client = default_llm_client()
-    service = TurnExecutionService(client, message_source="user", attachment_ids=request.attachment_ids, device_timezone=request.timezone)
+    service = _user_turn_service(client, request)
 
     async def generate():
         try:

@@ -105,7 +105,7 @@ def test_dual_event_evidence_user_profile_passes_gate():
     """
     import json
 
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.memory.memory_extractor import UnifiedMemoryExtractor
 
     fixed = json.dumps([{

@@ -94,8 +94,8 @@ export class WorkClient {
   input(id: string, content: string): Promise<unknown> {
     return this.post(`${this.path(id)}/input`, { content });
   }
-  resume(id: string, version: number, confirmations: string[], budgets?: Record<string, unknown>): Promise<unknown> {
-    return this.post(`${this.path(id)}/resume`, { version, confirmations, budgets });
+  resume(id: string, version: number, confirmations: string[]): Promise<unknown> {
+    return this.post(`${this.path(id)}/resume`, { version, confirmations });
   }
   cancel(id: string): Promise<unknown> {
     return this.post(`${this.path(id)}/cancel`);

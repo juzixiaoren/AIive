@@ -73,7 +73,7 @@ from aiive.tools.builtin_basic import (
 )
 from aiive.tools.builtin_shell import RunShellTool, ShellSessionTool
 from aiive.tools.shell_sessions import DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS
-from aiive.tools.workspace_files import ApplyPatchTool, EditFileTool, ReadFileTool, WriteFileTool
+from aiive.tools.workspace_files import ApplyPatchTool, EditFileTool, ListFilesTool, ReadFileTool, SearchFilesTool, WriteFileTool
 from aiive.tools.builtin_files import (
     ReadTextFileTool,
     SafeDeleteTool,
@@ -196,14 +196,14 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              },
              "cwd": {
                  "type": "str",
-                 "description": "代码任务默认工作区根，可用相对路径；共享任务须指定作用域内的绝对路径。",
+                 "description": "后端 Bash 开始执行的目录。省略时使用任务工作区或默认目录。",
                  "minLength": 1,
              },
              "timeout_seconds": {
                  "type": "int",
-                 "description": "超时秒数；0 表示默认 60s，上限 300",
+                 "description": "超时秒数，0 使用配置的默认时间。长命令使用 background。",
                  "minimum": 0,
-                 "maximum": 300,
+                 "maximum": 86400,
              },
              "env": {"type": "dict", "description": "在任务环境之上覆盖变量，null 移除变量"},
              "background": {"type": "bool", "description": "立即返回 session_id，使用 shell_session 查询或取消"},
@@ -217,12 +217,27 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
         ("read_file", ReadFileTool, "按项目相对路径或绝对路径读取任务文件、SHA256、字节数和 mtime_ns。行号从 1 开始，字节偏移从 0 开始。按返回的 next 字段续读。",
-         {"path": {"type": "str", "required": True}, "encoding": {"type": "str"},
-          "start_line": {"type": "int", "minimum": 1}, "end_line": {"type": "int", "minimum": 1},
+         {"path": {"type": "str", "required": True, "description": "文件的绝对路径或工作区相对路径"},
+          "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
+          "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
+          "end_line": {"type": "int", "minimum": 1, "description": "可选的最后一行，包含该行"},
           "char_offset": {"type": "int", "minimum": 0}, "byte_offset": {"type": "int", "minimum": 0},
           "byte_length": {"type": "int", "minimum": 1, "maximum": 16000},
           "limit": {"type": "int", "minimum": 1, "maximum": 16000}}, "low", False, False),
-        ("edit_file", EditFileTool, "精确替换一段唯一匹配的文本。插入时保留锚点并拼接新文本，删除时将 new_text 设为空。文件变化后仍会在最新内容中重新匹配。",
+        ("list_files", ListFilesTool, "列出目录下的文件和子目录，支持通配筛选与分页。",
+         {"path": {"type": "str", "description": "目录路径，默认为工作目录"},
+          "pattern": {"type": "str", "description": "文件名或相对路径通配表达式"},
+          "recursive": {"type": "bool", "description": "同时遍历子目录"},
+          "offset": {"type": "int", "minimum": 0}, "limit": {"type": "int", "minimum": 1, "maximum": 500}},
+         "low", False, False),
+        ("search_files", SearchFilesTool, "在目录中递归搜索 UTF-8 文件中的字面文本，返回路径、1 基行号和匹配片段。",
+         {"query": {"type": "str", "required": True, "minLength": 1, "description": "要匹配的字面文本"},
+          "path": {"type": "str", "description": "搜索目录，默认为工作目录"},
+          "pattern": {"type": "str", "description": "文件名或相对路径通配表达式"},
+          "case_sensitive": {"type": "bool", "description": "是否区分大小写"},
+          "offset": {"type": "int", "minimum": 0}, "limit": {"type": "int", "minimum": 1, "maximum": 200}},
+         "low", False, False),
+        ("edit_file", EditFileTool, "精确替换一段唯一匹配的文本。可用 expected_sha256 防止覆盖并发改动。",
          {"path": {"type": "str", "required": True}, "old_text": {"type": "str", "minLength": 1, "required": True},
           "new_text": {"type": "str", "required": True}, "expected_sha256": {"type": "str"}, "encoding": {"type": "str"}},
          "medium", True, False),
@@ -230,7 +245,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
         ("apply_patch", ApplyPatchTool, "在工作区应用标准 Unified Diff，支持创建、编辑、重命名和删除。",
-         {"patch": {"type": "str", "required": True}, "strip": {"type": "int", "minimum": 0}},
+         {"patch": {"type": "str", "required": True}, "strip": {"type": "int", "minimum": 0},
+          "path": {"type": "str", "description": "应用补丁的目录，默认为工作目录"}},
          "medium", True, False),
         # 提醒 / 任务
         ("schedule_reminder", ScheduleReminderTool,
@@ -451,7 +467,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {
              "goal": {"type": "str", "minLength": 1, "required": True},
              "workspace": {"type": "str", "description": "当前任务工作区根，省略时自动选择"},
-             "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 使用任务预算"},
+             "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 不使用"},
              "files": {"type": "list", "items": {"type": "string"}, "description": "已知相关文件的项目相对路径"},
              "promote": {"type": "bool", "description": "默认 false；true 时仍走安全门"},
          }, "medium", True, False),
@@ -495,7 +511,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     }
     network_capabilities = {"web_search", "fetch_web_page", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
     path_parameters = {
-        **dict.fromkeys(("read_file", "edit_file", "write_file", "read_text_file", "safe_delete"), ("path",)),
+        **dict.fromkeys(("read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
+                         "read_text_file", "safe_delete"), ("path",)),
         **dict.fromkeys(("read_document", "ingest_document"), ("file_path",)),
         "run_shell": ("cwd",),
     }
@@ -522,6 +539,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         tool = tool_type(ToolDefinition(
             safety=safety, description=desc, parameters=params, discovery=builtin_discovery(cap_id),
             path_parameters=path_parameters.get(cap_id, ()),
+            idempotent=issubclass(tool_type, (ReadFileTool, ListFilesTool, SearchFilesTool)),
             cancellation_policy=CancellationPolicy.TRANSACTIONAL if issubclass(tool_type, DatabaseTool)
             else CancellationPolicy.COOPERATIVE if cap_id in {"run_shell", "shell_session"} else CancellationPolicy.NONE,
         ))

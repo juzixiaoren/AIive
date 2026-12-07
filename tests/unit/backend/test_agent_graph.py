@@ -450,7 +450,7 @@ class TestLocalToolArgumentRetry:
         return registry, build_langchain_tools(registry)
 
     def test_invalid_arguments_are_corrected_before_execution(self):
-        from aiive.core.llm_client import FakeLLMClient
+        from tests.support import FakeLLMClient
         from aiive.runtime.agent_graph import AgentGraph
 
         calls: list[int] = []
@@ -492,7 +492,7 @@ class TestLocalToolArgumentRetry:
         assert assistant.calls == 3
 
     def test_repeated_invalid_arguments_stop_after_retry_budget(self):
-        from aiive.core.llm_client import FakeLLMClient
+        from tests.support import FakeLLMClient
         from aiive.runtime.agent_graph import AgentGraph
 
         calls: list[int] = []

@@ -624,6 +624,14 @@ class OutboxWorker:
                         },
                     ))
 
+            # 持久任务唤醒重试耗尽：任务进入失败终态并通知，不再无限补发。
+            if job.job_type == "agent_task_run" and terminal_reason in ("", "max_retries_exhausted"):
+                from aiive.task_runtime.repository import fail_exhausted_task
+
+                task_id = str((job.payload or {}).get("task_id") or "")
+                if task_id:
+                    fail_exhausted_task(db, task_id, error=error, job_id=job.id)
+
             # Phase 5：retrieval_index_rebuild Job deadletter 时原子置 RetrievalIndexRun 为 deadletter
             # （F 节原子契约：其 outbox_job_id 即本 Job 的 id）。
             if job.job_type == "retrieval_index_rebuild":

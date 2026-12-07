@@ -6,7 +6,7 @@ from aiive.db.models import OutboxJob
 
 def _run(message, thread_id=None, llm_client=None):
     """走真实 TurnExecutionService（ContextAssembler + _execute_graph）。"""
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.runtime.turn_execution import TurnExecutionService
 
     return TurnExecutionService(llm_client=llm_client or FakeLLMClient()).execute_turn(

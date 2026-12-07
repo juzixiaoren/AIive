@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import posixpath
 import re
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -39,6 +41,19 @@ def path_within(candidate: str, root: str) -> bool:
     return candidate_n == root_n or candidate_n.startswith(root_n.rstrip("/") + "/")
 
 
+def blocked_local_path(path: Path) -> bool:
+    from aiive.config import settings
+
+    if os.name == "nt":
+        windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        defaults = (windows, Path(windows.anchor) / "System Volume Information")
+    else:
+        defaults = tuple(Path(root) for root in ("/bin", "/sbin", "/usr", "/etc", "/boot", "/dev", "/proc", "/sys", "/lib", "/lib64"))
+    roots = defaults if settings.aiive_task_denied_paths is None else tuple(Path(root) for root in settings.aiive_task_denied_paths)
+    target = path.expanduser().resolve()
+    return any(root.is_absolute() and target.is_relative_to(root.resolve()) for root in roots)
+
+
 @dataclass(frozen=True)
 class TaskScope:
     allowed_capabilities: frozenset[str]
@@ -54,6 +69,8 @@ class TaskScope:
     read_only: bool = False
     resolve_roots: bool = False
     resolve_network: bool = False
+    unrestricted_local: bool = False
+    approve_outside_workspace: bool = False
 
     @classmethod
     def from_brief(cls, brief: dict[str, Any]) -> "TaskScope":
@@ -71,6 +88,8 @@ class TaskScope:
             read_only=raw.get("read_only") is True,
             resolve_roots=raw.get("resolve_roots") is True,
             resolve_network=raw.get("resolve_network") is True,
+            unrestricted_local=raw.get("unrestricted_local") is True,
+            approve_outside_workspace=raw.get("approve_outside_workspace") is True,
         )
 
     def allows_capability(self, capability_id: str) -> bool:
@@ -87,7 +106,10 @@ class TaskScope:
         for name, value in arguments.items():
             if name not in path_parameters or not isinstance(value, str) or not value:
                 continue
-            if not self.allowed_roots:
+            if self.unrestricted_local:
+                if blocked_local_path(Path(value)):
+                    issues.append(f"protected_system_path:{name}")
+            elif not self.allowed_roots:
                 issues.append(f"path_scope_missing:{name}")
             elif not any(path_within(value, root) for root in self.allowed_roots):
                 issues.append(f"path_outside_task_scope:{name}")
@@ -123,6 +145,7 @@ class TaskScope:
             "allow_network": self.allow_network,
             "allow_secrets": self.allow_secrets,
             "capability_policy": self.capability_policy,
+            **({"unrestricted_local": True} if self.unrestricted_local else {}),
         }
 
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from aiive.config import settings
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.base import get_db
 from aiive.db.models import AgentAction, ApprovalRequest, Base, DesktopNode
 from aiive.desktop.connection_manager import desktop_connection_manager
@@ -22,10 +21,11 @@ from aiive.runtime.agent_graph import AgentGraph
 from aiive.runtime.turn_tool_surface import build_turn_tool_registry
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, ActionStatus, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from tests.support import ScriptedWorkerAgent, worker_call
+from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.langchain_adapter import build_langchain_tools
-from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
 
 
 def test_setting_is_shared_by_clients_and_survives_database_reopen(tmp_path, monkeypatch):
@@ -105,17 +105,14 @@ def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monk
     source = tmp_path / "source"
     source.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={
-        "scope": {"allowed_roots": [str(source)]},
+        "scope": {"allowed_roots": [str(source)], "approve_outside_workspace": True},
         "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}],
     })
-    agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="write_file", arguments={"path": "new.txt", "content": "approved"}),
-        ActionProposal(decision="finish", summary="done"),
-    )
+    agent = ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "new.txt"), "content": "approved"}), worker_call('finish', {'summary': "done"}))
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
     pending = runtime.run(task.id)
     assert pending["status"] == "blocked_approval"
-    output = Path(task.task_state["workspaces"]["backend"]["path"]) / "new.txt"
+    output = tmp_path / "new.txt"
     ToolTrustPolicy.save(db_session, "full_trust", None)
     db_session.commit()
     assert db_session.get(ApprovalRequest, pending["approval_id"]).status == "pending"
@@ -136,16 +133,15 @@ def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monk
 
 @pytest.mark.parametrize(("mode", "expected"), [("standard", "blocked_approval"), ("full_trust", "succeeded")])
 def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected):
-    target = tmp_path / "ready.txt"
-    target.write_text("old", encoding="utf-8")
+    target = tmp_path / "ready"
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["safe_delete"],
+        "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["run_shell"],
     }})
     repo = TaskRepository(db_session)
     task, run = repo.start_run(task.id, trigger="dispatch")
-    tool = get_tool_registry().get("safe_delete")
+    tool = get_tool_registry().get("run_shell")
     action = repo.create_action(
-        task=task, run=run, capability_id="safe_delete", arguments={"path": str(target)},
+        task=task, run=run, capability_id="run_shell", arguments={"cwd": str(tmp_path), "command": "mkdir ready"},
         descriptor_hash=tool.safety.descriptor_hash, risk_level=tool.safety.risk_level, requires_approval=False,
     )
     repo.transition_action(action, ActionStatus.VALIDATED.value)
@@ -155,15 +151,15 @@ def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected
     ToolTrustPolicy.save(db_session, mode, None)
     db_session.commit()
 
-    agent = SequenceAgent(ActionProposal(decision="finish", summary="done"))
+    agent = ScriptedWorkerAgent(worker_call('finish', {'summary': "done"}))
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert result["status"] == expected
     if mode == "standard":
-        assert target.exists() and action.status == "awaiting_approval"
+        assert not target.exists() and action.status == "awaiting_approval"
         assert action.execution_token is None
         assert db_session.get(ApprovalRequest, result["approval_id"]).status == "pending"
     else:
-        assert not target.exists() and action.status == "succeeded"
+        assert target.is_dir() and action.status == "succeeded"
 
 
 
@@ -172,11 +168,13 @@ def test_switch_requeues_pending_action_and_dispatches_once(db_session, tmp_path
     from aiive.api.routes_settings import ToolTrustUpdate, put_tool_trust
     from aiive.db.models import AgentTaskEvent
 
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
-    agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="write_file", arguments={"path": "new.txt", "content": "once"}),
-        ActionProposal(decision="finish", summary="done"),
-    )
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    task = _task(db_session, _thread(db_session), task_brief={
+        "scope": {"allowed_roots": [str(selected)], "approve_outside_workspace": True},
+        "workspace_requests": [{"resource": "directory", "root": str(selected), "access": "read_write"}],
+    })
+    agent = ScriptedWorkerAgent(worker_call("write_file", {"path": str(tmp_path / "new.txt"), "content": "once"}), worker_call('finish', {'summary': "done"}))
     pending = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert pending["status"] == "blocked_approval"
     assert put_tool_trust(ToolTrustUpdate(mode="full_trust"), db_session).mode == "full_trust"

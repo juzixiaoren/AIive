@@ -1,20 +1,18 @@
-"""Shared Function Calling contract, repair pairing and proposal-only adapters."""
+"""共享 Function Calling 契约、修复配对与原生控制调用校验。"""
 
-from tests.tool_helpers import invoke_test_tool, tool_method
-
-from aiive.tools.base import BaseTool, DatabaseTool
-from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, ToolMessage
+
+from aiive.tools.base import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from aiive.core.function_calling import (
     build_chat_model, correction_allowed, function_definition, normalize_calls, response_usage, validate_calls,
 )
-from aiive.core.llm_client import FakeLLMClient
-from aiive.task_runtime.function_decisions import WorkerFunctions, proposal_function_name
+from tests.support import FakeLLMClient
+from aiive.task_runtime.control_tools import CONTROL_NAMES, ControlRegistry
 from aiive.tools.registry import ToolDefinition, CapabilitySafetySchema, ToolRegistry
 from aiive.tools.langchain_adapter import build_langchain_tools
 
@@ -41,53 +39,34 @@ def test_model_factory_explicitly_disables_hidden_infrastructure_retries():
     assert build_chat_model(FakeLLMClient(), streaming=True).streaming
 
 
-def test_main_and_worker_derive_one_effective_contract_without_execution():
+def test_main_and_worker_share_one_native_contract_without_execution():
     handler = Mock()
     registered = registry(handler)
-    functions = WorkerFunctions({"available": [{**registered.definition("probe"), "in_scope": True}]})
-    name = proposal_function_name("probe")
     capability = registered.get("probe")
     canonical = function_definition(capability)["parameters"]
-    wrapper = functions.registry.get(name).input_schema
-    expected = deepcopy(canonical)
-    definitions = expected.pop("$defs")
-    assert wrapper["properties"]["arguments"] == expected
-    assert wrapper["$defs"] == definitions
     assert build_langchain_tools(registered)[0].args_schema == canonical
-    convert_to_openai_tool(next(d for d in functions.definitions() if d["function"]["name"] == name))
-    call = message((name, {"arguments": {"rows": [{"count": 2}]}, "summary": "propose"}))
-    assert validate_calls(call, functions.registry, require_one=True).ok
-    proposal = functions.proposal(name, call.tool_calls[0]["args"])
-    assert proposal.capability_id == "probe" and proposal.arguments == {"rows": [{"count": 2}]}
-    assert proposal.descriptor_hash == capability.safety.descriptor_hash
-    assert "descriptor_hash" not in wrapper["properties"]
+    assert "arguments" not in canonical["properties"] and "$defs" in canonical
+    assert "capability_id" not in canonical["properties"] and "descriptor_hash" not in canonical["properties"]
+    call = message(("probe", {"rows": [{"count": 2}]}))
+    assert validate_calls(call, registered).ok
     handler.assert_not_called()
-    assert not hasattr(functions.registry.get(name), "execute")
-    assert not hasattr(functions.registry.get(name), "_run")
-    assert len(name) <= 64
 
 
-def test_wrapped_nested_error_and_safe_actual_type():
-    functions = WorkerFunctions({"resident": [{**registry().definition("probe"), "in_scope": True}]})
-    call = message((proposal_function_name("probe"), {"arguments": {"rows": [{"count": "SECRET"}]}}))
-    result = validate_calls(call, functions.registry, require_one=True)
+def test_nested_error_reports_safe_paths_and_actual_type():
+    call = message(("probe", {"rows": [{"count": "SECRET"}]}))
+    result = validate_calls(call, registry())
     issue = result.errors["call_0"]["issues"][0]
-    assert issue["path"] == "arguments.rows.0.count"
+    assert issue["path"] == "rows.0.count"
     assert issue["expected"] == "integer" and issue["received"] == "str"
     assert "SECRET" not in str(result.errors)
 
 
-@pytest.mark.parametrize("calls", [[], [("task_finish", {"summary": "one"}), ("task_finish", {"summary": "two"})]])
-def test_worker_requires_exactly_one_call_and_pairs_all_repair_messages(calls):
-    functions = WorkerFunctions({})
-    original = message(*calls)
-    result = validate_calls(original, functions.registry, require_one=True)
-    assert not result.ok
-    repair = messages_from_dict(result.retry_turn(original))
-    if calls:
-        assert {m.tool_call_id for m in repair if isinstance(m, ToolMessage)} == {c["id"] for c in original.tool_calls}
-    else:
-        assert "tool_call_count" in repair[-1].content
+def test_terminal_controls_validate_strict_arguments():
+    controls = ControlRegistry()
+    assert "task_finish" in CONTROL_NAMES and "task_ask_user" in CONTROL_NAMES
+    assert controls.validate("task_finish", {"summary": "one"}).ok
+    assert not controls.validate("task_finish", {"unexpected": 1}).ok
+    assert not controls.validate("task_ask_user", {}).ok
 
 
 def test_main_may_reply_with_text_and_validate_batch_atomically():
@@ -126,24 +105,9 @@ def test_duplicate_ids_rejected_and_repair_pairing_is_unambiguous():
     ("task_describe_capability", {"capability_id": "probe"}, "describe_capability"),
 ])
 def test_controls_map_to_internal_dto(name, args, decision):
-    functions = WorkerFunctions({})
-    assert validate_calls(message((name, args)), functions.registry, require_one=True).ok
-    assert functions.proposal(name, args).decision == decision
-
-
-def test_only_current_loaded_definitions_are_bound():
-    definition = {**registry().definition("probe"), "in_scope": True}
-    functions = WorkerFunctions({"loaded": [{**definition, "status": "definition_changed"}]})
-    assert not functions.capabilities
-    functions = WorkerFunctions({"loaded": [{**definition, "status": "ready"}]})
-    assert set(functions.capabilities.values()) == {"probe"}
-
-
-@pytest.mark.parametrize("group", ["resident", "available", "loaded"])
-@pytest.mark.parametrize("scope", [{}, {"in_scope": False}])
-def test_all_worker_groups_require_scope(group, scope):
-    functions = WorkerFunctions({group: [{**registry().definition("probe"), **scope}]})
-    assert not functions.capabilities
+    controls = ControlRegistry()
+    assert controls.validate(name, args).ok
+    assert controls.proposal(name, args).decision == decision
 
 
 def test_same_correction_limit_and_usage_for_both_hosts():

@@ -162,6 +162,8 @@ def test_task_cancel_reaches_dispatched_action(pg_engine, pg_sessionmaker, monke
         future.result(10)
     with pg_sessionmaker() as db:
         assert db.get(AgentTask, task_id).status == "cancelled"
+        run = db.get(AgentRun, run_id)
+        assert run.status == "interrupted"
         action = db.get(AgentAction, action_id)
         assert action.status == "cancelled"
-        assert action.cancel_requested_at is not None
+        assert action.error_message

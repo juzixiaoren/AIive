@@ -66,7 +66,7 @@ variables = ["error_text"]
 
 [prompts."task_runtime.worker_system"]
 file = "task_runtime/worker_system.md"
-version = "4.0.0"
+version = "4.1.0"
 role = "system"
 variables = []
 

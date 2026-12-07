@@ -11,7 +11,7 @@ TaskRepository → Outbox → PersistentTaskRuntime → TaskContextAssembler
   → 前台输出、审批、等待用户或事件、提交任务结果
 ```
 
-`agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约、预算和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。授权工作区、命令和写入操作使用持久任务的资源边界。
+`agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。授权工作区、命令和写入操作使用持久任务的资源边界。
 
 ## Harness 与持久对象
 
@@ -22,20 +22,22 @@ Harness 管理上下文、资源、授权、Action、恢复与验收。Agent 按
 | AgentTask | 用户目标、约束、权威工作状态和长期任务身份 |
 | AgentRun | 一次唤醒后的有界执行过程，记录租约、模型、用量和结果 |
 | AgentAction | 冻结的工具参数、定义指纹、授权、执行标识和回执 |
-| TaskState | Agent 计划、工作笔记、草稿和 Harness 的恢复游标 |
+| TaskState | Agent 计划、工作笔记、历史 `progress_draft` 兼容和 Harness 的恢复游标 |
 | Checkpoint | 工作状态快照和稳定事件游标，用于审计和恢复定位 |
 | TaskEvent / Evidence / Artifact | 已观察到的状态变化、执行证据与交付物 |
+| Conversation / Compaction | 持久化 Assistant/Tool 消息、内部唯一 Tool Call ID、增量摘要与压缩事件 |
+| ControlTools / Subagents / GoalEvents / ProjectGuidance | 原生控制调用、父子子任务、目标事件与按路径加载的项目指引 |
 
 Task Context 读取当前 TaskState、近期可见回执、事件和所选能力定义。计划通过 `task_update_plan` 写入同一个工作状态。模型可用 `task_read_history`、`read_task_evidence`、`read_task_artifact`、技能和能力查阅工具按需补全材料。新 Checkpoint 记录状态、事件序号和待操作引用。TaskEvidence 初次经过 Checkpoint 边界时绑定版本，后续快照不再复制引用。模型从可见事件和权威 Action、Evidence、Artifact 表恢复。Forget 来源链对历史读取、模型输入、工具使用和派生能力继续生效。
 
-## 唤醒、预算和结果
+## 唤醒、上下文与结果
 
 - `task_watch` 支持指定时间、授权文件、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
 - 每个 Run 最多执行 8 个工作周期，包含 Action 执行、工具发现、计划更新等。切片结束后保存 Checkpoint，并自动排队进入下一次 Run。Run 次数只供统计。
-- 任务仅使用创建者提供的资源上限。省略预算或传入空对象时存储 `{}`。模型调用数、输入和输出 Token、新建 Action 数、工具执行失败数默认累计整个任务。仅在指定 `period="day"` 时按 UTC 日窗口计数。模型费用和绝对截止时间始终覆盖整个任务。
-- 模型额度覆盖决策、纠错和最终报告，并在开始调用前检查。最终报告额度不足时采用已提交的结果摘要和证据。费用按配置的 Token 单价核算，待结算的预留与已核算金额分别记录。提供商缺少 Usage 时用 Token Counter 估算并记录估算次数。第三方工具自身的费用由其服务处理。
-- Action 额度只限制新建 Action。额度为零时 Agent 仍可提交完成、请求用户输入等控制决策。已持久化的 READY Action 可在模型额度用尽后执行，派发仍需满足截止时间与工具失败上限。已派发操作沿现有回执与对账流程结算。
-- 额度暂停会保留计划、草稿和待执行 Action。每日计数额度在 UTC 次日零点唤醒，全程额度可由用户通过恢复 API 调整。模型提供商的限额按提供商给出的恢复时间处理。Workspace 保留策略以任务终态为准。
+- 任务预算体系已删除，`agent_tasks.budgets` 数据库列已移除，运行时不再读取 TaskBudget。`usage` 只累计模型调用、Token 和 Action 等实际用量，不作为终止依据。历史终态记录的 `task_state` 里可能仍残留 `budget_pause`、`quota_window` 等 JSON 字段，迁移会清理非终态任务中的这些字段；它们没有运行时含义。
+- Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处先清理旧工具结果，再按完整调用批次增量摘要。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
+- 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
+- 模型提供商的限流按恢复时间处理。Workspace 保留策略以任务终态为准。
 - `task_finish` 提交成功、部分完成或失败。Harness 核实显式验收标准、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。普通报告生成可从已提交的结果继续。失败或部分完成的任务可由用户按当前版本恢复。
 - Broker 校验 Scope、工具定义、审批、路径和前置条件。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
@@ -57,8 +59,8 @@ Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供�
 
 ## 历史数据迁移
 
-升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。历史任务保留原始预算记录，运行时仅解析当前有效字段。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。迁移前的步骤 Watch 停用。显式 GoalPlan 触发规则仅保留历史，工作中心标为待迁移。旧 Goal API 拒绝新增或更改显式触发规则。Agent 从迁入计划确定所需唤醒条件，使用 task_watch 登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
+升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。历史任务的 `budgets` 数据库列已随迁移删除；终态记录的 `task_state` 可能残留 `budget_pause`、`quota_window` 等旧 JSON 字段，仅作为历史数据保留，运行时不读取。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。迁移前的步骤 Watch 停用。显式 GoalPlan 触发规则仅保留历史，工作中心标为待迁移。旧 Goal API 拒绝新增或更改显式触发规则。Agent 从迁入计划确定所需唤醒条件，使用 task_watch 登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
 
-原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。迁移前已入队的旧触发作业按原来源和幂等标识作为唤醒信号消费。新工作使用 Task Watch。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本和迁移确认项。省略预算或传入 null 保留原值，非空对象完整替换，空对象清除预算。升级前的执行语义可从升级前备份恢复。
+原确定性任务的调用参数留在初始任务输入，已有 Action 沿原账本继续。历史 Goal API 和已结算的 GoalPlan 保留读取兼容。迁移前已入队的旧触发作业按原来源和幂等标识作为唤醒信号消费。新工作使用 Task Watch。升级后的恢复入口为 `POST /api/agent-tasks/{task_id}/resume`，接收当前版本和迁移确认项，不再接受预算参数。遗留的预算类 JSON 字段没有运行时含义，也不再提供读取兼容。升级前的执行语义可从升级前备份恢复。
 
 修订 `c21ad63984b1` 为已运行过上一版迁移的数据库从历史 Checkpoint 恢复原始计划，并排队回填可见历史经历。历史原件无法恢复时保存显式确认项。

@@ -26,9 +26,3 @@ class FunctionSpecs:
 
     def registrations(self) -> list[FunctionSpec]:
         return list(self._specs.values())
-
-    def catalog(self) -> list[dict[str, str]]:
-        return [
-            {"capability_id": item.safety.capability_id}
-            for item in self._specs.values()
-        ]

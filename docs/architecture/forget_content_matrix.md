@@ -68,7 +68,7 @@
 
 | 表 | 内容字段 | 清理 |
 |---|---|---|
-| `agent_tasks` | title, goal, task_brief, task_state, report, last_error | 脱敏/清空；运行态任务转合法终态 `cancelled`，避免恢复逻辑继续执行；版本/预算保留 |
+| `agent_tasks` | title, goal, task_brief, task_state, report, last_error | 脱敏/清空；运行态任务转合法终态 `cancelled`，避免恢复逻辑继续执行；仅保留版本（`budgets` 列已删除） |
 | `agent_runs` | input_snapshot, output_summary, error_message | 清空 |
 | `agent_actions` | arguments, preconditions, effects, result_summary, evidence_refs, error_message | 清空 |
 | `agent_task_events` | payload | '{}' |

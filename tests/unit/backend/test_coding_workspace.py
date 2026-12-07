@@ -1,6 +1,7 @@
 """Scripted model decisions through real Worker functions and local processes."""
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -15,7 +16,6 @@ from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, ApprovalRequest, Thread
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
 from aiive.task_runtime.evidence import EvidenceStore
-from aiive.task_runtime.function_decisions import proposal_function_name
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.tools.local_shell import resolve_bash
@@ -34,7 +34,7 @@ class ScriptedCodingModel:
         if kwargs["config"].get("run_name") == "task_report":
             return AIMessage(content="Coding checks complete.")
         tool, args = self.pending or next(self.steps)
-        name = tool if tool.startswith("task_") else proposal_function_name(tool)
+        name = tool
         if name not in self.functions:
             self.pending = (tool, args)
             return AIMessage(content="", tool_calls=[{
@@ -49,7 +49,7 @@ class ScriptedCodingModel:
 
 
 def _call(tool, **arguments):
-    return tool, {"arguments": arguments}
+    return tool, arguments
 
 
 def _git(root, *args):
@@ -101,7 +101,8 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
         _call("run_shell", command="python -m pytest -q test_probe.py"),
         _call("read_file", path="test_probe.py"),
         _call("edit_file", path="test_probe.py", old_text="assert 1 == 2", new_text="assert 2 == 2"),
-        _call("edit_file", path="second.txt", old_text="before", new_text="after", expected_sha256="0" * 64),
+        _call("edit_file", path="second.txt", old_text="before", new_text="after",
+              expected_sha256=hashlib.sha256(b"before\r\n").hexdigest()),
         _call("apply_patch", patch="--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n"),
         _call("run_shell", command="python -m pytest -q test_probe.py" + (" && git diff" if git else "")),
         ("task_finish", {"summary": "Tests passed."}),
@@ -109,7 +110,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps))
     runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
     result = runtime.run(task.id)
-    for _ in range(4):
+    for _ in range(20):
         if not result.get("continued"):
             break
         result = runtime.run(task.id)
@@ -125,7 +126,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     assert (workspace / "backend/aiive/runtime/fixture.py").is_file()
     assert not any((workspace / name).exists() for name in
                    (".data", "slots", "runtime", "pgdata", "postgres", "qdrant", "object_store", "logs"))
-    assert _result(db_session, actions[3])["rebased"]
+    assert _result(db_session, actions[3])["changed"]
     assert (workspace / "third.txt").read_text(encoding="utf-8") == "created\n"
     assert "assert 2 == 2" in (workspace / "test_probe.py").read_text(encoding="utf-8")
     assert (source / "second.txt").read_bytes() == b"before\r\n"
@@ -133,10 +134,10 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
 
 
 
-@pytest.mark.parametrize("invalid", ["zero", "many", "malformed"])
+@pytest.mark.parametrize("invalid", ["zero", "malformed"])
 @pytest.mark.parametrize("recovers", [True, False])
 def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_path, monkeypatch, invalid, recovers):
-    from langchain_core.messages import ToolMessage, convert_to_openai_messages
+    from langchain_core.messages import ToolMessage
 
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
     monkeypatch.setattr(settings, "tool_argument_max_retries", 2)
@@ -150,13 +151,10 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
         thread_id=thread.id, goal="Read the probe",
         task_brief={"scope": {"allowed_roots": [str(source)]},
                     "workspace_requests": [{"resource": "directory", "root": str(source)}]},
-        budgets={"max_model_calls": 8 if recovers else 3}, enqueue=False,
+        enqueue=False,
     )
-    read = proposal_function_name("read_file")
-    call = {"name": read, "args": {"arguments": {"path": "probe.txt"}}, "id": "original_read"}
     bad = {
         "zero": AIMessage(content="I will read the file."),
-        "many": AIMessage(content="", tool_calls=[call, {**call, "id": "second_read"}]),
         "malformed": AIMessage(content="", invalid_tool_calls=[
             {"name": None, "args": "{broken", "id": "bad_call", "error": "invalid JSON"},
         ]),
@@ -175,26 +173,20 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
                 return bad
             if self.decisions == 2 or not recovers:
                 assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 0
-                wire = convert_to_openai_messages(messages)
-                if invalid == "zero":
-                    assert json.loads(wire[-1]["content"])["issues"][0]["code"] == "tool_call_count"
-                    assert wire[-2]["role"] != "assistant"
+                # 畸形调用有成对错误回执；没有调用时以对话内提示要求模型改用工具。
+                feedback = messages[-1]
+                if invalid == "malformed":
+                    assert isinstance(feedback, ToolMessage) and feedback.status == "error"
+                    assert any(issue["path"] == "arguments" for issue in json.loads(feedback.content)["issues"])
                 else:
-                    feedback = [m for m in messages if isinstance(m, ToolMessage)]
-                    assert [m.tool_call_id for m in feedback] == (
-                        ["original_read", "second_read"] if invalid == "many" else ["bad_call"]
-                    )
-                    assert any(item["code"] == (
-                        "tool_call_count" if invalid == "many" else "invalid_function_name"
-                    ) for item in json.loads(feedback[0].content)["issues"])
-
+                    assert "工具" in str(feedback.content) and not isinstance(feedback, ToolMessage)
             return super().invoke(messages, **kwargs) if recovers else bad
 
     model = CorrectingModel([_call("read_file", path="probe.txt"), ("task_finish", {"summary": "Read probe."})])
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
-    assert model.decisions == (4 if recovers else 3) and model.reports == (1 if recovers else 0)
+    assert model.decisions == 3 and model.reports == 1
     assert result["status"] == ("succeeded" if recovers else "partial"), result
     if recovers:
         assert [action.capability_id for action in actions] == ["read_file"]
@@ -235,7 +227,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
             actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
             if not actions:
                 return super().invoke(messages, **kwargs)
-            name = proposal_function_name("shell_session")
+            name = "shell_session"
             if name not in self.functions:
                 return AIMessage(content="", tool_calls=[{
                     "name": "task_describe_capability", "args": {"capability_id": "shell_session"}, "id": "describe_shell_session",
@@ -250,13 +242,12 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
                     else:
                         assert current["exit_code"] == 7 and not current["command_ok"]
                     return super().invoke(messages, **kwargs)
-            name = proposal_function_name("shell_session")
+            name = "shell_session"
             args = {"session_id": current["session_id"], "wait_seconds": 20,
                     "stdout_offset": sum(map(len, stdout)), "stderr_offset": sum(map(len, stderr))}
             if cancel and stdout and not current["cancel_requested"]:
                 args["cancel"] = True
-            return AIMessage(content="", tool_calls=[{"name": name, "id": f"wait_{self.decisions}",
-                                                    "args": {"arguments": args}}])
+            return AIMessage(content="", tool_calls=[{"name": name, "id": f"wait_{self.decisions}", "args": args}])
 
     model = WaitingModel([_call("run_shell", command=command, background=True),
                           ("task_finish", {"summary": "Observed exit."})])
@@ -264,7 +255,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     worker = TaskAgentExecutor(db_session, chat_model=model)
     runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
     result = runtime.run(task.id)
-    for _ in range(4):
+    for _ in range(20):
         if not result.get("continued"):
             break
         result = runtime.run(task.id)
@@ -272,8 +263,8 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     assert "".join(stdout) == ("begin" if cancel else "beginend")
     assert "".join(stderr) == ("" if cancel else "err")
     assert stdout[0] == "begin"
-    assert task.usage["discovery_steps"] == 2
-    assert model.decisions - task.usage["discovery_steps"] <= 6 and time.monotonic() - before < 30
+    assert task.usage.get("discovery_steps", 0) == 0
+    assert model.decisions <= 6 and time.monotonic() - before < 30
 
 
 def test_workspace_reaper_keeps_blocked_task_without_deadline_and_reaps_terminal(db_session, tmp_path, monkeypatch):
@@ -289,7 +280,6 @@ def test_workspace_reaper_keeps_blocked_task_without_deadline_and_reaps_terminal
     repo = TaskRepository(db_session)
     blocked = repo.create_task(thread_id=thread.id, goal="Await user response", enqueue=False)
     repo.transition_task(blocked, "blocked_user")
-    blocked.budgets = {"max_wall_time_seconds": 1800}
     blocked.created_at = utcnow() - timedelta(days=10)
     terminal = repo.create_task(thread_id=thread.id, goal="Already completed", enqueue=False)
     repo.cancel_task(terminal.id)

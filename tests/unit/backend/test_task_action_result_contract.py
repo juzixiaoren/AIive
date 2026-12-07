@@ -4,31 +4,16 @@ from __future__ import annotations
 import uuid
 
 from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent, TaskEvidence, Thread
-from aiive.task_runtime.agent_executor import AgentDecision
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal, ActionStatus, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from tests.support import ScriptedWorkerAgent, worker_call
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import (
     CapabilitySafetySchema,
     ToolDefinition,
     get_tool_registry,
 )
-
-
-class SequenceAgent:
-    def __init__(self, *proposals: ActionProposal):
-        self.proposals = list(proposals)
-
-    def decide(self, task, capabilities):  # noqa: ANN001 - 测试替身
-        proposal = self.proposals.pop(0)
-        return AgentDecision(
-            proposal=proposal,
-            model="fake-task-model",
-            token_usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            input_snapshot={"task_id": task.id, "capabilities": capabilities},
-            prompt_refs=[],
-        )
 
 
 def _thread(db_session) -> Thread:
@@ -93,13 +78,7 @@ def _register(tool_type, capability_id: str):
 def test_failed_tool_action_is_not_recorded_as_succeeded(db_session, tmp_path) -> None:
     target = tmp_path / "missing.txt"
     task = _task(db_session, _thread(db_session), ["read_text_file"], [str(tmp_path)])
-    agent = SequenceAgent(
-        ActionProposal(
-            decision="action", capability_id="read_text_file",
-            arguments={"path": str(target)}, summary="读取不存在的文件",
-        ),
-        ActionProposal(decision="finish", summary="工具失败", report_status="partial"),
-    )
+    agent = ScriptedWorkerAgent(worker_call("read_text_file", {"path": str(target)}), worker_call('finish', {'summary': "工具失败", 'report_status': "partial"}))
 
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -121,10 +100,7 @@ def test_unknown_tool_outcome_marks_action_unknown_not_succeeded(db_session, tmp
     registry = _register(_UnknownOutcomeTool, capability_id)
     try:
         task = _task(db_session, _thread(db_session), [capability_id], [str(tmp_path)])
-        agent = SequenceAgent(
-            ActionProposal(decision="action", capability_id=capability_id, arguments={}),
-            ActionProposal(decision="finish", summary="不应到达", report_status="succeeded"),
-        )
+        agent = ScriptedWorkerAgent(worker_call(capability_id, {}), worker_call('finish', {'summary': "不应到达", 'report_status': "succeeded"}))
 
         PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -149,10 +125,7 @@ def test_cancelled_tool_outcome_marks_action_cancelled(db_session, tmp_path) -> 
     registry = _register(_CancelledOutcomeTool, capability_id)
     try:
         task = _task(db_session, _thread(db_session), [capability_id], [str(tmp_path)])
-        agent = SequenceAgent(
-            ActionProposal(decision="action", capability_id=capability_id, arguments={}),
-            ActionProposal(decision="finish", summary="已取消", report_status="partial"),
-        )
+        agent = ScriptedWorkerAgent(worker_call(capability_id, {}), worker_call('finish', {'summary': "已取消", 'report_status': "partial"}))
 
         PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -168,10 +141,7 @@ def test_cancelled_tool_outcome_marks_action_cancelled(db_session, tmp_path) -> 
 
 def test_successful_action_still_succeeds(db_session, tmp_path) -> None:
     task = _task(db_session, _thread(db_session), ["get_runtime_identity"], [str(tmp_path)])
-    agent = SequenceAgent(
-        ActionProposal(decision="action", capability_id="get_runtime_identity", arguments={}),
-        ActionProposal(decision="finish", summary="完成", report_status="succeeded"),
-    )
+    agent = ScriptedWorkerAgent(worker_call("get_runtime_identity", {}), worker_call('finish', {'summary': "完成", 'report_status': "succeeded"}))
 
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 
@@ -187,10 +157,7 @@ def test_failed_action_event_keeps_side_effect_fact(db_session, tmp_path) -> Non
     registry = _register(_PartialFailureTool, capability_id)
     try:
         task = _task(db_session, _thread(db_session), [capability_id], [str(tmp_path)])
-        agent = SequenceAgent(
-            ActionProposal(decision="action", capability_id=capability_id, arguments={}),
-            ActionProposal(decision="finish", summary="部分完成", report_status="partial"),
-        )
+        agent = ScriptedWorkerAgent(worker_call(capability_id, {}), worker_call('finish', {'summary': "部分完成", 'report_status': "partial"}))
 
         PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
 

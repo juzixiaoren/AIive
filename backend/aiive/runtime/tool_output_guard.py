@@ -261,9 +261,10 @@ def _guard_streamed_shell(payload: dict[str, Any]) -> GuardedOutput | None:
     bounded["truncated"] = True
     bounded["log_path"] = stdout_log or stderr_log
     bounded["hint"] = (
-        "完整输出已流式写入 stdout_log / stderr_log；用 "
-        "read_text_file(path=<log_path>, offset=<next_offset>, char_offset=<next_char_offset>) 续读，"
-        "capture_truncated=true 表示日志达到容量上限、剩余内容未保存。"
+        "完整输出已流式写入 stdout_log / stderr_log；Worker 任务优先用 "
+        "read_task_artifact(artifact_id=<output_artifacts.<stream>.artifact_id>) 续读，"
+        "通用工具用 read_text_file(path=<log_path>, offset=<next_offset>, "
+        "char_offset=<next_char_offset>) 续读；capture_truncated=true 表示日志达到容量上限、剩余内容未保存。"
     )
     bounded["note"] = UNTRUSTED_NOTE
     return GuardedOutput(

@@ -49,9 +49,12 @@ class Settings(BaseSettings):
     aiive_llm_context_window: int = 256000
     # 模型单次生成的最大输出 token（从上下文窗口中预留）。
     aiive_llm_max_output_tokens: int = 4096
-    # Set the uncached input and output rates of the configured Worker model.
-    aiive_worker_input_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    aiive_worker_output_usd_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # Worker 初始对话中来源会话原文的上限：超出时保留最近的原文，更早的由 Worker
+    # 通过 task_find_sources / task_read_handoff_message 按需读取。
+    aiive_worker_handoff_chars: int = Field(default=24000, ge=1000)
+    aiive_worker_handoff_messages: int = Field(default=8, ge=1, le=50)
+    aiive_task_denied_paths: list[str] | None = None
+    aiive_shell_session_max_seconds: int = Field(default=3600, ge=300, le=86400)
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)
     # 当前 Segment 历史量的密封阈值，实际取与全局输入上限一半的较小值。
     aiive_segment_seal_token_threshold: int = 64000
@@ -271,6 +274,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_memory_features(self) -> "Settings":
         """显式启用时拒绝不完整的记忆派生能力配置。"""
+        if self.aiive_llm_context_window <= 0:
+            raise ValueError("AIIVE_LLM_CONTEXT_WINDOW 必须大于 0")
+        if not 0 <= self.aiive_llm_max_output_tokens < self.aiive_llm_context_window:
+            raise ValueError("AIIVE_LLM_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW 且不小于 0")
         if self.aiive_memory_file_projection_enabled:
             projection_dir = self.aiive_memory_file_projection_dir.strip()
             if not projection_dir:

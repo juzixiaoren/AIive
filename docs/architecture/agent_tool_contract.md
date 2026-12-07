@@ -18,7 +18,7 @@ DeepSeek 在带工具的请求中遇到缺失推理字段的 Thinking 历史、�
 
 ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包括 MCP/Desktop 原始定义）优先；否则从已有 Pydantic 参数模型、handler 类型注解和 parameters 元数据派生 Canonical JSON Schema。领域模型的 `model_json_schema()` 可作为嵌套字段来源，本地 `$defs` 引用随包装提升到根节点。
 
-`delegate_task.budgets` 复用 TaskBudget，校验创建者明确提供的上限，省略预算时允许任务按需执行。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性、可信路径参数与执行节点。MCP 的第三方 Schema 仅提供参数校验契约。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
+`delegate_task` 对主 Agent 只暴露用户意图类参数（目标、约束、验收、只读、PR/晋升/回滚）；目录、能力、网络、凭据、环境、Skill 和附件由 Runtime / Worker 侧处理，保留在内部接口。注册时保存有效契约并重新计算 `descriptor_hash`，覆盖完整 Schema、描述、安全属性、可信路径参数与执行节点。MCP 的第三方 Schema 仅提供参数校验契约。发现元数据独立生成 `discovery_hash`，用于检索文档和向量缓存。
 
 统一 `validate_tool_params` 使用 Draft 2020-12；整数严格检查，不转换字符串，也不把 bool/float 当成整数。错误只返回路径、期望约束和实际值类型。default 是 Schema 注释，handler 与领域模型继续应用原有默认值。
 
@@ -26,17 +26,17 @@ ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包�
 
 Main 的 `build_langchain_tools` 从共享 `function_definition` 获取 Schema，生成 StructuredTool。模型返回的有效调用经过本地校验与策略处理后，继续由既有 ToolNode/Registry 执行。普通文本回答合法；批量参数无效时整批不执行。真实 ToolCall ID 与业务参数分离，执行结果保留 error_type、execution_status、operation_id、retryable 和 issues。
 
-Worker 的 `WorkerFunctions` 从当前 TaskContext 选中的 resident、available、ready-loaded 定义生成提案函数，每组都要求 `in_scope=true`。模型只接收原生函数定义字典，真实 handler 由 Broker 与 ToolExecutor 调度。
+Worker 使用原生工具调用：本轮绑定控制工具、常驻能力和已加载定义（只保存 id 与定义指纹，Schema 每次按当前注册表重建）。模型直接看到原始工具 Schema，函数名就是 `capability_id`，参数就是工具参数，不再有 `propose_*` 包装层。调用是否受理由授权执行视图和 Broker 策略决定，不由模型可见性决定；越界或未加载的调用返回带 `error_type` 与 `instruction` 的 Tool 消息。
 
-每个能力有一个稳定的 `propose_<能力前缀>_<哈希>` 函数，函数描述包含真实 capability_id。其参数为 `{arguments: 原始完整工具Schema, preconditions, effects, summary}`，包装层禁止额外字段。真实参数与决策元数据隔离，不维护第二份工具定义。函数名限定于供应商允许的字符与长度，并检查映射冲突。
+Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才执行工具；每个调用的结果作为独立 Tool 消息按 `tool_call_id` 回到对话。`task_finish`、`task_ask_user`、`task_watch` 会结束当前执行，必须单独调用。
 
-Worker 控制函数为 `task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`。控制字段从 ActionProposal 的字段 Schema 派生；watch 具有额外结构契约。函数调用只生成内部 ActionProposal DTO，具体完成、提问、观察与发现操作仍由 Runtime 处理。
+控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`，以及计划、Skill、笔记、来源查阅、工作区、Handoff 与 `spawn_subagent` / `task_get_subagent` 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ControlDecision`，具体完成、提问、观察、发现与子任务处理仍由 Runtime 处理。
 
-ActionProposal 不再是模型输出协议。Worker 不使用 JSON mode、文本 JSON 解析或 JSON Repair，不保留旧 JSON 协议回退。模型必须支持 Function Calling；协议不合法时给出结构化纠错，耗尽后安全收敛。
+内部 `ActionProposal` DTO 已移除。Worker 不使用 JSON mode、文本 JSON 解析或 JSON Repair，不保留旧 JSON 协议回退。模型必须支持 Function Calling；协议不合法时给出结构化纠错，耗尽后安全收敛。
 
 ## 联网工具执行与上下文
 
-主 Agent 的 Turn 注册表使用 `QuickWebSearchTool`，安全属性继承全局 `web_search`。工具只接受查询词，用于直接回答简单时效性问题。Worker 通过 Task Scope 和 Broker 使用全局 `WebSearchTool` 与 `fetch_web_page` 完成深度调研，执行仍遵循任务预算、默认网络超时和 Evidence 契约。
+主 Agent 的 Turn 注册表使用 `QuickWebSearchTool`，安全属性继承全局 `web_search`。工具只接受查询词，用于直接回答简单时效性问题。Worker 通过 Task Scope 和 Broker 使用全局 `WebSearchTool` 与 `fetch_web_page` 完成深度调研，执行仍遵循默认网络超时、Task Scope 和 Evidence 契约。
 
 两者共用腾讯元宝 SearchPro 的请求构造、响应大小限制和解析。主 Agent 的 HTTP 请求使用可取消的异步传输，从连接到读完响应共 15 秒。工具使用 18 秒整体截止时间，运行中的请求完成取消与连接清理后才返回。每个 Turn 的 `RunContext` 在请求前原子预留额度，跨推理轮次和并行工具调用最多发出两次。发出后即计入额度，适用于无命中、失败和超时。工具用独立状态报告额度耗尽，失败也通过结构化 ToolMessage 反馈。
 
@@ -46,17 +46,17 @@ ActionProposal 不再是模型输出协议。Worker 不使用 JSON mode、文本
 
 共享 `normalize_calls` 处理 LangChain tool_calls 和 invalid_tool_calls。损坏的参数字符串转为不可执行诊断，原始损坏文本不复制到错误或修复记录。缺失/重复调用 ID 归一化为可配对 ID，同时标记错误，不能进入执行。
 
-共享 `validate_calls` 校验函数、参数和调用数量。Main 允许文本及批量调用；Worker 每次必须且只能有一个有效函数调用。Worker 的纯文本、空调用、多调用、未知函数、损坏参数和 DTO 结构错误均归一化为 AgentOutputValidationError。有效的参数错误反馈仍保留 argument_validation_error 的详细路径与约束。
+共享 `validate_calls` 校验函数、参数和调用数量。Main 允许文本及批量调用；Worker 允许一次响应包含多个互不依赖的原生工具调用，`task_finish`、`task_ask_user`、`task_watch` 仍单独发出。Worker 的纯文本、空调用、未知函数、损坏参数和 DTO 结构错误均归一化为 AgentOutputValidationError。有效的参数错误反馈仍保留 argument_validation_error 的详细路径与约束。
 
 修复使用原生 AIMessage + 对应 ToolMessage；无函数调用时使用结构化 HumanMessage 说明缺失调用。多调用错误为每个调用返回一个匹配 ID 的 ToolMessage，整批不执行。Worker 只保存最近一次修复交换到既有 task_state，并保留现有 Forget 派生来源边界；TaskContext 不重复注入这些消息。
 
-纠错上限共用 `tool_argument_max_retries`（默认 2，即初次 + 两次修正）。Graph 与 Runtime 分别驱动下一次调用，预算与持久化由宿主负责。Worker 的失败计数跨 Outbox 重试保存；每次调用均经过 max_model_calls、Token、时限等预算检查。LangChain 模型工厂显式 `max_retries=0`，网络重试由现有宿主/Outbox 负责，不叠加隐藏 SDK 重试。
+纠错上限共用 `tool_argument_max_retries`（默认 2，即初次 + 两次修正）。Graph 与 Runtime 分别驱动下一次调用，持久化由宿主负责。Worker 的失败计数跨 Outbox 重试保存；任务预算体系已删除，`usage` 只记录实际用量，只有上下文容量预检、单次输出预留和网络时限约束。LangChain 模型工厂显式 `max_retries=0`，网络重试由现有宿主/Outbox 负责，不叠加隐藏 SDK 重试。
 
 每次响应（包括最终失败的响应）记录模型与 Token Usage；网络异常无响应时不伪造 Token。纠错只针对尚未执行的调用，不自动重放已执行或结果未知的副作用。
 
 ## Runtime 与恢复
 
-Worker 执行链：Function Calling → 共享参数校验 → 内部 ActionProposal → Runtime 参数复核 → Broker Scope/Policy → AgentAction → Approval/READY → Dispatch → 执行前指纹/参数复核 → handler → Evidence/Checkpoint。
+Worker 执行链：Function Calling → 共享参数校验 → 控制调用生成 `ControlDecision` / 能力调用直接落地 → Runtime 参数复核 → Broker Scope/Policy → AgentAction → Approval/READY → Dispatch → 执行前指纹/参数复核 → handler → Evidence/Checkpoint。
 
 提案生成不等于 Action 已接受或工具已成功。Runtime 继续管理授权、Approval、资源锁、Trusted Core、Forget、Lease、Action 审计、Evidence、Checkpoint、Outbox、UNKNOWN 与 Reconciliation。纠错耗尽时，无成功 Action 的 Task FAILED，有进度的 Task PARTIAL，当前 Run FAILED。
 
@@ -66,4 +66,6 @@ Worker 执行链：Function Calling → 共享参数校验 → 内部 ActionProp
 
 Worker 的工具搜索接受 `query`、可选 `namespace_ids` 和 `limit`（默认 5，最大 8）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名，并返回轻量摘要。授权范围内的候选按顺序加载最多五个定义；自动加载与常驻定义共用 24,000 字符预算，显式 describe 可单独加载较大的定义。
 
-执行视图是完整 Schema 的唯一来源。TaskContext 与 Function Calling 使用同一份选择快照。System/User Prompt 传递摘要、状态和指纹，参数 Schema 通过 Function Calling 传递。`task_state.tool_discovery` 保存查询、Namespace ID、能力 ID 和执行契约指纹。恢复时以当前执行视图重建定义，范围变化、卸载和指纹变化使旧引用失效。Worker 在内部 ActionProposal 上写入已绑定定义的指纹。若定义在模型调用期间发生变化，Runtime 以 `descriptor_changed` 拒绝旧提案，Broker 在分派时继续复核执行指纹。
+Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 在输入接近 85% 硬上限时先清理旧工具结果，再按完整调用批次增量摘要；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
+
+执行视图是完整 Schema 的唯一来源。TaskContext 与 Function Calling 使用同一份选择快照。System/User Prompt 传递摘要、状态和指纹，参数 Schema 通过 Function Calling 传递。`task_state.tool_discovery` 保存查询、Namespace ID、能力 ID 和执行契约指纹。恢复时以当前执行视图重建定义，范围变化、卸载和指纹变化使旧引用失效。Worker 在绑定记录中保存已加载定义的指纹。若定义在模型调用期间发生变化，Runtime 以 `descriptor_changed` 拒绝旧调用，Broker 在分派时继续复核执行指纹。

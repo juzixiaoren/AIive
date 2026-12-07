@@ -11,9 +11,6 @@ from fastapi.encoders import jsonable_encoder
 from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.schemas import (
-    HandoffContext, TaskBudget, VerificationContract, WorkspaceRequest,
-)
 from aiive.tools.base import BaseTool
 from aiive.tools.quick_web_search import QUICK_WEB_SEARCH_TIMEOUT_SECONDS, QuickWebSearchTool
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
@@ -30,8 +27,15 @@ def _require_context(ctx: RunContext | None) -> RunContext:
 
 
 class DelegateTaskTool(BaseTool):
+    """创建持久任务。
+
+    模型可见参数只有用户意图类（见 build_main_agent_registry 中 delegate_task 的 parameters）；
+    其余参数属于 Runtime 内部接口，保留给服务端调用方，不由主 Agent 填写。
+    """
+
     @override
-    def _run(self,
+    def _run(
+        self,
         goal: str,
         skill_id: str = "",
         title: str = "",
@@ -45,7 +49,6 @@ class DelegateTaskTool(BaseTool):
         allow_secrets: bool = False,
         env: dict[str, str | None] | None = None,
         target_node_id: str = "",
-        budgets: dict[str, Any] | None = None,
         attachment_ids: list[str] | None = None,
         skill_ids: list[str] | None = None,
         workspace_requests: list[dict[str, Any]] | None = None,
@@ -83,7 +86,23 @@ class DelegateTaskTool(BaseTool):
         }
         db = SessionLocal()
         try:
+            from aiive.db.models import Event, TurnRecord
             from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
+            from aiive.task_runtime.workspace import selected_workspace_brief
+
+            if allowed_roots is None and not workspace_requests and not target_node_id:
+                turn = db.get(TurnRecord, run_ctx.turn_record_id) if run_ctx.turn_record_id else None
+                origin = db.get(Event, turn.request_event_id) if (
+                    turn and turn.source == "user" and turn.thread_id == run_ctx.thread_id and turn.request_event_id
+                ) else None
+                selected = (origin.payload or {}).get("workspace_path") if origin else None
+                if isinstance(selected, str):
+                    request = selected_workspace_brief(selected, read_only=read_only)
+                    raw_brief["workspace_requests"] = [request]
+                    raw_brief["scope"]["allowed_roots"] = [request["root"]]
+                    raw_brief["scope"]["approve_outside_workspace"] = True
+                elif not capability_gap_task_id:
+                    raw_brief["scope"]["unrestricted_local"] = True
 
             repair_id = None
             parent = None
@@ -101,7 +120,6 @@ class DelegateTaskTool(BaseTool):
                 goal=goal,
                 title=title or None,
                 task_brief=raw_brief,
-                budgets=budgets,
                 target_node_id=target_node_id or None,
             )
             if parent is not None:
@@ -158,7 +176,6 @@ class GetTaskStatusTool(BaseTool):
                 "created_at": task.created_at.isoformat(),
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 "usage": task.usage or {},
-                "budgets": task.budgets or {},
                 "artifact_count": len(detail["artifacts"]),
             }
             from aiive.task_runtime.capability_gap import gap_evidence
@@ -168,9 +185,6 @@ class GetTaskStatusTool(BaseTool):
             gap = gap_evidence(db, task)
             if gap:
                 result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
-            pause = (task.task_state or {}).get("budget_pause")
-            if isinstance(pause, dict):
-                result["budget_pause"] = pause
             report = task.report or {}
             repair = next((action for action in reversed(detail["actions"])
                            if action["capability_id"] == "run_selfdev_repair"
@@ -183,9 +197,8 @@ class GetTaskStatusTool(BaseTool):
                     "action_id": repair["id"], "action_status": repair["status"],
                     **{key: journal[key] for key in ("phase", "status", "updated_at") if key in journal},
                 }
-            for key in ("budget_exhausted", "stop_reason"):
-                if key in report:
-                    result[key] = report[key]
+            if "stop_reason" in report:
+                result["stop_reason"] = report["stop_reason"]
             approvals = jsonable_encoder([
                 item for item in detail["approvals"] if item["status"] == "pending"
             ], sqlalchemy_safe=False)
@@ -302,7 +315,7 @@ class ListSkillsTool(BaseTool):
             skills = [skill.as_dict() for skill in SkillService(db).list()]
         return {
             "skills": skills,
-            "hint": "将选中的 skill_id 传给 delegate_task 以加载工作指引和联网需求。实际执行受任务授权、服务端策略和审批约束。",
+            "hint": "Skill 由 Worker 在后台任务中自行搜索和加载，无需在委派时指定。实际执行受任务授权、服务端策略和审批约束。",
         }
 
 
@@ -372,64 +385,39 @@ def build_main_agent_registry() -> ToolRegistry:
         },
         SearchWorkerCapabilitiesTool,
     ))
+    # delegate_task 对主 Agent 可见的参数只有用户意图类。目录、能力、网络、凭据、环境、
+    # 交接上下文、验证契约、Skill 和附件由 Runtime / Worker 侧处理，保留在 DelegateTaskTool
+    # 的内部接口中；title 由 Runtime 生成。
     registry.register(_registration(
         "delegate_task",
-        "委派目标，后台持续执行并交付。自动关联用户消息和可见材料。"
-        + "可补充明确的约束、验收和交付意图。仅在任务创建者明确要求时传入 budgets。",
+        "把用户目标委派给后台 Worker 持续执行并交付。系统自动带入来源会话中的用户原话和可见材料，"
+        + "Worker 自行调查目录、工具和 Skill，并自行决定如何验证。",
         {
-            "goal": {"type": "str", "required": True, "minLength": 1},
-            "capability_gap_task_id": {"type": "str", "description": "自进化修复时传 get_task_status 返回的 capability_gap.source_task_id。自动关联原目标、验收条件和缺失证据；重复提交复用同一个修复任务。"},
-            "skill_id": {
-                "type": "str",
-                "description": "可选 Skill ID；先用 list_skills 查询。",
-            },
-            "attachment_ids": {"type": "list", "description": "需要逐项处理的附件 ID。来源会话中的可见附件可由 Worker 自行发现。"},
-            "title": {"type": "str", "description": "简短任务标题，完整目标和约束请写入 goal 和 constraints。"},
-            "acceptance_criteria": {"type": "list"},
-            "constraints": {"type": "list"},
-            "allowed_roots": {
+            "goal": {"type": "str", "required": True, "minLength": 1,
+                     "description": "用户目标，写清用户想要的结果。"},
+            "constraints": {
                 "type": "list",
-                "description": "用户显式限定的绝对路径根。省略时使用可用的项目和已配置的目录。",
+                "description": "用户明确说过的约束；用户没有说过的不写。",
             },
-            "allowed_capabilities": {
+            "acceptance_criteria": {
                 "type": "list",
-                "description": "显式能力白名单。省略时 Worker 按需发现可用工具。",
+                "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
             },
-            "required_capabilities": {
-                "type": "list", "items": {"type": "string"},
-                "description": "可选，列出用户明确要求使用的能力 ID。",
-            },
-            "allowed_hosts": {"type": "list", "description": "可选联网域名白名单"},
-            "allow_network": {"type": "bool", "description": "显式允许或禁用通用网络访问。省略时按已配置的连接和工具授权解析。"},
-            "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，使用已配置的 GitHub Publisher 提交经验证的草稿 PR 并检查 CI。"},
+            "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
+            "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，提交经验证的草稿 PR 并检查 CI。"},
             "promote": {"type": "bool", "description": "用户明确要求晋升当次通过验证的候选时设为 true。"},
             "rollback": {"type": "bool", "description": "用户明确要求回滚运行版本时设为 true。"},
-            "allow_secrets": {"type": "bool", "default": False},
-            "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
-            "workspace_requests": {
-                "type": "list", "schema": {"type": "array", "items": WorkspaceRequest.model_json_schema()},
-                "description": "可选，明确指定目录、桌面目录、隔离方式或访问范围。访问 AIive 项目时可自动创建隔离候选。",
-            },
-            "skill_ids": {"type": "list", "items": {"type": "string"}, "description": "用户选定的初始 Skill ID。"},
-            "handoff_context": {
-                "type": "dict", "schema": HandoffContext.model_json_schema(),
-                "description": "交接关键用户决定、事实、限制、排除方案、已尝试路径和来源 ID。",
-            },
-            "verification_contract": {
-                "type": "dict", "schema": VerificationContract.model_json_schema(),
-                "description": "可验证的验收条件与所需证据类型。",
-            },
-            "env": {"type": "dict", "description": "当前代码任务的 Bash 环境变量覆盖，null 表示移除"},
-            "target_node_id": {"type": "str", "description": "目标电脑的节点 ID。桌面目录请求省略节点时使用线程绑定或唯一在线设备。"},
-            "budgets": {"type": "dict", "schema": TaskBudget.model_json_schema()},
+            # 以下两项暂保留给主 Agent：设备选择与能力缺口修复目前没有模型之外的入口。
+            "target_node_id": {"type": "str", "description": "多个可用设备且用户已明确目标设备时，传该设备的节点 ID。"},
+            "capability_gap_task_id": {"type": "str", "description": "补齐能力缺口时传 get_task_status 返回的 capability_gap.source_task_id。重复提交复用同一个修复任务。"},
         },
         DelegateTaskTool,
     ))
     registry.register(_registration(
         "get_task_status",
-        "查询当前对话任务的原始目标、验收标准、状态、预算、用量、报告和待审批项。详情较长时返回 details_page，"
+        "查询当前对话任务的原始目标、验收标准、状态、用量、报告和待审批项。详情较长时返回 details_page，"
         + "按顺序读取 JSON 文本 content；长目标和验收标准也可能在分页中。用同一 task_id 和 next_cursor 续读。"
-        + "如返回 task_details_changed，去掉游标重新查询。budget_exhausted 为 true 时，报告仅基于已完成的行动。"
+        + "如返回 task_details_changed，去掉游标重新查询。"
         + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。",
         {
             "task_id": {"type": "str", "required": True, "minLength": 1},

@@ -6,14 +6,14 @@ import logging
 import ntpath
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from aiive.context.run_context import RunContext
-from aiive.control.scope import TASK_READ_CAPABILITIES, TaskScope, action_resource_keys, path_within
+from aiive.control.scope import TASK_READ_CAPABILITIES, TaskScope, action_resource_keys, blocked_local_path, path_within
 from aiive.control.task_policy import ActionPolicyDecision, TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
@@ -33,7 +33,8 @@ SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactiv
                                  "publish_task_pr", "get_task_pr_status"})
 SELFDEV_HEARTBEAT_SECONDS = 30
 
-WORKSPACE_TOOLS = frozenset({"read_file", "edit_file", "write_file", "apply_patch", "shell_session"})
+WORKSPACE_TOOLS = frozenset({"read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch", "shell_session"})
+OUTSIDE_WRITE_TOOLS = frozenset({"edit_file", "write_file", "safe_delete"})
 PROTECTED_SOURCE_TOOLS = frozenset({
     "create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
     "promote_slot", "publish_task_pr", "get_task_pr_status",
@@ -45,6 +46,7 @@ class PreparedCapability:
     decision: ActionPolicyDecision
     workspace_arguments: dict[str, Any] | None = None
     workspace_id: str | None = None
+    outside_workspace: bool = False
 
 
 class CapabilityBroker:
@@ -181,6 +183,12 @@ class CapabilityBroker:
                                                for path in operands)]
                 if len(matches) == 1:
                     workspace_id = matches[0]
+                elif operands and len(matches) == 0 and (
+                    effective_scope(task).unrestricted_local or (
+                        capability_id in OUTSIDE_WRITE_TOOLS and effective_scope(task).approve_outside_workspace
+                    )
+                ):
+                    pass
                 elif len(workspaces) == 1:
                     workspace_id = next(iter(workspaces))
                 elif workspaces:
@@ -199,6 +207,13 @@ class CapabilityBroker:
                     return PreparedCapability(registration, ActionPolicyDecision("block", "multiple_workspace_operands"))
         workspace = local_workspace(task, workspace_id) if workspace_id is not None else {}
         scope = effective_scope(task, desktop=desktop, workspace_id=workspace_id, node_id=registration.executor_node_id)
+        outside_write = (
+            not desktop and workspace_id is None and scope.approve_outside_workspace
+            and capability_id in OUTSIDE_WRITE_TOOLS and Path(str(arguments.get("path", ""))).is_absolute()
+            and not any(path_within(str(arguments["path"]), root) for root in scope.allowed_roots)
+        )
+        if outside_write:
+            scope = replace(scope, unrestricted_local=True)
         if workspace_id is not None and not scope.allowed_roots:
             reason = workspace.get("error")
             return PreparedCapability(registration, ActionPolicyDecision(
@@ -211,7 +226,7 @@ class CapabilityBroker:
                 return PreparedCapability(registration, ActionPolicyDecision("block", "secret_access_not_in_task_scope"))
         protected = bool(workspace.get("protected_source"))
         workspace_root = workspace.get("path") if capability_id in placement_tools else None
-        if capability_id in WORKSPACE_TOOLS and not workspace_root:
+        if capability_id in WORKSPACE_TOOLS and not (workspace_root or scope.unrestricted_local):
             return PreparedCapability(registration, ActionPolicyDecision(
                 "block", "task_workspace_required: select an authorized directory or discovered project",
                 "execution_resource_missing",
@@ -235,6 +250,10 @@ class CapabilityBroker:
             resolved = self.resolve_arguments(scope, workspace_root, registration, capability_id, logical)
         except (ValueError, OSError, RuntimeError) as exc:
             return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)), workspace_id=workspace_id)
+        if not desktop and any(blocked_local_path(Path(value)) for name, value in resolved.items()
+                               if name in registration.definition.path_parameters and isinstance(value, str) and value):
+            return PreparedCapability(registration, ActionPolicyDecision("block", "protected_system_path"),
+                                      resolved, workspace_id)
         lifecycle_block = self._lifecycle_block(task, registration, capability_id, resolved, workspace, workspace_id)
         if lifecycle_block:
             return PreparedCapability(registration, ActionPolicyDecision("block", lifecycle_block), resolved, workspace_id)
@@ -246,14 +265,15 @@ class CapabilityBroker:
             if task_has_live_sessions(task.id, workspace_id=workspace_id):
                 return PreparedCapability(registration, ActionPolicyDecision("block", "workspace_shell_session_active"),
                                           resolved, workspace_id)
-        return PreparedCapability(
-            registration=registration,
-            decision=self.policy.decide(
-                registration, scope, capability_id, resolved, trust=trust or ToolTrustPolicy.load(self.db),
-                workspace_root=workspace_root, canonical_source_root=workspace.get("source_repository") or "",
-            ),
-            workspace_arguments=resolved, workspace_id=workspace_id,
+        trust = trust or ToolTrustPolicy.load(self.db)
+        decision = self.policy.decide(
+            registration, scope, capability_id, resolved, trust=trust,
+            workspace_root=workspace_root, canonical_source_root=workspace.get("source_repository") or "",
         )
+        if outside_write and decision.outcome != "block" and trust.approval_reason(registration, resolved):
+            decision = ActionPolicyDecision("approval", "outside_workspace_write_requires_approval")
+        return PreparedCapability(registration, decision, workspace_arguments=resolved, workspace_id=workspace_id,
+                                  outside_workspace=outside_write)
 
     @staticmethod
     def workspace_context(task: AgentTask, workspace_id: str | None) -> dict[str, Any]:
@@ -277,6 +297,13 @@ class CapabilityBroker:
             return {**arguments, "cwd": scoped_shell_cwd(workspace, arguments.get("cwd") or ".", scope.allowed_roots)}
         if workspace and capability_id in WORKSPACE_TOOLS | {"read_text_file"}:
             return self.workspace_arguments(workspace, registration.definition.path_parameters, arguments)
+        if scope.unrestricted_local and capability_id in WORKSPACE_TOOLS | {"read_text_file", "run_shell"}:
+            from aiive.task_runtime.workspace import default_worker_directory
+
+            key = "cwd" if capability_id == "run_shell" else "path"
+            if key in registration.definition.path_parameters:
+                return {**arguments, key: str((Path(default_worker_directory()) /
+                                               Path(arguments.get(key) or ".").expanduser()).resolve())}
         return {
             key: str(Path(value).expanduser().resolve()) if key in registration.definition.path_parameters and isinstance(value, str) and value
             else value for key, value in arguments.items()
@@ -314,7 +341,7 @@ class CapabilityBroker:
                 if paths or (dynamic and any(path_within(root, grant) or path_within(grant, root) for grant in scope.allowed_roots)):
                     return True
             return False
-        return (selected_read_only and capability_id in (WORKSPACE_TOOLS - {"read_file"}) | PROTECTED_SOURCE_TOOLS
+        return (selected_read_only and capability_id in WORKSPACE_TOOLS | PROTECTED_SOURCE_TOOLS
                 or any(key in registration.definition.path_parameters and isinstance(value, str)
                        and any(path_within(value, root) or path_within(root, value) for root in restricted)
                        for key, value in arguments.items()))
@@ -368,8 +395,6 @@ class CapabilityBroker:
                 ):
                     return "protected_source_requires_candidate_tools"
         initial = (task.task_brief or {}).get("initial_input") or {}
-        if capability_id == "publish_task_pr" and not initial.get("publish_pr_requested"):
-            return "publication_not_requested"
         promotes = capability_id == "promote_slot" or (
             capability_id == "run_selfdev_repair" and arguments.get("promote") is True
         )
@@ -398,12 +423,7 @@ class CapabilityBroker:
 
     def _is_disabled(self, *, capability_id: str) -> bool:
         """该工具是否属于某个已被显式停用的能力。"""
-        rows = (
-            self.db.query(Capability)
-            .filter(Capability.state == "disabled")
-            .limit(50)
-            .all()
-        )
+        rows = self.db.query(Capability).filter(Capability.state == "disabled").yield_per(100)
         return any(capability_id in registered_tool_ids(cap) for cap in rows)
 
     def has_approval(self, action: AgentAction) -> bool:
@@ -509,6 +529,8 @@ class CapabilityBroker:
         arguments = action.arguments or {}
         scope = effective_scope(task, desktop=registration.executor_kind == "desktop_node",
                                 workspace_id=prepared.workspace_id, node_id=registration.executor_node_id)
+        if prepared.outside_workspace:
+            scope = replace(scope, unrestricted_local=True)
         if action.capability_id == "run_selfdev_repair":
             workspace["workspace_validation_network"] = scope.allow_network
         if action.capability_id == "run_shell" and prepared.workspace_id and local_workspace(task, prepared.workspace_id).get("protected_source"):
@@ -575,6 +597,7 @@ class CapabilityBroker:
                 "task_runtime",
                 RunContext(thread_id=task.thread_id, trace_id=task.id, source="task_runtime",
                            task_id=task.id, agent_run_id=run.id, action_id=action.id,
+                           unrestricted_local=scope.unrestricted_local,
                            shell_allowed_roots=scope.allowed_roots, **workspace, user_timezone=(task.task_brief.get("initial_input") or {}).get("user_timezone")),
                 expected_descriptor_hash=action.descriptor_hash, channel="task_action",
                 on_wait=renew_execution if action.capability_id in SELFDEV_LONG_ACTIONS | {"run_shell"} else None,

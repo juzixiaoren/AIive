@@ -39,7 +39,7 @@ def _summary(
     if tool_name == "search_mcp" and len(text) > SUMMARY_LIMIT:
         if summary := _mcp_search_summary(value):
             return summary
-    limit = 32000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
+    limit = 32_000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
     return guard_tool_output(
         tool_name,
         text,
@@ -88,7 +88,7 @@ def _mcp_search_summary(value: Any) -> str | None:
 
 
 FULL_OBSERVATION_TOOLS = frozenset({
-    "read_file", "shell_session", "run_selfdev_repair",
+    "read_file", "list_files", "search_files", "shell_session", "run_selfdev_repair",
     "read_attachment", "list_thread_attachments", "record_attachment_progress",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence", "read_experience_episode",
     "read_document", "search_knowledge", "read_knowledge_chunk",
@@ -179,6 +179,7 @@ class EvidenceStore:
             "summary": evidence.summary,
             "evidence_id": evidence.id,
             "content_size": evidence.content_size,
+            "truncated": evidence.summary != json.dumps(result, ensure_ascii=False, default=str),
         }
         shell_result = result.get("result", result.get("details", result))
         if action.capability_id in {"publish_task_pr", "get_task_pr_status"} and isinstance(shell_result, dict):

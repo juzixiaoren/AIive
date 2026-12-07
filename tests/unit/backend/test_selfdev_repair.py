@@ -6,7 +6,9 @@
 import json
 from pathlib import Path
 
-from aiive.core.llm_client import FakeLLMClient
+import pytest
+
+from tests.support import FakeLLMClient
 from aiive.selfdev.planner import SelfDevPlanner
 from aiive.selfdev.project_reader import (
     ContextFile,
@@ -187,6 +189,13 @@ class TestPatchFingerprint:
 
 
 class TestRepairLoop:
+    @pytest.fixture(autouse=True)
+    def isolated_slots(self, monkeypatch, tmp_path):
+        from aiive.supervisor.slot_manager import SlotManager
+
+        manager = SlotManager(base_dir=tmp_path / "slots")
+        monkeypatch.setattr("aiive.selfdev.repair_guard.SlotManager", lambda: manager)
+
     def test_succeeds_after_one_repair(self):
         planner = ScriptedPlanner([_plan("v1"), _plan("v2")])
         loop = _loop(planner, reports=[_failed_report(), _passed_report()])

@@ -9,9 +9,10 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from aiive.control.scope import path_within
+from aiive.core.message_time import as_utc
 from aiive.task_runtime.workspace import effective_scope
 from aiive.db.models import AgentAction, AgentTask, AgentTaskWatch, DesktopNode, ThreadDesktopBinding
-from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
+from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL, EventWatch, FileWatch, NodeWatch, TimeWatch, parse_instant
 
@@ -44,6 +45,8 @@ class WatcherService:
         if isinstance(parsed, EventWatch) and parsed.config.task_id:
             target = self.repo.get_task(parsed.config.task_id, for_update=True)
             if target is None or target.id == task.id or target.thread_id != task.thread_id:
+                raise ValueError("event_watch_target_unavailable")
+            if target.parent_task_id and target.parent_task_id != task.id:
                 raise ValueError("event_watch_target_unavailable")
             if target.completed_at is not None:
                 raise ValueError(f"event_watch_target_already_terminal:{target.status}")
@@ -103,8 +106,6 @@ class WatcherService:
 
         from aiive.control.capability_broker import CapabilityBroker
         from aiive.desktop.connection_manager import DesktopDispatchError, desktop_connection_manager
-        from aiive.task_runtime.budget import deadline_exceeded
-        from aiive.task_runtime.schemas import TaskBudget
         from aiive.worker.job_source_guard import task_sources_visible
 
         node_id = config["node_id"]
@@ -118,8 +119,6 @@ class WatcherService:
             raise ValueError(prepared.decision.reason)
         if prepared.registration.executor_node_id != node_id:
             raise ValueError("desktop_watch_node_changed")
-        if deadline_exceeded(TaskBudget.from_stored(task.budgets), utcnow()):
-            raise ValueError("deadline_exceeded")
         identity = str(uuid.uuid4())
         try:
             result = desktop_connection_manager.dispatch_action_sync(
@@ -145,20 +144,35 @@ class WatcherService:
         from aiive.worker.job_source_guard import task_sources_visible
 
         watches = self.db.query(AgentTaskWatch).join(AgentTask).filter(
-            AgentTaskWatch.watch_type == "event", AgentTaskWatch.status == "active",
+            AgentTaskWatch.watch_type == "event",
+            or_(AgentTaskWatch.status == "active", (
+                (AgentTaskWatch.status == "paused")
+                & AgentTaskWatch.cursor["paused_by_input_at"].as_string().is_not(None)
+            )),
             AgentTaskWatch.config["event_type"].as_string() == event.event_type,
             AgentTaskWatch.created_at <= event.occurred_at,
         )
         if event.thread_id:
             watches = watches.filter(AgentTask.thread_id == event.thread_id)
+        if event.source == "subagent":
+            watches = watches.filter(
+                AgentTaskWatch.task_id == event.payload.get("parent_task_id"),
+                AgentTaskWatch.config["task_id"].as_string() == event.payload.get("task_id"),
+            )
         delivered = 0
         identities = watches.with_entities(AgentTaskWatch.task_id, AgentTaskWatch.id).order_by(AgentTaskWatch.task_id).all()
         for task_id, watch_id in identities:
             task = self.repo.get_task(task_id, for_update=True)
-            watch = self.db.query(AgentTaskWatch).filter_by(id=watch_id, status="active").with_for_update().one_or_none()
+            watch = self.db.query(AgentTaskWatch).filter_by(id=watch_id).populate_existing().with_for_update().one_or_none()
             if watch is None:
                 continue
-            if task is None or task.status != TaskStatus.BLOCKED_USER.value:
+            if watch.status != "active":
+                paused_at = _parse_time((watch.cursor or {}).get("paused_by_input_at"))
+                if watch.status != "paused" or paused_at is None or as_utc(event.occurred_at) > paused_at:
+                    continue
+            if task is None or task.status in TERMINAL_TASK_STATES:
+                # 任务已终结或来源不可见：监听不再有意义，直接结束，不产生唤醒。
+                watch.status = "completed"
                 continue
             source = event.payload.get("task_id")
             if watch.config.get("task_id") and watch.config["task_id"] != source:
@@ -173,16 +187,21 @@ class WatcherService:
             # Copy only the type and source identity. External event bodies may contain private data.
             inherit_sources(self.db, "agent_task", task.id, parents)
             status = event.payload.get("status")
+            # 事件先落库再决定是否唤醒：与并发 send_input / 正在执行的 Run 竞争时唤醒不丢失，
+            # 任务回到模型时会读到这条触发记录。
             self.repo.append_event(task.id, "watch_triggered", {
                 "watch_id": watch.id, "event_type": event.event_type, "source_task_id": source,
                 "source_status": status if status in ("succeeded", "failed", "partial", "cancelled") else None,
                 "domain_event_id": event.event_id, "occurred_at": event.occurred_at.isoformat(),
             })
             watch.status = "completed"
-            task.wake_at = None
-            self.repo.transition_task(task, TaskStatus.QUEUED.value)
-            self.repo.enqueue_run(task, trigger="watch_triggered")
-            self.repo.checkpoint(task.id, reason="event_received")
+            if task.status in {
+                TaskStatus.BLOCKED_USER.value, TaskStatus.BLOCKED_NODE.value,
+            }:
+                task.wake_at = None
+                self.repo.transition_task(task, TaskStatus.QUEUED.value)
+                self.repo.enqueue_run(task, trigger="watch_triggered")
+                self.repo.checkpoint(task.id, reason="event_received")
             delivered += 1
         return delivered
 

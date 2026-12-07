@@ -9,7 +9,7 @@ import httpx
 import pytest
 from aiive.config import settings
 from aiive.core.assistant_protocol import PROVIDER_METADATA
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.models import AgentTask, Artifact, CompactionInput, Segment, TurnRecord
 from aiive.runtime.agent_graph import AgentGraph
 from aiive.runtime.context_assembler import ContextAssembler

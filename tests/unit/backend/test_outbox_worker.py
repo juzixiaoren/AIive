@@ -56,3 +56,26 @@ class TestOutboxWorker:
         w = _make_worker(allow=frozenset(["allowed_only"]))
         with pytest.raises(ValueError, match="enabled allowlist"):
             w.enqueue(db_session, "test_job", {})
+
+    def test_agent_task_retry_exhaustion_publishes_a_terminal_result(self, db_session, monkeypatch):
+        from aiive.db.models import AgentTask, AgentTaskEvent, Thread
+        from aiive.task_runtime.repository import TaskRepository, reconcile_queued_tasks
+        from tests.support import persist_running_job
+
+        thread = Thread(title="Retry exhaustion")
+        db_session.add(thread)
+        db_session.flush()
+        task = TaskRepository(db_session).create_task(thread_id=thread.id, goal="Test retry exhaustion", enqueue=False)
+        task_id = task.id
+        claimed = persist_running_job(
+            db_session, job_type="agent_task_run", payload={"task_id": task_id}, max_retries=1,
+        )
+        monkeypatch.setattr("aiive.worker.outbox_worker.SessionLocal", lambda: db_session)
+        _make_worker()._retry_or_deadletter(claimed, "temporary service repeatedly failed")
+
+        assert db_session.get(OutboxJob, claimed.id).status == "deadletter"
+        task = db_session.get(AgentTask, task_id)
+        assert task.status == "failed" and task.report["stop_reason"] == "run_retries_exhausted"
+        terminal = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="task_completed").one()
+        assert terminal.visibility == "conversation"
+        assert reconcile_queued_tasks(db_session) == 0

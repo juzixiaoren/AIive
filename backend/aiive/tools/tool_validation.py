@@ -289,7 +289,9 @@ def canonical_tool_schema(registration: Any) -> dict[str, Any]:
         }
         from dataclasses import replace
         model = build_tool_args_model(registration.with_definition(replace(registration.definition, parameters=parameters)))
-    schema: dict[str, Any] = model.model_json_schema() if model else {"type": "object", "properties": {}}
+    schema: dict[str, Any] = model.model_json_schema() if model else {
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }
     for name, metadata in (registration.parameters or {}).items():
         if not isinstance(metadata, dict):
             continue

@@ -9,15 +9,14 @@ from unittest.mock import Mock
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent, Capability, CapabilityVersion
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
-from aiive.task_runtime.context_assembler import TaskContextAssembler
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.read_repository import TaskReadRepository
-from aiive.task_runtime.function_decisions import proposal_function_name
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionProposal
+from aiive.task_runtime.tool_injection import worker_tool_name
 from aiive.task_runtime.watchers import WatcherService
-from tests.unit.backend.test_persistent_task_runtime import SequenceAgent, _task, _thread
+from tests.support import ScriptedWorkerAgent, worker_call
+from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
 
 def chat_model(respond):
@@ -56,7 +55,6 @@ def test_agent_changes_optional_plan_and_resumes_after_timed_wait(db_session):
     assert task.task_state["plan"] == ["revised approach"]
     assert "draft first approach" not in prompts[-1]
     assert prompts[-1].count("revised approach") == 1
-    assert "checkpoint" not in TaskContextAssembler(db_session).snapshot(task, [])
     db_session.expire_all()
     assert WatcherService(db_session).poll_due(now=due + timedelta(seconds=1)) == 1
     db_session.commit()
@@ -66,26 +64,16 @@ def test_agent_changes_optional_plan_and_resumes_after_timed_wait(db_session):
     assert db_session.query(AgentRun).filter_by(task_id=task.id).count() == 2
 
 
-def test_periodic_quota_rollover_and_failed_task_can_resume(db_session, monkeypatch):
-    now = utcnow()
-    task = _task(db_session, _thread(db_session), budgets={"max_model_calls": 1, "period": "day"})
-    task.usage = {**task.usage, "model_calls": 1}
-    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent())
-    assert runtime.run(task.id)["reason"] == "model_call_budget_exhausted"
-    wake = now + timedelta(days=1)
-    monkeypatch.setattr("aiive.task_runtime.runtime.utcnow", lambda: wake)
-    monkeypatch.setattr("aiive.task_runtime.repository.utcnow", lambda: wake)
-    assert WatcherService(db_session).poll_due(now=wake) == 1
-    model = SequenceAgent(ActionProposal(decision="finish", report_status="failed", summary="attempt failed"))
+def test_failed_task_resume_requires_the_current_version(db_session):
+    task = _task(db_session, _thread(db_session))
+    model = ScriptedWorkerAgent(worker_call('finish', {'report_status': "failed", 'summary': "attempt failed"}))
     assert PersistentTaskRuntime(db_session, agent_executor=model).run(task.id)["status"] == "failed"
-    assert task.usage["model_calls"] == 2
+
     repo = TaskRepository(db_session)
     with pytest.raises(ValueError, match="task_version_changed"):
         repo.resume(task.id, task.version - 1, [])
-    repo.resume(task.id, task.version, [], {"max_model_calls": 3})
-    model = SequenceAgent(ActionProposal(decision="finish", summary="second attempt worked"))
-    assert PersistentTaskRuntime(db_session, agent_executor=model).run(task.id)["status"] == "succeeded"
-    assert task.usage["model_calls"] == 3
+    resumed = repo.resume(task.id, task.version, [])
+    assert resumed.status == "queued"
 
 
 @pytest.fixture
@@ -118,23 +106,25 @@ def test_agent_creates_and_reuses_verified_runtime_capability(database_tools):
         bound = {item["function"]["name"] for item in kwargs["tools"]}
         step = len(received)
         received.append(messages[1].content)
-        view = json.loads(messages[1].content)
         if step == 0:
             name, args = "task_search_capabilities", {"query": "register_json_transform"}
         elif step == 1:
-            assert "register_json_transform" in messages[1].content
+            # 搜索结果说明如何加载定义，具体名称由模型选择；此处只要求有可操作的回执。
+            assert any(type(message).__name__ == "ToolMessage" for message in messages)
             name, args = "task_describe_capability", {"capability_id": "register_json_transform"}
         elif step == 2:
             schema = next(item["function"]["parameters"] for item in kwargs["tools"]
-                          if item["function"]["name"] == proposal_function_name("register_json_transform"))
-            assert "expression" in schema["properties"]["arguments"]["properties"]
-            name, args = proposal_function_name("register_json_transform"), {"arguments": arguments}
+                          if item["function"]["name"] == "register_json_transform")
+            assert "expression" in schema["properties"]
+            name, args = "register_json_transform", arguments
         elif step in {3, 6}:
             name, args = "task_search_capabilities", {"query": "count_orders"}
         elif step in {4, 7}:
-            identity = next(tool["capability_id"] for tool in view["tools"]["loaded"]
-                            if "count_orders" in tool["capability_id"])
-            name, args = proposal_function_name(identity), {"arguments": {"data": {"orders": [1, 2, 3]}}}
+            loaded = next(json.loads(message.content)["loaded"]
+                          for message in reversed(messages)
+                          if type(message).__name__ == "ToolMessage" and message.name == "task_search_capabilities")
+            identity = next(capability for capability in loaded if "count_orders" in capability)
+            name, args = worker_tool_name(identity), {"data": {"orders": [1, 2, 3]}}
         else:
             name, args = "task_finish", {"summary": "verified"}
         assert name in bound

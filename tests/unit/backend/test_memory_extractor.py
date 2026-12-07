@@ -1,7 +1,7 @@
 """测试 UnifiedMemoryExtractor 记忆提取器的解析和容错能力。"""
 import json
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.memory.memory_extractor import UnifiedMemoryExtractor
 from aiive.memory.memory_types import MemoryProposal
 

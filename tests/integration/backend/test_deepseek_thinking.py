@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
 from aiive.api import routes_chat
@@ -23,7 +23,7 @@ from aiive.core.deepseek_chat import AIiveChatDeepSeek
 from aiive.core.llm_client import LLMClient
 from aiive.core.message_time import message_stamp
 from aiive.db.forget_models import ForgetOperation, ForgetShield
-from aiive.db.models import AgentTask, ContextSnapshot, Event, LLMCall, OutboxJob, Thread, TurnRecord
+from aiive.db.models import ContextSnapshot, Event, LLMCall, OutboxJob, Thread, TurnRecord
 from aiive.runtime.agent_graph import AgentGraph
 from aiive.runtime.context_assembler import ContextAssembler
 from aiive.runtime.conversation_state import get_current_thread_id
@@ -31,7 +31,6 @@ from aiive.runtime.thread_state import ThreadState
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.turn_execution import TurnExecutionService
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
-from aiive.task_runtime.errors import AgentOutputValidationError
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
 from aiive.worker.outbox_handlers import _reconstruct_source_turns
@@ -457,37 +456,37 @@ async def test_interrupted_stream_replays_confirmed_tools_and_reasoning(db, wire
 
 
 def test_worker_repairs_malformed_arguments_with_original_protocol_fields(db, wire):
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+
     client, responses, requests = wire
     responses.extend([
         reply(PRIVATE + "worker", calls=[call("broken", "task_finish", '{"private_argument":')]),
         reply(PRIVATE + "worker repaired", calls=[call(
             "fixed", "task_finish", '{"summary":"Deliverable","report_status":"succeeded"}',
         )]),
+        reply(text="Deliverable"),
     ])
     thread = Thread(id="worker")
-    task = AgentTask(thread_id=thread.id, title="Test", goal="Write a deliverable")
     db.add(thread)
     db.flush()
-    db.add(task)
+    repo = TaskRepository(db)
+    task = repo.create_task(thread_id=thread.id, goal="Write a deliverable", enqueue=False)
     db.commit()
     executor = TaskAgentExecutor(db, client)
-    with pytest.raises(AgentOutputValidationError) as caught:
-        executor.decide(task, [])
-    repair = caught.value.feedback
-    assistant = messages_from_dict(repair)[0]
-    assert assistant.additional_kwargs == {"reasoning_content": PRIVATE + "worker"}
-    assert assistant.response_metadata == {"provider": "deepseek", "thinking_mode": "enabled"}
-    assert "private_argument" not in str(repair)
-    task.task_state = {"validation_messages": repair}
-    db.commit()
-
-    decision = executor.decide(task, [])
-    assert decision.proposal.decision == "finish"
+    assert PersistentTaskRuntime(db, agent_executor=executor).run(task.id)["status"] == "succeeded"
+    history = ConversationStore(repo, task).load()
+    assistant = next(message for message in history if isinstance(message, AIMessage))
+    assert assistant.additional_kwargs["reasoning_content"] == PRIVATE + "worker"
+    assert assistant.response_metadata["provider"] == "deepseek"
+    assert assistant.response_metadata["thinking_mode"] == "enabled"
+    assert "private_argument" not in str(history)
     assert requests[1]["thinking"] == {"type": "enabled"}
     assert requests[1]["tool_choice"] == "auto"
     assert requests[1]["parallel_tool_calls"] is True
     assert assistants(requests[1])[-1]["reasoning_content"] == PRIVATE + "worker"
-    assert PRIVATE not in str(decision.input_snapshot)
+    assert PRIVATE not in str(repo.detail(task))
     assert requests[1]["messages"][-1]["tool_call_id"] == "broken"
 
 
@@ -516,24 +515,25 @@ def test_legacy_provenance_and_token_budget(db):
 
 
 def test_worker_keeps_both_native_deepseek_tool_calls(db, wire):
-    from aiive.task_runtime.function_decisions import proposal_function_name
+    from aiive.core.function_calling import function_definition
+    from aiive.task_runtime.repository import TaskRepository
     from aiive.tools.registry import get_tool_registry
 
     client, responses, requests = wire
     thread = Thread(title="native batch")
     db.add(thread)
     db.flush()
-    task = AgentTask(thread_id=thread.id, title="Batch", goal="Read two receipts")
-    db.add(task)
+    task = TaskRepository(db).create_task(thread_id=thread.id, goal="Read two receipts", enqueue=False)
     db.commit()
-    definition = get_tool_registry().definition("read_task_evidence")
-    assert definition is not None
-    name = proposal_function_name("read_task_evidence")
+    name = "read_task_evidence"
+    registration = get_tool_registry().get(name)
+    assert registration is not None
     responses.append(reply(PRIVATE + "batch", calls=[
-        call("wire-first", name, '{"arguments":{"evidence_id":"first"}}'),
-        call("wire-second", name, '{"arguments":{"evidence_id":"second"}}'),
+        call("wire-first", name, '{"evidence_id":"first"}'),
+        call("wire-second", name, '{"evidence_id":"second"}'),
     ]))
-    decision = TaskAgentExecutor(db, client).decide(task, [definition])
+    definitions = [{"type": "function", "function": function_definition(registration)}]
+    decision = TaskAgentExecutor(db, client).decide(task, definitions)
     assert requests[0]["parallel_tool_calls"] is True
-    assert [p.arguments["evidence_id"] for p in decision.proposals] == ["first", "second"]
+    assert [item["args"]["evidence_id"] for item in decision.message.tool_calls] == ["first", "second"]
     assert [entry["id"] for entry in decision.input_snapshot["model_tool_calls"]] == ["wire-first", "wire-second"]

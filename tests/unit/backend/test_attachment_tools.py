@@ -1,5 +1,5 @@
 
-from tests.support import isolate_object_store
+from tests.support import isolate_object_store, ScriptedWorkerAgent, worker_call
 from tests.tool_helpers import invoke_test_tool
 import uuid
 from contextlib import contextmanager
@@ -133,7 +133,7 @@ def test_original_message_references_and_token_conversion(
 
 def test_worker_progress_checkpoint_resume_and_forget(attachment, db_session):
     from aiive.task_runtime.repository import TaskRepository
-    from aiive.task_runtime.context_assembler import TaskContextAssembler
+    from aiive.task_runtime.context_engine import ContextEngine
     from aiive.task_runtime.read_repository import TaskReadRepository
 
     row, ctx = attachment
@@ -160,11 +160,8 @@ def test_worker_progress_checkpoint_resume_and_forget(attachment, db_session):
     )
     # Recreate context/reader: the durable state is the only resume input.
     db_session.expire_all()
-    snapshot = TaskContextAssembler(db_session).snapshot(task, [])
-    assert (
-        snapshot["task"]["state"]["attachment_processing"][row.id]["next_chunk_index"]
-        == 1
-    )
+    snapshot = ContextEngine(db_session).task_context(task)
+    assert snapshot["attachment_processing"][row.id]["next_chunk_index"] == 1
     for i in range(1, total):
         page = invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=i, ctx=ctx)
         assert page["chunks"][0]["chunk_index"] == i
@@ -214,8 +211,6 @@ def test_image_calls_vision_without_persisting_base64(
     assert "base64" not in str([e.payload for e in db_session.query(Event)])
     from aiive.task_runtime.repository import TaskRepository
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
 
     task = TaskRepository(db_session).create_task(
         thread_id=ctx.thread_id, goal="process image", enqueue=False,
@@ -225,10 +220,7 @@ def test_image_calls_vision_without_persisting_base64(
         },
     )
     ctx.task_id = task.id
-    runtime = PersistentTaskRuntime(db_session, agent_executor=SequenceAgent(
-        ActionProposal(decision="action", capability_id="read_attachment", arguments={"attachment_id": row.id}),
-        ActionProposal(decision="finish", summary="red square"),
-    ))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call("read_attachment", {"attachment_id": row.id}), worker_call('finish', {'summary': "red square"})))
     assert runtime.run(task.id)["status"] == "succeeded"
     assert task.task_state["attachment_image_receipts"][row.id]["sha256"] == digest
     ctx.task_id = ""
@@ -261,8 +253,6 @@ def test_runtime_full_processing_and_partial_guard(
         utcnow,
     )
     from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.schemas import ActionProposal
-    from tests.unit.backend.test_persistent_task_runtime import SequenceAgent
     from datetime import timedelta
 
     row, ctx = attachment
@@ -292,30 +282,20 @@ def test_runtime_full_processing_and_partial_guard(
         []
         if finish_early
         else [
-            ActionProposal(
-                decision="action",
-                capability_id="read_attachment",
-                arguments={"attachment_id": row.id, "chunk_index": 1},
-            ),
-            ActionProposal(
-                decision="action",
-                capability_id="record_attachment_progress",
-                arguments={
+            worker_call("read_attachment", {"attachment_id": row.id, "chunk_index": 1}),
+            worker_call("record_attachment_progress", {
                     "attachment_id": row.id,
                     "next_chunk_index": 2,
                     "total_chunks": 2,
                     "rolling_summary": "First payment lines 3; Second liability lines 7",
-                },
-            ),
+                }),
         ]
     )
     proposals.append(
-        ActionProposal(
-            decision="finish", summary="Processed document", report_status="succeeded"
-        )
+        worker_call('finish', {'summary': "Processed document", 'report_status': "succeeded"})
     )
     result = PersistentTaskRuntime(
-        db_session, agent_executor=SequenceAgent(*proposals, ActionProposal(decision="finish", summary="Incomplete", report_status="partial"))
+        db_session, agent_executor=ScriptedWorkerAgent(*proposals, worker_call('finish', {'summary': "Incomplete", 'report_status': "partial"}))
     ).run(task.id)
     assert result["status"] == ("partial" if finish_early else "succeeded")
     if not finish_early:
@@ -392,8 +372,10 @@ def test_query_ranks_sections_and_preserves_pdf_pages(attachment, db_session):
     assert "liability" in result["chunks"][0]["content"]
 
 
-def test_large_task_state_keeps_recovery_cursor():
-    from aiive.task_runtime.context_assembler import _compact_task_state
+def test_large_task_state_keeps_recovery_cursor(db_session):
+    from aiive.db.models import Thread
+    from aiive.task_runtime.context_engine import ContextEngine
+    from aiive.task_runtime.repository import TaskRepository
 
     progress = {
         "att_1": {
@@ -402,10 +384,14 @@ def test_large_task_state_keeps_recovery_cursor():
             "rolling_summary": "chapter summary",
         }
     }
-    state = _compact_task_state(
-        {"attachment_processing": progress, "large_other_field": "x" * 40000}
-    )
-    assert state["attachment_processing"] == progress
+    thread = Thread()
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(thread_id=thread.id, goal="process attachment", enqueue=False)
+    task.task_state = {"attachment_processing": progress, "large_other_field": "x" * 40000}
+    db_session.flush()
+
+    assert ContextEngine(db_session).task_context(task)["attachment_processing"] == progress
 
 
 def test_worker_audit_snapshot_keeps_refs_without_page_body():

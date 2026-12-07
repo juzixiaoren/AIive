@@ -1,7 +1,9 @@
 """Bind bounded handoff notes to visible, same-thread source material."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import and_, or_
 
 from aiive.db.models import AgentTask, Attachment, Event, TaskArtifact, TaskEvidence, TurnRecord
 from aiive.forget.durable_sources import persist_sources, references_visible
@@ -85,8 +87,6 @@ def bind_conversation_origin(db: Session, task: AgentTask) -> None:
 
 
 def origin_context(db: Session, task: AgentTask) -> dict[str, object] | None:
-    from aiive.runtime.attachments import visible_rows
-
     identity = conversation_origin(task)
     if identity is None:
         return None
@@ -94,16 +94,69 @@ def origin_context(db: Session, task: AgentTask) -> dict[str, object] | None:
     if event is None:
         return None
     content = str((event.payload or {}).get("content") or "")
-    rows = db.query(Attachment).filter_by(thread_id=task.thread_id, event_id=event.id).order_by(
-        Attachment.created_at, Attachment.id,
-    ).limit(20).all()
     return {
         "thread_id": task.thread_id, "turn_record_id": task.source_turn_record_id,
         "message_id": event.id, "user_message": content[:2000],
         "more_message": len(content) > 2000,
-        "attachments": [{"id": row.id, "name": row.filename, "mime": row.mime, "size": row.size}
-                        for row in visible_rows(db, rows)],
+        "attachments": source_attachments(db, task, [event.id]),
     }
+
+
+def source_attachments(db: Session, task: AgentTask, event_ids: list[str]) -> list[dict[str, Any]]:
+    from aiive.runtime.attachments import visible_rows
+
+    rows = db.query(Attachment).filter(
+        Attachment.thread_id == task.thread_id, Attachment.event_id.in_(event_ids),
+    ).order_by(Attachment.created_at.desc(), Attachment.id.desc()).limit(20).all()
+    return [{"id": row.id, "message_id": row.event_id, "name": row.filename, "mime": row.mime, "size": row.size}
+            for row in visible_rows(db, rows)]
+
+
+def source_history(
+    db: Session, task: AgentTask, *, max_chars: int, max_messages: int,
+) -> list[dict[str, Any]]:
+    """来源会话中截至委派消息的可见用户消息，以及它们所回答的主 Agent 提问（时间正序）。
+
+    在字符预算内保留最近的原文；更早的内容由 Worker 通过 task_find_sources /
+    task_read_handoff_message 查阅，不在这里截断丢弃后遗忘。
+    """
+    turn = db.get(TurnRecord, task.source_turn_record_id) if task.source_turn_record_id else None
+    anchor = db.get(Event, turn.request_event_id) if turn is not None and turn.request_event_id else None
+    if anchor is None or anchor.thread_id != task.thread_id:
+        return []
+    rows = db.query(Event).filter(
+        Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response")),
+        or_(Event.created_at < anchor.created_at,
+            and_(Event.created_at == anchor.created_at, Event.id <= anchor.id)),
+    ).order_by(Event.created_at.desc(), Event.id.desc()).limit(200).all()
+    items: list[dict[str, Any]] = []
+    next_user_visible = False
+    for row in rows:
+        role = "user" if row.event_type == "user_message" else "assistant"
+        visible = references_visible(db, {"event": [row.id]})
+        if visible and (role == "user" or next_user_visible):
+            items.append({"id": row.id, "role": role, "content": str((row.payload or {}).get("content") or "")})
+        next_user_visible = role == "user" and visible
+    selected: list[dict[str, Any]] = []
+    used = 0
+    user_count = 0
+    for item in items:
+        if used >= max_chars:
+            break
+        if item["role"] == "user":
+            if user_count >= max_messages:
+                break
+            user_count += 1
+        remaining = max_chars - used
+        if len(item["content"]) > remaining:
+            if not selected:
+                item["content"], item["truncated"] = item["content"][:remaining], True
+                selected.append(item)
+            break
+        selected.append(item)
+        used += len(item["content"])
+    selected.reverse()
+    return selected
 
 
 def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset: int) -> dict[str, object]:
@@ -116,7 +169,9 @@ def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset:
     # Traverse the conversation in bounded windows. A window may yield zero visible matches.
     size = 30
     if kind == "task":
-        rows = db.query(AgentTask).filter(AgentTask.thread_id == task.thread_id, AgentTask.id != task.id).order_by(
+        rows = db.query(AgentTask).filter(
+            AgentTask.thread_id == task.thread_id, AgentTask.id != task.id, AgentTask.parent_task_id.is_(None),
+        ).order_by(
             AgentTask.created_at.desc(), AgentTask.id.desc(),
         ).offset(offset).limit(size + 1).all()
         visible = TaskReadRepository(db).task_visible_many(rows[:size])

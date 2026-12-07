@@ -8,7 +8,7 @@ import uuid
 from langchain_core.messages import AIMessage
 
 from aiive.db.models import ContextSnapshot
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 
 
 class DeterministicLLM:

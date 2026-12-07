@@ -14,8 +14,8 @@ class TaskNotRunnableError(ValueError):
     pass
 
 
-class TaskModelBudgetError(ValueError):
-    """The Worker request was rejected before contacting the model."""
+class ContextCapacityError(ValueError):
+    """模型上下文容量不可恢复；不是任务预算错误。"""
 
 
 class AgentOutputValidationError(Exception):

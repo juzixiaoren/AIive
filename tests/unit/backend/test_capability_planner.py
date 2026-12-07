@@ -1,6 +1,6 @@
 """测试 CapabilityPlanner.analyze_goal 的 prompt 渲染与 JSON 兜底解析。"""
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.mcp.capability_planner import CapabilityPlanner
 
 

@@ -21,7 +21,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy.orm import Session
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.models import (
     Event,
     Thread,

@@ -21,6 +21,14 @@ def _task_roots(execution: ToolExecutionContext | None) -> list[str] | None:
     return [os.path.normcase(os.path.realpath(root)) for root in scope.get("allowed_roots", [])]
 
 
+def _unrestricted(execution: ToolExecutionContext | None, path: str) -> bool:
+    from aiive.control.scope import blocked_local_path
+
+    return bool(execution and execution.channel == "task_action"
+                and ((execution.authorization or {}).get("scope") or {}).get("unrestricted_local")
+                and not blocked_local_path(Path(path)))
+
+
 class SafeDeleteTool(BaseTool):
     @override
     def _run(
@@ -42,6 +50,8 @@ class SafeDeleteTool(BaseTool):
         registry = None
         if roots is not None:
             root = next((root for root in roots if _within_roots(os.path.realpath(path), [root])), None)
+            if root is None and _unrestricted(_execution, path):
+                root = str(Path(path).resolve().parent)
             if root is None:
                 return {"ok": False, "allowed": False, "error_type": "access_denied", "reason": "path_outside_task_scope"}
             registry = SafeDeleteScopeRegistry()
@@ -139,7 +149,7 @@ class ReadTextFileTool(BaseTool):
         """
         real_path = os.path.realpath(path)
         roots = _task_roots(_execution)
-        if not _within_roots(real_path, _allowed_roots() if roots is None else roots):
+        if not _within_roots(real_path, _allowed_roots() if roots is None else roots) and not _unrestricted(_execution, real_path):
             return {"ok": False, "error": "Access denied", "error_type": "access_denied", "path": path}
         if not os.path.isfile(real_path):
             return {"ok": False, "error": "File not found", "error_type": "not_found", "path": path}

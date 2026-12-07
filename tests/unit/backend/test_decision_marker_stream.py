@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast, final
 
 import pytest
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.memory.extraction_policy import MessageSource
 from aiive.runtime.agent_graph import AgentGraph
 from aiive.runtime.execution_context import TurnExecutionContext

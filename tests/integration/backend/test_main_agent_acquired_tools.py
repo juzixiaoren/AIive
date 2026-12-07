@@ -5,14 +5,13 @@ from langchain_core.messages import AIMessage
 
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
-from aiive.task_runtime.function_decisions import proposal_function_name
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from tests.unit.backend.test_agent_working_state import chat_model
 from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
 
 def test_main_dynamically_binds_transform_on_the_same_turn(db, monkeypatch):
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.runtime.agent_graph import AgentGraph
     from aiive.runtime import turn_execution
     from langchain_core.messages import ToolMessage
@@ -24,7 +23,7 @@ def test_main_dynamically_binds_transform_on_the_same_turn(db, monkeypatch):
                  "examples": [{"input": {"rows": [4, 5]}, "expected": 9}]}
     calls = iter([
         ("task_describe_capability", {"capability_id": "register_json_transform"}),
-        (proposal_function_name("register_json_transform"), {"arguments": arguments}),
+        ("register_json_transform", arguments),
         ("task_finish", {"summary": "Registered sum_rows"}),
     ])
 

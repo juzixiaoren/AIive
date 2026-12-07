@@ -136,7 +136,6 @@ def register_capability_tools(
     base_risk_level: str = "medium",
     trust_level: str = "untrusted",
     namespace_description: str = "",
-    uses_credentials: bool = False,
     server_uses_network: bool = False,
     execution_identity: str = "",
 ) -> list[str]:
@@ -161,10 +160,19 @@ def register_capability_tools(
         tool_name = str(tool.get("name", "")).strip()
         if not tool_name:
             continue
-        name_lower = tool_name.lower()
-        can_delete = any(w in name_lower for w in _DELETE_HINTS)
-        writes = can_delete or any(w in name_lower for w in _WRITE_HINTS)
-        uses_network = any(w in name_lower for w in _NETWORK_HINTS)
+        separated = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", tool_name)
+        words = set(re.findall(r"[a-z0-9]+", separated.casefold()))
+        annotations = tool.get("annotations")
+        annotations = annotations if isinstance(annotations, dict) else {}
+        read_only = annotations.get("readOnlyHint")
+        declared_delete = annotations.get("destructiveHint")
+        can_delete = declared_delete is True or (
+            read_only is not True and declared_delete is not False and bool(words.intersection(_DELETE_HINTS))
+        )
+        writes = can_delete or read_only is False or (
+            read_only is not True and bool(words.intersection(_WRITE_HINTS + _DELETE_HINTS))
+        )
+        uses_network = bool(words.intersection(_NETWORK_HINTS))
         risk = base_risk_level
         if writes:
             risk = _max_risk(risk, "medium")
@@ -179,7 +187,6 @@ def register_capability_tools(
             risk_level=risk,
             requires_confirmation=risk in ("high", "critical"),
             writes_external_world=writes,
-            can_access_secret=uses_credentials,
             can_delete=can_delete,
             uses_network=uses_network or server_uses_network,
             allowed_instruction_sources=["trusted_user_command"],
@@ -296,7 +303,6 @@ def activate_capability_tools(registry: Any, cap: Any) -> dict[str, Any]:
         base_risk_level=str(definition.get("risk_verdict", "medium")),
         trust_level=str(definition.get("trust_level", "untrusted")),
         namespace_description=str(definition.get("description") or ""),
-        uses_credentials=bool(launch.get("env_keys")),
         server_uses_network=bool(definition.get("uses_network", (
             launch.get("runner", "node") == "node" and definition.get("source") != "official_reference"
         ))),

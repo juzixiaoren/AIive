@@ -128,6 +128,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const [attachmentKey, setAttachmentKey] = useState(0);
   const attachmentChanged = useCallback((files: Attachment[], blocked: boolean) => { setAttachments(files); setAttachmentBlocked(blocked); }, []);
   const [input, setInput] = useState("");
+  const [workspacePath, setWorkspacePath] = useState("");
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState("");
@@ -320,7 +321,8 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
       return;
     }
 
-    const draftKey = JSON.stringify([threadId, content, attachments.map(file => file.id).sort()]);
+    const workspace = workspacePath.trim() || undefined;
+    const draftKey = JSON.stringify([threadId, content, attachments.map(file => file.id).sort(), workspace]);
     if (pendingTurnRef.current?.key !== draftKey) pendingTurnRef.current = { key: draftKey, id: randomId() };
     const userMessage: ChatMessage = { id: messageId(), role: "user", content, attachments };
     const replyId = messageId();
@@ -360,6 +362,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         controller.signal,
         attachments.map(file => file.id),
         pendingTurnRef.current.id,
+        workspace,
       );
       pendingTurnRef.current = null;
       setInput(""); setAttachmentKey(key => key + 1); setAttachments([]);
@@ -583,6 +586,11 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
             </div>
           )}
             <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+          <details className="composer-note">
+            <summary>任务工作区{workspacePath.trim() ? ` · ${workspacePath.trim()}` : ""}</summary>
+            <input aria-label="后端工作区绝对路径" placeholder="后端工作区绝对路径（可选）" value={workspacePath}
+              onChange={(event) => setWorkspacePath(event.target.value)} disabled={execState !== "idle"} />
+          </details>
           <div className={`composer ${streaming ? "is-streaming" : ""}`}>
             <textarea
               ref={textareaRef}

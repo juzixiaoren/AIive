@@ -1,0 +1,180 @@
+"""Worker 控制调用：以原生工具暴露给模型，由 Runtime 直接处理，不生成 AgentAction。"""
+from __future__ import annotations
+
+from typing import Any, ClassVar, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from aiive.core.function_calling import function_definition
+from aiive.core.function_spec import FunctionSpec, FunctionSpecs
+from aiive.task_runtime.schemas import ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkspaceRequest
+from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
+from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
+from aiive.tools.registry import CapabilitySafetySchema
+from aiive.tools.tool_validation import ToolArgumentIssue, ToolValidationResult, validate_tool_params
+
+
+class _Args(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+
+class FinishArgs(_Args):
+    summary: str = Field(default="", description="给用户看的结果摘要：做了什么、结论是什么。")
+    report_status: Literal["succeeded", "partial", "failed"] = Field(
+        default="succeeded", description="succeeded 表示验收条件全部满足；否则用 partial 或 failed。",
+    )
+    risks: list[ReportNote] = Field(default_factory=list, description="需要用户知晓的风险。")
+    unresolved: list[ReportNote] = Field(default_factory=list, description="未解决或待用户决定的事项。")
+    verification_claims: list[VerificationClaim] = Field(
+        default_factory=list,
+        description="按 verification_contract 逐项声明：客观项在 refs 填成功回执或产物 ID，agent_judgment 项写 rationale。",
+    )
+
+
+class AskUserArgs(_Args):
+    question: str = Field(min_length=1, description="向用户提出的一个具体问题，包含必要的背景和选项。")
+
+
+class WatchArgs(_Args):
+    watch: dict[str, Any] = Field(description="等待一个条件成立后恢复任务：时间、文件、节点或事件。")
+
+
+class SearchCapabilitiesArgs(_Args):
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS, description="按目标描述或工具的准确名称搜索。")
+    namespace_ids: list[str] = Field(
+        default_factory=list, max_length=MAX_LIMIT, description="只在指定命名空间内搜索；省略时全局搜索。",
+    )
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="最多加载的工具定义数量。")
+
+
+class DescribeCapabilityArgs(_Args):
+    capability_id: str = Field(min_length=1, description="要加载或刷新定义的工具 ID。")
+
+
+class SearchSkillsArgs(_Args):
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS, description="按主题或 Skill ID 搜索。")
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
+
+
+class SkillArgs(_Args):
+    skill_id: str = Field(min_length=1, max_length=128, description="task_search_skills 返回的 Skill ID。")
+
+
+class UpdatePlanArgs(_Args):
+    plan: list[str] = Field(
+        default_factory=list, max_length=32,
+        description="新的工作计划，每项一个步骤说明；传空列表清空计划。",
+    )
+
+
+class UpdateHandoffArgs(_Args):
+    handoff_update: HandoffContext = Field(description="Worker 的工作笔记：决定、事实、用户约束、放弃的方案和先前尝试。")
+
+
+class RequestWorkspaceArgs(_Args):
+    workspace_request: WorkspaceRequest = Field(description="需要授权的工作区。")
+    replace_workspace_id: str | None = Field(
+        default=None, description="要替换的失败且未使用的后端工作区 ID。",
+    )
+
+
+class FindSourcesArgs(_Args):
+    source_kind: Literal["message", "task"] = Field(default="message", description="查会话消息还是先前的任务。")
+    query: str = Field(default="", description="关键词；省略时按偏移浏览。")
+    offset: int = Field(default=0, ge=0, le=100_000)
+
+
+class ReadHistoryArgs(_Args):
+    after_sequence: int = Field(default=0, ge=0, description="从该事件序号之后开始读取。")
+
+
+class ReadHandoffMessageArgs(_Args):
+    reference_id: str = Field(min_length=1, max_length=36, description="task_find_sources 或 handoff 中可见的消息 ID。")
+    offset: int = Field(default=0, ge=0, le=100_000)
+
+
+class SpawnSubagentArgs(_Args):
+    goal: str = Field(min_length=1, max_length=4000, description="独立子任务及具体问题")
+    expected_result: str = Field(min_length=1, max_length=2000, description="需要返回的结论、证据或产物")
+    context_refs: list[HandoffReference] = Field(default_factory=list, max_length=12)
+    read_only: bool = Field(default=True, description="只读调查。需要修改时明确设为 false，权限继承父任务")
+
+
+class GetSubagentArgs(_Args):
+    subagent_id: str = Field(min_length=1, max_length=36)
+
+
+# 工具名 -> (内部决策名, 参数模型, 描述)
+CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
+    "task_finish": ("finish", FinishArgs, "提交任务结果。对照 verification_contract 逐项给出证据或判断依据；复核不通过时会返回具体问题。"),
+    "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
+    "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。文件监听作用于已解析的工作区。"),
+    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并加载已授权的工具定义。定义变更时用 task_describe_capability 刷新。"),
+    "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
+    "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
+    "task_load_skill": ("load_skill", SkillArgs, "开始使用一个 Skill；它的说明会进入后续上下文。"),
+    "task_unload_skill": ("unload_skill", SkillArgs, "停止使用一个 Skill。"),
+    "task_update_plan": ("update_plan", UpdatePlanArgs, "替换或清空工作计划。"),
+    "task_update_handoff": ("update_handoff", UpdateHandoffArgs, "保存或替换 Worker 的工作笔记，引用可见的来源 ID。"),
+    "task_request_workspace": ("request_workspace", RequestWorkspaceArgs, "申请一个已授权的工作区。"),
+    "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
+    "task_read_history": ("read_history", ReadHistoryArgs, "分页读取任务自己的事件历史。"),
+    "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),
+    "spawn_subagent": ("spawn_subagent", SpawnSubagentArgs, "委派独立子任务。子 Agent 使用独立对话和继承的权限，返回 ID 后父任务可以继续工作。"),
+    "task_get_subagent": ("get_subagent", GetSubagentArgs, "查询直接子任务状态，完成后读取结论与证据引用。"),
+    "task_list_subagents": ("list_subagents", _Args, "列出当前任务的直接子任务及状态。"),
+}
+CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)
+# 结束当前 Run 的控制调用：必须单独发出。
+TERMINAL_CONTROLS: frozenset[str] = frozenset({"task_finish", "task_ask_user", "task_watch"})
+
+
+def _input_schema(name: str, model: type[_Args]) -> dict[str, Any]:
+    schema = model.model_json_schema()
+    if name == "task_watch":
+        watch = WATCH_PROPOSAL.json_schema()
+        definitions = watch.pop("$defs", {})
+        schema["properties"]["watch"] = watch
+        if definitions:
+            schema.setdefault("$defs", {}).update(definitions)
+    return schema
+
+
+class ControlRegistry:
+    """控制工具的模型定义与本地校验，和能力工具共用同一套参数校验。"""
+
+    def __init__(self) -> None:
+        self._specs: FunctionSpecs = FunctionSpecs()
+        for name, (_, model, description) in CONTROLS.items():
+            self._specs.register(FunctionSpec(
+                CapabilitySafetySchema(name, "local_builtin", "trusted", "low"),
+                description=description, input_schema=_input_schema(name, model),
+            ))
+
+    def definitions(self) -> list[dict[str, Any]]:
+        return [
+            {"type": "function", "function": function_definition(spec)}
+            for spec in self._specs.registrations()
+        ]
+
+    def validate(self, name: str, arguments: object) -> ToolValidationResult:
+        spec = self._specs.get(name)
+        assert spec is not None
+        result = validate_tool_params(spec, arguments)
+        if not result.ok:
+            return result
+        try:
+            ControlDecision.model_validate({"decision": CONTROLS[name][0], **result.validated_params}, strict=True)
+        except ValidationError as error:
+            return ToolValidationResult(ok=False, issues=[
+                ToolArgumentIssue(
+                    path=".".join(map(str, item["loc"])) or "$", code="invalid_argument",
+                    message=item["msg"][:240], expected="valid control arguments",
+                    received=type(item.get("input")).__name__,
+                )
+                for item in error.errors(include_url=False)
+            ])
+        return result
+
+    def proposal(self, name: str, arguments: dict[str, Any]) -> ControlDecision:
+        return ControlDecision.model_validate({"decision": CONTROLS[name][0], **arguments}, strict=True)

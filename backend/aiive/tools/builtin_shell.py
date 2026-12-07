@@ -44,12 +44,13 @@ class RunShellTool(BaseTool):
             env = {**(env or {}), "GIT_OPTIONAL_LOCKS": "0", "TMPDIR": "/dev/shm",
                    "HOME": "/dev/shm", "XDG_CACHE_HOME": "/dev/shm"}
         if background:
-            if not ctx or not ctx.task_workspace:
-                raise ValueError("task_workspace_required")
+            if not ctx or not ctx.task_id:
+                raise ValueError("task_id_required")
             from aiive.tools.shell_sessions import start_session
 
-            return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds), env or {},
-                                 workspace_id=ctx.task_workspace_id or "backend", isolation=isolation, network=network)
+            return start_session(ctx.task_id, command, cwd, shell_timeout(timeout_seconds, background=True), env or {},
+                                 workspace_id=ctx.task_workspace_id or "backend", isolation=isolation,
+                                 network=network, read_only=read_only)
         if ctx and ctx.task_id and workspace is None:
             env = {**ctx.workspace_env, **(env or {})}
         before = _stamp(workspace)
