@@ -13,7 +13,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.runtime.action_cards import ActionCard
 from aiive.runtime.tool_executor import (
     ToolCallRecord,

@@ -11,7 +11,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from aiive.core.function_calling import (
     build_chat_model, correction_allowed, function_definition, normalize_calls, response_usage, validate_calls,
 )
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.task_runtime.control_tools import CONTROL_NAMES, ControlRegistry
 from aiive.tools.registry import ToolDefinition, CapabilitySafetySchema, ToolRegistry
 from aiive.tools.langchain_adapter import build_langchain_tools

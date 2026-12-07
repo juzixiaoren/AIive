@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage, message_to_dict
 
@@ -59,7 +60,7 @@ def eligible_boundaries(store: ConversationStore, tail: list[AgentTaskEvent]) ->
         AgentAction.task_id == store.task.id, AgentAction.tool_call_id.is_not(None),
         AgentAction.status.notin_(SETTLED_STATES),
     )}
-    open_calls: set[str] = set()
+    open_calls: set[str | None] = set()
     boundaries: list[int] = []
     for index, row in enumerate(tail[:-RECENT_MESSAGES], 1):
         message = store.decode(row)
@@ -76,10 +77,10 @@ def eligible_boundaries(store: ConversationStore, tail: list[AgentTaskEvent]) ->
 
 
 def _transcript(store: ConversationStore, rows: list[AgentTaskEvent]) -> str:
-    transcript = []
+    transcript: list[dict[str, Any]] = []
     for row in rows:
         if (message := store.decode(row)) is not None:
-            entry = {"sequence": row.sequence, "role": message.type, "content": message.content}
+            entry: dict[str, Any] = {"sequence": row.sequence, "role": message.type, "content": message.content}
             if isinstance(message, AIMessage):
                 entry["calls"] = message.tool_calls
             elif isinstance(message, ToolMessage):
@@ -109,11 +110,16 @@ def fit_conversation(
             return projected, measured, events
         previous, tail = store.active_events(events)
         boundaries = eligible_boundaries(store, tail)
-        prompt = None
+        prompt: list[BaseMessage] | None = None
         max_output = min(2048, budget.reserved_output_tokens)
+        input_tokens = 0
+        end = 0
+        rows: list[AgentTaskEvent] = []
         for end in reversed([end for end in boundaries if end <= max_chunk] or boundaries[:1]):
             rows = ([previous] if previous is not None else []) + tail[:end]
-            candidate = [SystemMessage(content=SUMMARY_SYSTEM), HumanMessage(content=_transcript(store, rows))]
+            candidate: list[BaseMessage] = [
+                SystemMessage(content=SUMMARY_SYSTEM), HumanMessage(content=_transcript(store, rows)),
+            ]
             input_tokens = count(candidate, False).safe_tokens
             if input_tokens <= budget.hard_input_limit:
                 prompt = candidate

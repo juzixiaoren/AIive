@@ -10,7 +10,7 @@ import pytest
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from aiive.api.ws_manager import ws_manager
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.forget_models import ContentProvenanceRef, ForgetOperation, ForgetTombstone
 from aiive.db.models import Event, OutboxJob, TurnEventInbox, TurnRecord
 from aiive.runtime.agent_graph import AgentGraph

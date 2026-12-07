@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from aiive.api.routes_conversation import InterruptRequest, interrupt_turn
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.models import (
     ConversationState,
     Event,

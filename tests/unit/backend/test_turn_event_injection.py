@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from aiive.context.run_context import RunContext
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.models import (
     AgentTask,
     Event,

@@ -8,7 +8,7 @@ import uuid
 import pytest
 from langchain_core.messages import AIMessage
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.models import ContextSnapshot, Epoch, Event, Segment, Thread, TurnRecord
 from aiive.runtime.turn_execution import TurnExecutionService
 

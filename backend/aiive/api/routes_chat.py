@@ -127,7 +127,7 @@ def _user_turn_service(client: LLMClient, request: ChatRequest) -> TurnExecution
             raise HTTPException(status_code=422, detail=str(error)) from error
     return TurnExecutionService(
         client, message_source="user", attachment_ids=request.attachment_ids, device_timezone=request.timezone,
-        **({"workspace_path": workspace} if workspace else {}),
+        workspace_path=workspace,
     )
 
 

@@ -61,7 +61,7 @@ class TestAgentGraph:
 
     @staticmethod
     def _run(message, thread_id=None):
-        from aiive.core.llm_client import FakeLLMClient
+        from tests.support import FakeLLMClient
         from aiive.runtime.turn_execution import TurnExecutionService
 
         return TurnExecutionService(llm_client=FakeLLMClient()).execute_turn(

@@ -233,7 +233,10 @@ def test_selfdev_candidate_with_real_gate_and_supervisor(db_session, tmp_path, m
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health?runtime=true", timeout=5) as response:
             assert json.load(response)["runtime"]["loaded_slot"] == "A"
     finally:
-        supervisor.stop_managed_process()
+        from aiive.supervisor.process_control import ProcessRecord
+
+        raw = supervisor.state().get("process")
+        supervisor.controller.stop(ProcessRecord.from_dict(raw) if isinstance(raw, dict) else None)
 
 
 

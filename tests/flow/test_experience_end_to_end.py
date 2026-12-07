@@ -638,7 +638,7 @@ def test_forget_scrubs_experience_text_and_evidence(experience_db, api):
 
 def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, monkeypatch, tmp_path):
     from aiive.control.tool_trust import ToolTrustPolicy
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.db.models import AgentAction, AgentTaskEvent, ExperienceInsight, RetrievalIndexEntry, TaskEvidence
     from aiive.experience.episodes import recall
     from aiive.experience.forget import scrub_experience
@@ -749,7 +749,7 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
 
 @pytest.fixture
 def foreground_tool_experience(experience_db, monkeypatch):
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.db.models import ConversationState
     from aiive.runtime import turn_tool_surface
     from aiive.runtime.agent_graph import AgentGraph

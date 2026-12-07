@@ -22,7 +22,7 @@ from aiive.main import create_app
 from aiive.runtime import attachments as service
 from aiive.runtime.conversation_state import get_current_thread_id
 from aiive.runtime.turn_execution import TurnExecutionService
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.storage import object_store
 from tests.support import isolate_object_store
 

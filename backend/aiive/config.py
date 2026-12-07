@@ -274,6 +274,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_memory_features(self) -> "Settings":
         """显式启用时拒绝不完整的记忆派生能力配置。"""
+        if self.aiive_llm_context_window <= 0:
+            raise ValueError("AIIVE_LLM_CONTEXT_WINDOW 必须大于 0")
+        if not 0 <= self.aiive_llm_max_output_tokens < self.aiive_llm_context_window:
+            raise ValueError("AIIVE_LLM_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW 且不小于 0")
         if self.aiive_memory_file_projection_enabled:
             projection_dir = self.aiive_memory_file_projection_dir.strip()
             if not projection_dir:

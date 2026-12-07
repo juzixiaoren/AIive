@@ -94,7 +94,7 @@ def test_main_tool_returns_status_report_and_pending_approval_to_model(db_sessio
     from langchain_core.runnables import RunnableLambda
 
     from aiive.context.run_context import RunContext
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.runtime.agent_graph import AgentGraph
     from aiive.runtime.context_assembler import ContextAssembler
     from aiive.runtime.token_models import TokenCount

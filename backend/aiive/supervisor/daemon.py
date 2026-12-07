@@ -757,15 +757,6 @@ class Supervisor:
         if receipt.get("kind") == "promote" and receipt.get("status") == "switched":
             write_json_atomic(path, {**receipt, "status": status, "ok": status == "promoted", "observed_at": iso_now()})
 
-    def stop_managed_process(self) -> dict[str, Any]:
-        """显式停止受管进程（运维/测试用），不改变 active_slot。"""
-        record = self._record_from_state(self.state())
-        result = self.controller.stop(record)
-        self._write_state(process=None)
-        self._event("managed_process_stopped", result=result)
-        return result
-
-
 def _parse_deadline(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None

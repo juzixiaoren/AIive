@@ -10,7 +10,7 @@
 
 import json
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.memory.memory_extractor import UnifiedMemoryExtractor
 from aiive.memory.proposal_normalizer import ProposalNormalizer
 

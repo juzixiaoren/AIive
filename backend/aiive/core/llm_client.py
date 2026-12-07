@@ -2,7 +2,7 @@
 模块功能说明：
 - LLM 客户端模块，封装与 OpenAI 兼容的大模型 API 的通信
 - 提供同步聊天（chat）调用
-- 包含 LLMClient（生产客户端）、FakeLLMClient（测试替身）和 LLMResponse（响应模型）
+- 包含 LLMClient（生产客户端）和 LLMResponse（响应模型）
 - 通过 default_llm_client() 工厂函数从项目配置创建统一的客户端实例
 """
 import logging
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 from collections.abc import Sequence
-from typing import Any, Literal, override
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -451,84 +451,3 @@ def default_llm_client() -> "LLMClient":
         timeout_seconds=settings.aiive_llm_timeout_seconds,
         json_mode_policy=settings.aiive_llm_json_mode,
     )
-
-
-class FakeLLMClient(LLMClient):
-    """测试用假 LLM 客户端，不做真实 API 调用，返回预设的固定内容。
-
-    用于单元测试和集成测试，避免依赖外部 LLM 服务。每次调用 chat() 会记录调用历史，
-    便于测试断言。
-    """
-    def __init__(
-        self,
-        fixed_content: str = "Hello from FakeLLM",
-        fixed_model: str = "fake-model",
-        fixed_usage: dict[str, int] | None = None,
-        latency_ms: float = 10.0,
-    ):
-        """初始化假 LLM 客户端。
-
-        参数:
-            fixed_content: 每次调用返回的固定文本内容
-            fixed_model: 模拟的模型名称
-            fixed_usage: 模拟的 token 用量
-            latency_ms: 模拟的调用延迟（毫秒）
-        """
-        super().__init__(
-            base_url="http://fake",
-            api_key="fake-key",
-            default_model=fixed_model,
-            timeout_seconds=1,
-        )
-        self._fixed_content: str = fixed_content
-        self._fixed_model: str = fixed_model
-        self._fixed_usage: dict[str, int] = fixed_usage or {
-            "prompt_tokens": 10,
-            "completion_tokens": 5,
-            "total_tokens": 15,
-        }
-        self._latency_ms: float = latency_ms
-        self._call_history: list[dict[str, Any]] = []
-
-    @override
-    def chat(
-        self,
-        messages: Sequence[dict[str, Any]],
-        model: str | None = None,
-        temperature: float | None = None,
-        timeout: int | None = None,
-        trace_id: str | None = None,
-        json_mode: bool = False,
-    ) -> LLMResponse:
-        """模拟同步聊天完成，记录调用历史并返回固定的预设内容。
-
-        参数:
-            messages: 对话消息列表
-            model: 模型名称
-            temperature: 温度参数
-            timeout: 超时时间
-            trace_id: 追踪 ID
-
-        返回值:
-            LLMResponse: 包含预设内容和元信息的响应对象
-        """
-        if trace_id is None:
-            trace_id = str(uuid.uuid4())
-
-        self._call_history.append({
-            "messages": list(messages),
-            "model": model,
-            "temperature": temperature,
-            "trace_id": trace_id,
-            "json_mode": json_mode,
-        })
-
-        return LLMResponse(
-            content=self._fixed_content,
-            model=model or self._fixed_model,
-            latency_ms=self._latency_ms,
-            usage=dict(self._fixed_usage),
-            raw_preview='{"choices":[{"message":{"content":"' + self._fixed_content + '"}}]}',
-            trace_id=trace_id,
-            finish_reason="stop",
-        )

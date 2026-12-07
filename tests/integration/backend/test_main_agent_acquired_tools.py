@@ -11,7 +11,7 @@ from tests.unit.backend.test_persistent_task_runtime import _task, _thread
 
 
 def test_main_dynamically_binds_transform_on_the_same_turn(db, monkeypatch):
-    from aiive.core.llm_client import FakeLLMClient
+    from tests.support import FakeLLMClient
     from aiive.runtime.agent_graph import AgentGraph
     from aiive.runtime import turn_execution
     from langchain_core.messages import ToolMessage

@@ -11,14 +11,16 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
+from aiive.config import Settings
 from aiive.core.llm_client import (
-    FakeLLMClient,
     LLMClient,
     LLMClientError,
     LLMResponse,
     normalize_llm_error,
 )
+from tests.support import FakeLLMClient
 from aiive.memory.embedding_provider import EmbeddingProviderError, OpenAIEmbeddingProvider
 
 
@@ -476,3 +478,12 @@ class TestEmbeddingProviderOfflineErrors:
         monkeypatch.setattr(httpx, "post", lambda *_a, **_k: _Response())
         with pytest.raises(EmbeddingProviderError):
             self._provider().embed("text")
+
+
+def test_settings_rejects_invalid_llm_context_budget():
+    with pytest.raises(ValidationError, match="AIIVE_LLM_CONTEXT_WINDOW"):
+        Settings(_env_file=None, aiive_llm_context_window=0, aiive_llm_max_output_tokens=1)
+    with pytest.raises(ValidationError, match="AIIVE_LLM_MAX_OUTPUT_TOKENS"):
+        Settings(_env_file=None, aiive_llm_context_window=100, aiive_llm_max_output_tokens=100)
+    with pytest.raises(ValidationError, match="AIIVE_LLM_MAX_OUTPUT_TOKENS"):
+        Settings(_env_file=None, aiive_llm_context_window=100, aiive_llm_max_output_tokens=-1)

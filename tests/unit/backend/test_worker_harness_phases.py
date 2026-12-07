@@ -298,7 +298,8 @@ def test_conversation_events_read_checkpoint_plus_increment_only(db_session):
     during = store.note("new message B")
     checkpoint = repo.append_event(
         task.id, "context_compacted",
-        {"through_sequence": original.sequence, "message": message_to_dict(HumanMessage("summary"))},
+        {"from_sequence": original.sequence, "through_sequence": original.sequence,
+         "message": message_to_dict(HumanMessage("summary"))},
         visibility="internal", run_id=run.id,
     )
     after = store.note("new message C")
@@ -384,3 +385,23 @@ def test_tool_call_ids_are_unique_across_runs_with_provider_metadata_preserved()
     assert first.additional_kwargs["tool_calls"][0]["id"] == first_id
     assert next(iter(first.additional_kwargs["aiive_call_errors"])) == first_id
     assert first.additional_kwargs["aiive_provider_call_ids"][first_id] == "wire-1"
+
+
+def test_checkpoint_without_from_sequence_is_ignored(db_session):
+    repo, task = task_for(db_session)
+    task, run = repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    original = store.note("message A")
+    malformed = repo.append_event(
+        task.id, "context_compacted",
+        {"through_sequence": original.sequence, "message": message_to_dict(HumanMessage("bad summary"))},
+        visibility="internal", run_id=run.id,
+    )
+    db_session.commit()
+
+    events = store.events()
+    ids = [row.id for row in events]
+    assert original.id in ids
+    assert malformed.id in ids  # 无有效 checkpoint 时回退返回全部事件，但不得作为摘要使用。
+    assert ConversationStore.active_events(events)[0] is None
+    assert [message.content for message in store.load(events)] == ["message A"]

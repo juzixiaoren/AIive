@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.selfdev.planner import SelfDevPlanner
 from aiive.selfdev.project_reader import (
     ContextFile,

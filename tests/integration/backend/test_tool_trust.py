@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from aiive.config import settings
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.core.llm_client import FakeLLMClient
+from tests.support import FakeLLMClient
 from aiive.db.base import get_db
 from aiive.db.models import AgentAction, ApprovalRequest, Base, DesktopNode
 from aiive.desktop.connection_manager import desktop_connection_manager

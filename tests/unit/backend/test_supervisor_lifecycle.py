@@ -29,6 +29,7 @@ from aiive.supervisor.daemon import Supervisor, SupervisorConfig
 from aiive.supervisor.health_http import probe_http, wait_healthy
 from aiive.supervisor.release_manager import ReleaseManager
 from aiive.supervisor.slot_manager import SlotManager
+from aiive.supervisor.process_control import ProcessRecord
 
 _FAKE_APP = Path(__file__).with_name("_fake_slot_app.py")
 
@@ -88,7 +89,9 @@ def make_supervisor(tmp_path):
 
     for supervisor in created:
         try:
-            supervisor.stop_managed_process()
+            raw = supervisor.state().get("process")
+            record = ProcessRecord.from_dict(raw) if isinstance(raw, dict) else None
+            supervisor.controller.stop(record)
         except Exception:  # pragma: no cover - 清理失败不影响结论
             pass
 

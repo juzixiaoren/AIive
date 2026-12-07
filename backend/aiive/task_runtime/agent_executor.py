@@ -123,6 +123,7 @@ class TaskAgentExecutor:
         bound = model.bind_tools(
             tools, tool_choice="auto", parallel_tool_calls=True, max_tokens=budget.reserved_output_tokens,
         )
+        response: AIMessage | None = None
         for attempt in range(2):
             change_model_calls(task, 1)
             self.db.commit()
@@ -143,6 +144,8 @@ class TaskAgentExecutor:
                     store, prefix, events, budget=budget, revision=revision, count=count,
                     summarize=summarize, model_id=self.llm.default_model, force=True,
                 )
+        if response is None:
+            raise RuntimeError("task_decision_response_missing")
         if response.additional_kwargs.get("aiive_call_errors") and "tool_calls" in response.additional_kwargs:
             # LangChain may retain invalid raw JSON in parallel with the normalized calls.
             response = response.model_copy(update={"additional_kwargs": {
@@ -198,6 +201,8 @@ class TaskAgentExecutor:
         for action in context["actions"]:
             if action["id"] in observed:
                 action.pop("result_summary", None)
+        # 历史兼容：progress_draft 属于已退役的提案协议，新 Worker 不再写入；
+        # 仅老任务 task_state 中可能残留，报告引用继续读取以免历史交付丢失证据。
         citations = json_dumps(outcome) + str((task.task_state or {}).get("progress_draft") or "")
         budget = ContextBudget.default()
         model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)

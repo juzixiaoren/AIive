@@ -225,6 +225,7 @@ class ContextEngine:
             raise TaskContentUnavailable("task_unavailable")
         brief = dict(task.task_brief or {})
         actions = reader.actions(task.id)
+        capabilities = {item.id: item.capability_id for item in actions}
         recent = reader.recent_evidence(task.id, 20)
         artifacts = reader.artifacts(task.id)
         from aiive.task_runtime.agent_executor import attachment_reference_snapshot
@@ -250,7 +251,7 @@ class ContextEngine:
                 for item in reversed(actions)
             ],
             "evidence": [
-                {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": item.summary[:1000]}
+                self.evidence_entry(item, capabilities.get(item.action_id or "", ""), reporting=True, summary_limit=1000)
                 for item in reversed(recent)
             ],
             "artifacts": [
@@ -259,11 +260,11 @@ class ContextEngine:
             ],
         })
 
-    def evidence_entry(self, item: TaskEvidence, capability: str, *, reporting: bool) -> dict[str, Any]:
+    def evidence_entry(self, item: TaskEvidence, capability: str, *, reporting: bool, summary_limit: int = 1600) -> dict[str, Any]:
         from aiive.task_runtime.evidence import FULL_OBSERVATION_TOOLS, EvidenceStore
 
         page_tools = {"read_continuation_report", "read_task_artifact", "read_task_evidence"} if reporting else FULL_OBSERVATION_TOOLS
-        summary = item.summary if capability in page_tools and len(item.summary) <= 32000 else item.summary[:1600]
+        summary = item.summary if capability in page_tools and len(item.summary) <= 32000 else item.summary[:summary_limit]
         entry: dict[str, Any] = {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": summary}
         if reporting and capability in {"fetch_web_page", "web_search"}:
             try:

@@ -265,7 +265,7 @@ class TurnExecutionService:
         workspace_path: str | None = None,
     ):
         self._attachment_ids: list[str] = list(attachment_ids or [])
-        self._workspace_path = workspace_path
+        self._workspace_path: str | None = workspace_path
         from aiive.core.scheduling_time import user_timezone
         self._user_timezone: str | None = user_timezone(device_timezone)
         self._llm_client: LLMClient = llm_client or default_llm_client()

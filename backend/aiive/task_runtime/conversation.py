@@ -212,8 +212,13 @@ class ConversationStore:
 
     @staticmethod
     def _valid_checkpoint(row: AgentTaskEvent) -> bool:
+        payload = row.payload or {}
+        from_sequence = payload.get("from_sequence")
+        through_sequence = payload.get("through_sequence")
         return (
-            isinstance((row.payload or {}).get("through_sequence"), int)
+            isinstance(from_sequence, int)
+            and isinstance(through_sequence, int)
+            and 0 <= from_sequence <= through_sequence
             and ConversationStore.decode(row) is not None
         )
 
@@ -236,9 +241,9 @@ class ConversationStore:
 
     @staticmethod
     def active_events(events: list[AgentTaskEvent]) -> tuple[AgentTaskEvent | None, list[AgentTaskEvent]]:
-        summary = next((row for row in reversed(events) if row.event_type == "context_compacted"
-                        and isinstance((row.payload or {}).get("through_sequence"), int)
-                        and ConversationStore.decode(row) is not None), None)
+        summary = next((row for row in reversed(events)
+                        if row.event_type == "context_compacted"
+                        and ConversationStore._valid_checkpoint(row)), None)
         through = summary.payload["through_sequence"] if summary else 0
         tail = [row for row in events if row.sequence > through
                 and row.event_type not in {"context_compacted", "context_updated"}]
