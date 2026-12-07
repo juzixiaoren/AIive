@@ -661,7 +661,12 @@ class PersistentTaskRuntime:
         available = CapabilityBroker(self.db).available_registry(task)
         for action in succeeded:
             registration = available.get(action.capability_id)
-            if registration is None or registration.safety.writes_external_world:
+            observation = action_observation(self.db, action)
+            if registration is not None and registration.safety.writes_external_world:
+                if not self._external_action_advanced(action, observation):
+                    continue
+                return True
+            if registration is None:
                 return True
             previous = self.db.query(AgentAction).filter_by(
                 task_id=task.id, status=ActionStatus.SUCCEEDED.value, capability_id=action.capability_id,
@@ -670,10 +675,35 @@ class PersistentTaskRuntime:
             ).filter(AgentAction.sequence < action.sequence).order_by(AgentAction.sequence.desc()).first()
             if previous is None:
                 return True
-            observation = action_observation(self.db, action)
             if observation is None or observation != action_observation(self.db, previous):
                 return True
         return False
+
+    @staticmethod
+    def _external_action_advanced(action: AgentAction, observation: dict[str, Any] | None) -> bool:
+        """外部写操作只有产生实际变化或明确的新结果才算推进。"""
+        if observation is None:
+            return False
+        result = observation.get("result")
+        if not isinstance(result, dict):
+            return False
+        changed = result.get("changed")
+        if isinstance(changed, bool):
+            return changed
+        if result.get("already_applied") is True or result.get("action") == "noop" or result.get("status") == "noop":
+            return False
+        summary = action.result_summary or {}
+        if any(summary.get(key) for key in (
+            "github_pr", "promotion_request_id", "deployment_confirmation_required", "output_artifacts",
+        )):
+            return True
+        identity = ("number", "head", "request_id", "release_id", "reminder_id",
+                    "candidate_slot", "workspace_hash", "artifact_id", "id", "url")
+        if any(result.get(key) for key in identity):
+            return True
+        return result.get("status") in {
+            "switch_requested", "monitoring", "restart_required", "tests_passed", "created", "succeeded",
+        }
 
     def _terminal(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
         kind = outcome["kind"]

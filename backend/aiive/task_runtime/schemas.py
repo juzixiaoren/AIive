@@ -274,8 +274,13 @@ class ControlDecision(BaseModel):
 
     @model_validator(mode="after")
     def validate_decision_payload(self) -> "ControlDecision":
-        if self.decision == "finish" and self.stop_reason is not None and self.report_status == "succeeded":
-            raise ValueError("stop_reason requires report_status partial or failed")
+        if self.decision == "finish" and self.stop_reason is not None:
+            if self.report_status not in {"partial", "failed"}:
+                raise ValueError("stop_reason requires report_status partial or failed")
+            if not self.summary.strip():
+                raise ValueError("active stop requires a non-empty summary")
+            if not any(item.strip() for item in self.unresolved):
+                raise ValueError("active stop requires at least one unresolved item")
         if self.decision == "ask_user" and not self.question.strip():
             raise ValueError("ask_user decision requires question")
         if self.decision == "watch" and not self.watch:

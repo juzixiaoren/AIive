@@ -36,6 +36,8 @@ _ARGUMENT_ERRORS = {
     "watch_path_requires_absolute_backend_path", "node_watch_requires_node_id",
     "replacement_requires_backend_workspace",
 }
+# 替换失败工作区的判定还依赖该工作区上的 Action 使用状态，指纹必须覆盖它。
+_STATEFUL_WORKSPACE_CONFLICTS = {"workspace_replacement_requires_failed_unused_workspace"}
 _FIXED_VERIFICATION_ISSUES = {
     "unknown_criterion", "duplicate_verification_claim", "agent_judgment_rationale_required",
     "acceptance_contract_missing", "required_criterion_missing",
@@ -60,7 +62,7 @@ def exception_receipt(error: Exception) -> dict[str, Any]:
         if reason in _SCOPE_DENIALS:
             return control_error(_SCOPE_DENIALS[reason], reason,
                                  "请使用已授权的路径，或请用户调整任务授权范围。本次请求未保存。")
-        if reason in _WORKSPACE_CONFLICTS or reason == "workspace_replacement_requires_failed_unused_workspace":
+        if reason in _WORKSPACE_CONFLICTS or reason in _STATEFUL_WORKSPACE_CONFLICTS:
             return control_error("workspace_request_rejected", reason,
                                  "请检查现有工作区、隔离模式和申请路径，并按原因调整申请。本次请求未保存。")
         if reason in _ARGUMENT_ERRORS:
@@ -111,13 +113,23 @@ def control_replay_inputs(db: Session, task: AgentTask, proposal: ControlDecisio
             ]
             root = request["root"] if request["resource"] == "desktop_directory" else _local_path(request["root"])
             arguments = [{**request, "root": root}, proposal.replace_workspace_id]
-            environment = [
+            environment: list[Any] = [
                 scope.as_envelope(), scope.resolve_roots, node, requests, backend_workspaces(task),
                 [_local_path(path) for path in (*scope.allowed_roots, *(r["root"] for r in local))],
                 configured_local_roots() if scope.resolve_roots else [],
                 [device.id, device.platform, settings.aiive_task_desktop_roots.get(device.id, [])] if device else None,
                 protection, source_root(), slots_root(), data_path("task-worktrees").resolve(),
             ]
+            if proposal.replace_workspace_id:
+                environment.append([
+                    [row.workspace_id, row.status, bool(row.started_at)]
+                    for row in db.query(
+                        AgentAction.workspace_id, AgentAction.status, AgentAction.started_at,
+                    ).filter(
+                        AgentAction.task_id == task.id,
+                        AgentAction.workspace_id == proposal.replace_workspace_id,
+                    ).order_by(AgentAction.sequence)
+                ])
         elif proposal.decision == "watch" and proposal.watch.get("watch_type") == "file":
             arguments = proposal.watch
             backend = effective_scope(task)
@@ -160,7 +172,8 @@ def previous_control_rejection(task: AgentTask, inputs: tuple[str, str] | None) 
 def remember_control_rejection(
     task: AgentTask, inputs: tuple[str, str] | None, receipt: dict[str, Any],
 ) -> bool:
-    replayable = _SCOPE_DENIALS.keys() | _WORKSPACE_CONFLICTS | _ARGUMENT_ERRORS | {"capability_not_in_task_scope"}
+    replayable = (_SCOPE_DENIALS.keys() | _WORKSPACE_CONFLICTS | _STATEFUL_WORKSPACE_CONFLICTS
+                  | _ARGUMENT_ERRORS | {"capability_not_in_task_scope"})
     issues = receipt.get("issues", []) if receipt["error_type"] == "verification_rejected" else []
     # Evidence and delivery checks can change independently of the finish call.
     fixed_verification = bool(issues) and all(issue.partition(":")[0] in _FIXED_VERIFICATION_ISSUES for issue in issues)
@@ -189,6 +202,7 @@ def observe_control_result(task: AgentTask, name: str, receipt: dict[str, Any]) 
         "task_read_handoff_message": "content",
         "task_find_sources": "items",
         "task_list_subagents": "subagents",
+        "task_read_history": "events",
     }
     if name == "task_get_subagent":
         value = {key: value for key, value in receipt.items() if key != "instruction"}

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from pydantic import ValidationError
 
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker
@@ -37,6 +38,10 @@ from aiive.db.models import (
 from aiive.desktop.reconciliation import _hash_result, desktop_reconciliation_service
 from aiive.desktop.connection_manager import DesktopDispatchError, desktop_connection_manager
 from aiive.selfdev.trusted_core import invalid_path_reason, validate_operations
+from aiive.task_runtime.control_failures import (
+    control_replay_inputs, exception_receipt, observe_control_result, previous_control_rejection,
+    remember_control_rejection,
+)
 from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.conversation import ConversationStore
 from aiive.task_runtime.evidence import EvidenceStore
@@ -48,7 +53,7 @@ from aiive.task_runtime.repository import (
 )
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionStatus, TaskStatus
+from aiive.task_runtime.schemas import ActionStatus, ControlDecision, TaskStatus, WorkspaceRequest
 from aiive.task_runtime.tools import build_main_agent_registry
 from aiive.task_runtime.watchers import WatcherService
 from aiive.task_runtime.work_read_model import WorkReadModel
@@ -1452,3 +1457,126 @@ def test_resume_moves_blocked_task_back_to_queue_without_budget(db_session):
     resumed = repo.resume(task.id, task.version, [])
     assert resumed.status == TaskStatus.QUEUED.value
     assert "budget_pause" not in resumed.task_state and "execution_pause" not in resumed.task_state
+
+
+def _read_write_workspace_call(path: Path):
+    return worker_call("request_workspace", {"workspace_request": {
+        "resource": "directory", "root": str(path), "access": "read_write",
+    }})
+
+
+@pytest.mark.parametrize("contents", [("same", "same"), ("first", "second")])
+def test_repeated_control_rejection_with_noop_write_still_terminates(db_session, tmp_path, contents):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    target = allowed / "result.txt"
+    target.write_text("initial", encoding="utf-8")
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {
+        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+    }})
+    first, second = contents
+    write = worker_call("write_file", {"path": "result.txt", "content": second})
+    agent = ScriptedWorkerAgent(
+        _read_write_workspace_call(allowed),
+        [_workspace_call(denied), worker_call("write_file", {"path": "result.txt", "content": first})],
+        [_workspace_call(denied), write],
+        worker_call("finish", {"summary": "写操作已实际改变文件后交付。"}),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    if first == second:
+        assert result["status"] == "partial"
+        assert task.report["stop_reason"] == "deterministic_rejection"
+    else:
+        assert result["status"] == "succeeded"
+        assert "stop_reason" not in task.report
+    assert target.read_text(encoding="utf-8") == second
+
+
+def test_history_read_in_rejected_batch_prevents_early_stop(db_session, tmp_path):
+    task = _task(db_session, _thread(db_session))
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    rejected = _workspace_call(denied)
+    agent = ScriptedWorkerAgent(
+        rejected,
+        [rejected, worker_call("read_history", {"after_sequence": 0})],
+        worker_call("finish", {"summary": "已读取历史并继续。"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert "stop_reason" not in task.report
+    assert any(receipt.get("progress_observed") for receipt in _control_receipts(db_session, task))
+
+
+def test_observe_control_result_task_read_history(db_session):
+    task = _task(db_session, _thread(db_session))
+    first = {"ok": True, "events": [{"sequence": 1, "event_type": "x", "preview": "a"}], "next_sequence": None}
+    assert observe_control_result(task, "task_read_history", first) is True
+    assert observe_control_result(task, "task_read_history", first) is False
+    assert observe_control_result(task, "task_read_history",
+                                  {"ok": True, "events": [], "next_sequence": None}) is False
+    page = {"ok": True, "events": [{"sequence": 7, "event_type": "x", "preview": "b"}], "next_sequence": 7}
+    assert observe_control_result(task, "task_read_history", page) is True
+    cursor_only = {"ok": True, "events": first["events"], "next_sequence": 99}
+    assert observe_control_result(task, "task_read_history", cursor_only) is False
+
+
+@pytest.mark.parametrize("payload", [
+    {"report_status": "partial", "stop_reason": "no_progress", "unresolved": ["仍缺输入"]},
+    {"report_status": "failed", "stop_reason": "no_progress", "summary": "已尝试三条路径"},
+    {"report_status": "succeeded", "stop_reason": "no_progress", "summary": "已尝试", "unresolved": ["仍缺输入"]},
+])
+def test_active_stop_report_rejects_incomplete_fields(payload):
+    with pytest.raises(ValidationError):
+        ControlDecision.model_validate({"decision": "finish", **payload})
+
+
+@pytest.mark.parametrize("status", ["partial", "failed"])
+def test_active_stop_report_accepts_complete_fields(status):
+    decision = ControlDecision.model_validate({
+        "decision": "finish", "report_status": status, "stop_reason": "no_progress",
+        "summary": "已尝试三条路径", "unresolved": ["仍缺输入"],
+    })
+    assert decision.report_status == status and decision.stop_reason == "no_progress"
+
+
+def test_regular_success_report_does_not_require_stop_fields():
+    decision = ControlDecision.model_validate({"decision": "finish", "summary": "已交付"})
+    assert decision.report_status == "succeeded" and decision.stop_reason is None
+
+
+def test_workspace_replacement_rejection_uses_action_state_fingerprint(db_session, tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(root)]}})
+    WorkspaceManager(db_session).register_request(
+        task, WorkspaceRequest(resource="directory", root=str(root), workspace_id="old", access="read_write"),
+    )
+    task.task_state = {**(task.task_state or {}), "workspaces": {
+        "old": {"status": "failed", "path": str(root), "request_root": str(root), "isolation": "shared"},
+    }}
+    db_session.commit()
+    proposal = ControlDecision.model_validate({
+        "decision": "request_workspace", "replace_workspace_id": "old",
+        "workspace_request": {"resource": "directory", "root": str(root), "access": "read_write"},
+    })
+    receipt = exception_receipt(ValueError("workspace_replacement_requires_failed_unused_workspace"))
+    assert receipt["error_type"] == "workspace_request_rejected" and receipt["retryable"] is False
+    inputs = control_replay_inputs(db_session, task, proposal)
+    assert inputs is not None
+    assert remember_control_rejection(task, inputs, receipt) is True
+    assert previous_control_rejection(task, inputs) is not None
+
+    repo = TaskRepository(db_session)
+    _, run = repo.start_run(task.id, trigger="test")
+    action = repo.create_action(
+        task=task, run=run, capability_id="write_file", arguments={"path": "x"},
+        descriptor_hash="definition", risk_level="low", requires_approval=False, workspace_id="old",
+    )
+    repo.transition_action(action, "validated")
+    repo.transition_action(action, "ready")
+    db_session.commit()
+    changed_inputs = control_replay_inputs(db_session, task, proposal)
+    assert changed_inputs != inputs
+    assert previous_control_rejection(task, changed_inputs) is None
