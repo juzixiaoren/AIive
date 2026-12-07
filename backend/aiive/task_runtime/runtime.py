@@ -41,6 +41,10 @@ from aiive.task_runtime.conversation import (
     tool_result,
     unique_call_ids,
 )
+from aiive.task_runtime.control_failures import (
+    action_observation, control_error, control_replay_inputs, exception_receipt, observe_control_result,
+    previous_control_rejection, remember_control_rejection,
+)
 from aiive.task_runtime.control_tools import CONTROL_NAMES, TERMINAL_CONTROLS, ControlRegistry
 from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore
@@ -49,7 +53,7 @@ from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus,
 from aiive.task_runtime.tool_injection import (
     bound_capabilities, discovery_state, merge_state, normalize_query, record_definition, record_search, worker_tool_name,
 )
-from aiive.task_runtime.usage import record_tokens
+from aiive.task_runtime.usage import record_control_call, record_control_rejection, record_tokens
 from aiive.task_runtime.workspace import WorkspaceManager
 from aiive.tools.base import outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
@@ -200,13 +204,15 @@ class PersistentTaskRuntime:
             # tools 节点固定回到 prepare；已产生的终态直接结束，不能在已结束的 Run 上再调用模型。
             if state.get("outcome") is not None:
                 return {"next_node": "end"}
-            if cycles >= MAX_RUN_WORK_CYCLES:
-                return {"next_node": "end"}
             if (outcome := source_lost()) is not None:
                 return {"next_node": "end", "outcome": outcome}
             if (outcome := cancelled()) is not None:
                 return {"next_node": "end", "outcome": outcome}
             ready = self.repo.ready_action(task.id)
+            if ready is None and (outcome := self._settle_control_replay(task, run)) is not None:
+                return {"next_node": "end", "outcome": outcome}
+            if cycles >= MAX_RUN_WORK_CYCLES:
+                return {"next_node": "end"}
             return {"next_node": "tools" if ready is not None else "assistant"}
 
         def assistant(_: DurableCycleState) -> dict[str, Any]:
@@ -353,9 +359,15 @@ class PersistentTaskRuntime:
             action = actions.get(identity)
             if action is None:
                 name = str(call["name"])
-                hint = ("这次调用在上次运行中断前没有完成，请重新调用。" if name in CONTROL_NAMES
-                        else "这次调用没有被记录，未执行任何操作，请重新调用。")
-                store.append(tool_error(call, {"ok": False, "error": "interrupted", "instruction": hint}))
+                if name in CONTROL_NAMES:
+                    store.append(tool_error(call, control_error(
+                        "control_outcome_unknown", "interrupted",
+                        "上次运行中断，缺少此调用的回执。请先核对任务、工作区或目标对象的当前状态。",
+                        state_changed=None, outcome_known=False,
+                    )))
+                else:
+                    store.append(tool_error(call, {"ok": False, "error": "interrupted",
+                                                 "instruction": "这次调用没有被记录，未执行任何操作，请重新调用。"}))
             elif action.status in SETTLED_ACTION_STATES:
                 self._record_tool_result(task, action)
             elif action.status == ActionStatus.READY.value:
@@ -509,33 +521,50 @@ class PersistentTaskRuntime:
         # 绑定只决定模型本轮看得到哪些定义；调用是否受理取决于授权执行视图，策略仍由 Broker 判定。
         trust = ToolTrustPolicy.load(self.db)
         rejected: list[ToolMessage] = []
-        accepted = 0
+        valid_calls = 0
         terminal: dict[str, Any] | None = None
         first_error: dict[str, Any] | None = None
+        repeated_control: dict[str, Any] | None = None
+        control_progress = False
+        other_control_failure = False
+        pending_actions: list[str] = []
         seen: set[str] = set()
         call_errors = message.additional_kwargs.get("aiive_call_errors", {})
         for call in message.tool_calls:
-            if error := call_errors.get(call["id"]):
-                rejected.append(tool_error(call, error))
-                continue
             name = str(call["name"])
             arguments = dict(call.get("args") or {})
             if name in CONTROL_NAMES:
-                if name in TERMINAL_CONTROLS and len(message.tool_calls) > 1:
-                    rejected.append(tool_error(call, {
-                        "ok": False, "error_type": "control_must_be_alone",
-                        "instruction": f"{name} 会结束当前执行，必须单独调用，不能与其他工具调用放在同一轮。其他调用已按原样处理。",
-                    }))
+                record_control_call(task)
+                error = call_errors.get(call["id"]) or None
+                if not error and name in TERMINAL_CONTROLS and len(message.tool_calls) > 1:
+                    error = control_error("control_must_be_alone", name, f"{name} 必须单独调用。")
+                validation = self.controls.validate(name, arguments) if error is None else None
+                if validation is None or not validation.ok:
+                    feedback = validation.error_payload(name) if validation is not None else (error or {})
+                    receipt = {**feedback, "ok": False, "retryable": False, "state_changed": False}
+                    self._record_control_result(task, run, store, call, receipt)
+                    if first_error is None:
+                        first_error = receipt
                     continue
-                validation = self.controls.validate(name, arguments)
-                if not validation.ok:
-                    rejected.append(tool_error(call, validation.error_payload(name)))
-                    continue
-                outcome = self._control_call(task, run, store, call, validation.validated_params)
-                if outcome is not None:
-                    terminal = outcome
+                valid_calls += 1
+                arguments = validation.validated_params
+                proposal = self.controls.proposal(name, arguments)
+                inputs = control_replay_inputs(self.db, task, proposal)
+                receipt = previous_control_rejection(task, inputs)
+                if receipt is not None:
+                    repeated_control = {"name": name, "arguments": arguments, "inputs": list(inputs or ()),
+                                        "receipt": receipt}
                 else:
-                    accepted += 1
+                    receipt, terminal = self._control_call(task, run, call, proposal)
+                    if not receipt["ok"]:
+                        recorded = remember_control_rejection(task, inputs, receipt)
+                        other_control_failure |= recorded or receipt["retryable"]
+                advanced = observe_control_result(task, name, receipt)
+                control_progress |= advanced
+                self._record_control_result(task, run, store, call, receipt, advanced=advanced)
+                continue
+            if error := call_errors.get(call["id"]):
+                rejected.append(tool_error(call, error))
                 continue
             capability_id = names.get(name, name)
             registration = available.get(capability_id)
@@ -557,8 +586,10 @@ class PersistentTaskRuntime:
                 continue
             action = self._plan_action(task, run, capability_id, str(call["id"]), validation.validated_params,
                                        broker, available, trust, seen, descriptors.get(capability_id))
-            accepted += 1
-            if action.status not in {ActionStatus.READY.value, ActionStatus.AWAITING_APPROVAL.value}:
+            valid_calls += 1
+            if action.status in {ActionStatus.READY.value, ActionStatus.AWAITING_APPROVAL.value}:
+                pending_actions.append(action.id)
+            else:
                 self._record_tool_result(task, action)
         for item in rejected:
             store.append(item)
@@ -566,7 +597,7 @@ class PersistentTaskRuntime:
                 first_error = json.loads(str(item.content))
         state = dict(task.task_state or {})
         state["last_decision"] = audit
-        if accepted == 0:
+        if valid_calls == 0:
             correction_failures += 1
             if not message.tool_calls:
                 store.note(NO_TOOL_CALL_NOTE, kind="runtime_note", dedupe_key=f"no_tool_call:{assistant_event.id}")
@@ -577,15 +608,72 @@ class PersistentTaskRuntime:
             correction_failures = 0
             for key in ("validation_failures", "validation_feedback"):
                 state.pop(key, None)
+        if repeated_control is not None and not (control_progress or other_control_failure):
+            state["pending_control_stop"] = {
+                **repeated_control, "action_ids": pending_actions,
+            }
         task.task_state = state
         self.repo.append_event(task.id, "agent_decision", {"tool_calls": audit},
                                visibility="internal", run_id=run.id)
         if terminal is not None:
             return self._terminal(task, run, terminal)
         self.db.commit()
-        if accepted == 0 and not correction_allowed(correction_failures):
+        if valid_calls == 0 and not correction_allowed(correction_failures):
             return self._validation_failed(task, run)
         return correction_failures
+
+    def _settle_control_replay(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
+        state = dict(task.task_state or {})
+        blocked = state.pop("pending_control_stop", None)
+        if blocked is None:
+            return None
+        task.task_state = state
+        proposal = self.controls.proposal(blocked["name"], blocked["arguments"])
+        if (list(control_replay_inputs(self.db, task, proposal) or ()) != blocked["inputs"]
+                or self.db.query(AgentTaskEvent.id).filter(
+                    AgentTaskEvent.task_id == task.id,
+                    AgentTaskEvent.sequence > int(state.get(SIGNAL_CURSOR_KEY) or 0),
+                    AgentTaskEvent.event_type.in_(SIGNAL_EVENT_TYPES),
+                ).first() or self._batch_actions_advanced(task, blocked["action_ids"])):
+            self.db.commit()
+            return None
+        useful_output = (
+            self.db.query(AgentAction.id).filter_by(task_id=task.id, status=ActionStatus.SUCCEEDED.value).first()
+            or self.db.query(TaskArtifact.id).filter_by(task_id=task.id).first()
+        )
+        receipt = blocked["receipt"]
+        return self._finish_report(task, run, {
+            "status": "partial" if useful_output else "failed",
+            "summary": f"{blocked['name']} 在相同条件下重复被拒绝，同批调用未能推进任务。",
+            "unresolved": [f"{receipt['error']}。{receipt['instruction']}", *receipt.get("issues", [])],
+            "stop_reason": "deterministic_rejection",
+        })
+
+    def _batch_actions_advanced(self, task: AgentTask, action_ids: list[str]) -> bool:
+        if not action_ids:
+            return False
+        succeeded = self.db.query(AgentAction).filter(
+            AgentAction.task_id == task.id, AgentAction.id.in_(action_ids),
+            AgentAction.status == ActionStatus.SUCCEEDED.value,
+        ).all()
+        if not succeeded:
+            return False
+        available = CapabilityBroker(self.db).available_registry(task)
+        for action in succeeded:
+            registration = available.get(action.capability_id)
+            if registration is None or registration.safety.writes_external_world:
+                return True
+            previous = self.db.query(AgentAction).filter_by(
+                task_id=task.id, status=ActionStatus.SUCCEEDED.value, capability_id=action.capability_id,
+                arguments_hash=action.arguments_hash, descriptor_hash=action.descriptor_hash,
+                target_node_id=action.target_node_id, workspace_id=action.workspace_id,
+            ).filter(AgentAction.sequence < action.sequence).order_by(AgentAction.sequence.desc()).first()
+            if previous is None:
+                return True
+            observation = action_observation(self.db, action)
+            if observation is None or observation != action_observation(self.db, previous):
+                return True
+        return False
 
     def _terminal(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
         kind = outcome["kind"]
@@ -613,11 +701,22 @@ class PersistentTaskRuntime:
             return {"status": task.status, "task_id": task.id}
         raise RuntimeError(f"unknown_terminal:{kind}")
 
-    def _control_call(
+    def _record_control_result(
         self, task: AgentTask, run: AgentRun, store: ConversationStore, call: Mapping[str, Any],
-        arguments: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """执行一个控制调用并把结果写回对话。返回非 None 表示该调用结束了当前 Run。"""
+        receipt: dict[str, Any], *, advanced: bool = False,
+    ) -> None:
+        if not receipt["ok"]:
+            record_control_rejection(task)
+        store.append(tool_result(call, json.dumps(receipt, ensure_ascii=False, default=str),
+                                 status="success" if receipt["ok"] else "error"))
+        self.repo.append_event(task.id, "worker_context", {
+            **receipt, "control": call["name"], "tool_call_id": call["id"], "progress_observed": advanced,
+        }, visibility="internal", run_id=run.id)
+
+    def _control_call(
+        self, task: AgentTask, run: AgentRun, call: Mapping[str, Any], proposal: ControlDecision,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Return an operation receipt and, on success, any terminal transition."""
         from aiive.task_runtime.verification import verify_finish
 
         name = str(call["name"])
@@ -626,10 +725,8 @@ class PersistentTaskRuntime:
             AgentTaskEvent.event_type.in_(("user_input_received", "watch_triggered", "watch_failed")),
             AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
         ).first():
-            store.append(tool_error(call, {"ok": False, "error": "task_signal_arrived",
-                                           "instruction": "已有用户补充或监听结果，读取后再决定是否需要等待。"}))
-            return None
-        proposal = self.controls.proposal(name, arguments)
+            return control_error("task_signal_arrived", "task_signal_arrived",
+                                 "已有用户补充或监听结果，读取后再决定是否需要等待。"), None
         payload: dict[str, Any]
         try:
             if proposal.decision == "finish":
@@ -640,40 +737,40 @@ class PersistentTaskRuntime:
                     # 复核不通过：拒绝这次提交并说明原因，任务继续，模型据此补充。
                     self.repo.append_event(task.id, "verification_rejected", {"issues": issues},
                                            visibility="internal", run_id=run.id)
-                    store.append(tool_error(call, {
-                        "ok": False, "error_type": "verification_rejected", "issues": issues,
-                        "instruction": "这次提交未通过验收复核：请按 issues 补充证据或修正声明后重新调用 task_finish；"
-                                       + "确实无法满足的项请把 report_status 改为 partial，并写入 unresolved。",
-                    }))
-                    return None
+                    return control_error(
+                        "verification_rejected", "verification_rejected",
+                        "请按 issues 补充证据或修正声明后重新调用 task_finish。"
+                        + "确实无法满足的项请用 partial 或 failed 并写入 unresolved。",
+                        issues=issues,
+                    ), None
                 self.repo.append_event(task.id, "verification_submitted", {"claims": claims, "status": proposal.report_status},
                                        visibility="internal", run_id=run.id)
-                store.append(tool_result(call, json.dumps({
+                return {
                     "ok": True, "status": proposal.report_status, "instruction": "结果已提交，等待生成报告。",
-                }, ensure_ascii=False)))
-                return {"kind": "finish", "report": {
+                    **({"stop_reason": proposal.stop_reason} if proposal.stop_reason else {}),
+                }, {"kind": "finish", "report": {
                     "status": proposal.report_status,
-                    "summary": proposal.summary or "任务已完成。",
+                    "summary": proposal.summary or ("任务执行已终止。" if proposal.stop_reason else "任务已完成。"),
                     "risks": proposal.risks,
                     "unresolved": proposal.unresolved,
                     "verification_claims": claims,
+                    **({"stop_reason": proposal.stop_reason} if proposal.stop_reason else {}),
                 }}
             if proposal.decision == "ask_user":
-                store.append(tool_result(call, json.dumps({
+                return {
                     "ok": True, "blocked": "user", "instruction": "问题已发给用户，任务暂停等待回答。",
-                }, ensure_ascii=False)))
-                return {"kind": "ask_user", "question": proposal.question}
+                }, {"kind": "ask_user", "question": proposal.question}
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
 
                 watch = WatcherService(self.db).create_from_proposal(task, proposal.watch)
                 payload = {"ok": True, "watch_id": watch.id, "watch_type": watch.watch_type,
                            "instruction": "任务开始等待，条件成立后会自动恢复。"}
-                store.append(tool_result(call, json.dumps(payload, ensure_ascii=False)))
                 task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
-                return {"kind": "watch", "watch": proposal.watch}
+                return payload, {"kind": "watch", "watch": proposal.watch}
             if proposal.decision in {"search_capabilities", "describe_capability"}:
-                broker, _, available = self._registries(task)
+                broker, catalog, execution = self._registries(task)
+                available = catalog if proposal.decision == "describe_capability" else execution
                 payload = self._record_discovery(task, run, proposal, broker, available)
             elif proposal.decision in {"spawn_subagent", "get_subagent", "list_subagents"}:
                 from aiive.task_runtime.read_repository import TaskReadRepository
@@ -685,19 +782,23 @@ class PersistentTaskRuntime:
                         expected_result=proposal.expected_result, context_refs=proposal.context_refs,
                         read_only=proposal.read_only,
                     )
+                    payload["state_changed"] = True
                 elif proposal.decision == "get_subagent":
                     payload = subagent_result(self.repo, task, proposal.subagent_id)
                 else:
                     payload = {"ok": True, "subagents": list_subagents(TaskReadRepository(self.db), task)}
             else:
                 payload = self._context_decision(task, run, proposal)
+        except TaskNotRunnableError:
+            raise
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-            payload = {"ok": False, "error": str(error)[:600]}
-        ok = bool(payload.get("ok", "error" not in payload))
-        message = tool_result(call, json.dumps(payload, ensure_ascii=False, default=str), status="success" if ok else "error")
-        store.append(message)
-        self.repo.append_event(task.id, "worker_context", payload, visibility="internal", run_id=run.id)
-        return None
+            payload = exception_receipt(error)
+            if payload["state_changed"] is None and proposal.decision in {"request_workspace", "watch", "spawn_subagent"}:
+                payload = control_error(
+                    "control_outcome_unknown", payload["error"], "请先核对此调用涉及的工作区、监听或子任务状态。",
+                    state_changed=None, outcome_known=False,
+                )
+        return payload, None
 
     def _plan_action(
         self, task: AgentTask, run: AgentRun, capability_id: str, tool_call_id: str, arguments: dict[str, Any],
@@ -944,21 +1045,33 @@ class PersistentTaskRuntime:
             task.task_state = {**state, "worker_handoff": proposal.handoff_update.model_dump(mode="json")}
             payload = {"ok": True}
         elif proposal.decision == "request_workspace" and proposal.workspace_request:
+            from aiive.task_runtime.workspace import backend_workspaces, local_workspace
+
             current = self.repo.get_task(task.id, for_update=True)
             if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
                 raise TaskNotRunnableError("workspace_request_owner_changed")
             workspaces = WorkspaceManager(self.db)
+            before = (current.task_brief, current.target_node_id, backend_workspaces(current))
             request = workspaces.register_request(current, proposal.workspace_request, replace_id=proposal.replace_workspace_id)
-            payload = {"ok": True, "workspace_request": request.model_dump(mode="json")}
             # 恢复流程可以在本 Run 于创建前停止时补建已登记的资源。
             self.db.commit()
             current = self.repo.get_task(task.id, for_update=True)
             if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
                 raise TaskNotRunnableError("workspace_request_owner_changed")
             workspaces.ensure(current, run.id, request.workspace_id)
-            from aiive.task_runtime.workspace import local_workspace
-
-            payload["workspace"] = local_workspace(current, request.workspace_id) or None
+            workspace = local_workspace(current, request.workspace_id)
+            changed = before != (current.task_brief, current.target_node_id, backend_workspaces(current))
+            details = {"workspace_request": request.model_dump(mode="json"), "workspace": workspace or None}
+            if request.resource != "desktop_directory" and workspace.get("status") != "ready":
+                retryable = bool(workspace.get("initialization_retryable"))
+                return control_error(
+                    "workspace_initialization_unavailable" if retryable else "workspace_initialization_failed",
+                    str(workspace.get("error") or "workspace_receipt_missing"),
+                    "申请已登记，初始工作区未就绪。请检查资源和回执，条件恢复后再试。"
+                    + "如需改用其他工作区，可替换失败且未使用的申请。",
+                    retryable=retryable, state_changed=changed, **details,
+                )
+            payload = {"ok": True, "state_changed": changed, **details}
         else:
             raise ValueError("unsupported_control_decision")
         return payload
@@ -1027,11 +1140,16 @@ class PersistentTaskRuntime:
                 discovery = record_definition(state, capability_id, definition["descriptor_hash"])
                 name = worker_tool_name(capability_id)
                 payload = {"ok": True, "capability_id": capability_id, "function_name": name, "loaded": True,
+                           "descriptor_hash": definition["descriptor_hash"],
                            "instruction": f"{name} 的定义已加载，下一轮可以直接调用。"}
             elif definition is not None:
-                payload = {"ok": False, "error": "capability_not_in_task_scope", "summary": definition}
+                payload = control_error(
+                    "capability_scope_denied", "capability_not_in_task_scope",
+                    "请查找已授权的能力，或请用户调整授权范围。", summary=definition,
+                )
             else:
-                payload = {"ok": False, "error": "unknown_capability"}
+                payload = control_error("unknown_capability", "unknown_capability",
+                                        "请用 task_search_capabilities 查找当前可用的工具。")
         from aiive.experience.capture import discovery_classification
 
         payload["experience_classification"] = discovery_classification(self.db, event_type, payload)
@@ -1111,6 +1229,9 @@ class PersistentTaskRuntime:
                             *unfinished, "- 任务目标仍待完整验收。"]
                 fallback.extend(f"- 待验收：{item}" for item in (task.task_brief or {}).get("acceptance_criteria", []))
                 summary = "\n\n".join(filter(None, [summary, "\n".join(fallback)]))
+            decision_summary = str(outcome.get("summary") or "")
+            if decision_summary and decision_summary not in summary:
+                summary = "\n\n".join(filter(None, [summary, decision_summary]))
             summary = f"{summary.rstrip()}\n\n任务执行已终止"
         else:
             summary = "\n\n".join(filter(None, [summary, outcome["summary"]])) if report_incomplete else summary

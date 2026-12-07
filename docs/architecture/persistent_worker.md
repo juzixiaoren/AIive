@@ -34,11 +34,12 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 
 - `task_watch` 支持指定时间、授权文件、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
 - 每个 Run 最多执行 8 个工作周期，包含 Action 执行、工具发现、计划更新等。切片结束后保存 Checkpoint，并自动排队进入下一次 Run。Run 次数只供统计。
-- 任务预算体系已删除，`agent_tasks.budgets` 数据库列已移除，运行时不再读取 TaskBudget。`usage` 只累计模型调用、Token 和 Action 等实际用量，不作为终止依据。历史终态记录的 `task_state` 里可能仍残留 `budget_pause`、`quota_window` 等 JSON 字段，迁移会清理非终态任务中的这些字段；它们没有运行时含义。
+- `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。控制调用的校验拒绝和被拦截的重试也有回执，恢复时读取历史回执不会增加计数。
 - Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处先清理旧工具结果，再按完整调用批次增量摘要。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。Workspace 保留策略以任务终态为准。
-- `task_finish` 提交成功、部分完成或失败。Harness 核实显式验收标准、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。普通报告生成可从已提交的结果继续。失败或部分完成的任务可由用户按当前版本恢复。
+- `task_finish` 提交成功、部分完成或失败。Worker 确认当前路径无法推进时可以通过 `partial` 或 `failed` 提交 `stop_reason`，并把已尝试的方法、阻塞原因和待解决事项写入报告。Harness 核实验收声明、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。报告生成可从已提交的结果继续，失败或部分完成的任务可由用户按当前版本恢复。
+- 控制回执区分接口校验、操作结果和可观察进展。Runtime 在任务状态保留最近的确定性拒绝，按规范化参数和实际生效的 Scope、工作区及环境判断是否应拦截同一调用。环境可以重新评估的故障返回恢复指导。重复拒绝发生时先结算同批独立操作，再决定是否以 `deterministic_rejection` 结束当前执行路径。
 - Broker 校验 Scope、工具定义、审批、路径和前置条件。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
 ## 能力获取、代码修改和经验
@@ -49,7 +50,7 @@ Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供�
 
 通用委派只需目标。由用户消息触发的任务保留原消息的来源绑定，并索引可见附件。Worker 可分页查找同会话消息及任务，用现有读取工具查阅附件、证据和产物。显式要求处理的附件继续逐项验收。工具读取会记录来源，遗忘后按现有可见性规则过滤。API 和定时任务沿用其输入和显式引用。
 
-指定工作区优先。省略目录范围的新任务可用 `AIIVE_TASK_LOCAL_ROOTS` 中配置的绝对目录（JSON 数组）。桌面目录可按节点 ID 配置在 `AIIVE_TASK_DESKTOP_ROOTS`。Task Context 提供 AIive 源码入口。首次访问该项目或使用 SelfDev 工具时建立任务专属 Git worktree。规范源码路径和项目相对路径映射到候选。已选候选也是省略 Shell cwd 时的根。候选 Shell 需要 Linux Bubblewrap 和可用的用户、挂载、进程及网络命名空间。进程树使用只读宿主挂载，候选目录可写，共享 Git 元数据只读，临时空间独立。部署不满足条件时 Shell 返回具体资源错误。
+指定工作区优先。省略目录范围的新任务可用 `AIIVE_TASK_LOCAL_ROOTS` 中配置的绝对目录（JSON 数组）。桌面目录可按节点 ID 配置在 `AIIVE_TASK_DESKTOP_ROOTS`。没有显式工作区申请或选定桌面设备时，符合条件的本地项目操作可以为已授权且具 Git 元数据的规范项目选择候选。修改受保护源码前，Worker 须根据 Task Context 或申请回执确认 `status=ready`、`protected_source=true`、`isolation=git_worktree` 和实际路径。规范源码路径和项目相对路径映射到候选。已选候选也是省略 Shell cwd 时的根。候选 Shell 需要 Linux Bubblewrap 和可用的用户、挂载、进程及网络命名空间。进程树使用只读宿主挂载，候选目录可写，共享 Git 元数据只读，临时空间独立。部署不满足条件时 Shell 返回具体资源错误。
 
 全局 Tool Trust 在 Action 派发意图处读取。Full Trust 免除 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。旧 TaskBrief 保留已存储的资源范围和网络限制。新任务单独记录资源省略与显式限制。
 

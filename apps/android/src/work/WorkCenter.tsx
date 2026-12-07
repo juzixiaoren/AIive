@@ -357,7 +357,8 @@ function WorkDetail({
         <ContinuationForm view={view} api={controller.api} onOpen={onOpenWork} />
       </section>
       <details>
-        <summary>技术执行详情（{view.actions.length}）</summary>
+        <summary>技术执行详情（{view.task.usage?.actions ?? view.actions.length} 个动作）</summary>
+        {view.task.usage && <p>控制调用 {view.task.usage.control_calls} 次，其中拒绝 {view.task.usage.control_rejections} 次</p>}
         <p>设备操作由设备日志核对。其他未知操作可在工作详情中确认结果。</p>
         {view.actions.map((action) => (
           <article key={action.id}>

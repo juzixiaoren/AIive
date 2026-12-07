@@ -395,8 +395,20 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert origin["user_message"] == "Use B and save a one-line result."
     assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
     assert task.task_state["required_attachment_ids"] == []
-    agent = ScriptedWorkerAgent(worker_call('find_sources', {'query': "heading"}), worker_call('read_handoff_message', {'reference_id': earlier.event_id}), worker_call('read_handoff_message', {'reference_id': hidden.id}), worker_call("read_attachment", {"attachment_id": current.id}), worker_call("write_file", {"path": "result.txt", "content": "Result"}), worker_call('finish', {'summary': "Result saved"}))
+    attachment_tools = {"list_thread_attachments", "read_attachment", "record_attachment_progress"}
+    agent = ScriptedWorkerAgent(
+        worker_call("load_skill", {"skill_id": "document_processing"}),
+        worker_call("find_sources", {"query": "heading"}),
+        worker_call("read_handoff_message", {"reference_id": earlier.event_id}),
+        worker_call("read_handoff_message", {"reference_id": hidden.id}),
+        [worker_call("describe_capability", {"capability_id": name}) for name in sorted(attachment_tools)],
+        worker_call("read_attachment", {"attachment_id": current.id}),
+        worker_call("write_file", {"path": "result.txt", "content": "Result"}),
+        worker_call("finish", {"summary": "Result saved"}),
+    )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert attachment_tools.isdisjoint(entry["function"]["name"] for entry in agent.tools[4])
+    assert attachment_tools <= {entry["function"]["name"] for entry in agent.tools[5]}
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "Result"
     messages = ConversationStore(TaskRepository(db_session), task).load()
     handoff, instruction = messages[:2]

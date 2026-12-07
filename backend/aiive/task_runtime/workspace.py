@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
-    from aiive.db.models import AgentTask
+    from aiive.db.models import AgentTask, DesktopNode
 
 from aiive.source_snapshot import excluded_source_path
 from aiive.project_paths import worker_subprocess_env
@@ -186,19 +186,23 @@ class WorkspaceManager:
     def __init__(self, db: Session):
         self.db: Session = db
 
-    def validate_requests(self, brief: TaskBrief, thread_id: str, node_id: str | None) -> str | None:
+    def request_device(self, thread_id: str, node_id: str | None, *, remote: bool) -> DesktopNode | None:
         from aiive.db.models import DesktopNode, ThreadDesktopBinding
         from aiive.desktop.node_service import desktop_node_service
 
-        local = [item for item in brief.workspace_requests if item.resource != "desktop_directory"]
-        remote = [item for item in brief.workspace_requests if item.resource == "desktop_directory"]
         if remote and not node_id:
             binding = self.db.get(ThreadDesktopBinding, thread_id)
             node = None if binding else desktop_node_service.resolve_online_node(self.db, thread_id)
             node_id = binding.node_id if binding else node.id if node else None
-        device = self.db.get(DesktopNode, node_id) if node_id else None
+        return self.db.get(DesktopNode, node_id, populate_existing=True) if node_id else None
+
+    def validate_requests(self, brief: TaskBrief, thread_id: str, node_id: str | None) -> str | None:
+        local = [item for item in brief.workspace_requests if item.resource != "desktop_directory"]
+        remote = [item for item in brief.workspace_requests if item.resource == "desktop_directory"]
+        device = self.request_device(thread_id, node_id, remote=bool(remote))
         if (node_id or remote) and device is None:
             raise ValueError("desktop_workspace_requires_selected_device")
+        node_id = device.id if device is not None else None
         if device and not remote and not local and brief.scope.allowed_roots:
             path_type = PureWindowsPath if device.platform == "win32" else PurePosixPath
             if not all(path_type(root).is_absolute() for root in brief.scope.allowed_roots):
@@ -330,7 +334,11 @@ class WorkspaceManager:
             try:
                 current_record = self._ensure_one(task.id, identity, request, current)
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-                current_record = {**current, "status": "failed", "error": str(error)[:600]}
+                current_record = {
+                    **current, "status": "failed", "error": str(error)[:600],
+                    "initialization_retryable": isinstance(error, (OSError, subprocess.TimeoutExpired))
+                    or str(error) in {"workspace_directory_unavailable", "stored_workspace_unavailable"},
+                }
             record = {
                 **current_record, "workspace_id": identity, "resource": request.resource,
                 "request_root": request.root, "isolation": request.isolation, "access": request.access,

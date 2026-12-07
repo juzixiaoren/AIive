@@ -225,6 +225,9 @@ class WorkContinuation(BaseModel):
         return cls.model_validate(value) if value is not None else None
 
 
+WorkerStopReason = Literal["no_progress", "deterministic_rejection", "unresolvable_blocker"]
+
+
 class ControlDecision(BaseModel):
     """服务端内部的标准化控制决策；由已校验的原生工具调用转换，不暴露给模型。
 
@@ -249,6 +252,7 @@ class ControlDecision(BaseModel):
     )
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
     report_status: Literal["succeeded", "partial", "failed"] = "succeeded"
+    stop_reason: WorkerStopReason | None = None
     risks: list[ReportNote] = Field(default_factory=list, max_length=16)
     unresolved: list[ReportNote] = Field(default_factory=list, max_length=16)
     verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=192)
@@ -270,6 +274,8 @@ class ControlDecision(BaseModel):
 
     @model_validator(mode="after")
     def validate_decision_payload(self) -> "ControlDecision":
+        if self.decision == "finish" and self.stop_reason is not None and self.report_status == "succeeded":
+            raise ValueError("stop_reason requires report_status partial or failed")
         if self.decision == "ask_user" and not self.question.strip():
             raise ValueError("ask_user decision requires question")
         if self.decision == "watch" and not self.watch:

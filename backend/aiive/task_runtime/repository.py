@@ -245,6 +245,8 @@ class TaskRepository:
                 "runs": 0,
                 "model_calls": 0,
                 "actions": 0,
+                "control_calls": 0,
+                "control_rejections": 0,
                 "tool_failures": 0,
                 "discovery_queries": 0,
                 "prompt_tokens": 0,

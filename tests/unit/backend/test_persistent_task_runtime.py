@@ -51,6 +51,8 @@ from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
 from aiive.task_runtime.tools import build_main_agent_registry
 from aiive.task_runtime.watchers import WatcherService
+from aiive.task_runtime.work_read_model import WorkReadModel
+from aiive.task_runtime.workspace import WorkspaceManager
 from aiive.task_runtime.worktree import WorktreeIsolation
 from tests.support import ScriptedWorkerAgent, worker_call
 
@@ -1226,6 +1228,192 @@ def test_worker_requeues_after_run_cycle_limit_without_losing_conversation(db_se
     first_round = [message for message in agent.contexts[8] if type(message).__name__ in {"AIMessage", "ToolMessage"}]
     assert len(first_round) == 16 and task.usage["runs"] == 2 and task.usage["model_calls"] == 10
     assert db_session.query(OutboxJob).filter(OutboxJob.job_type == "agent_task_run").count() == 1
+
+
+def _workspace_call(path: Path):
+    return worker_call("request_workspace", {"workspace_request": {"resource": "directory", "root": str(path)}})
+
+
+def _control_receipts(db_session, task):
+    return [row.payload for row in db_session.query(AgentTaskEvent).filter_by(
+        task_id=task.id, event_type="worker_context",
+    ).order_by(AgentTaskEvent.sequence)]
+
+
+@pytest.mark.parametrize("sibling", ["plan", "failing_action", "successful_action", "repeated_read"])
+def test_worker_control_scope_replay_waits_for_batch_across_runs(db_session, tmp_path, monkeypatch, sibling):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (allowed / "data.txt").write_text("evidence", encoding="utf-8")
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(allowed)]}})
+    calls = []
+    register_request = WorkspaceManager.register_request
+
+    def counted_register(manager, task, request, **kwargs):
+        calls.append(request.root)
+        return register_request(manager, task, request, **kwargs)
+
+    monkeypatch.setattr(WorkspaceManager, "register_request", counted_register)
+    if sibling == "plan":
+        independent = worker_call("update_plan", {"plan": ["step"]})
+    elif sibling == "failing_action":
+        def fail_action(*args, **kwargs):
+            return {"ok": False, "error_type": "execution_failed", "error": "tool error"}
+
+        monkeypatch.setattr(CapabilityBroker, "dispatch", fail_action)
+        independent = worker_call("get_runtime_identity")
+    else:
+        independent = worker_call("read_text_file", {"path": str(allowed / "data.txt")})
+    useful_sibling = sibling == "successful_action"
+    plan = worker_call("update_plan", {"plan": ["step"]})
+    agent = ScriptedWorkerAgent(
+        [plan, independent] if sibling == "repeated_read" else plan,
+        *[plan for _ in range(6)],
+        _workspace_call(denied), [_workspace_call(denied / ".." / "denied"), independent],
+        *([worker_call("finish", {"summary": "Read the authorized file"})] if useful_sibling else []),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["continued"] is True
+    first = _control_receipts(db_session, task)[-1]
+    assert (first["ok"], first["error_type"], first["retryable"], first["state_changed"]) == (
+        False, "workspace_scope_denied", False, False,
+    )
+    assert first["instruction"] and not first["progress_observed"]
+    assert "validation_failures" not in task.task_state
+    saved_roots = [item["root"] for item in task.task_brief["workspace_requests"]]
+    assert saved_roots == ([str(allowed)] if sibling == "repeated_read" else [])
+
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    repeat = next(receipt for receipt in _control_receipts(db_session, task) if receipt.get("repeated"))
+    assert not repeat["ok"] and not repeat["progress_observed"]
+    assert calls == [str(denied)]
+    expected_calls = 9 if sibling in {"failing_action", "repeated_read"} else 10
+    assert task.usage["control_rejections"] == 2 and task.usage["control_calls"] == expected_calls
+    expected_actions = {
+        "plan": [], "failing_action": ["failed"], "successful_action": ["succeeded"],
+        "repeated_read": ["succeeded", "succeeded"],
+    }[sibling]
+    assert task.usage["actions"] == len(expected_actions)
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [action.status for action in actions] == expected_actions
+    for action in actions:
+        assert db_session.query(TaskEvidence).filter_by(action_id=action.id).first() is not None
+    if useful_sibling:
+        assert result["status"] == "succeeded"
+        assert "stop_reason" not in task.report
+    else:
+        assert result["status"] == ("partial" if sibling == "repeated_read" else "failed")
+        assert task.report["stop_reason"] == "deterministic_rejection"
+    view = WorkReadModel(db_session).work_view(task.id)["task"]
+    assert view["usage"] == {"actions": len(expected_actions), "control_calls": expected_calls, "control_rejections": 2}
+    assert view["report"]["stop_reason"] == task.report.get("stop_reason")
+
+
+@pytest.mark.parametrize("change", ["scope", "configured_root"])
+def test_control_rejection_is_reassessed_after_environment_change(db_session, tmp_path, monkeypatch, change):
+    from aiive.config import settings
+
+    root = tmp_path / "requested"
+    monkeypatch.setattr(settings, "aiive_task_local_roots", [str(root)])
+    task = _task(db_session, _thread(db_session), task_brief={
+        "scope": {"allowed_roots": [], "resolve_roots": change == "configured_root"},
+    })
+    agent = ScriptedWorkerAgent(
+        _workspace_call(root), *[worker_call("update_plan") for _ in range(7)],
+        _workspace_call(root), worker_call("finish"),
+    )
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    assert runtime.run(task.id)["continued"]
+    root.mkdir()
+    if change == "scope":
+        task.task_brief = {**task.task_brief, "scope": {**task.task_brief["scope"], "allowed_roots": [str(root)]}}
+        db_session.commit()
+    assert runtime.run(task.id)["status"] == "succeeded"
+    first, second = (r for r in _control_receipts(db_session, task) if r["control"] == "task_request_workspace")
+    assert first["error_type"] == "workspace_scope_denied"
+    assert second["ok"] and second["progress_observed"] and second["workspace"]["status"] == "ready"
+    assert task.usage["control_rejections"] == 1
+
+
+def test_registered_workspace_can_recover_from_a_temporary_failure(db_session, tmp_path, monkeypatch):
+    root = tmp_path / "missing"
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(root)]}})
+    original = WorkspaceManager._ensure_one
+    calls = []
+
+    def make_available_after_two_attempts(*args):
+        calls.append(args[2].root)
+        if len(calls) == 3:
+            root.mkdir()
+        return original(*args)
+
+    monkeypatch.setattr(WorkspaceManager, "_ensure_one", staticmethod(make_available_after_two_attempts))
+    agent = ScriptedWorkerAgent(*[_workspace_call(root) for _ in range(3)], worker_call("finish"))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    first, second, third = _control_receipts(db_session, task)[:3]
+    assert first["error_type"] == second["error_type"] == "workspace_initialization_unavailable"
+    assert first["retryable"] and second["retryable"] and not second.get("repeated")
+    assert first["state_changed"] and not second["state_changed"] and third["progress_observed"]
+    assert not first["progress_observed"] and not second["progress_observed"]
+    assert calls == [str(root)] * 3
+    assert task.usage["control_calls"] == 4 and task.usage["control_rejections"] == 2
+
+
+@pytest.mark.parametrize("control", ["watch", "describe_capability"])
+def test_repeated_control_scope_denial_ends_without_an_action(db_session, tmp_path, control):
+    task = _task(db_session, _thread(db_session))
+    if control == "watch":
+        call = worker_call(control, {"watch": {"watch_type": "file", "config": {"path": str(tmp_path / "denied")}}})
+        expected_error = "watch_scope_denied"
+    else:
+        call = worker_call(control, {"capability_id": "read_document"})
+        expected_error = "capability_scope_denied"
+    agent = ScriptedWorkerAgent(call, call)
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "failed"
+    first, repeat = _control_receipts(db_session, task)
+    assert first["error_type"] == repeat["error_type"] == expected_error
+    assert not first.get("repeated") and repeat["repeated"]
+    assert task.report["stop_reason"] == "deterministic_rejection"
+    assert task.usage["control_calls"] == task.usage["control_rejections"] == 2
+    assert task.usage["actions"] == 0
+
+
+def test_repeated_finish_without_required_claim_uses_original_verification_receipt(db_session):
+    task = _task(db_session, _thread(db_session), task_brief={"verification_contract": {"criteria": [{
+        "id": "judgment", "description": "Check the deliverable", "verification": "agent_judgment", "required": True,
+    }]}})
+    agent = ScriptedWorkerAgent(worker_call("finish"), worker_call("finish", {"summary": "Tried a new summary"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "failed"
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="verification_rejected").count() == 1
+    assert _control_receipts(db_session, task)[-1]["repeated"]
+    assert "required_criterion_missing:judgment" in task.report["unresolved"]
+
+
+@pytest.mark.parametrize("status", ["partial", "failed"])
+def test_worker_can_finish_after_distinct_unproductive_attempts(db_session, tmp_path, status):
+    (tmp_path / "useful.txt").write_text("an available fragment", encoding="utf-8")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+    attempt_summary = "尝试读取缺失文件、查询不存在的能力和搜索无匹配的 Skill。三条路径均无法获得主文件。"
+    unresolved = ["主文件缺失，待提供原文件后从附件读取继续。"]
+    agent = ScriptedWorkerAgent(
+        *([worker_call("read_text_file", {"path": str(tmp_path / "useful.txt")})] if status == "partial" else []),
+        worker_call("read_text_file", {"path": str(tmp_path / "missing.txt")}),
+        worker_call("describe_capability", {"capability_id": "nonexistent-retrieval-tool"}),
+        worker_call("search_skills", {"query": "nonexistent-retrieval-skill"}),
+        worker_call("finish", {"report_status": "succeeded", "stop_reason": "no_progress"}),
+        worker_call("finish", {"report_status": status, "stop_reason": "no_progress",
+                               "summary": attempt_summary, "unresolved": unresolved}),
+        report="已核对可用回执。",
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == status
+    rejected_request = json.loads(agent.contexts[-1][-1].content)
+    assert rejected_request["error_type"] == "argument_validation_error"
+    assert any("stop_reason requires" in issue["message"] for issue in rejected_request["issues"])
+    assert len(agent.report_outcomes) == 1 and task.report["stop_reason"] == "no_progress"
+    assert attempt_summary in task.report["summary"] and task.report["unresolved"] == unresolved
+    assert "validation_failures" not in task.task_state
+    assert all(not item["progress_observed"] for item in _control_receipts(db_session, task))
 
 
 def test_tool_failure_in_batch_does_not_block_sibling_call(db_session, monkeypatch, tmp_path):

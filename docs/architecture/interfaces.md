@@ -12,3 +12,5 @@ FastAPI 在 `/docs` 提供当前 HTTP Schema。认证、路由注册和 WebSocke
 | Desktop Node | 认证 WebSocket 下发 Action。稳定 ID、幂等键、参数摘要和 fencing token 连接后端账本与本地回执。UNKNOWN 通过对账恢复。 |
 
 工作中心只返回来源可见的内容及当前可执行操作。写入口独立校验权限与状态。字段以 `backend/aiive/api` 的 Schema 为准，持久模型见 `backend/aiive/db`。
+
+任务用量中的 `actions` 统计 AgentAction。控制调用及其中被拒绝的调用分别由 `control_calls` 和 `control_rejections` 统计。工作详情接口在 `task.usage` 提供三个计数，在 `task.report.stop_reason` 提供任务停止原因。

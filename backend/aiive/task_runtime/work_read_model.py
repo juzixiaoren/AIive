@@ -1057,6 +1057,10 @@ class WorkReadModel:
         task_info.update(
             {
                 "goal": task.goal[:2000],
+                "usage": {
+                    key: int((task.usage or {}).get(key, 0))
+                    for key in ("actions", "control_calls", "control_rejections")
+                },
                 "resume": {
                     "version": task.version,
                     "confirmations": (task.task_state or {}).get("resume_requirements") or [],
@@ -1076,6 +1080,7 @@ class WorkReadModel:
                     "next_cursor": preview["next_cursor"],
                     "risks": (task.report or {}).get("risks", []),
                     "unresolved": (task.report or {}).get("unresolved", []),
+                    "stop_reason": (task.report or {}).get("stop_reason"),
                     "verification": (task.report or {}).get("verification", []),
                 }
                 if task.report

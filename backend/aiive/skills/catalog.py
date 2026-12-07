@@ -41,7 +41,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "skill_id": "document_processing",
         "name": "文档处理",
         "description": "读取并提取文本、导入知识库、检索和重建文档索引。",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "capabilities": (
             "read_document", "ingest_document", "search_knowledge", "read_knowledge_chunk", "reindex_document",
             "list_thread_attachments", "read_attachment", "record_attachment_progress",
@@ -94,7 +94,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "skill_id": "protected_source_delivery",
         "name": "AIive 候选源码交付",
         "description": "在隔离工作区修复 AIive、运行候选验证、检查 GitHub PR 和部署。",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "capabilities": ("read_file", "edit_file", "apply_patch", "run_selfdev_repair",
                          "publish_task_pr", "get_task_pr_status", "promote_slot"),
     },

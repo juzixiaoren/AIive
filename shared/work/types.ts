@@ -105,7 +105,8 @@ export interface WorkView {
     | "updated_at"
   > & {
     goal: string;
-    report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[] } | null;
+    usage?: { actions: number; control_calls: number; control_rejections: number };
+    report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
     last_error: string | null;
     resume?: {
       version: number;

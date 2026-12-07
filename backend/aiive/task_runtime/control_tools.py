@@ -7,7 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
-from aiive.task_runtime.schemas import ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkspaceRequest
+from aiive.task_runtime.schemas import (
+    ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkerStopReason, WorkspaceRequest,
+)
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.registry import CapabilitySafetySchema
@@ -23,11 +25,14 @@ class FinishArgs(_Args):
     report_status: Literal["succeeded", "partial", "failed"] = Field(
         default="succeeded", description="succeeded 表示验收条件全部满足；否则用 partial 或 failed。",
     )
+    stop_reason: WorkerStopReason | None = Field(
+        default=None, description="主动停止的原因。提供时 report_status 必须是 partial 或 failed。",
+    )
     risks: list[ReportNote] = Field(default_factory=list, description="需要用户知晓的风险。")
     unresolved: list[ReportNote] = Field(default_factory=list, description="未解决或待用户决定的事项。")
     verification_claims: list[VerificationClaim] = Field(
         default_factory=list,
-        description="按 verification_contract 逐项声明：客观项在 refs 填成功回执或产物 ID，agent_judgment 项写 rationale。",
+        description="每项填写 verification_contract 对应的 criterion_id。客观项在 refs 填证据 ID 或产物 ID，agent_judgment 项写 rationale。",
     )
 
 
@@ -106,7 +111,7 @@ class GetSubagentArgs(_Args):
 
 # 工具名 -> (内部决策名, 参数模型, 描述)
 CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
-    "task_finish": ("finish", FinishArgs, "提交任务结果。对照 verification_contract 逐项给出证据或判断依据；复核不通过时会返回具体问题。"),
+    "task_finish": ("finish", FinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
     "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
     "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。文件监听作用于已解析的工作区。"),
     "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并加载已授权的工具定义。定义变更时用 task_describe_capability 刷新。"),
