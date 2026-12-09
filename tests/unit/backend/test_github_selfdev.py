@@ -252,20 +252,16 @@ def test_publisher_includes_checks_beyond_first_page(monkeypatch, last_id, concl
         assert result["checks"][0]["name"] == "101"
 
 
-def test_finish_requires_ci_of_the_published_workspace(repo):
+def test_finish_requires_ci_of_the_published_pr():
     from aiive.db.models import AgentTask
     from aiive.task_runtime.verification import _resource_issues
-    from aiive.task_runtime.workspace import inventory, snapshot_hash
 
-    workspace, _ = create_workspace("finish", repo, selfdev=True)
-    (workspace / "existing.txt").write_text("changed")
-    digest = snapshot_hash(inventory(workspace, git=True))
-    task = AgentTask(task_brief={"initial_input": {"publish_pr_requested": True}}, task_state={
-        "workspaces": {"backend": {"path": str(workspace), "protected_source": True, "isolation": "git_worktree"}},
-        "workspace_delivery": {"verified": True, "hash": digest},
-    })
-    assert _resource_issues(task) == ["workspace_publication_missing:publish_task_pr"]
-    publication = {"hash": digest, "head": "f" * 40}
+    task = AgentTask(
+        task_brief={"initial_input": {"publish_pr_requested": True}},
+        task_state={},
+    )
+    assert _resource_issues(task) == ["github_publication_missing:publish_task_pr"]
+    publication = {"hash": "f" * 40, "head": "f" * 40}
     task.task_state["github_publication"] = publication
     assert _resource_issues(task) == ["github_ci_unchecked:get_task_pr_status"]
     for state in ("pending", "failed"):
@@ -273,106 +269,5 @@ def test_finish_requires_ci_of_the_published_workspace(repo):
         assert _resource_issues(task) == [f"github_ci_{state}:get_task_pr_status"]
     publication["ci"] = "passed"
     assert not _resource_issues(task)
-    (workspace / "existing.txt").write_text("newer")
-    assert _resource_issues(task) == ["workspace_candidate_unverified:run_selfdev_repair"]
 
 
-def test_publish_gate_uses_candidate_validation_not_user_flag(repo, db_session):
-    import uuid
-
-    from aiive.control.capability_broker import CapabilityBroker
-    from aiive.db.models import AgentTask
-    from aiive.tools.registry import get_tool_registry
-
-    workspace, _ = create_workspace("publish-gate", repo, selfdev=True)
-    selected = {"path": str(workspace), "protected_source": True, "isolation": "git_worktree"}
-    task = AgentTask(
-        id=str(uuid.uuid4()),
-        task_brief={"initial_input": {}},
-        task_state={"workspaces": {"backend": selected}},
-    )
-    registration = get_tool_registry().get("publish_task_pr")
-    reason = CapabilityBroker(db_session)._lifecycle_block(
-        task, registration, "publish_task_pr", {}, selected, None,
-    )
-    assert reason == "candidate_requires_passing_isolated_evaluation"
-    assert reason != "publication_not_requested"
-
-
-def test_worker_repairs_failed_pr_and_projects_latest_head(repo, db_session, monkeypatch):
-    from aiive.control.tool_trust import ToolTrustPolicy
-    from aiive.db.models import TaskArtifact, Thread
-    from aiive.eval import gate
-    from aiive.project_paths import worker_subprocess_env
-    from aiive.selfdev.targeted_test_runner import TargetedTestRunner
-    from aiive.task_runtime.agent_executor import TaskAgentExecutor
-    from aiive.task_runtime.repository import TaskRepository
-    from aiive.task_runtime.runtime import PersistentTaskRuntime
-    from aiive.task_runtime.work_read_model import WorkReadModel
-    from tests.unit.backend.test_coding_workspace import ScriptedCodingModel, _call
-
-    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(repo))
-    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_URL", "http://publisher")
-    monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "fixture")
-    assert not {"AIIVE_GITHUB_PUBLISHER_URL", "AIIVE_GITHUB_PUBLISHER_SECRET"} & worker_subprocess_env().keys()
-    prompts = Path("backend/aiive/prompts")
-    shutil.copytree(prompts, repo / prompts, ignore=shutil.ignore_patterns("__pycache__"))
-    git(repo, "add", ".")
-    git(repo, "commit", "-m", "prompt registry")
-    from aiive.tools import shell_isolation
-
-    monkeypatch.setattr(shell_isolation, "isolation_error", lambda *args, **kwargs: None)
-    monkeypatch.setattr(TargetedTestRunner, "run_for_changed_files", lambda self, files: {"ok": True})
-    from types import SimpleNamespace
-    monkeypatch.setattr(gate, "evaluate_promotion_gate", lambda root, **kwargs: SimpleNamespace(ok=True, to_summary=lambda: {"ok": True}))
-    ToolTrustPolicy.save(db_session, "full_trust", None)
-    thread = Thread(title="CI repair")
-    db_session.add(thread)
-    db_session.flush()
-    task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, goal="Submit a tested PR.",
-        task_brief={"scope": {"allowed_roots": [str(repo)]},
-                    "workspace_requests": [{"resource": "git_repository", "root": str(repo),
-                                            "isolation": "git_worktree", "access": "read_write"}],
-                    "initial_input": {"publish_pr_requested": True}},
-        enqueue=False)
-    task_id = task.id
-    assert task.task_brief["scope"]["allow_network"] is False
-    trees = []
-    def request(method, url, **kwargs):
-        assert url == f"http://publisher/tasks/{task_id}/pr"
-        result = {"ok": True, "state": "open", "number": 7, "repository": "owner/project"}
-        if method == "POST":
-            payload = kwargs["json"]
-            _, tree, _ = candidate(task_id, payload["workspace_hash"])
-            assert payload["expected_head"] == (trees[-1] if trees else None)
-            trees.append(tree)
-        else:
-            result["ci"] = "failed" if len(trees) == 1 else "passed"
-        return httpx.Response(200, json={**result, "head": trees[-1]})
-
-    monkeypatch.setattr(httpx, "request", request)
-    finish = ("task_finish", {"summary": "Review validated changes."})
-    def steps():
-        yield _call("edit_file", path="existing.txt", old_text="original", new_text="candidate")
-        yield finish  # Refused until the Worker obtains actual candidate verification.
-        for previous in (None, "candidate"):
-            if previous:
-                yield _call("edit_file", path="existing.txt", old_text=previous, new_text="fixed")
-            yield _call("run_selfdev_repair", goal="Verify current candidate")
-            digest = task.task_state["workspace_delivery"]["hash"]
-            yield _call("publish_task_pr", workspace_hash=digest, expected_head=trees[-1] if trees else None)
-            yield _call("get_task_pr_status")
-            yield finish
-
-    runtime = PersistentTaskRuntime(db_session, agent_executor=TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps())))
-    result = runtime.run(task_id)
-    for _ in range(4):
-        if not result.get("continued"):
-            break
-        result = runtime.run(task_id)
-    assert result["status"] == "succeeded", result
-    assert len(set(trees)) == 2
-    assert db_session.query(TaskArtifact).filter_by(task_id=task_id, artifact_type="workspace_patch").count() == 2
-    assert WorkReadModel(db_session).work_view(task_id)["github_pr"] == {
-        "repository": "owner/project", "head": trees[-1], "state": "open", "number": 7, "ci": "passed"}

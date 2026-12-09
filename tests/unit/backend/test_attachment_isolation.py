@@ -403,7 +403,7 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
         worker_call("read_handoff_message", {"reference_id": hidden.id}),
         [worker_call("describe_capability", {"capability_id": name}) for name in sorted(attachment_tools)],
         worker_call("read_attachment", {"attachment_id": current.id}),
-        worker_call("write_file", {"path": "result.txt", "content": "Result"}),
+        worker_call("write_file", {"path": str(tmp_path / "result.txt"), "content": "Result"}),
         worker_call("finish", {"summary": "Result saved"}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"

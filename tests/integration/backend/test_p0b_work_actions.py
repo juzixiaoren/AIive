@@ -195,19 +195,26 @@ def test_expired_question_rejected_without_creating_input(db_session):
     assert db_session.query(Event).filter_by(event_type="task_input").count() == before
 
 
-def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path):
+def test_active_goal_action_approval_uses_existing_service(db_session, tmp_path, monkeypatch):
     from aiive.control.approval_service import TaskApprovalService
+    from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.db.models import ApprovalRequest, Thread
     from aiive.task_runtime.runtime import PersistentTaskRuntime
     from tests.support import ScriptedWorkerAgent, worker_call
     from tests.unit.backend.test_persistent_task_runtime import _task
+
+    original = ToolTrustPolicy.approval_reason
+
+    def patched(self, tool, arguments, *, scoped=False, worker_local=False):
+        if tool.safety.capability_id == "safe_delete":
+            return "file_mutation_requires_approval"
+        return original(self, tool, arguments, scoped=scoped, worker_local=worker_local)
+
+    monkeypatch.setattr(ToolTrustPolicy, "approval_reason", patched)
     target = tmp_path / "old.txt"
     target.write_text("fixture", encoding="utf8")
-    workspace = tmp_path / "selected"
-    workspace.mkdir()
     task = _task(db_session, db_session.get(Thread, _thread(db_session)), task_brief={
-        "scope": {"allowed_capabilities": ["safe_delete"], "allowed_roots": [str(workspace)],
-                  "approve_outside_workspace": True}})
+        "scope": {"allowed_capabilities": ["safe_delete"]}})
     agent = ScriptedWorkerAgent(worker_call("safe_delete", {"path": str(target)}))
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     approval = db_session.query(ApprovalRequest).filter_by(task_id=task.id).one()

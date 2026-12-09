@@ -552,10 +552,8 @@ def test_bundled_weather_real_protocol_and_dynamic_scope(db, monkeypatch):
         key = "mcp_aiive_weather_get_current_weather"
         tool = worker.get(key)
         assert tool and tool.safety.uses_network and not tool.safety.can_access_secret
-        allowed = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allow_network": True}})
-        denied = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allow_network": False}})
-        assert TaskPolicyEngine().decide(tool, allowed, key, {"city": "Shanghai"}).outcome == "allow"
-        assert TaskPolicyEngine().decide(tool, denied, key, {"city": "Shanghai"}).reason == "network_access_not_in_task_scope"
+        scope = TaskScope.from_brief({"scope": {"capability_policy": "unified"}})
+        assert TaskPolicyEngine().decide(tool, scope, key, {"city": "Shanghai"}).outcome == "allow"
         # Invalid input is handled by the real child without an external request.
         call = worker.execute(key, {"city": ""}, "trusted_user_command")
         assert "city must contain" in str(call)

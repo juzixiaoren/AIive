@@ -175,7 +175,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     thread_id = _thread(db)
     parent = TaskRepository(db).create_task(
         thread_id=thread_id, goal="Write the weekly report", enqueue=False,
-        task_brief={"scope": {"allow_network": True, "allow_secrets": True},
+        task_brief={"scope": {"allow_secrets": True},
                     "initial_input": {"user_timezone": "Asia/Shanghai", "private_hint": "source only"}},
     )
     parent.status = "partial"
@@ -218,7 +218,8 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
 
     child = db.get(AgentTask, child_id)
     scope = TaskScope.from_brief(child.task_brief)
-    assert not scope.allow_network and not scope.allow_secrets and not scope.allowed_roots
+    assert not scope.allow_secrets
+    assert "allow_network" not in scope.as_envelope() and "allowed_roots" not in scope.as_envelope()
     assert child.goal == request["instruction"] and parent.report["summary"] == original
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").json()["continuation"]["source_task_id"] == parent.id
     snapshot = ContextEngine(db).task_context(child, reporting=True)

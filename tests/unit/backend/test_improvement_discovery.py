@@ -403,7 +403,7 @@ def test_accept_queues_worker_with_candidate_evidence(db_session, tmp_path) -> N
     candidate_id = discovery.run(db=db_session, now=_now())["candidate_ids"][0]
     result = discovery.accept(db_session, candidate_id)
     task = db_session.get(AgentTask, result["task_id"])
-    assert task.status == "queued" and task.task_brief["workspace_requests"][0]["isolation"] == "git_worktree"
+    assert task.status == "queued" and "workspace_requests" not in task.task_brief
     assert task.task_brief["acceptance_criteria"]
     initial = task.task_brief["initial_input"]
     assert initial["improvement_candidate_id"] == candidate_id

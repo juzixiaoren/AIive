@@ -127,9 +127,8 @@ def test_tool_error_and_result_inputs_are_already_canonical() -> None:
     assert coerce_tool_result(ToolResult(error=error)).payload() == error.payload()
 
 
-def test_read_text_file_denied_path_is_a_real_failure(tmp_path) -> None:
-    target = tmp_path / "secret.txt"
-    target.write_text("secret", encoding="utf-8")
+def test_read_text_file_missing_path_is_a_real_failure(tmp_path) -> None:
+    target = tmp_path / "missing.txt"
     tool = get_tool_registry().get("read_text_file")
     assert tool is not None
 
@@ -138,7 +137,7 @@ def test_read_text_file_denied_path_is_a_real_failure(tmp_path) -> None:
     )
 
     assert payload["ok"] is False
-    assert payload["error_type"] == "access_denied"
+    assert payload["error_type"] == "not_found"
     assert payload["outcome_known"] is True
     assert payload["details"]["path"] == str(target)
 

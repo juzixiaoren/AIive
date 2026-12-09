@@ -177,13 +177,13 @@ def test_read_text_file_long_line_char_offset(output_dir) -> None:
     assert tail["content"] == "A" * 1000
 
 
-# 10. 路径安全：只允许 ~/Documents 与工具输出目录
-def test_read_text_file_rejects_outside_path(output_dir, tmp_path) -> None:
+# 10. Worker 直接读取真实文件系统；工具输出目录仅用于落盘摘要
+def test_read_text_file_reads_outside_path(output_dir, tmp_path) -> None:
     outside = tmp_path / "secret.txt"
     outside.write_text("nope", encoding="utf-8")
     result = invoke_test_tool(handle_read_text_file, str(outside))
-    assert result["ok"] is False
-    assert result["error_type"] == "access_denied"
+    assert result["ok"] is True
+    assert result["content"] == "nope"
     assert is_managed_path(str(output_dir / "x.log")) is True
     assert is_managed_path(str(outside)) is False
 
@@ -322,8 +322,8 @@ def test_page_range_matches_next_offset(output_dir) -> None:
     assert seen == lines
 
 
-# 21. 符号链接逃逸：指向目录外的链接必须被拒绝
-def test_symlink_escape_rejected(output_dir, tmp_path) -> None:
+# 21. 符号链接按真实文件系统解析
+def test_symlink_target_is_read(output_dir, tmp_path) -> None:
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
     link = output_dir / "link.txt"
@@ -332,18 +332,18 @@ def test_symlink_escape_rejected(output_dir, tmp_path) -> None:
     except (OSError, NotImplementedError):
         pytest.skip("当前平台不支持创建符号链接")
     result = invoke_test_tool(handle_read_text_file, str(link))
-    assert result["ok"] is False
-    assert result["error_type"] == "access_denied"
+    assert result["ok"] is True
+    assert result["content"] == "secret"
 
 
-# 22. .. 穿越：拼接上级目录的路径必须被拒绝
-def test_dotdot_traversal_rejected(output_dir, tmp_path) -> None:
+# 22. .. 相对路径按真实文件系统解析
+def test_dotdot_traversal_resolves(output_dir, tmp_path) -> None:
     secret = tmp_path / "secret.txt"
     secret.write_text("secret", encoding="utf-8")
     crafted = os.path.join(str(output_dir), "..", "secret.txt")
     result = invoke_test_tool(handle_read_text_file, crafted)
-    assert result["ok"] is False
-    assert result["error_type"] == "access_denied"
+    assert result["ok"] is True
+    assert result["content"] == "secret"
 
 
 # 23. MCP 注册表信封 {ok, result:{...}}：同样只回填摘要
