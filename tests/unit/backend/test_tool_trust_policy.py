@@ -68,12 +68,15 @@ def test_standard_matrix_shared_by_main_and_worker(registry, tmp_path, name, arg
     standard = ToolTrustPolicy(approval_exempt_capabilities=frozenset({identity}))
     if "cwd" in arguments:
         arguments = {**arguments, "cwd": str(tmp_path)}
-    scope = TaskScope(frozenset(), (str(tmp_path),), frozenset(), allow_network=True, capability_policy="unified")
+    scope = TaskScope(capability_policy="unified")
     calls = [{"name": name, "args": arguments}]
     main = check_tool_calls(calls, registry, trust=standard)
     worker = TaskPolicyEngine().decide(tool, scope, name, arguments, trust=standard)
     assert main.action == (PolicyAction.CONFIRM if approval else PolicyAction.ALLOW)
-    assert worker.outcome == ("approval" if approval else "allow")
+    worker_approval = approval and name not in {
+        "safe_delete", "edit_file", "write_file", "apply_patch", "run_shell",
+    }
+    assert worker.outcome == ("approval" if worker_approval else "allow")
 
 
 @pytest.mark.parametrize("name", ["safe_delete", "edit_file", "write_file", "apply_patch"])
@@ -81,7 +84,7 @@ def test_standard_scoped_worker_file_mutations(registry, tmp_path, name):
     path = tmp_path / "example.txt"
     path.touch()
     arguments = {"path": str(path)}
-    scope = TaskScope(frozenset(), (str(tmp_path),), frozenset(), capability_policy="unified")
+    scope = TaskScope(capability_policy="unified")
     main = check_tool_calls([{"name": name, "args": arguments}], registry, trust=ToolTrustPolicy())
     worker = TaskPolicyEngine().decide(registry.get(name), scope, name, arguments)
     assert main.action == PolicyAction.CONFIRM
@@ -121,23 +124,25 @@ def test_partial_trust_pins_exact_definition_source_and_executor(registry):
     assert partial.approval_reason(modified.get("mcp_server_filesystem_write_file"), {})
 
 
-def test_workspace_and_desktop_execution_guards_still_apply(db_session, tmp_path, registry):
+def test_broker_guards_still_apply_without_workspace_limits(db_session, tmp_path, registry):
     task = AgentTask(id=str(uuid.uuid4()), task_brief={"scope": {
-        "capability_policy": "unified", "allowed_roots": [str(tmp_path)],
-    }, "workspace_requests": [{"resource": "desktop_directory", "root": str(tmp_path), "access": "read_write"}]},
-       task_state={"workspaces": {"backend": {"path": str(tmp_path), "isolation": "shared"}}})
+        "capability_policy": "unified",
+    }}, task_state={})
     broker = CapabilityBroker(db_session)
     full = ToolTrustPolicy(mode="full_trust")
     assert broker.prepare(task, "write_file", {"path": "new.txt", "content": "test"}, available=registry).decision.outcome == "allow"
     assert broker.prepare(task, "read_file", {"path": "new.txt"}, available=registry).decision.outcome == "allow"
-    cases = [
-        ("write_file", {"path": "../outside.txt", "content": "test"}, "path_outside_task_workspace"),
+    # Paths outside any runtime root and network commands are no longer blocked by task scope.
+    for name, arguments in (
+        ("write_file", {"path": "../outside.txt", "content": "test"}),
+        ("run_shell", {"command": "cat ../outside.txt"}),
+        ("run_shell", {"command": "curl https://example.invalid"}),
+    ):
+        assert broker.prepare(task, name, arguments, available=registry, trust=full).decision.outcome == "allow"
+    for name, arguments, reason in (
         ("write_file", {"path": "new.txt", "content": 1}, "invalid_tool_arguments"),
-        ("run_shell", {"command": "cat ../outside.txt"}, "shell_path_outside_task_scope"),
-        ("run_shell", {"command": "curl https://example.invalid"}, "network_access_not_in_task_scope"),
         ("desktop_exec", {"command": "ls", "cwd": str(tmp_path), "env": {"TOKEN": "x"}}, "secret_environment_not_allowed"),
-    ]
-    for name, arguments, reason in cases:
+    ):
         decision = broker.prepare(task, name, arguments, available=registry, trust=full).decision
         assert decision.outcome == "block" and decision.reason.startswith(reason)
     db_session.add(Capability(name="filesystem", capability_id="mcp:filesystem", state="disabled"))

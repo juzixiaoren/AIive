@@ -50,7 +50,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
             "txt", "md", "markdown", "html", "htm", "json", "csv", "tsv", "docx", "pdf",
         ),
         "security_notes": (
-            "本地路径必须位于 Task allowed_roots 与知识库允许根目录内。",
+            "本地路径必须位于知识库允许的导入目录内；Worker 文件工具按真实文件系统权限访问。",
             "PDF 只提取文本层，不执行宏、脚本或嵌入对象。",
         ),
     },

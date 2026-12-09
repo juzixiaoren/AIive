@@ -25,7 +25,6 @@ from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
-from aiive.task_runtime.workspace import backend_workspaces, discover_project_resources, local_workspace
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
@@ -73,28 +72,10 @@ class ContextEngine:
             state.pop("imported_goal")
         scope = dict(brief.get("scope") or {})
         scope["env"] = sorted((scope.get("env") or {}).keys())
-        desktop = [item for item in brief.get("workspace_requests", []) if item.get("resource") == "desktop_directory"]
-        if task.target_node_id:
-            from aiive.desktop.connection_manager import desktop_connection_manager
-
-            desktop = [{**item, "node_id": task.target_node_id,
-                        "online": desktop_connection_manager.is_connected(task.target_node_id)} for item in desktop]
-        if not desktop and scope.get("resolve_roots"):
-            from aiive.desktop.node_service import desktop_node_service
-            from aiive.task_runtime.workspace import effective_scope
-
-            node = desktop_node_service.resolve_task_node(self.db, task.thread_id, task.target_node_id)
-            if node is not None:
-                desktop = [{"node_id": node.id, "root": root, "access": "read_write"}
-                           for root in effective_scope(task, desktop=True, node_id=node.id).allowed_roots]
         run = self.db.get(AgentRun, task.current_run_id) if task.current_run_id else None
         now = as_utc(run.started_at) if run and run.started_at else datetime.now(timezone.utc)
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
-            "workspace": local_workspace(task) or None,
-            "workspaces": list(backend_workspaces(task).values()),
-            "desktop_workspaces": desktop,
-            "project_resources": discover_project_resources(task),
             "project_guidance": project_guidance(task),
             "skills": [skill.as_dict() for skill in SkillService(self.db).list()][:64],
             "runtime": worker_environment(),
@@ -134,7 +115,6 @@ class ContextEngine:
         return context
 
     def experience(self, task: AgentTask, execution: ToolRegistry, available: ToolRegistry) -> list[dict[str, Any]]:
-        from aiive.control.scope import TaskScope
         from aiive.tool_discovery.service import get_discovery_service
 
         get_discovery_service().warm(available)
@@ -142,7 +122,7 @@ class ContextEngine:
         return recall_experience(
             self.db, task.goal, execution, exclude_task=task.id,
             observations=str((task.task_state or {}).get("action_failures") or "")[-640:],
-            allow_network=TaskScope.from_brief(task.task_brief or {}).allow_network,
+            allow_network=True,
             skill_id=skill_ids[-1] if skill_ids else None,
         )
 
@@ -199,7 +179,7 @@ class ContextEngine:
         if task.current_run_id is None:
             return
         context = self.task_context(task)
-        configuration = {key: context[key] for key in ("workspace", "workspaces", "desktop_workspaces", "runtime")}
+        configuration = {key: context[key] for key in ("runtime",)}
         configuration["scope"] = context["task"]["scope"]
         trust = ToolTrustPolicy.load(self.db)
         configuration["approval"] = {"mode": trust.mode, "exemptions": sorted(

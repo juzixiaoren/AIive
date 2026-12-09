@@ -132,7 +132,8 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
     task = db_session.get(AgentTask, result["result"]["task_id"])
     assert task is not None
     scope = task.task_brief["scope"]
-    assert scope["allow_network"] is False
+    assert "allow_network" not in scope
+    assert "allowed_roots" not in scope
     assert scope["allowed_capabilities"] == []
     assert scope["capability_policy"] == "unified"
     assert task.task_brief["skill_ids"] == []

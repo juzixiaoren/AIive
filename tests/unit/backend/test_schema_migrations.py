@@ -338,21 +338,18 @@ def test_worker_migration_preserves_active_resources_and_historical_event(monkey
         rows = {row["id"]: row for row in conn.execute(select(tasks)).mappings()}
         assert "task_type" not in tasks.c and "task_type" not in Base.metadata.tables["agent_tasks"].c
         assert rows["repair"]["status"] == "running"
-        recovery = rows["repair"]["task_state"]["workspaces"]["backend"]
-        assert recovery["path"] == workspace and recovery["source_repository"] == source
-        assert recovery["protected_source"] and recovery["workspace_id"] == "backend"
-        assert rows["repair"]["task_brief"]["workspace_requests"][0]["workspace_id"] == "backend"
+        assert "workspaces" not in rows["repair"]["task_state"]
+        assert "workspace_requests" not in rows["repair"]["task_brief"]
         assert [(item["id"], item["acceptance_index"], item["verification"])
                 for item in rows["repair"]["task_brief"]["verification_contract"]["criteria"]] == [
             ("read", 2, "tool_result"), ("acceptance-1", 1, "agent_judgment"),
         ]
-        assert "workspace_id" in Base.metadata.tables["agent_actions"].c
-        assert rows["repair"]["task_brief"]["scope"] == {"allowed_roots": [source], "allow_network": True}
+        assert "workspace_id" not in Base.metadata.tables["agent_actions"].c
+        assert rows["repair"]["task_brief"]["scope"] == {}
         assert rows["repair"]["task_brief"]["skill_ids"] == ["mcp_management"]
         assert "budgets" not in rows["repair"] and "budgets" not in rows["desktop"]
         assert rows["desktop"]["target_node_id"] == "node" and rows["desktop"]["status"] == "blocked_node"
-        desktop_request = rows["desktop"]["task_brief"]["workspace_requests"][0]
-        assert desktop_request["resource"] == "desktop_directory" and desktop_request["workspace_id"] != "backend"
+        assert "workspace_requests" not in rows["desktop"]["task_brief"]
         assert "goal" not in rows["goal"]["task_state"]
         assert rows["goal"]["task_state"]["imported_goal"]["steps"] == plan["steps"]
         assert "budgets" not in rows["goal"]

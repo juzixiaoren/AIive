@@ -5,7 +5,6 @@ import json
 import ntpath
 import posixpath
 import re
-import subprocess
 from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,9 +18,7 @@ from aiive.desktop.protocol import classify_pending_error
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.repository import sha256_json, utcnow
-from aiive.task_runtime.workspace import inventory, local_workspace, read_metadata, snapshot_hash, workspace_stamp
 from aiive.tools.base import outcome_is_unknown
-from aiive.tools.shell_policy import shell_path_violations
 
 _TRANSIENT_TYPES = frozenset({
     "resource_busy", "desktop_node_offline", "timeout", "timed_out", "connection_error",
@@ -50,9 +47,9 @@ _RETRY_DELAY = timedelta(seconds=30)
 
 def operation_key(
     capability: str, args: dict[str, Any], descriptor: str, preconditions: dict[str, Any],
-    node: str | None, workspace_id: str | None = None,
+    node: str | None,
 ) -> str:
-    return sha256_json([capability, args, descriptor, preconditions, node, workspace_id])
+    return sha256_json([capability, args, descriptor, preconditions, node])
 
 
 def _remote_path(value: str, platform: str) -> str:
@@ -115,12 +112,11 @@ def _file_state(raw: str) -> list[Any]:
 
 
 def _environment(
-    db: Session, task: AgentTask, key: str, capability: str, args: dict[str, Any], node: str | None,
-    workspace_id: str | None, block_reason: str | None, trust: ToolTrustPolicy | None,
+    db: Session, task: AgentTask, key: str, args: dict[str, Any], node: str | None,
+    block_reason: str | None, trust: ToolTrustPolicy | None,
     path_parameters: tuple[str, ...],
 ) -> str:
-    workspace = local_workspace(task, workspace_id)
-    signature: list[Any] = [key, (task.task_brief or {}).get("scope"), workspace, block_reason]
+    signature: list[Any] = [key, (task.task_brief or {}).get("scope"), block_reason]
     if block_reason and trust is not None:
         signature.append([trust.mode, sorted(sha256_json(item.model_dump()) for item in trust.approval_exempt_capabilities)])
     if block_reason:
@@ -129,26 +125,14 @@ def _environment(
              if isinstance(args.get(name), str) and args[name]]
     if node:
         return sha256_json([*signature, _remote_observations(db, task, node, paths)])
-    root = workspace.get("path")
-    if root and capability in {"run_shell", "run_selfdev_repair", "apply_patch"}:
-        path = Path(root)
-        try:
-            if capability == "run_selfdev_repair":
-                signature.append(snapshot_hash(inventory(path, git=read_metadata(path)["git"])))
-            else:
-                signature.append(workspace_stamp(path))
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-            signature.append("workspace_unavailable")
     paths = [raw for raw in paths if Path(raw).is_absolute()]
-    if capability == "run_shell" and (cwd := args.get("cwd") or root):
-        shell_path_violations(str(args.get("command") or ""), cwd=cwd, allowed_roots=None, observed_paths=paths)
     signature.extend(_file_state(raw) for raw in dict.fromkeys(paths))
     return sha256_json(signature)
 
 
 def _action_key(action: AgentAction) -> str:
     return operation_key(action.capability_id, action.arguments, action.descriptor_hash,
-                         action.preconditions or {}, action.target_node_id, action.workspace_id)
+                         action.preconditions or {}, action.target_node_id)
 
 
 def clear_failure_on_success(task: AgentTask, action: AgentAction) -> None:
@@ -166,7 +150,7 @@ def _superseded_by_success(db: Session, task: AgentTask, failed_id: str, key: st
         return True
     successes = db.scalars(select(AgentAction).filter_by(
         task_id=task.id, status="succeeded", capability_id=failed.capability_id, descriptor_hash=failed.descriptor_hash,
-        arguments_hash=failed.arguments_hash, target_node_id=failed.target_node_id, workspace_id=failed.workspace_id,
+        arguments_hash=failed.arguments_hash, target_node_id=failed.target_node_id,
     ).where(AgentAction.sequence >= failed.sequence))
     return any(_action_key(action) == key for action in successes)
 
@@ -204,7 +188,7 @@ def previous_failure(
         ):
             continue
         if (row["fingerprint"] == _environment(
-            db, task, key, row["capability"], args, row.get("node_id"), row.get("workspace_id"), block_reason, trust, path_parameters,
+            db, task, key, args, row.get("node_id"), block_reason, trust, path_parameters,
         ) and not _superseded_by_success(db, task, failed_id, key)):
             return row
     return None
@@ -244,14 +228,14 @@ def record_failure(
     state = dict(task.task_state or {})
     key = _action_key(action)
     fingerprint = _environment(
-        db, task, key, action.capability_id, args, action.target_node_id, action.workspace_id, block_reason, trust, path_parameters,
+        db, task, key, args, action.target_node_id, block_reason, trust, path_parameters,
     )
     history = list(state.get("action_failures") or [])
     retry = utcnow() + _RETRY_DELAY if classification == "transient" else None
     record = {
         "operation_key": key, "fingerprint": fingerprint, "capability": action.capability_id,
         "classification": classification, "outcome": outcome, "reason": reason[:600], "action_id": action.id,
-        "node_id": action.target_node_id, "workspace_id": action.workspace_id, "error_type": result.get("error_type"),
+        "node_id": action.target_node_id, "error_type": result.get("error_type"),
         **({"retry_at": retry.timestamp(), "retry_after": retry.isoformat()} if retry else {}),
     }
     state["action_failures"] = [*(row for row in history if row.get("operation_key") != key), record][-256:]

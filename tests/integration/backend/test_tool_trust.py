@@ -54,6 +54,7 @@ def test_setting_is_shared_by_clients_and_survives_database_reopen(tmp_path, mon
     assert initial["mode"] == "standard" and initial["approval_exempt_capabilities"] == []
     tools = {item["identity"]["capability_id"]: item for item in initial["tools"]}
     assert tools["run_shell"]["standard_approval_condition"] == "non_read_only_command"
+    assert tools["write_file"]["standard_requires_approval"]
     assert tools["desktop_fs_write_text"]["standard_requires_approval"]
     assert not tools["desktop_fs_read_text"]["standard_requires_approval"]
     assert tools["delegate_task"]["identity"]["definition_source"] == "task_runtime"
@@ -100,7 +101,7 @@ def test_main_graph_uses_persisted_tool_trust(db_session, mode, approval):
 
 
 @pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monkeypatch, decision):
+def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monkeypatch, require_file_approval, decision):
     monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
     source = tmp_path / "source"
     source.mkdir()
@@ -131,8 +132,21 @@ def test_manual_resolution_can_win_before_policy_wake(db_session, tmp_path, monk
         assert not output.exists()
 
 
+@pytest.fixture
+def require_file_approval(monkeypatch):
+    """Keep the approval lifecycle under test without restoring Worker file approvals."""
+    original = ToolTrustPolicy.approval_reason
+
+    def patched(self, tool, arguments, *, scoped=False, worker_local=False):
+        if self.mode != "full_trust" and tool.safety.capability_id in {"write_file", "run_shell"}:
+            return "file_mutation_requires_approval"
+        return original(self, tool, arguments, scoped=scoped, worker_local=worker_local)
+
+    monkeypatch.setattr(ToolTrustPolicy, "approval_reason", patched)
+
+
 @pytest.mark.parametrize(("mode", "expected"), [("standard", "blocked_approval"), ("full_trust", "succeeded")])
-def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected):
+def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, require_file_approval, mode, expected):
     target = tmp_path / "ready"
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
         "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["run_shell"],
@@ -164,7 +178,7 @@ def test_ready_action_uses_mode_at_dispatch(db_session, tmp_path, mode, expected
 
 
 @pytest.mark.parametrize("return_to_standard", [False, True])
-def test_switch_requeues_pending_action_and_dispatches_once(db_session, tmp_path, return_to_standard):
+def test_switch_requeues_pending_action_and_dispatches_once(db_session, tmp_path, require_file_approval, return_to_standard):
     from aiive.api.routes_settings import ToolTrustUpdate, put_tool_trust
     from aiive.db.models import AgentTaskEvent
 

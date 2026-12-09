@@ -43,8 +43,7 @@ _WRITE_HINTS = (
 )
 _DELETE_HINTS = ("delete", "remove", "drop", "clear")
 # `search` 本身并不代表联网：memory/search_nodes、filesystem/search_files 都是
-# 典型的本地检索。这里只匹配能明确表达网络 I/O 的词，避免错误要求
-# TaskScope.allow_network。
+# 典型的本地检索。这里只匹配能明确表达网络 I/O 的词。
 _NETWORK_HINTS = ("web", "fetch", "url", "http", "browser", "navigate")
 
 _RISK_ORDER = ("low", "medium", "high", "critical")

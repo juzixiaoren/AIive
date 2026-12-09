@@ -57,8 +57,6 @@ from aiive.task_runtime.schemas import ActionStatus, ControlDecision, TaskStatus
 from aiive.task_runtime.tools import build_main_agent_registry
 from aiive.task_runtime.watchers import WatcherService
 from aiive.task_runtime.work_read_model import WorkReadModel
-from aiive.task_runtime.workspace import WorkspaceManager
-from aiive.task_runtime.worktree import WorktreeIsolation
 from tests.support import ScriptedWorkerAgent, worker_call
 
 
@@ -433,7 +431,6 @@ def test_simple_desktop_file_read_stays_inside_task_context(
         task_brief={
             "scope": {
                 "allowed_capabilities": ["desktop_fs_read_text"],
-                "allowed_roots": [str(tmp_path)],
             },
             "initial_input": {"deterministic_action": {
                 "capability_id": "desktop_fs_read_text",
@@ -535,7 +532,7 @@ def test_high_risk_action_blocks_for_hours_and_resumes_as_new_run(
     target.write_text("keep until approved")
     task = _task(
         db_session, thread,
-        task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
+        task_brief={"scope": {"allowed_capabilities": [approved_tool]}},
     )
     agent = ScriptedWorkerAgent(worker_call(approved_tool, {"path": str(target), "scope_id": "test_artifacts", "mode": "trash"}))
 
@@ -583,7 +580,7 @@ def test_toctou_change_invalidates_approved_action(db_session, tmp_path, approve
     original_hash = hashlib.sha256(target.read_bytes()).hexdigest()
     task = _task(
         db_session, thread,
-        task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
+        task_brief={"scope": {"allowed_capabilities": [approved_tool]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call(approved_tool, {"path": str(target), "scope_id": "test_artifacts", "mode": "trash"}))).run(task.id)
     approval = db_session.query(ApprovalRequest).filter(ApprovalRequest.task_id == task.id).one()
@@ -644,7 +641,7 @@ def test_expired_task_approval_is_requeued_by_scheduler_service(db_session, tmp_
     task = _task(
         db_session,
         _thread(db_session),
-        task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
+        task_brief={"scope": {"allowed_capabilities": [approved_tool]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call(approved_tool, {"path": str(target), "scope_id": "test_artifacts", "mode": "trash"}))).run(task.id)
     approval = db_session.query(ApprovalRequest).filter(ApprovalRequest.task_id == task.id).one()
@@ -666,7 +663,7 @@ def test_task_approval_rejects_tampered_frozen_arguments(db_session, tmp_path, a
     other.write_text("do not touch")
     task = _task(
         db_session, _thread(db_session),
-        task_brief={"scope": {"allowed_capabilities": [approved_tool], "allowed_roots": [str(tmp_path)]}},
+        task_brief={"scope": {"allowed_capabilities": [approved_tool]}},
     )
     PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call(approved_tool, {"path": str(target), "scope_id": "test_artifacts", "mode": "trash"}))).run(task.id)
     approval = db_session.query(ApprovalRequest).filter(ApprovalRequest.task_id == task.id).one()
@@ -769,7 +766,6 @@ def test_unknown_desktop_action_retains_lock_until_journal_reconciliation(
         task_brief={
             "scope": {
                 "allowed_capabilities": ["desktop_fs_write_text"],
-                "allowed_roots": [str(tmp_path)],
             },
             "initial_input": {"deterministic_action": {
                 "capability_id": "desktop_fs_write_text",
@@ -867,20 +863,13 @@ def test_large_stdout_becomes_object_evidence_with_range_reads(db_session) -> No
     assert truncated is True
 
 
-def test_promotion_requires_an_isolated_protected_workspace(db_session) -> None:
-    task = _task(db_session, _thread(db_session),
-                 task_brief={"scope": {"allowed_capabilities": ["promote_slot"]}})
-    prepared = CapabilityBroker(db_session).prepare(task, "promote_slot", {})
-    assert prepared.decision.reason == "protected_source_workspace_required"
-
-
 def test_file_watcher_emits_event_and_wakes_task(db_session, tmp_path) -> None:
     thread = _thread(db_session)
     path = tmp_path / "watched.txt"
     path.write_text("before")
     task = _task(
         db_session, thread,
-        task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"], "allowed_roots": [str(tmp_path)]}},
+        task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"]}},
     )
     repo = TaskRepository(db_session)
     repo.transition_task(task, TaskStatus.DISPATCHING.value)
@@ -943,9 +932,9 @@ def test_resource_lock_and_scope_guards(db_session, tmp_path) -> None:
     assert locks.release(db_session, grant) == 1
     assert path_within(str(tmp_path / "child"), str(tmp_path))
     assert not path_within("C:/allowed/../outside", "C:/allowed")
-    scope = TaskScope(frozenset({"desktop_fs_read_text"}), (str(tmp_path),), frozenset())
+    scope = TaskScope(frozenset({"desktop_fs_read_text"}))
     assert scope.validate_arguments("desktop_fs_read_text", {"path": str(tmp_path / "ok")}, path_parameters=("path",)) == []
-    assert scope.validate_arguments("desktop_fs_read_text", {"path": "/outside"}, path_parameters=("path",))
+    assert scope.validate_arguments("desktop_fs_read_text", {"path": "/outside"}, path_parameters=("path",)) == []
     assert action_resource_keys("desktop_gui_click", {}, "node-1") == ["node:node-1:gui:foreground"]
     assert action_resource_keys("desktop_fs_read_text", {"path": str(tmp_path)}, "node-1") == []
     assert action_resource_keys(
@@ -1041,7 +1030,6 @@ def test_denied_action_can_recover_with_different_resource(db_session, tmp_path)
     source = tmp_path / "available.txt"
     source.write_text("inside scope", encoding="utf-8")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["read_text_file"],
     }})
     agent = ScriptedWorkerAgent(worker_call("read_text_file", {"path": str(tmp_path.parent / "other.txt")}), worker_call("read_text_file", {"path": str(source)}), worker_call('finish', {'summary': "read authorized file"}))
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
@@ -1069,7 +1057,6 @@ def test_standard_allows_safe_delete_of_one_workspace_file(db_session, tmp_path)
     path = tmp_path / "old.txt"
     path.write_text("remove", encoding="utf-8")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(tmp_path)], "allowed_capabilities": ["safe_delete"],
     }})
     agent = ScriptedWorkerAgent(worker_call("safe_delete", {"path": str(path)}), worker_call('finish', {'summary': "deleted"}))
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
@@ -1093,7 +1080,7 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
     root = "D:/Workspace"
 
     def dispatch(**envelope):
-        assert envelope["scope"]["allowed_roots"] == [root]
+        assert "allowed_roots" not in envelope["scope"]
         called.append(envelope["capability_id"])
         desktop_reconciliation_service.record_ack(db_session, node.id, envelope["action_id"], "started")
         db_session.commit()
@@ -1101,7 +1088,7 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
 
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", dispatch)
     task = _task(db_session, _thread(db_session), target_node_id=node.id, task_brief={"scope": {
-        "allowed_roots": [root], "allowed_capabilities": capabilities,
+        "allowed_capabilities": capabilities,
     }})
     first, second = f"{root}/a.txt", f"{root}/b.txt"
     agent = ScriptedWorkerAgent(worker_call("desktop_fs_write_text", {"path": first, "content": "new"}), worker_call("desktop_fs_move", {"source": first, "destination": second}), worker_call("desktop_fs_delete", {"path": second}), worker_call("desktop_exec", {"command": "rm local.txt", "cwd": root}), worker_call('finish', {'summary': "finished"}))
@@ -1110,96 +1097,6 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
-@pytest.mark.parametrize("mode", ["standard", "partial_trust", "full_trust"])
-def test_worker_delegates_selfdev_to_task_workspace(db_session, tmp_path, monkeypatch, mode) -> None:
-    from aiive.config import settings
-    from aiive.control.tool_trust import ToolIdentity
-    from aiive.context.run_context import RunContext
-    from aiive.tools.executor import ToolExecutor
-    from aiive.tools.registry import get_tool_registry
-
-    edit_tool = get_tool_registry().get("edit_file")
-    exemptions = [ToolIdentity.from_tool(edit_tool)] if mode == "partial_trust" else None
-    ToolTrustPolicy.save(db_session, mode, exemptions)
-    source = tmp_path / "source"
-    source.mkdir()
-    target = source / "backend/aiive/runtime/system_contract.py"
-    target.parent.mkdir(parents=True)
-    target.write_text("original", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=source, check=True)
-    subprocess.run(["git", "add", "."], cwd=source, check=True)
-    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                    "commit", "-qm", "fixture"], cwd=source, check=True)
-    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
-    monkeypatch.setenv("AIIVE_SLOTS_ROOT", str(tmp_path / "slots"))
-    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
-    thread = _thread(db_session)
-    db_session.commit()
-    tools = ToolExecutor(build_main_agent_registry())
-    ctx = RunContext(thread_id=thread.id, trace_id="selfdev-workspace", source="trusted_user_command")
-    delegated = tools.execute(
-        "delegate_task", {"goal": "修复 AIive Runtime"}, "trusted_user_command", ctx,
-    )
-    task = db_session.get(AgentTask, delegated["result"]["task_id"])
-    assert task.task_brief["workspace_requests"] == []
-    agent = ScriptedWorkerAgent(worker_call("edit_file", {
-            "path": str(target), "old_text": "original", "new_text": "patched",
-        }), worker_call('finish', {'summary': "workspace patched", 'report_status': "partial"}))
-    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    result = runtime.run(task.id)
-    assert result["status"] == "partial"
-    edited = Path(task.task_state["workspaces"]["backend"]["path"]) / target.relative_to(source)
-    assert edited.read_text(encoding="utf-8") == "patched"
-    assert target.read_text(encoding="utf-8") == "original"
-    assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
-
-
-def test_explicit_git_worktree_derives_effective_access_without_rewriting_scope(db_session, tmp_path, monkeypatch) -> None:
-    from aiive.config import settings
-
-    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    subprocess.run(["git", "init"], cwd=repository, check=True, capture_output=True)
-    (repository / "README.md").write_text("baseline", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repository, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-c", "user.name=AIive Test", "-c", "user.email=test@aiive.local", "commit", "-m", "baseline"],
-        cwd=repository, check=True, capture_output=True,
-    )
-    task = _task(
-        db_session,
-        _thread(db_session),
-        task_brief={"scope": {
-            "allowed_capabilities": ["get_runtime_identity"],
-            "allowed_roots": [str(repository)],
-        }, "workspace_requests": [{"resource": "git_repository", "root": str(repository),
-                                    "isolation": "git_worktree", "access": "read_write"}]},
-    )
-
-    result = PersistentTaskRuntime(
-        db_session,
-        agent_executor=ScriptedWorkerAgent(worker_call('finish', {'summary': "隔离任务完成", 'report_status': "succeeded"})),
-    ).run(task.id)
-    db_session.refresh(task)
-    workspace = task.task_state["workspaces"]["backend"]["path"]
-
-    assert result["status"] == TaskStatus.SUCCEEDED.value
-    from aiive.task_runtime.workspace import effective_scope
-
-    assert task.task_brief["scope"]["allowed_roots"] == [str(repository)]
-    assert effective_scope(task).allowed_roots == (workspace,)
-    assert (tmp_path / "data" / "task-worktrees" / task.id).resolve() == Path(workspace).resolve()
-    assert (Path(workspace) / "README.md").exists()
-    isolation = WorktreeIsolation(repository)
-    isolation.remove(task.id)
-
-    # 删除 worktree 不会删除分支；再次创建必须复用原分支，不能用 -b 重建。
-    recreated = isolation.create(task.id)
-    assert recreated.resolve() == Path(workspace).resolve()
-    assert (recreated / "README.md").exists()
-    isolation.remove(task.id)
-
 def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path, monkeypatch):
     from aiive.tools.local_shell import resolve_bash
 
@@ -1207,7 +1104,7 @@ def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path,
         pytest.skip("Bash is required")
     # 每个 Run 只做一轮模型决策，用多次 Run 验证重放与恢复。
     monkeypatch.setattr("aiive.task_runtime.runtime.MAX_RUN_WORK_CYCLES", 1)
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {}})
     read = worker_call("run_shell", {"cwd": str(tmp_path), "command": "cat probe.txt"})
     runtime = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(read, read, read, worker_call('finish', {'summary': "Read after file arrived."})))
     assert runtime.run(task.id)["status"] == "queued"
@@ -1235,145 +1132,16 @@ def test_worker_requeues_after_run_cycle_limit_without_losing_conversation(db_se
     assert db_session.query(OutboxJob).filter(OutboxJob.job_type == "agent_task_run").count() == 1
 
 
-def _workspace_call(path: Path):
-    return worker_call("request_workspace", {"workspace_request": {"resource": "directory", "root": str(path)}})
-
-
 def _control_receipts(db_session, task):
     return [row.payload for row in db_session.query(AgentTaskEvent).filter_by(
         task_id=task.id, event_type="worker_context",
     ).order_by(AgentTaskEvent.sequence)]
 
 
-@pytest.mark.parametrize("sibling", ["plan", "failing_action", "successful_action", "repeated_read"])
-def test_worker_control_scope_replay_waits_for_batch_across_runs(db_session, tmp_path, monkeypatch, sibling):
-    allowed = tmp_path / "allowed"
-    allowed.mkdir()
-    (allowed / "data.txt").write_text("evidence", encoding="utf-8")
-    denied = tmp_path / "denied"
-    denied.mkdir()
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(allowed)]}})
-    calls = []
-    register_request = WorkspaceManager.register_request
-
-    def counted_register(manager, task, request, **kwargs):
-        calls.append(request.root)
-        return register_request(manager, task, request, **kwargs)
-
-    monkeypatch.setattr(WorkspaceManager, "register_request", counted_register)
-    if sibling == "plan":
-        independent = worker_call("update_plan", {"plan": ["step"]})
-    elif sibling == "failing_action":
-        def fail_action(*args, **kwargs):
-            return {"ok": False, "error_type": "execution_failed", "error": "tool error"}
-
-        monkeypatch.setattr(CapabilityBroker, "dispatch", fail_action)
-        independent = worker_call("get_runtime_identity")
-    else:
-        independent = worker_call("read_text_file", {"path": str(allowed / "data.txt")})
-    useful_sibling = sibling == "successful_action"
-    plan = worker_call("update_plan", {"plan": ["step"]})
-    agent = ScriptedWorkerAgent(
-        [plan, independent] if sibling == "repeated_read" else plan,
-        *[plan for _ in range(6)],
-        _workspace_call(denied), [_workspace_call(denied / ".." / "denied"), independent],
-        *([worker_call("finish", {"summary": "Read the authorized file"})] if useful_sibling else []),
-    )
-    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["continued"] is True
-    first = _control_receipts(db_session, task)[-1]
-    assert (first["ok"], first["error_type"], first["retryable"], first["state_changed"]) == (
-        False, "workspace_scope_denied", False, False,
-    )
-    assert first["instruction"] and not first["progress_observed"]
-    assert "validation_failures" not in task.task_state
-    saved_roots = [item["root"] for item in task.task_brief["workspace_requests"]]
-    assert saved_roots == ([str(allowed)] if sibling == "repeated_read" else [])
-
-    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    repeat = next(receipt for receipt in _control_receipts(db_session, task) if receipt.get("repeated"))
-    assert not repeat["ok"] and not repeat["progress_observed"]
-    assert calls == [str(denied)]
-    expected_calls = 9 if sibling in {"failing_action", "repeated_read"} else 10
-    assert task.usage["control_rejections"] == 2 and task.usage["control_calls"] == expected_calls
-    expected_actions = {
-        "plan": [], "failing_action": ["failed"], "successful_action": ["succeeded"],
-        "repeated_read": ["succeeded", "succeeded"],
-    }[sibling]
-    assert task.usage["actions"] == len(expected_actions)
-    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
-    assert [action.status for action in actions] == expected_actions
-    for action in actions:
-        assert db_session.query(TaskEvidence).filter_by(action_id=action.id).first() is not None
-    if useful_sibling:
-        assert result["status"] == "succeeded"
-        assert "stop_reason" not in task.report
-    else:
-        assert result["status"] == ("partial" if sibling == "repeated_read" else "failed")
-        assert task.report["stop_reason"] == "deterministic_rejection"
-    view = WorkReadModel(db_session).work_view(task.id)["task"]
-    assert view["usage"] == {"actions": len(expected_actions), "control_calls": expected_calls, "control_rejections": 2}
-    assert view["report"]["stop_reason"] == task.report.get("stop_reason")
-
-
-@pytest.mark.parametrize("change", ["scope", "configured_root"])
-def test_control_rejection_is_reassessed_after_environment_change(db_session, tmp_path, monkeypatch, change):
-    from aiive.config import settings
-
-    root = tmp_path / "requested"
-    monkeypatch.setattr(settings, "aiive_task_local_roots", [str(root)])
-    task = _task(db_session, _thread(db_session), task_brief={
-        "scope": {"allowed_roots": [], "resolve_roots": change == "configured_root"},
-    })
-    agent = ScriptedWorkerAgent(
-        _workspace_call(root), *[worker_call("update_plan") for _ in range(7)],
-        _workspace_call(root), worker_call("finish"),
-    )
-    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
-    assert runtime.run(task.id)["continued"]
-    root.mkdir()
-    if change == "scope":
-        task.task_brief = {**task.task_brief, "scope": {**task.task_brief["scope"], "allowed_roots": [str(root)]}}
-        db_session.commit()
-    assert runtime.run(task.id)["status"] == "succeeded"
-    first, second = (r for r in _control_receipts(db_session, task) if r["control"] == "task_request_workspace")
-    assert first["error_type"] == "workspace_scope_denied"
-    assert second["ok"] and second["progress_observed"] and second["workspace"]["status"] == "ready"
-    assert task.usage["control_rejections"] == 1
-
-
-def test_registered_workspace_can_recover_from_a_temporary_failure(db_session, tmp_path, monkeypatch):
-    root = tmp_path / "missing"
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(root)]}})
-    original = WorkspaceManager._ensure_one
-    calls = []
-
-    def make_available_after_two_attempts(*args):
-        calls.append(args[2].root)
-        if len(calls) == 3:
-            root.mkdir()
-        return original(*args)
-
-    monkeypatch.setattr(WorkspaceManager, "_ensure_one", staticmethod(make_available_after_two_attempts))
-    agent = ScriptedWorkerAgent(*[_workspace_call(root) for _ in range(3)], worker_call("finish"))
-    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
-    first, second, third = _control_receipts(db_session, task)[:3]
-    assert first["error_type"] == second["error_type"] == "workspace_initialization_unavailable"
-    assert first["retryable"] and second["retryable"] and not second.get("repeated")
-    assert first["state_changed"] and not second["state_changed"] and third["progress_observed"]
-    assert not first["progress_observed"] and not second["progress_observed"]
-    assert calls == [str(root)] * 3
-    assert task.usage["control_calls"] == 4 and task.usage["control_rejections"] == 2
-
-
-@pytest.mark.parametrize("control", ["watch", "describe_capability"])
-def test_repeated_control_scope_denial_ends_without_an_action(db_session, tmp_path, control):
+def test_repeated_control_scope_denial_ends_without_an_action(db_session):
     task = _task(db_session, _thread(db_session))
-    if control == "watch":
-        call = worker_call(control, {"watch": {"watch_type": "file", "config": {"path": str(tmp_path / "denied")}}})
-        expected_error = "watch_scope_denied"
-    else:
-        call = worker_call(control, {"capability_id": "read_document"})
-        expected_error = "capability_scope_denied"
+    call = worker_call("describe_capability", {"capability_id": "read_document"})
+    expected_error = "capability_scope_denied"
     agent = ScriptedWorkerAgent(call, call)
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "failed"
     first, repeat = _control_receipts(db_session, task)
@@ -1398,7 +1166,7 @@ def test_repeated_finish_without_required_claim_uses_original_verification_recei
 @pytest.mark.parametrize("status", ["partial", "failed"])
 def test_worker_can_finish_after_distinct_unproductive_attempts(db_session, tmp_path, status):
     (tmp_path / "useful.txt").write_text("an available fragment", encoding="utf-8")
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(tmp_path)]}})
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {}})
     attempt_summary = "尝试读取缺失文件、查询不存在的能力和搜索无匹配的 Skill。三条路径均无法获得主文件。"
     unresolved = ["主文件缺失，待提供原文件后从附件读取继续。"]
     agent = ScriptedWorkerAgent(
@@ -1437,7 +1205,7 @@ def test_tool_failure_in_batch_does_not_block_sibling_call(db_session, monkeypat
         worker_call("get_runtime_identity"),
         worker_call("read_text_file", {"path": str(readme)}),
     ], worker_call('finish', {'summary': "One failed, one read"}))
-    task.task_brief = {**task.task_brief, "scope": {"allowed_roots": [str(tmp_path)]}}
+    task.task_brief = {**task.task_brief, "scope": {}}
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     assert result["status"] == "succeeded"
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
@@ -1459,12 +1227,6 @@ def test_resume_moves_blocked_task_back_to_queue_without_budget(db_session):
     assert "budget_pause" not in resumed.task_state and "execution_pause" not in resumed.task_state
 
 
-def _read_write_workspace_call(path: Path):
-    return worker_call("request_workspace", {"workspace_request": {
-        "resource": "directory", "root": str(path), "access": "read_write",
-    }})
-
-
 @pytest.mark.parametrize("contents", [("same", "same"), ("first", "second")])
 def test_repeated_control_rejection_with_noop_write_still_terminates(db_session, tmp_path, contents):
     allowed = tmp_path / "allowed"
@@ -1474,14 +1236,14 @@ def test_repeated_control_rejection_with_noop_write_still_terminates(db_session,
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "allowed_capabilities": ["write_file", "safe_delete", "run_shell", "confirm_reminder", "schedule_reminder", "get_runtime_identity", "read_text_file"],
     }})
     first, second = contents
-    write = worker_call("write_file", {"path": "result.txt", "content": second})
+    write = worker_call("write_file", {"path": str(target), "content": second})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
-        [_workspace_call(denied), worker_call("write_file", {"path": "result.txt", "content": first})],
-        [_workspace_call(denied), write],
+        worker_call("describe_capability", {"capability_id": "read_document"}),
+        [worker_call("describe_capability", {"capability_id": "read_document"}), worker_call("write_file", {"path": str(target), "content": first})],
+        [worker_call("describe_capability", {"capability_id": "read_document"}), write],
         worker_call("finish", {"summary": "写操作已实际改变文件后交付。"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
@@ -1498,7 +1260,7 @@ def test_history_read_in_rejected_batch_prevents_early_stop(db_session, tmp_path
     task = _task(db_session, _thread(db_session))
     denied = tmp_path / "denied"
     denied.mkdir()
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     agent = ScriptedWorkerAgent(
         rejected,
         [rejected, worker_call("read_history", {"after_sequence": 0})],
@@ -1546,42 +1308,6 @@ def test_regular_success_report_does_not_require_stop_fields():
     assert decision.report_status == "succeeded" and decision.stop_reason is None
 
 
-def test_workspace_replacement_rejection_uses_action_state_fingerprint(db_session, tmp_path):
-    root = tmp_path / "workspace"
-    root.mkdir()
-    task = _task(db_session, _thread(db_session), task_brief={"scope": {"allowed_roots": [str(root)]}})
-    WorkspaceManager(db_session).register_request(
-        task, WorkspaceRequest(resource="directory", root=str(root), workspace_id="old", access="read_write"),
-    )
-    task.task_state = {**(task.task_state or {}), "workspaces": {
-        "old": {"status": "failed", "path": str(root), "request_root": str(root), "isolation": "shared"},
-    }}
-    db_session.commit()
-    proposal = ControlDecision.model_validate({
-        "decision": "request_workspace", "replace_workspace_id": "old",
-        "workspace_request": {"resource": "directory", "root": str(root), "access": "read_write"},
-    })
-    receipt = exception_receipt(ValueError("workspace_replacement_requires_failed_unused_workspace"))
-    assert receipt["error_type"] == "workspace_request_rejected" and receipt["retryable"] is False
-    inputs = control_replay_inputs(db_session, task, proposal)
-    assert inputs is not None
-    assert remember_control_rejection(task, inputs, receipt) is True
-    assert previous_control_rejection(task, inputs) is not None
-
-    repo = TaskRepository(db_session)
-    _, run = repo.start_run(task.id, trigger="test")
-    action = repo.create_action(
-        task=task, run=run, capability_id="write_file", arguments={"path": "x"},
-        descriptor_hash="definition", risk_level="low", requires_approval=False, workspace_id="old",
-    )
-    repo.transition_action(action, "validated")
-    repo.transition_action(action, "ready")
-    db_session.commit()
-    changed_inputs = control_replay_inputs(db_session, task, proposal)
-    assert changed_inputs != inputs
-    assert previous_control_rejection(task, changed_inputs) is None
-
-
 def _dispatch_with_results(monkeypatch, capability_id: str, results: list[dict]) -> None:
     original = CapabilityBroker.dispatch
     remaining = list(results)
@@ -1604,11 +1330,11 @@ def test_repeated_control_rejection_with_successful_safe_delete_continues(db_ses
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "capability_policy": "unified",
     }})
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, worker_call("safe_delete", {"path": str(first)})],
         [rejected, worker_call("safe_delete", {"path": str(second)})],
         worker_call("finish", {"summary": "已删除两个文件。"}),
@@ -1626,12 +1352,12 @@ def test_repeated_control_rejection_with_denied_safe_delete_still_terminates(db_
     outside = denied / "keep.txt"
     outside.write_text("keep", encoding="utf-8")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "allowed_capabilities": ["write_file", "safe_delete", "run_shell", "confirm_reminder", "schedule_reminder", "get_runtime_identity", "read_text_file"],
     }})
-    rejected = _workspace_call(denied)
-    delete = worker_call("safe_delete", {"path": str(outside)})
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
+    delete = worker_call("safe_delete", {"path": str(denied / "missing.txt")})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, delete],
         [rejected, delete],
         worker_call("finish", {"summary": "不应到达"}),
@@ -1654,15 +1380,15 @@ def test_shell_new_output_without_workspace_change_prevents_early_stop(db_sessio
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "capability_policy": "unified",
     }})
     _dispatch_with_results(monkeypatch, "run_shell", [
         _shell_receipt("PASS first"), _shell_receipt("PASS second"),
     ])
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     shell = worker_call("run_shell", {"command": "pytest tests/unit/backend -q"})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, shell],
         [rejected, shell],
         worker_call("finish", {"summary": "测试有新的输出。"}),
@@ -1678,13 +1404,13 @@ def test_repeated_shell_result_does_not_bypass_termination(db_session, tmp_path,
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "allowed_capabilities": ["write_file", "safe_delete", "run_shell", "confirm_reminder", "schedule_reminder", "get_runtime_identity", "read_text_file"],
     }})
     _dispatch_with_results(monkeypatch, "run_shell", [_shell_receipt(stdout), _shell_receipt(stdout)])
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     shell = worker_call("run_shell", {"command": "echo repeated"})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, shell],
         [rejected, shell],
         worker_call("finish", {"summary": "不应到达"}),
@@ -1745,13 +1471,13 @@ def test_generic_success_status_alone_does_not_bypass_termination(
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "allowed_capabilities": ["write_file", "safe_delete", "run_shell", "confirm_reminder", "schedule_reminder", "get_runtime_identity", "read_text_file"],
     }})
     _dispatch_with_results(monkeypatch, capability, [result, result])
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     call = worker_call(capability, arguments)
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, call],
         [rejected, call],
         worker_call("finish", {"summary": "不应到达"}),
@@ -1766,14 +1492,14 @@ def test_repeated_resource_id_does_not_bypass_termination(db_session, tmp_path, 
     denied = tmp_path / "denied"
     denied.mkdir()
     task = _task(db_session, _thread(db_session), task_brief={"scope": {
-        "allowed_roots": [str(allowed)], "capability_policy": "unified",
+        "allowed_capabilities": ["write_file", "safe_delete", "run_shell", "confirm_reminder", "schedule_reminder", "get_runtime_identity", "read_text_file"],
     }})
     receipt = {"ok": True, "result": {"ok": True, "reminder_id": "fixed", "status": "scheduled"}}
     _dispatch_with_results(monkeypatch, "schedule_reminder", [receipt, receipt])
-    rejected = _workspace_call(denied)
+    rejected = worker_call("describe_capability", {"capability_id": "read_document"})
     call = worker_call("schedule_reminder", {"content": "提醒", "delay_minutes": 1})
     agent = ScriptedWorkerAgent(
-        _read_write_workspace_call(allowed),
+        worker_call("describe_capability", {"capability_id": "read_document"}),
         [rejected, call],
         [rejected, call],
         worker_call("finish", {"summary": "不应到达"}),

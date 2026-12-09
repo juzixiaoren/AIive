@@ -54,7 +54,6 @@ from aiive.task_runtime.tool_injection import (
     bound_capabilities, discovery_state, merge_state, normalize_query, record_definition, record_search, worker_tool_name,
 )
 from aiive.task_runtime.usage import record_control_call, record_control_rejection, record_tokens
-from aiive.task_runtime.workspace import WorkspaceManager
 from aiive.tools.base import outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
 from aiive.tools.tool_validation import validate_tool_params
@@ -79,7 +78,7 @@ _EXTERNAL_RECEIPT_KEYS = {
     "confirm_reminder": ("reminder_id", "status"),
     "promote_slot": ("status", "request_id", "release_id", "release_status"),
     "rollback_slot": ("rolled_back_from", "rolled_back_to"),
-    "run_selfdev_repair": ("workspace_hash", "changed_files", "candidate_slot", "status"),
+    "run_selfdev_repair": ("changed_files", "commit", "status"),
 }
 NO_TOOL_CALL_NOTE = (
     "你没有调用任何工具。请通过工具继续推进任务：读取或修改文件、执行命令，"
@@ -184,8 +183,7 @@ class PersistentTaskRuntime:
             task.wake_at = None
         locked = self.repo.get_task(task.id, for_update=True)
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
-            raise TaskNotRunnableError("workspace_request_owner_changed")
-        WorkspaceManager(self.db).ensure(locked, run.id)
+            raise TaskNotRunnableError("run_owner_changed")
         self.db.commit()
 
         correction_failures = int((task.task_state or {}).get("validation_failures", 0))
@@ -689,7 +687,7 @@ class PersistentTaskRuntime:
         return self.db.query(AgentAction).filter_by(
             task_id=task.id, status=ActionStatus.SUCCEEDED.value, capability_id=action.capability_id,
             arguments_hash=action.arguments_hash, descriptor_hash=action.descriptor_hash,
-            target_node_id=action.target_node_id, workspace_id=action.workspace_id,
+            target_node_id=action.target_node_id,
         ).filter(AgentAction.sequence < action.sequence).order_by(AgentAction.sequence.desc()).first()
 
     def _external_observation_signature(
@@ -864,7 +862,7 @@ class PersistentTaskRuntime:
             raise
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             payload = exception_receipt(error)
-            if payload["state_changed"] is None and proposal.decision in {"request_workspace", "watch", "spawn_subagent"}:
+            if payload["state_changed"] is None and proposal.decision in {"watch", "spawn_subagent"}:
                 payload = control_error(
                     "control_outcome_unknown", payload["error"], "请先核对此调用涉及的工作区、监听或子任务状态。",
                     state_changed=None, outcome_known=False,
@@ -877,25 +875,13 @@ class PersistentTaskRuntime:
         descriptor_at_decision: str | None,
     ) -> AgentAction:
         """为一个合法的工具调用创建 Action 并完成授权；返回的 Action 可能已处于失败终态。"""
-        from aiive.control.capability_broker import PROTECTED_SOURCE_TOOLS, WORKSPACE_TOOLS
-        from aiive.control.scope import TaskScope
         from aiive.tools.derived_capabilities import JsonTransformTool
 
         # 在任何工具运行或审批请求之前冻结这次调用的意图。
         tool = available.get(capability_id)
-        initial_scope = TaskScope.from_brief(task.task_brief or {})
         current_descriptor = tool.safety.descriptor_hash if tool is not None else "unavailable"
         descriptor = descriptor_at_decision or current_descriptor
         stale = descriptor != current_descriptor
-        if (not stale and tool is not None and tool.executor_kind != "desktop_node"
-                and initial_scope.allows_capability(capability_id)
-                and capability_id in WORKSPACE_TOOLS | PROTECTED_SOURCE_TOOLS | {"run_shell", "read_text_file"}):
-            paths = [value for key, value in arguments.items()
-                     if key in tool.definition.path_parameters and isinstance(value, str) and value]
-            WorkspaceManager(self.db).resolve_for_action(
-                task, run.id, workspace_id=None,
-                project_operation=capability_id in PROTECTED_SOURCE_TOOLS, path_arguments=paths,
-            )
         if stale:
             prepared = PreparedCapability(tool, ActionPolicyDecision("block", "descriptor_changed"))
         else:
@@ -906,14 +892,13 @@ class PersistentTaskRuntime:
         registration = prepared.registration
         block_reason = prepared.decision.reason if prepared.decision.outcome == "block" else None
         node = registration.executor_node_id if registration and registration.executor_kind == "desktop_node" else None
-        workspace_id = prepared.workspace_id
         precondition_arguments = prepared.workspace_arguments or arguments
         from aiive.tools.builtin_files import SafeDeleteTool
 
         preconditions = derived_preconditions(
             precondition_arguments, local=node is None, destructive=isinstance(registration, SafeDeleteTool),
         )
-        key = operation_key(capability_id, arguments, descriptor, preconditions, node, workspace_id)
+        key = operation_key(capability_id, arguments, descriptor, preconditions, node)
         path_parameters = registration.definition.path_parameters if registration else ()
         if block_reason is None and node is None and prepared.workspace_arguments:
             from aiive.task_runtime.project_guidance import remember_project_paths
@@ -930,7 +915,7 @@ class PersistentTaskRuntime:
             task=task, run=run, capability_id=capability_id, arguments=arguments,
             descriptor_hash=descriptor, risk_level=registration.safety.risk_level if registration else "critical",
             requires_approval=not (duplicate or failure) and prepared.decision.outcome == "approval",
-            target_node_id=node, workspace_id=workspace_id, tool_call_id=tool_call_id,
+            target_node_id=node, tool_call_id=tool_call_id,
             preconditions=preconditions,
         )
         if isinstance(registration, JsonTransformTool):
@@ -1058,6 +1043,7 @@ class PersistentTaskRuntime:
             task.usage = usage
 
     def _context_decision(self, task: AgentTask, run: AgentRun, proposal: ControlDecision) -> dict[str, Any]:
+        del run  # control decisions no longer bind execution resources
         from aiive.skills.catalog import SkillService, selected_skill_ids
         from aiive.task_runtime.handoff import bind_references, conversation_origin, declared_reference, find_sources, visible_message
         from aiive.task_runtime.schemas import HandoffReference
@@ -1115,34 +1101,6 @@ class PersistentTaskRuntime:
             bind_references(self.db, task, proposal.handoff_update)
             task.task_state = {**state, "worker_handoff": proposal.handoff_update.model_dump(mode="json")}
             payload = {"ok": True}
-        elif proposal.decision == "request_workspace" and proposal.workspace_request:
-            from aiive.task_runtime.workspace import backend_workspaces, local_workspace
-
-            current = self.repo.get_task(task.id, for_update=True)
-            if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
-                raise TaskNotRunnableError("workspace_request_owner_changed")
-            workspaces = WorkspaceManager(self.db)
-            before = (current.task_brief, current.target_node_id, backend_workspaces(current))
-            request = workspaces.register_request(current, proposal.workspace_request, replace_id=proposal.replace_workspace_id)
-            # 恢复流程可以在本 Run 于创建前停止时补建已登记的资源。
-            self.db.commit()
-            current = self.repo.get_task(task.id, for_update=True)
-            if current is None or current.status != TaskStatus.RUNNING.value or current.current_run_id != run.id:
-                raise TaskNotRunnableError("workspace_request_owner_changed")
-            workspaces.ensure(current, run.id, request.workspace_id)
-            workspace = local_workspace(current, request.workspace_id)
-            changed = before != (current.task_brief, current.target_node_id, backend_workspaces(current))
-            details = {"workspace_request": request.model_dump(mode="json"), "workspace": workspace or None}
-            if request.resource != "desktop_directory" and workspace.get("status") != "ready":
-                retryable = bool(workspace.get("initialization_retryable"))
-                return control_error(
-                    "workspace_initialization_unavailable" if retryable else "workspace_initialization_failed",
-                    str(workspace.get("error") or "workspace_receipt_missing"),
-                    "申请已登记，初始工作区未就绪。请检查资源和回执，条件恢复后再试。"
-                    + "如需改用其他工作区，可替换失败且未使用的申请。",
-                    retryable=retryable, state_changed=changed, **details,
-                )
-            payload = {"ok": True, "state_changed": changed, **details}
         else:
             raise ValueError("unsupported_control_decision")
         return payload
@@ -1377,7 +1335,7 @@ class PersistentTaskRuntime:
             if action.requires_approval or action.target_node_id:
                 break
             prepared = broker.prepare(locked, action.capability_id, action.arguments, available=available,
-                                      trust=trust, workspace_id=action.workspace_id)
+                                      trust=trust)
             registration = prepared.registration
             if (registration is None or not registration.definition.idempotent or prepared.decision.outcome != "allow"
                     or registration.safety.descriptor_hash != action.descriptor_hash
@@ -1449,8 +1407,7 @@ class PersistentTaskRuntime:
             raise TaskNotRunnableError("action_dispatch_owner_changed")
         # Freeze the mode at dispatch intent. The broker still rechecks tool identity and execution constraints.
         trust = ToolTrustPolicy.load(self.db, lock_for_dispatch=True)
-        prepared = broker.prepare(task, action.capability_id, action.arguments or {}, trust=trust,
-                                  workspace_id=action.workspace_id)
+        prepared = broker.prepare(task, action.capability_id, action.arguments or {}, trust=trust)
         path_parameters = prepared.registration.definition.path_parameters if prepared.registration else ()
         issues = broker.validate_preconditions(action, prepared)
         approvals = TaskApprovalService(self.db)
@@ -1517,28 +1474,18 @@ class PersistentTaskRuntime:
             state = task.task_state or {}
             publication = dict(state.get("github_publication") or {})
             if action.capability_id == "publish_task_pr" and payload.get("head"):
-                publication = {"hash": (action.arguments or {}).get("workspace_hash"), "head": payload["head"]}
+                publication = {"hash": payload["head"], "head": payload["head"]}
             elif publication and payload.get("head"):
                 publication["ci"] = payload.get("ci") if payload["head"] == publication["head"] else "head_changed"
                 if payload.get("state") == "closed":
                     publication["ci"] = "pull_request_closed"
                 publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
             task.task_state = {**state, "github_publication": publication}
-        if action.capability_id in {"promote_slot", "run_selfdev_repair"} and outcome == "succeeded":
+        if outcome == "succeeded" and action.capability_id in {"promote_slot", "run_selfdev_repair"}:
             payload = result.get("result") or {}
             promotion = payload.get("promotion") if action.capability_id == "run_selfdev_repair" else payload
             if isinstance(promotion, dict) and promotion.get("ok"):
-                digest = (payload.get("workspace_hash") if action.capability_id == "run_selfdev_repair"
-                          else ((task.task_state or {}).get("workspace_delivery") or {}).get("hash"))
-                if digest:
-                    task.task_state = {**(task.task_state or {}), "promotion_workspace_hash": digest}
-        if action.capability_id == "run_selfdev_repair":
-            stage = result.get("result") or result.get("details") or {}
-            if stage.get("workspace_hash"):
-                task.task_state = {**(task.task_state or {}), "workspace_delivery": {
-                    "hash": stage["workspace_hash"], "verified": outcome == "succeeded",
-                    "action_id": action.id, "workspace_id": action.workspace_id,
-                }}
+                task.task_state = {**(task.task_state or {}), "promotion_completed": True}
         if outcome == "succeeded":
             evidence = self.evidence.capture_result(
                 self.db, task_id=task.id, run_id=run.id, action=action, result=result,

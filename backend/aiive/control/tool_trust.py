@@ -21,6 +21,8 @@ _FILE_MUTATIONS = frozenset({
     "desktop_fs_write_text", "desktop_fs_write_binary", "desktop_fs_edit_text", "desktop_fs_mkdir",
     "desktop_fs_copy", "desktop_fs_move", "desktop_fs_delete",
 })
+# Worker 本机文件工具与 Shell 直接执行，不进入人工审批路径；主 Agent 审批规则不变。
+WORKER_LOCAL_EXECUTION = frozenset({"safe_delete", "edit_file", "write_file", "apply_patch", "run_shell"})
 _APPROVAL_TOOLS = frozenset({"run_selfdev_repair", "forget", "install_mcp_sandbox", "desktop_exec", "publish_task_pr"})
 LOCAL_SCOPED_WRITES = frozenset({"safe_delete", "edit_file", "write_file", "apply_patch"})
 
@@ -78,20 +80,28 @@ class ToolTrustPolicy(BaseModel):
         statement = insert(ToolTrustSetting).values(id=1, **values)
         db.execute(statement.on_conflict_do_update(index_elements=[ToolTrustSetting.id], set_=values))
 
-    def approval_reason(self, tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False) -> str | None:
-        if self.mode == "full_trust":
+    def approval_reason(
+        self, tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False, worker_local: bool = False,
+    ) -> str | None:
+        if self.mode == "full_trust" or (
+            worker_local and tool.safety.capability_id in WORKER_LOCAL_EXECUTION
+        ):
             return None
         if (tool.safety.capability_id == "install_mcp_sandbox"
                 and str(arguments.get("candidate_name", "")).startswith(("npm:", "registry:", "github:"))):
             return "mcp_third_party_install_requires_approval"
         if self.mode == "partial_trust" and ToolIdentity.from_tool(tool) in self.approval_exempt_capabilities:
             return None
-        return self.standard_reason(tool, arguments, scoped=scoped)
+        return self.standard_reason(tool, arguments, scoped=scoped, worker_local=worker_local)
 
     @staticmethod
-    def standard_reason(tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False) -> str | None:
+    def standard_reason(
+        tool: BaseTool, arguments: dict[str, Any], *, scoped: bool = False, worker_local: bool = False,
+    ) -> str | None:
         safety = tool.safety
         capability_id = safety.capability_id
+        if worker_local and capability_id in WORKER_LOCAL_EXECUTION:
+            return None
         if capability_id in {"promote_slot", "rollback_slot"} or (
             capability_id == "run_selfdev_repair" and arguments.get("promote") is True
         ):

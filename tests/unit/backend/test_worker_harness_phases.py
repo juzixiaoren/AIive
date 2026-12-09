@@ -16,7 +16,6 @@ from aiive.task_runtime.errors import ContextCapacityError
 from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.workspace import selected_workspace_brief
 from tests.support import ScriptedWorkerAgent, worker_call
 
 
@@ -76,23 +75,16 @@ def test_compaction_boundary_and_tool_result_clearing_preserve_pairing(db_sessio
     assert "summary" in json.loads(messages[0].content)
 
 
-def test_workspace_approval_and_default_resident_tools(db_session, tmp_path):
+def test_direct_file_access_and_default_resident_tools(db_session, tmp_path):
     root = tmp_path / "selected"
     root.mkdir()
-    repo, task = task_for(db_session, brief={
-        "scope": {"allowed_roots": [str(root)], "approve_outside_workspace": True},
-        "workspace_requests": [selected_workspace_brief(str(root))],
-    })
+    _repo, task = task_for(db_session, brief={"scope": {"capability_policy": "unified"}})
     worker = PersistentTaskRuntime(db_session)
-    from aiive.task_runtime.workspace import WorkspaceManager
-
-    _, run = repo.start_run(task.id, trigger="test")
-    WorkspaceManager(db_session).ensure(task, run.id)
     broker = CapabilityBroker(db_session)
     inside = broker.prepare(task, "write_file", {"path": str(root / "inside.txt"), "content": "small"})
     outside = broker.prepare(task, "write_file", {"path": str(tmp_path / "outside.txt"), "content": "small"})
     assert inside.decision.outcome == "allow"
-    assert outside.decision.reason == "outside_workspace_write_requires_approval"
+    assert outside.decision.outcome == "allow"
     assert {"read_file", "list_files", "search_files", "apply_patch", "run_shell"} <= {
         item["function"]["name"] for item in worker._definitions(task, broker.registry_for(task))
     }
@@ -109,9 +101,8 @@ def test_long_line_pages_and_stale_edit_precondition(tmp_path):
     second = read_page(path, start_line=first["next_start_line"], char_offset=first["next_char_offset"], limit=100)
     assert (first["next_start_line"], first["next_char_offset"]) == (1, 8000)
     assert first["line_count"] == 2 and second["content"] == "x" * 100
-    rejected = invoke_test_tool(EditFileTool, "sample.txt", "second", "updated",
-                                expected_sha256="0" * 64,
-                                ctx=RunContext(thread_id="thread", trace_id="test", task_workspace=str(tmp_path)))
+    rejected = invoke_test_tool(EditFileTool, str(path), "second", "updated",
+                                expected_sha256="0" * 64)
     assert rejected["error_type"] == "edit_conflict" and path.read_bytes().endswith(b"second\n")
 
 
@@ -147,7 +138,7 @@ def test_subagent_runs_in_isolation_and_returns_owned_result(db_session):
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(parent.id)["status"] == "blocked_user"
     child = db_session.query(AgentTask).filter_by(parent_task_id=parent.id).one()
-    assert child.task_brief["scope"]["read_only"] and child.delegation_id
+    assert "只读调查" not in child.goal and child.delegation_id
     assert {task.id for task in TaskReadRepository(db_session).tasks(thread_id=parent.thread_id)} == {parent.id}
     assert not db_session.query(AgentTaskEvent).filter_by(task_id=child.id, event_type="assistant_message").count()
     child_agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "Sample inspected"}))

@@ -126,7 +126,7 @@ def run_bash(
     command: str, *, cwd: str, timeout_seconds: float | None = None,
     cancel_check: Callable[[], bool] | None = None, env: dict[str, str | None] | None = None,
     keep_logs: bool = False, task_scoped: bool = False, on_start: Callable[[dict[str, str]], None] | None = None,
-    isolation: str = "", network: bool = False, read_only: bool = False, background: bool = False,
+    background: bool = False,
 ) -> dict[str, Any]:
     """在真实 bash 中执行单条命令并返回结构化结果。"""
     started = time.monotonic()
@@ -149,13 +149,6 @@ def run_bash(
     preview_chars = max(1, min(int(settings.shell_output_preview_chars), output_limit))
     max_log_bytes = max(4096, int(settings.shell_max_log_bytes))
     argv = [bash, "-c", command]
-    if isolation:
-        from aiive.tools.shell_isolation import isolated_argv
-
-        try:
-            argv = isolated_argv(isolation, str(workdir.resolve()), argv, network=network, read_only=read_only)
-        except (OSError, ValueError) as error:
-            return _failure("execution_resource_missing", str(error), started)
     windows = sys.platform.startswith("win")
     out_capture = _Capture(
         "run_shell_stdout", max_bytes=max_log_bytes, memory_limit=memory_limit,
@@ -254,8 +247,6 @@ def run_bash(
     }
     if exit_code not in (None, 0):
         result.update(error_type="shell_exit_nonzero", error=f"Bash exited with code {exit_code}")
-    if isolation and exit_code != 0 and err_text.startswith("bwrap:"):
-        result.update(error_type="execution_resource_missing", error=err_text.strip()[:800])
     if out_capture.log_error or err_capture.log_error:
         result["log_error"] = out_capture.log_error or err_capture.log_error
     if cancelled:

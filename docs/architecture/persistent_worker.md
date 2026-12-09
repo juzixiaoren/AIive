@@ -45,17 +45,17 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 
 ## 能力获取、代码修改和经验
 
-Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现当前可用工具。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用当前工作区、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前环境配置和授权约束。
+Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现当前可用工具。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用真实文件系统、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前服务器环境配置与网络条件约束。
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或受保护源码交付路径实现。
 
 通用委派只需目标。由用户消息触发的任务保留原消息的来源绑定，并索引可见附件。Worker 可分页查找同会话消息及任务，用现有读取工具查阅附件、证据和产物。显式要求处理的附件继续逐项验收。工具读取会记录来源，遗忘后按现有可见性规则过滤。API 和定时任务沿用其输入和显式引用。
 
-指定工作区优先。省略目录范围的新任务可用 `AIIVE_TASK_LOCAL_ROOTS` 中配置的绝对目录（JSON 数组）。桌面目录可按节点 ID 配置在 `AIIVE_TASK_DESKTOP_ROOTS`。没有显式工作区申请或选定桌面设备时，符合条件的本地项目操作可以为已授权且具 Git 元数据的规范项目选择候选。修改受保护源码前，Worker 须根据 Task Context 或申请回执确认 `status=ready`、`protected_source=true`、`isolation=git_worktree` 和实际路径。规范源码路径和项目相对路径映射到候选。已选候选也是省略 Shell cwd 时的根。候选 Shell 需要 Linux Bubblewrap 和可用的用户、挂载、进程及网络命名空间。进程树使用只读宿主挂载，候选目录可写，共享 Git 元数据只读，临时空间独立。部署不满足条件时 Shell 返回具体资源错误。
+Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对进程工作目录的路径，Shell 可在任意目录运行；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 
-全局 Tool Trust 在 Action 派发意图处读取。Full Trust 免除 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。旧 TaskBrief 保留已存储的资源范围和网络限制。新任务单独记录资源省略与显式限制。
+全局 Tool Trust 在 Action 派发意图处读取。Worker 本机文件读写、删除与 Shell 不进入人工审批；其他独立业务能力保留原有审批规则。Full Trust 免除其余 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。
 
-交付工具在独立的临时副本中运行候选检查并记录快照 Hash。候选检查同样需要可用的进程隔离。用户请求 PR 时，已配置的 GitHub Publisher 使用同一验证 Hash，通用工具保留原网络范围。Supervisor 负责确认运行版本、观察健康和执行回滚。候选测试与发布回执可以通过工具查询和 Watcher 等待。
+交付工具可继续使用独立的临时副本运行候选检查。用户请求 PR 时，已配置的 GitHub App / Publisher 复用现有服务器端认证；远端失败如实报告，不影响本地修改与测试。Supervisor 负责确认运行版本、观察健康和执行回滚。发布回执可以通过工具查询和 Watcher 等待。
 
 长期事实由 Memory 保存。Experience 用 Outbox 捕获真实任务结果、失败行动、能力搜索和用户反馈。客观验收通过时记录 `verified_success`，主观判断保留为 Agent 报告，明确反馈保留独立信号。Main 与 Worker 自动召回有界轨迹，使用现有全文 posting 与可选 pgvector，任务族与验收结果参与排名。原始经历的可见性与 Skill 审批独立。Forget 屏蔽来源后立即阻止召回，清理阶段删除轨迹和向量，并清理各索引代际。重复证据支持的程序性经验可以生成版本化 Skill。接受能力缺口建议会创建通用任务，Agent 可以选择使用现有能力、开发转换、接入 MCP 或在已有授权下修改源码。
 
