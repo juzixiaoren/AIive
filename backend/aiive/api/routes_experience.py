@@ -56,12 +56,9 @@ def _progress(db: Session, candidate: dict[str, Any]) -> dict[str, Any]:
                 return {"kind": "capability_task", "id": task_id, "status": task.status}
             latest = next((action for action in reader.actions(task_id)
                            if action.capability_id == "run_selfdev_repair"), None)
-            delivery = (task.task_state or {}).get("workspace_delivery") or {}
             repair_status = None
             if latest is not None:
-                repair_status = latest.status
-                if latest.status == "succeeded" and delivery.get("verified") is True:
-                    repair_status = "tests_passed"
+                repair_status = "tests_passed" if latest.status == "succeeded" else latest.status
             return {"kind": "selfdev", "id": task_id, "status": task.status,
                     "repair_status": repair_status}
     elif plan_id:

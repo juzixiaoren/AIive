@@ -67,22 +67,18 @@ class ActionStatus(StrEnum):
 
 
 class TaskScopeModel(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    # Historical scope keys (allowed_roots/allow_network/read_only/...) are ignored,
+    # never enforced: Worker path/network access is governed by the OS only.
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore")
 
     allowed_capabilities: list[str] = Field(default_factory=list, max_length=128)
-    allowed_roots: list[str] = Field(default_factory=list, max_length=64)
-    allowed_hosts: list[str] = Field(default_factory=list, max_length=64)
-    allow_network: bool = False
     allow_secrets: bool = False
     env: dict[str, str | None] = Field(default_factory=dict)
     capability_policy: Literal["unified", "restricted"] = "unified"
-    read_only: bool = False
-    resolve_roots: bool = False
-    resolve_network: bool = False
-    unrestricted_local: bool = False
-    approve_outside_workspace: bool = False
 
 
+# Legacy schema retained only for the Desktop Node workspace/delivery helpers in
+# task_runtime.workspace; Worker task creation and execution no longer use it.
 WorkspaceId = Annotated[str, Field(min_length=1, max_length=36, pattern=r"^[a-z0-9][a-z0-9-]*$")]
 
 
@@ -198,7 +194,8 @@ class VerificationClaim(BaseModel):
 
 
 class TaskBrief(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    # Historical workspace keys are ignored so old persisted briefs cannot gate new execution.
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore")
 
     goal: str = Field(min_length=1, max_length=20_000)
     acceptance_criteria: list[str] = Field(default_factory=list, max_length=64)
@@ -206,7 +203,6 @@ class TaskBrief(BaseModel):
     required_capabilities: list[str] = Field(default_factory=list, max_length=128)
     scope: TaskScopeModel = Field(default_factory=TaskScopeModel)
     initial_input: dict[str, Any] = Field(default_factory=dict)
-    workspace_requests: list[WorkspaceRequest] = Field(default_factory=list, max_length=64)
     skill_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=6)
     handoff_context: HandoffContext = Field(default_factory=HandoffContext)
     verification_contract: VerificationContract = Field(default_factory=VerificationContract)
@@ -239,7 +235,7 @@ class ControlDecision(BaseModel):
 
     decision: Literal[
         "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
-        "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "request_workspace", "read_handoff_message", "read_history", "find_sources",
+        "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "read_handoff_message", "read_history", "find_sources",
         "spawn_subagent", "get_subagent", "list_subagents",
     ]
     capability_id: str = ""
@@ -262,8 +258,6 @@ class ControlDecision(BaseModel):
     reference_id: str = Field(default="", max_length=36)
     after_sequence: int = Field(default=0, ge=0)
     offset: int = Field(default=0, ge=0, le=100_000)
-    workspace_request: WorkspaceRequest | None = None
-    replace_workspace_id: WorkspaceId | None = None
     question: str = ""
     watch: dict[str, Any] = Field(default_factory=dict)
     goal: str = ""
@@ -295,8 +289,6 @@ class ControlDecision(BaseModel):
             raise ValueError("message reference required")
         if self.decision == "update_handoff" and self.handoff_update is None:
             raise ValueError("update_handoff requires handoff_update")
-        if self.decision == "request_workspace" and self.workspace_request is None:
-            raise ValueError("request_workspace requires workspace_request")
         return self
 
 

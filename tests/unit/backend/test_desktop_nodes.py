@@ -102,7 +102,7 @@ def test_desktop_project_pins_device_and_waits_without_server_checkout(db_sessio
     task = repo.create_task(thread_id=thread.id, goal="Build the Go project",
                             target_node_id=node.id, task_brief={"scope": {"allowed_roots": [r"D:\Projects\demo"]}},
                             enqueue=False)
-    assert task.task_brief["workspace_requests"][0]["resource"] == "desktop_directory"
+    assert task.target_node_id == node.id
     assert CapabilityBroker(db_session).available_registry(task).get("run_shell") is not None
     task.status = "blocked_node"
     assert "workspaces" not in task.task_state
@@ -368,11 +368,12 @@ def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(d
     path = remote + r"\probe.txt"
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Wait until a file exists.", enqueue=False, target_node_id=hello.node_id,
-        task_brief={"workspace_requests": [{"resource": "desktop_directory", "root": remote}],
-                    "scope": {"allowed_roots": [remote, str(tmp_path)]}},
+        task_brief={"scope": {"capability_policy": "unified"}},
     )
     watcher = WatcherService(db_session)
-    watch = watcher.create_from_proposal(task, {"watch_type": "file", "config": {"path": path, "condition": "exists"}})
+    watch = watcher.create_from_proposal(task, {"watch_type": "file", "config": {
+        "path": path, "condition": "exists", "location": "desktop",
+    }})
     assert watch.config["node_id"] == hello.node_id
     assert watcher.poll_due(now=utcnow()) == 0
     seen = []
@@ -383,4 +384,4 @@ def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(d
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", stat)
     assert watcher.poll_due(now=watch.next_check_at) == 1
     assert seen[0]["params"] == {"path": path}
-    assert seen[0]["scope"]["allowed_roots"] == [remote]
+    assert "allowed_roots" not in seen[0]["scope"]

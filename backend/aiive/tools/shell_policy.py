@@ -1,16 +1,11 @@
-"""Classify Shell effects and check explicit paths against task scope."""
+"""Classify Shell effects for policy and trust decisions."""
 from __future__ import annotations
 
 import ntpath
-import glob
-import os
 import posixpath
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import Path
-
-from aiive.control.scope import path_within
 
 SHELL_CAPABILITY_ID = "run_shell"
 SHELL_CAPABILITIES = frozenset({SHELL_CAPABILITY_ID, "desktop_exec"})
@@ -25,7 +20,7 @@ READ_ONLY_COMMANDS: frozenset[str] = frozenset({
     "git",
 })
 
-# 会访问网络的命令：除审批外还要求任务 allow_network。
+# 会访问网络的命令：仅用于信任审批分类，不再作为任务级网络白名单。
 NETWORK_COMMANDS: frozenset[str] = frozenset({
     "curl", "wget", "nc", "netcat", "ncat", "ssh", "scp", "sftp", "rsync",
     "ping", "dig", "nslookup", "host", "telnet", "ftp",
@@ -390,122 +385,4 @@ def _operands(exe: str, args: list[str], *, windows_shell: bool) -> tuple[list[s
     return paths, opaque, expressions
 
 
-_MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?$")
 _CMD_FILE_SWITCHES = re.compile(r"/(?:-?y|[abdefpqsvw]|a:[-a-z]+|a[dh]|o:[-a-z]+)$", re.IGNORECASE)
-
-
-def _windows_from_msys(token: str) -> str:
-    """Windows 上把 Git Bash 的 /c/foo 还原成 C:/foo，避免把作用域内的路径判成越界。"""
-    if os.name != "nt":
-        return token
-    match = _MSYS_DRIVE.match(token)
-    if not match:
-        return token
-    rest = (match.group(2) or "").lstrip("/")
-    return f"{match.group(1).upper()}:/{rest}"
-
-
-def scoped_shell_cwd(workspace: str, cwd: str, allowed_roots: tuple[str, ...]) -> str:
-    target = (Path(workspace) / cwd).resolve()
-    if not any(target.is_relative_to(Path(root).resolve()) for root in (workspace, *allowed_roots)):
-        raise ValueError("path_outside_task_workspace")
-    return str(target)
-
-
-def shell_path_violations(
-    command: str, *, cwd: str, allowed_roots: tuple[str, ...] | list[str] | None,
-    remote: bool = False,
-    excluded_root: str = "", workspace_exception: str = "",
-    observed_paths: list[str] | None = None,
-) -> tuple[list[str], bool]:
-    """Check explicit arguments, including relative paths and redirect targets."""
-    windows_shell = remote and bool(ntpath.splitdrive(cwd)[0])
-    verdict = classify_shell_command(command, windows_shell=windows_shell)
-    parts, dynamic = _commands(command.strip(), windows_shell=windows_shell, allow_read_globs=verdict.read_only)
-
-    def excluded(path: str) -> bool:
-        if not excluded_root or (workspace_exception and path_within(path, workspace_exception)):
-            return False
-        return path_within(path, excluded_root) or path_within(excluded_root, path)
-
-    violations: list[str] = [cwd] if workspace_exception and excluded(cwd) else []
-    path_module = ntpath if windows_shell else posixpath
-    for part in parts:
-        paths: list[str] = []
-        executable = ""
-        if part.words:
-            command_word = part.words[0]
-            executable = posixpath.basename(command_word.replace("\\", "/")).casefold()
-            if executable != command_word.casefold():
-                paths.append(command_word)
-            operands, opaque, _ = _operands(executable, part.words[1:], windows_shell=windows_shell)
-            paths.extend(operands)
-            if verdict.project_command and executable in {"pytest", "python", "python3", "python.exe"}:
-                operands = [arg.split("::", 1)[0] for arg in (
-                    part.words[3:] if executable != "pytest" else part.words[1:]
-                ) if not arg.startswith("-")]
-                opaque = False
-            dynamic |= opaque and not verdict.project_command
-        cd_target = ""
-        for token in paths:
-            if token == "-" or token == "/dev/null" and not windows_shell:
-                continue
-            if verdict.read_only and any(character in token for character in "*?["):
-                parent, pattern = posixpath.split(token)
-                if remote or glob.has_magic(parent) or "**" in pattern:
-                    dynamic = True
-                    continue
-                candidates = glob.iglob(token, root_dir=cwd, include_hidden=True)
-                from itertools import islice
-                matches = list(islice(candidates, 1001))
-                if len(matches) > 1000:
-                    dynamic = True
-                for match in matches[:1000]:
-                    path = str((Path(cwd) / match).resolve())
-                    if observed_paths is not None:
-                        observed_paths.append(path)
-                    if excluded(path) or allowed_roots is not None and not any(path_within(path, root) for root in allowed_roots):
-                        violations.append(match)
-                # Check the fixed parent even when the pattern has no matches.
-                token = parent or "."
-            resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
-            dynamic |= is_dynamic
-            if resolved and observed_paths is not None:
-                observed_paths.append(resolved)
-            if resolved and (excluded(resolved) or allowed_roots is not None and not any(
-                path_within(resolved, root) for root in allowed_roots
-            )):
-                violations.append(token)
-            if executable == "cd":
-                cd_target = resolved
-        for op, token in part.redirects:
-            if op not in _REDIRECTIONS or (op in {"<&", ">&"} and (token.isdecimal() or token == "-")):
-                continue
-            if (token == "/dev/null" and not windows_shell
-                    or token.casefold() == "nul" and (windows_shell or not remote and os.name == "nt")):
-                continue
-            resolved, is_dynamic = _resolve_path(token, cwd, path_module, remote=remote)
-            dynamic |= is_dynamic
-            if resolved and observed_paths is not None:
-                observed_paths.append(resolved)
-            if resolved and (excluded(resolved) or allowed_roots is not None and not any(
-                path_within(resolved, root) for root in allowed_roots
-            )):
-                violations.append(token)
-        if executable == "cd":
-            if cd_target and part.separator in {"&&", ";", "\n"}:
-                cwd = cd_target
-            dynamic |= part.separator != "&&" or not cd_target
-    return list(dict.fromkeys(violations)), dynamic
-
-
-def _resolve_path(token: str, cwd: str, path_module: object, *, remote: bool) -> tuple[str, bool]:
-    if re.search(r"[$`]", token) or token.startswith("~"):
-        return "", True
-    if remote:
-        paths = ntpath if path_module is ntpath else posixpath
-        return paths.normpath(paths.join(cwd, token)), False
-    try:
-        return str((Path(cwd) / _windows_from_msys(token)).resolve()), False
-    except (OSError, RuntimeError):
-        return "", True

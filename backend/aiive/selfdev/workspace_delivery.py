@@ -22,7 +22,7 @@ def deliver_workspace(workspace: Path, *, task_id: str, run_id: str, files: list
     if error := isolation_error(str(workspace), network=allow_network):
         return {"ok": False, "error_type": "execution_resource_missing", "error": error}
     metadata = read_metadata(workspace)
-    if task_has_live_sessions(task_id, workspace_id=metadata.get("workspace_id") or "backend"):
+    if task_has_live_sessions(task_id):
         return {"ok": False, "error": "wait_for_workspace_shell_sessions"}
     return stage_snapshot(workspace, task_id=task_id, run_id=run_id, metadata=metadata, files=files,
                           isolated_network=allow_network)

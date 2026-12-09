@@ -1855,7 +1855,6 @@ class AgentAction(Base):
         String(36), ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True
     )
     sequence: Mapped[int] = mapped_column(nullable=False)
-    workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     capability_id: Mapped[str] = mapped_column(String(128), nullable=False)
     target_node_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("desktop_nodes.id", ondelete="SET NULL"), nullable=True

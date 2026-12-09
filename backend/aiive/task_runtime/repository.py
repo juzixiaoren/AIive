@@ -207,11 +207,9 @@ class TaskRepository:
                     or not references_visible(self.db, {"turn_record": [source_turn_record_id]})):
                 raise ValueError("task_source_unavailable")
         from aiive.task_runtime.router import normalize_task_brief
-        from aiive.task_runtime.workspace import WorkspaceManager
         from aiive.runtime.attachment_access import validate_task_attachments
 
         brief = normalize_task_brief(goal, task_brief)
-        target_node_id = WorkspaceManager(self.db).validate_requests(brief, thread_id, target_node_id)
         authorized_attachments = validate_task_attachments(self.db, thread_id, brief.initial_input)
         if brief.skill_ids:
             from aiive.skills.catalog import SkillService
@@ -221,13 +219,8 @@ class TaskRepository:
             if any(item is None for item in selected):
                 raise ValueError("skill_not_found")
             brief.skill_ids = list(dict.fromkeys(item.skill_id for item in selected if item is not None))
-        if brief.scope.read_only and any(brief.initial_input.get(key) for key in
-                                         ("publish_pr_requested", "promote_requested", "rollback_requested")):
-            raise ValueError("release_conflicts_with_read_only_scope")
         if brief.initial_input.get("publish_pr_requested") and brief.initial_input.get("promote_requested"):
             raise ValueError("publish_pr_requires_merge_before_promotion")
-        if brief.initial_input.get("publish_pr_requested") and not brief.scope.allow_network and not brief.scope.resolve_network:
-            raise ValueError("publish_pr_conflicts_with_offline_scope")
 
         task = AgentTask(
             id=task_id,
@@ -632,7 +625,6 @@ class TaskRepository:
         preconditions: dict[str, Any] | None = None,
         effects: dict[str, Any] | None = None,
         target_node_id: str | None = None,
-        workspace_id: str | None = None,
         summary: str = "",
         tool_call_id: str | None = None,
     ) -> AgentAction:
@@ -651,7 +643,6 @@ class TaskRepository:
             tool_call_id=(tool_call_id or None),
             capability_id=capability_id,
             target_node_id=target_node_id,
-            workspace_id=workspace_id,
             arguments=arguments,
             arguments_hash=sha256_json(arguments),
             descriptor_hash=descriptor_hash,
@@ -774,12 +765,9 @@ class TaskRepository:
             ApprovalRequest.decided_at: utcnow(),
             ApprovalRequest.completed_at: utcnow(),
         }, synchronize_session=False)
-        from aiive.task_runtime.workspace import backend_workspaces
+        from aiive.tools.shell_sessions import cancel_task_sessions
 
-        if backend_workspaces(task):
-            from aiive.tools.shell_sessions import cancel_task_sessions
-
-            cancel_task_sessions(task.id)
+        cancel_task_sessions(task.id)
         self._settle_cancelled_run(task, reason=reason)
         for (child_id,) in self.db.query(AgentTask.id).filter(
             AgentTask.parent_task_id == task.id, AgentTask.status.notin_(TERMINAL_TASK_STATES),
@@ -937,7 +925,7 @@ class TaskRepository:
             {
                 "id": action.id, "sequence": action.sequence,
                 "run_id": action.run_id, "execution_run_id": action.execution_run_id,
-                "capability_id": action.capability_id, "status": action.status, "workspace_id": action.workspace_id,
+                "capability_id": action.capability_id, "status": action.status,
                 "risk_level": action.risk_level, "requires_approval": action.requires_approval,
                 "arguments": action.arguments, "result_summary": action.result_summary,
                 "evidence_refs": action.evidence_refs or [], "error": action.error_message,

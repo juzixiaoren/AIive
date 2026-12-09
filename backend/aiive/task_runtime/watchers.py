@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from aiive.control.scope import path_within
+from aiive.control.scope import TaskScope
 from aiive.core.message_time import as_utc
-from aiive.task_runtime.workspace import effective_scope
 from aiive.db.models import AgentAction, AgentTask, AgentTaskWatch, DesktopNode, ThreadDesktopBinding
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import TaskStatus
@@ -83,23 +82,18 @@ class WatcherService:
     @staticmethod
     def _file_config(task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
         value = str(config.get("path") or "")
-        desktop = effective_scope(task, desktop=True)
+        desktop = TaskScope.from_brief(task.task_brief or {})
         capable = desktop.allows_capability("desktop_fs_stat")
-        in_desktop = bool(task.target_node_id and any(path_within(value, root) for root in desktop.allowed_roots))
+        in_desktop = bool(task.target_node_id and config.get("location") == "desktop")
         location = config.get("location")
         if location == "desktop" or (location is None and in_desktop):
-            if not in_desktop or not capable or config.get("node_id", task.target_node_id) != task.target_node_id:
-                raise ValueError("desktop_watch_path_outside_task_scope")
+            if not capable or config.get("node_id", task.target_node_id) != task.target_node_id:
+                raise ValueError("desktop_watch_node_changed")
             return {**config, "location": "desktop", "node_id": task.target_node_id}
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("watch_path_requires_absolute_backend_path")
-        path = path.resolve()
-        for root in map(Path, effective_scope(task).allowed_roots):
-            root = root.expanduser()
-            if root.is_absolute() and path.is_relative_to(root.resolve()):
-                return {**config, "location": "backend", "path": str(path)}
-        raise ValueError("watch_path_outside_task_scope")
+        return {**config, "location": "backend", "path": str(path.resolve())}
 
     def _desktop_snapshot(self, task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
         import uuid
@@ -125,7 +119,7 @@ class WatcherService:
                 node_id=node_id, task_id=task.id, run_id=task.current_run_id or task.id,
                 action_id=identity, idempotency_key=identity, arguments_hash=sha256_json(params),
                 capability_id="desktop_fs_stat", params=params, preconditions={},
-                scope=effective_scope(task, desktop=True).as_envelope(), fencing_token=identity, timeout_seconds=8,
+                scope=TaskScope.from_brief(task.task_brief or {}).as_envelope(), fencing_token=identity, timeout_seconds=8,
             )
         except DesktopDispatchError:
             return {"unavailable": True}

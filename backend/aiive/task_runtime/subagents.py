@@ -43,21 +43,16 @@ def spawn_subagent(
                 raise ValueError("subagent_context_file_unavailable")
 
     brief = TaskBrief.model_validate(parent.task_brief)
-    brief.scope.read_only |= read_only
     brief.scope.allow_secrets = False
-    brief.scope.approve_outside_workspace = False
     # Child tools may use server-managed resources granted to the parent, but
     # the parent's injected environment may contain user-scoped credentials.
     brief.scope.env = {}
-    if brief.scope.read_only:
-        for workspace in brief.workspace_requests:
-            workspace.access = "read_only"
+    child_goal = goal if not read_only else f"{goal}\n\n只读调查要求：不要修改任何文件。"
     child = repo.create_task(
-        thread_id=parent.thread_id, goal=goal, parent_task=parent, delegation_id=delegation_id,
+        thread_id=parent.thread_id, goal=child_goal, parent_task=parent, delegation_id=delegation_id,
         target_node_id=parent.target_node_id, priority=parent.priority,
         task_brief={
             "scope": brief.scope.model_dump(mode="json"),
-            "workspace_requests": [item.model_dump(mode="json") for item in brief.workspace_requests],
             "constraints": brief.constraints,
             "handoff_context": HandoffContext(references=context_refs).model_dump(mode="json"),
             "initial_input": {"expected_result": expected_result,

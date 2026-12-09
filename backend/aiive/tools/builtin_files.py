@@ -9,24 +9,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 import os
+import shutil
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TextIO
-
-
-def _task_roots(execution: ToolExecutionContext | None) -> list[str] | None:
-    if execution is None or execution.channel != "task_action":
-        return None
-    scope = (execution.authorization or {}).get("scope") or {}
-    return [os.path.normcase(os.path.realpath(root)) for root in scope.get("allowed_roots", [])]
-
-
-def _unrestricted(execution: ToolExecutionContext | None, path: str) -> bool:
-    from aiive.control.scope import blocked_local_path
-
-    return bool(execution and execution.channel == "task_action"
-                and ((execution.authorization or {}).get("scope") or {}).get("unrestricted_local")
-                and not blocked_local_path(Path(path)))
 
 
 class SafeDeleteTool(BaseTool):
@@ -35,38 +22,53 @@ class SafeDeleteTool(BaseTool):
         self, path: str, scope_id: str = "test_artifacts", mode: str = "trash",
         _execution: ToolExecutionContext | None = None,
     ):
-        """安全删除文件，仅允许删除已注册 scope 内的文件。
+        """删除文件。Worker 直接删除进程有权限删除的文件，无任务级目录白名单。
+
+        删除采用 trash/quarantine 同目录子文件夹的可恢复方式；文件系统与
+        操作系统用户权限是唯一边界，AIive 不再按 allowed_roots 或 scope 拦截。
 
         参数:
             path: 要删除的文件路径
-            scope_id: 范围标识符，默认 "test_artifacts"
+            scope_id: 保留参数，不影响 Worker 删除（其他入口仍走安全删除注册表）
             mode: 删除模式（trash / quarantine）
 
         返回:
-            包含 allowed、reason、resolved_path、changed 的字典；changed 仅在实际删除移动成功时为 true。
+            包含 ok、allowed、reason、resolved_path、changed 的字典。
         """
-        from aiive.tools.safe_delete import SafeDeleteScopeRegistry, safe_delete as do_safe_delete
-        roots = _task_roots(_execution)
-        registry = None
-        if roots is not None:
-            root = next((root for root in roots if _within_roots(os.path.realpath(path), [root])), None)
-            if root is None and _unrestricted(_execution, path):
-                root = str(Path(path).resolve().parent)
-            if root is None:
-                return {"ok": False, "allowed": False, "error_type": "access_denied", "reason": "path_outside_task_scope"}
-            registry = SafeDeleteScopeRegistry()
-            scope_id = "task_workspace"
-            registry.register(scope_id, Path(root))
-        decision = do_safe_delete(path, scope_id, mode, registry=registry)
-        # 关键：必须带 ok 键。operation_executor 依赖 ok/allowed 判定失败，
-        # 否则删除被拒绝时会被记成 committed 成功（审计假成功）。
-        return {
-            "ok": decision.allowed,
-            "allowed": decision.allowed,
-            "reason": decision.reason,
-            "resolved_path": decision.resolved_path,
-            "changed": decision.allowed,
-        }
+        # 非 Worker 入口保留原有安全删除语义，避免改变其他业务通道行为。
+        if _execution is None or _execution.channel != "task_action":
+            from aiive.tools.safe_delete import safe_delete as do_safe_delete
+
+            decision = do_safe_delete(path, scope_id, mode)
+            return {
+                "ok": decision.allowed,
+                "allowed": decision.allowed,
+                "reason": decision.reason,
+                "resolved_path": decision.resolved_path,
+                "changed": decision.allowed,
+            }
+
+        if mode not in {"trash", "quarantine"}:
+            return {"ok": False, "allowed": False, "error_type": "invalid_mode", "reason": f"Unsupported mode: {mode}"}
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"ok": False, "allowed": False, "error_type": "invalid_path", "reason": str(error)}
+        if not resolved.exists():
+            return {"ok": False, "allowed": False, "error_type": "not_found",
+                    "reason": "Path does not exist", "resolved_path": str(resolved)}
+        try:
+            destination_dir = resolved.parent / f".{mode}"
+            destination_dir.mkdir(exist_ok=True)
+            destination = destination_dir / resolved.name
+            if destination.exists():
+                destination = destination_dir / f"{resolved.name}.{int(time.time())}"
+            shutil.move(str(resolved), str(destination))
+        except OSError as error:
+            return {"ok": False, "allowed": False, "error_type": "delete_failed",
+                    "reason": str(error), "resolved_path": str(resolved)}
+        return {"ok": True, "allowed": True, "reason": f"Deleted with mode={mode}",
+                "resolved_path": str(resolved), "changed": True}
 
 
 # 单页回填的默认字符预算与硬上限；分页必须同时受二者约束。
@@ -75,29 +77,6 @@ FILE_PAGE_CHAR_LIMIT = 8000
 # 流式读取的块大小与单行硬上限：超长行按上限切成续行，内存有界且内容不丢。
 FILE_CHUNK_CHARS = 64 * 1024
 FILE_MAX_LINE_CHARS = 1_000_000
-
-
-def _allowed_roots() -> list[str]:
-    """允许读取的根目录：~/Documents 与工具输出落盘目录。"""
-    roots = [os.path.realpath(os.path.expanduser("~/Documents"))]
-    try:
-        from aiive.runtime.tool_output_store import tool_output_root
-
-        roots.append(str(tool_output_root()))
-    except Exception:  # 配置异常时不扩大授权
-        logger.warning("解析工具输出目录失败，仅允许 ~/Documents")
-    return [os.path.normcase(os.path.realpath(item)) for item in roots]
-
-
-def _within_roots(real_path: str, roots: list[str]) -> bool:
-    real_nc = os.path.normcase(real_path)
-    for root in roots:
-        try:
-            if os.path.commonpath([real_nc, root]) == root:
-                return True
-        except ValueError:
-            continue
-    return False
 
 
 def _iter_lines(handle: TextIO) -> Iterator[str]:
@@ -133,7 +112,8 @@ class ReadTextFileTool(BaseTool):
     ):
         """分页读取文本文件，单页回填受字符预算约束。
 
-        只允许读取 ~/Documents 与工具输出落盘目录内的文件，拒绝其他路径。
+        直接读取进程可访问的真实路径；AIive 不设应用层目录白名单，
+        文件系统与操作系统用户权限是唯一边界。
         文件按行流式扫描：内存只保留当前页，不整文件载入，因此超大文件也能
         通过 next_offset 持续翻页直到读完。
 
@@ -149,9 +129,6 @@ class ReadTextFileTool(BaseTool):
             line_range / content / next_offset / next_char_offset / has_more / hint
         """
         real_path = os.path.realpath(path)
-        roots = _task_roots(_execution)
-        if not _within_roots(real_path, _allowed_roots() if roots is None else roots) and not _unrestricted(_execution, real_path):
-            return {"ok": False, "error": "Access denied", "error_type": "access_denied", "path": path}
         if not os.path.isfile(real_path):
             return {"ok": False, "error": "File not found", "error_type": "not_found", "path": path}
 

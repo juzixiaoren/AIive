@@ -41,39 +41,30 @@ class DelegateTaskTool(BaseTool):
         title: str = "",
         acceptance_criteria: list[str] | None = None,
         constraints: list[str] | None = None,
-        allowed_roots: list[str] | None = None,
         allowed_capabilities: list[str] | None = None,
         required_capabilities: list[str] | None = None,
-        allowed_hosts: list[str] | None = None,
-        allow_network: bool | None = None,
         allow_secrets: bool = False,
         env: dict[str, str | None] | None = None,
         target_node_id: str = "",
         attachment_ids: list[str] | None = None,
         skill_ids: list[str] | None = None,
-        workspace_requests: list[dict[str, Any]] | None = None,
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
         *, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
-        read_only: bool = False, capability_gap_task_id: str = "",
+        capability_gap_task_id: str = "",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
         raw_brief: dict[str, Any] = {
             "acceptance_criteria": acceptance_criteria or [],
             "constraints": constraints or [],
             "required_capabilities": required_capabilities or [],
-            "workspace_requests": workspace_requests or [],
             "skill_ids": list(dict.fromkeys([*([skill_id] if skill_id else []), *(skill_ids or [])])),
             "handoff_context": handoff_context or {},
             "verification_contract": verification_contract or {},
             "scope": {
-                **({"allowed_roots": allowed_roots} if allowed_roots is not None else {}),
                 **({"allowed_capabilities": allowed_capabilities} if allowed_capabilities is not None else {}),
-                **({"allowed_hosts": allowed_hosts} if allowed_hosts is not None else {}),
-                **({"allow_network": allow_network} if allow_network is not None else {}),
                 "allow_secrets": allow_secrets,
-                "read_only": read_only,
                 "env": env or {},
             },
             "initial_input": {
@@ -86,23 +77,7 @@ class DelegateTaskTool(BaseTool):
         }
         db = SessionLocal()
         try:
-            from aiive.db.models import Event, TurnRecord
             from aiive.task_runtime.capability_gap import prepare_gap_repair, link_gap_sources
-            from aiive.task_runtime.workspace import selected_workspace_brief
-
-            if allowed_roots is None and not workspace_requests and not target_node_id:
-                turn = db.get(TurnRecord, run_ctx.turn_record_id) if run_ctx.turn_record_id else None
-                origin = db.get(Event, turn.request_event_id) if (
-                    turn and turn.source == "user" and turn.thread_id == run_ctx.thread_id and turn.request_event_id
-                ) else None
-                selected = (origin.payload or {}).get("workspace_path") if origin else None
-                if isinstance(selected, str):
-                    request = selected_workspace_brief(selected, read_only=read_only)
-                    raw_brief["workspace_requests"] = [request]
-                    raw_brief["scope"]["allowed_roots"] = [request["root"]]
-                    raw_brief["scope"]["approve_outside_workspace"] = True
-                elif not capability_gap_task_id:
-                    raw_brief["scope"]["unrestricted_local"] = True
 
             repair_id = None
             parent = None

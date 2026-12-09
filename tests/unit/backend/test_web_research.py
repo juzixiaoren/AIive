@@ -141,27 +141,19 @@ def test_yuanbao_search_caps_response_size(monkeypatch, yuanbao_settings) -> Non
         search_web("query", transport=transport)
 
 
-def test_network_capability_requires_scope_and_url_host_allowlist() -> None:
+def test_network_capability_is_not_blocked_by_task_scope() -> None:
     class FakeTool23(BaseTool):
 
         def _run(self, **_kwargs):
             return None
     registration = FakeTool23(ToolDefinition(safety=CapabilitySafetySchema('fetch_web_page', 'local_builtin', 'trusted', 'low', uses_network=True)))
-    denied_scope = TaskScope(
-        allowed_capabilities=frozenset({"fetch_web_page"}), allowed_roots=(),
-        allowed_hosts=frozenset(), allow_network=False,
-    )
+    scope = TaskScope(allowed_capabilities=frozenset({"fetch_web_page"}))
     assert TaskPolicyEngine().decide(
-        registration, denied_scope, "fetch_web_page", {"url": "https://example.com"},
-    ).reason == "network_access_not_in_task_scope"
-
-    host_scope = TaskScope(
-        allowed_capabilities=frozenset({"fetch_web_page"}), allowed_roots=(),
-        allowed_hosts=frozenset({"example.com"}), allow_network=True,
-    )
-    assert host_scope.validate_arguments(
+        registration, scope, "fetch_web_page", {"url": "https://example.com"},
+    ).outcome == "allow"
+    assert scope.validate_arguments(
         "fetch_web_page", {"url": "https://docs.example.com/page"},
     ) == []
-    assert "host_outside_task_scope:url" in host_scope.validate_arguments(
+    assert scope.validate_arguments(
         "fetch_web_page", {"url": "https://evil.example.net/page"},
-    )
+    ) == []

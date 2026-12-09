@@ -7,23 +7,16 @@ from pathlib import Path
 from typing import override, Any
 
 
-def _reader(ctx: RunContext | None, workspace: str):
+def _reader(workspace: str):
     from aiive.selfdev.project_reader import ProjectReader
-    from aiive.tools.workspace_files import workspace_path
 
-    if ctx and ctx.task_id:
-        if ctx.task_workspace:
-            return ProjectReader(workspace_path(ctx, workspace or "."))
-        if not ctx.canonical_source_root or workspace:
-            raise ValueError("task_workspace_required")
-        return ProjectReader(Path(ctx.canonical_source_root))
     return ProjectReader(Path(workspace) if workspace else None)
 
 
 class CreateSelfdevPlanTool(BaseTool):
     @override
     def _run(self, goal: str = "", files: list[str] | None = None, workspace: str = "", ctx: Any = None):
-        reader = _reader(ctx, workspace)
+        reader = _reader(workspace)
         context = reader.collect_context(goal, explicit_files=files)
         if ctx and ctx.task_id:
             return {"goal": goal, "workspace": str(reader.repo_root), "context": context.to_dict()}
@@ -52,10 +45,7 @@ class ApplyPatchToInactiveSlotTool(BaseTool):
 
         frozen = operations or []
         if ctx and ctx.task_id:
-            from aiive.tools.workspace_files import workspace_path, write_workspace_file
-
-            if not ctx.task_workspace:
-                return {"ok": False, "error": "task_workspace_required"}
+            from aiive.tools.workspace_files import resolve_path, write_file
 
             applied = []
             for operation in frozen:
@@ -64,14 +54,13 @@ class ApplyPatchToInactiveSlotTool(BaseTool):
                 if operation.get("not_allowed_yet"):
                     continue
                 if action == "delete_file":
-                    workspace_path(ctx, relative).unlink()
+                    resolve_path(relative).unlink()
                 elif action in {"add_file", "modify_file"}:
-                    write_workspace_file(relative, operation["content"], ctx=ctx)
+                    write_file(relative, operation["content"])
                 else:
                     return {"ok": False, "error": "unsupported_file_operation", "operations_applied": applied}
                 applied.append(relative)
-            return {"operations_applied": applied, "changed": bool(applied),
-                    "workspace": ctx.task_workspace}
+            return {"operations_applied": applied, "changed": bool(applied)}
         executor = PatchExecutor()
         # 与自主修复闭环共用同一把候选代码互斥锁与候选状态标记。
         result = apply_candidate_patch(executor, frozen)
@@ -118,27 +107,27 @@ class RunSelfdevRepairTool(BaseTool):
         goal: str = "", max_rounds: int = 3, promote: bool = False,
         files: list[str] | None = None, workspace: str = "", ctx: Any = None,
     ):
-        """For a Worker, validate and stage the workspace. Legacy callers retain the planner."""
+        """Worker 直接在真实源码目录运行定向测试；不再依赖候选工作区交付。"""
         if ctx and ctx.task_id:
-            from aiive.selfdev.workspace_delivery import deliver_workspace
-            from aiive.tools.workspace_files import workspace_path
+            from aiive.project_paths import source_root
+            from aiive.selfdev.targeted_test_runner import TargetedTestRunner
+            from aiive.tools.workspace_files import resolve_path
 
-            root = workspace_path(ctx, workspace or ".")
-            if root != workspace_path(ctx):
-                return {"ok": False, "error": "workspace_must_be_task_root"}
-            from aiive.tools.shell_sessions import cancel_task_sessions
-
-            # Clear sessions left by older Workers before staging a candidate.
-            if cancel_task_sessions(ctx.task_id):
-                return {"ok": False, "error": "legacy_shell_sessions_cancelling"}
-            result = deliver_workspace(root, task_id=ctx.task_id, run_id=ctx.action_id, files=files,
-                                       allow_network=ctx.workspace_validation_network)
-            if result.get("ok") and promote:
+            root = resolve_path(workspace) if workspace else source_root()
+            report = TargetedTestRunner(repo_root=root).run_for_changed_files(list(files or []))
+            tests_ok = bool(report.get("ok") is True)
+            result = {
+                "ok": tests_ok,
+                "changed_files": list(files or []),
+                "targeted_test_report": report,
+                "status": "tests_passed" if tests_ok else "tests_failed",
+            }
+            if result["ok"] and promote:
                 result["promotion"] = _promote_slot(ctx.task_id)
                 result["ok"] = result["promotion"].get("ok", False)
             return result
         from aiive.selfdev.repair_loop import SelfDevRepairLoop
-        return SelfDevRepairLoop(max_rounds=max_rounds, reader=_reader(ctx, workspace)).run(
+        return SelfDevRepairLoop(max_rounds=max_rounds, reader=_reader(workspace)).run(
             goal, promote=promote, files=files, trace_id=ctx.trace_id if ctx else None,
             run_id=(ctx.action_id or None) if ctx else None,
         )
@@ -157,11 +146,6 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
         return {"ok": False, "error": "selfdev_task_required"}
     if not url or not secret:
         return {"ok": False, "error": "github_publisher_not_configured", "error_type": "execution_resource_missing"}
-    if payload is not None:
-        from aiive.task_runtime.workspace import verified_workspace_hash
-
-        if verified_workspace_hash(task_id) != payload["workspace_hash"]:
-            return {"ok": False, "error": "workspace_changed_since_validation"}
     try:
         response = httpx.request("POST" if payload else "GET", f"{url.rstrip('/')}/tasks/{task_id}/pr",
                                  headers={"Authorization": f"Bearer {secret}"}, json=payload, timeout=180)
@@ -178,8 +162,8 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
 
 class PublishTaskPrTool(BaseTool):
     @override
-    def _run(self, workspace_hash: str, expected_head: str | None = None, ctx: Any = None):
-        return _github_task_request(ctx, {"workspace_hash": workspace_hash, "expected_head": expected_head})
+    def _run(self, expected_head: str | None = None, workspace_hash: str = "", ctx: Any = None):
+        return _github_task_request(ctx, {"expected_head": expected_head})
 
 
 class TaskPrStatusTool(BaseTool):

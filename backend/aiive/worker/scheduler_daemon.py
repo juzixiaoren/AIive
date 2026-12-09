@@ -280,12 +280,6 @@ def _scan_reconcile(db: Session) -> None:
     reconcile_queued_tasks(db)
 
 
-def _scan_workspaces(db: Session) -> None:
-    from aiive.task_runtime.workspace import reap_workspaces
-
-    reap_workspaces(db)
-
-
 def _scan_approvals(db: Session) -> None:
     from aiive.control.approval_service import TaskApprovalService
 
@@ -312,7 +306,7 @@ def _agent_task_scanner_job() -> None:
     每个步骤使用独立事务：一处异常只回滚该步骤，不拖垮其余维护工作。
     """
     for name, step in (
-        ("recover", _scan_recover), ("reconcile", _scan_reconcile), ("workspaces", _scan_workspaces),
+        ("recover", _scan_recover), ("reconcile", _scan_reconcile),
         ("approvals", _scan_approvals), ("locks", _scan_locks), ("watchers", _scan_watchers),
     ):
         db = SessionLocal()

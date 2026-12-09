@@ -72,8 +72,12 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
         ))
     for text in (worker.content, protected.instructions):
         assert all(marker in text for marker in (
-            "project_resources", "status=ready", "protected_source=true", "isolation=git_worktree", "path",
+            "真实", "文件系统", "Shell", "Git",
         ))
+        assert all(retired not in text for retired in (
+            "task_request_workspace", "status=ready", "isolation=git_worktree", "候选工作区",
+        ))
+    assert "publish_task_pr" in protected.instructions
 
 
 def test_render_is_strict_and_preserves_json_braces_and_dollar_values(

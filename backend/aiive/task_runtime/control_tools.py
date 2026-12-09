@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
 from aiive.task_runtime.schemas import (
-    ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkerStopReason, WorkspaceRequest,
+    ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkerStopReason,
 )
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
@@ -76,13 +76,6 @@ class UpdateHandoffArgs(_Args):
     handoff_update: HandoffContext = Field(description="Worker 的工作笔记：决定、事实、用户约束、放弃的方案和先前尝试。")
 
 
-class RequestWorkspaceArgs(_Args):
-    workspace_request: WorkspaceRequest = Field(description="需要授权的工作区。")
-    replace_workspace_id: str | None = Field(
-        default=None, description="要替换的失败且未使用的后端工作区 ID。",
-    )
-
-
 class FindSourcesArgs(_Args):
     source_kind: Literal["message", "task"] = Field(default="message", description="查会话消息还是先前的任务。")
     query: str = Field(default="", description="关键词；省略时按偏移浏览。")
@@ -113,7 +106,7 @@ class GetSubagentArgs(_Args):
 CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_finish": ("finish", FinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
     "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
-    "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。文件监听作用于已解析的工作区。"),
+    "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。文件监听作用于指定的真实路径。"),
     "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并加载已授权的工具定义。定义变更时用 task_describe_capability 刷新。"),
     "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
     "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
@@ -121,7 +114,6 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_unload_skill": ("unload_skill", SkillArgs, "停止使用一个 Skill。"),
     "task_update_plan": ("update_plan", UpdatePlanArgs, "替换或清空工作计划。"),
     "task_update_handoff": ("update_handoff", UpdateHandoffArgs, "保存或替换 Worker 的工作笔记，引用可见的来源 ID。"),
-    "task_request_workspace": ("request_workspace", RequestWorkspaceArgs, "申请一个已授权的工作区。"),
     "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
     "task_read_history": ("read_history", ReadHistoryArgs, "分页读取任务自己的事件历史。"),
     "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),

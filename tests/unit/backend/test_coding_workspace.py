@@ -92,19 +92,17 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     db_session.flush()
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Fix probe and edit second file.",
-        task_brief={"scope": {"allowed_roots": [str(source)], "env": {"AIIVE_TEST_WORKSPACE": "active"}},
-                    "workspace_requests": [{"resource": "git_repository" if git else "directory", "root": str(source),
-                                            "isolation": "git_worktree" if git else "snapshot", "access": "read_write"}]},
+        task_brief={"scope": {"capability_policy": "unified", "env": {"AIIVE_TEST_WORKSPACE": "active"}}},
         enqueue=False,
     )
     steps = [
-        _call("run_shell", command="python -m pytest -q test_probe.py"),
-        _call("read_file", path="test_probe.py"),
-        _call("edit_file", path="test_probe.py", old_text="assert 1 == 2", new_text="assert 2 == 2"),
-        _call("edit_file", path="second.txt", old_text="before", new_text="after",
+        _call("run_shell", command="python -m pytest -q test_probe.py", cwd=str(source)),
+        _call("read_file", path=str(source / "test_probe.py")),
+        _call("edit_file", path=str(source / "test_probe.py"), old_text="assert 1 == 2", new_text="assert 2 == 2"),
+        _call("edit_file", path=str(source / "second.txt"), old_text="before", new_text="after",
               expected_sha256=hashlib.sha256(b"before\r\n").hexdigest()),
-        _call("apply_patch", patch="--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n"),
-        _call("run_shell", command="python -m pytest -q test_probe.py" + (" && git diff" if git else "")),
+        _call("apply_patch", patch="--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n", path=str(source)),
+        _call("run_shell", command="python -m pytest -q test_probe.py" + (" && git diff" if git else ""), cwd=str(source)),
         ("task_finish", {"summary": "Tests passed."}),
     ]
     worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps))
@@ -119,17 +117,12 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
     assert [row.status for row in actions] == ["failed", *["succeeded"] * 5], [
         (row.capability_id, row.status, row.error_message) for row in actions
     ]
-    workspace = Path(task.task_state["workspaces"]["backend"]["path"])
-    assert (workspace / "second.txt").read_bytes() == b"after\r\n"
-    assert not (workspace / ".env").exists()
-    assert (workspace / ".env.example").is_file()
-    assert (workspace / "backend/aiive/runtime/fixture.py").is_file()
-    assert not any((workspace / name).exists() for name in
-                   (".data", "slots", "runtime", "pgdata", "postgres", "qdrant", "object_store", "logs"))
+    assert (source / "second.txt").read_bytes() == b"after\r\n"
+    assert (source / ".env.example").is_file()
+    assert (source / "backend/aiive/runtime/fixture.py").is_file()
     assert _result(db_session, actions[3])["changed"]
-    assert (workspace / "third.txt").read_text(encoding="utf-8") == "created\n"
-    assert "assert 2 == 2" in (workspace / "test_probe.py").read_text(encoding="utf-8")
-    assert (source / "second.txt").read_bytes() == b"before\r\n"
+    assert (source / "third.txt").read_text(encoding="utf-8") == "created\n"
+    assert "assert 2 == 2" in (source / "test_probe.py").read_text(encoding="utf-8")
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
@@ -149,8 +142,7 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     db_session.flush()
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Read the probe",
-        task_brief={"scope": {"allowed_roots": [str(source)]},
-                    "workspace_requests": [{"resource": "directory", "root": str(source)}]},
+        task_brief={"scope": {"capability_policy": "unified"}},
         enqueue=False,
     )
     bad = {
@@ -182,7 +174,8 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
                     assert "工具" in str(feedback.content) and not isinstance(feedback, ToolMessage)
             return super().invoke(messages, **kwargs) if recovers else bad
 
-    model = CorrectingModel([_call("read_file", path="probe.txt"), ("task_finish", {"summary": "Read probe."})])
+    model = CorrectingModel([_call("read_file", path=str(source / "probe.txt")),
+                             ("task_finish", {"summary": "Read probe."})])
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
@@ -208,8 +201,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
     db_session.flush()
     task = TaskRepository(db_session).create_task(
         thread_id=thread.id, goal="Wait for shell output",
-        task_brief={"scope": {"allowed_roots": [str(source)]},
-                    "workspace_requests": [{"resource": "directory", "root": str(source), "access": "read_write"}]},
+        task_brief={"scope": {"capability_policy": "unified"}},
         enqueue=False,
     )
     command = "printf begin; sleep 2; printf end; printf err >&2; sleep 1; exit 7"
@@ -249,7 +241,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
                 args["cancel"] = True
             return AIMessage(content="", tool_calls=[{"name": name, "id": f"wait_{self.decisions}", "args": args}])
 
-    model = WaitingModel([_call("run_shell", command=command, background=True),
+    model = WaitingModel([_call("run_shell", command=command, cwd=str(source), background=True),
                           ("task_finish", {"summary": "Observed exit."})])
     before = time.monotonic()
     worker = TaskAgentExecutor(db_session, chat_model=model)

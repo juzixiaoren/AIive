@@ -102,15 +102,14 @@ def test_discovery_covers_tools_outside_restricted_scope(db_session) -> None:
     assert CapabilityBroker(db_session).describe_capability(task, "not_a_capability") is None
 
 
-def test_unified_policy_keeps_real_constraints() -> None:
+def test_unified_policy_allows_all_and_restricted_limits_capabilities() -> None:
     unified = TaskScope.from_brief({"scope": {"capability_policy": "unified"}})
     assert unified.allows_capability("safe_delete")
-    assert unified.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == [
-        "path_scope_missing:path"]
+    assert unified.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == []
     restricted = TaskScope.from_brief({"scope": {"allowed_capabilities": ["echo"]}})
     assert restricted.allows_capability("echo") and not restricted.allows_capability("safe_delete")
     assert restricted.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == [
-        "capability_not_in_task_scope:safe_delete", "path_scope_missing:path"]
+        "capability_not_in_task_scope:safe_delete"]
 
 
 def test_scope_normalization_restricts_only_explicit_grants() -> None:
@@ -357,7 +356,7 @@ def test_worker_loads_two_skills_and_repairs_finish_evidence(db_session):
     assert unrelated not in result["report"]["evidence_refs"]
     assert selected_skill_ids(db_session.get(type(task), task.id)) == ["web_research", "mcp_management"]
     context = json.dumps(ContextEngine(db_session).task_context(db_session.get(type(task), task.id)))
-    assert "allow_network" in context and "allow_secrets" in context
+    assert "allow_network" not in context and "allow_secrets" in context
 
 
 def test_handoff_reads_only_declared_same_thread_message(db_session):

@@ -99,7 +99,7 @@ def test_evidence_artifact_and_task_copies_block_before_object_reads(
     monkeypatch.setattr(module, "get_range", spy)
     assert (
         CapabilityBroker(db).prepare(task, "promote_slot", {}).decision.reason
-        == "protected_source_workspace_required"
+        == "promotion_not_requested"
     )
     assert TaskReadRepository(db).task_visible(task)  # E1 remains visible.
     for store, item in ((EvidenceStore, evidence), (ArtifactStore, artifact)):

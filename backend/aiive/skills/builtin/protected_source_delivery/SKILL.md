@@ -1,11 +1,7 @@
-# AIive 候选源码交付
+# AIive 源码开发与交付
 
-先查看 Task Context 的 project_resources、workspaces 和 desktop_workspaces，调查 AIive 源码入口、当前范围和已有工作区。从相同入口、注册表和适配器追踪原问题，并检查等价能力。
+用普通文件工具直接读写服务器真实文件系统上的源码目录（例如 `/app/backend/aiive`），用 Shell 在该目录运行 Git、pytest 和构建命令。相对路径以进程工作目录为基准，绝对路径直接使用；不需要工作区申请、候选目录或源码回执。
 
-没有工作区申请或选定桌面设备时，获授权且含 Git 元数据的规范项目可在符合条件的本地项目操作中自动选择候选。用只读工具访问已发现的规范源码绝对路径可尝试触发初始化，也可通过 task_request_workspace 申请隔离工作区。已有工作区申请时，以其回执为准。初始化失败时按回执检查授权、隔离方式和资源，尝试可行的替代方案。条件未变且明确被拒绝时停止重复申请。
+按需发现验证与交付工具。用 Shell 或测试工具验证改动，按真实测试结果修复后重试。MCP 的核验、启用和实际工具调用可在同一任务中进行，按需发现相应工具和 Skill。
 
-修改受保护源码前，在 Task Context 或申请结果中确认工作区回执为 status=ready、protected_source=true、isolation=git_worktree，且具有有效 path。用 `read_file`、`edit_file`、`write_file` 或 `apply_patch` 在该候选内读写。在支持隔离的部署上，用 Shell 在候选内运行 Git、测试和构建。按需发现验证与交付工具，用 `run_selfdev_repair` 对最新内容运行测试并同步非活跃候选槽。验证失败时根据测试证据修复后重试。
-
-使用原任务受阻步骤验收候选。涉及付款、发送或下单时使用预览或替身验证。MCP 的核验、启用和实际工具调用可在同一任务中进行，按需发现相应工具和 Skill。
-
-用户要求 PR 时，用本次通过验证的工作区 Hash 发布。更新同一个 PR 时提交此前的 expected_head。用 \`get_task_pr_status\` 查询当前 head 的 CI，需要时用时间 watch 等待。用户明确要求部署时，提交当次验证的候选，跟踪 Supervisor 回执，报告实际运行的版本。
+用户要求 PR 时，用 `publish_task_pr` 通过已配置的 GitHub App 能力发布并跟踪真实 CI 结果；更新同一个 PR 时带上此前的 expected_head。用户明确要求部署时，走现有的 Supervisor 交付流程，跟踪回执并报告实际运行的版本。远端认证或交付失败时如实报告，不影响本地源码修改与测试。

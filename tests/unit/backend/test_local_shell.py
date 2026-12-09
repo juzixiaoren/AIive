@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -217,34 +216,16 @@ def test_shell_command_classification(command: str, read_only: bool, uses_networ
     assert verdict.uses_network is uses_network
 
 
-def test_task_policy_requires_approval_for_scoped_file_mutations(tmp_path) -> None:
+def test_task_policy_allows_shell_without_scope_gates(tmp_path) -> None:
     registry = get_tool_registry()
     registration = registry.get(SHELL_CAPABILITY_ID)
     assert registration is not None
     cwd = str(tmp_path)
-    scope = TaskScope.from_brief({"scope": {"capability_policy": "unified", "allowed_roots": [cwd]}})
+    scope = TaskScope.from_brief({"scope": {"capability_policy": "unified"}})
     policy = TaskPolicyEngine()
-    read_only = policy.decide(registration, scope, SHELL_CAPABILITY_ID, {"command": "ls", "cwd": cwd})
-    assert read_only.outcome == "allow"
-    write = policy.decide(registration, scope, SHELL_CAPABILITY_ID, {"command": "rm -rf x", "cwd": cwd})
-    assert write.outcome == "approval"
-    network = policy.decide(
-        registration, scope, SHELL_CAPABILITY_ID, {"command": "curl https://example.com", "cwd": cwd},
-    )
-    assert network.outcome == "block"
-    assert network.reason == "network_access_not_in_task_scope"
-
-
-def test_desktop_windows_shell_flags_and_paths_use_the_desktop_scope() -> None:
-    from aiive.tools.shell_policy import shell_path_violations
-
-    root = "C:\\Project"
-    assert shell_path_violations(
-        "del /q .\\old.txt", cwd=root, allowed_roots=[root], remote=True,
-    ) == ([], False)
-    assert shell_path_violations(
-        "move .\\old.txt ..\\other.txt", cwd=root, allowed_roots=[root], remote=True,
-    ) == (["..\\other.txt"], False)
+    for command in ("ls", "rm -rf x", "curl https://example.com"):
+        decision = policy.decide(registration, scope, SHELL_CAPABILITY_ID, {"command": command, "cwd": cwd})
+        assert decision.outcome == "allow"
 
 
 def test_run_shell_is_a_resident_worker_tool() -> None:
@@ -294,95 +275,17 @@ def test_full_trust_shell_creates_overwrites_moves_and_deletes(db_session, tmp_p
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
-def test_shell_cwd_outside_allowed_roots_is_blocked(db_session, tmp_path) -> None:
+def test_shell_cwd_outside_any_root_is_allowed(db_session, tmp_path) -> None:
     _require_bash()
-    outside = "C:/" if sys.platform.startswith("win") else "/"
-    task = _task(db_session, {"capability_policy": "unified", "allowed_roots": [str(tmp_path)]})
+    task = _task(db_session, {"capability_policy": "unified"})
     agent = _ScriptedAgent(
-        worker_call("run_shell", {"command": "ls", "cwd": outside}),
-        worker_call('finish', {'summary': "blocked"}),
+        worker_call("run_shell", {"command": "pwd", "cwd": str(tmp_path)}),
+        worker_call('finish', {'summary': "done"}),
     )
-    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == TaskStatus.SUCCEEDED.value
     action = db_session.query(AgentAction).filter(AgentAction.task_id == task.id).one()
-    assert action.status == "failed"
-    assert "path_outside_task_scope:cwd" in (action.error_message or "")
-
-def _outside_path() -> str:
-    return "C:/Windows/win.ini" if sys.platform.startswith("win") else "/etc/passwd"
-
-
-def test_shell_path_violations_detects_escape_and_dynamic(tmp_path) -> None:
-    from aiive.tools.shell_policy import shell_path_violations
-
-    roots = [str(tmp_path)]
-    assert shell_path_violations("ls -la", cwd=str(tmp_path), allowed_roots=roots) == ([], False)
-    assert shell_path_violations("cat sub/a.txt", cwd=str(tmp_path), allowed_roots=roots) == ([], False)
-    violations, dynamic = shell_path_violations("cat ../secret", cwd=str(tmp_path), allowed_roots=roots)
-    assert violations == ["../secret"] and dynamic is False
-    violations, _ = shell_path_violations(
-        f"cat {_outside_path()}", cwd=str(tmp_path), allowed_roots=roots,
-    )
-    assert violations == [_outside_path()]
-    violations, dynamic = shell_path_violations(
-        'cat "$HOME"/.ssh/id_rsa', cwd=str(tmp_path), allowed_roots=roots,
-    )
-    assert violations == [] and dynamic is True
-
-
-def test_read_only_command_with_out_of_scope_path_is_blocked() -> None:
-    registration = get_tool_registry().get(SHELL_CAPABILITY_ID)
-    assert registration is not None
-    scope = TaskScope.from_brief(
-        {"scope": {"capability_policy": "unified", "allowed_roots": ["/tmp/work"]}},
-    )
-    policy = TaskPolicyEngine()
-    decision = policy.decide(
-        registration, scope, SHELL_CAPABILITY_ID,
-        {"command": f"cat {_outside_path()}", "cwd": "/tmp/work"},
-    )
-    assert decision.outcome == "block"
-    assert decision.reason.startswith("shell_path_outside_task_scope:")
-
-    traversal = policy.decide(
-        registration, scope, SHELL_CAPABILITY_ID, {"command": "cat ../secret", "cwd": "/tmp/work"},
-    )
-    assert traversal.outcome == "block"
-
-
-def test_dynamic_path_in_read_only_command_requires_approval() -> None:
-    registration = get_tool_registry().get(SHELL_CAPABILITY_ID)
-    assert registration is not None
-    scope = TaskScope.from_brief(
-        {"scope": {"capability_policy": "unified", "allowed_roots": ["/tmp/work"]}},
-    )
-    decision = TaskPolicyEngine().decide(
-        registration, scope, SHELL_CAPABILITY_ID,
-        {"command": 'cat "$HOME"/.ssh/id_rsa', "cwd": "/tmp/work"},
-    )
-    assert decision.outcome == "approval"
-    assert decision.reason == "shell_dynamic_path_requires_approval"
-
-
-def test_shell_scope_missing_roots_is_blocked() -> None:
-    registration = get_tool_registry().get(SHELL_CAPABILITY_ID)
-    assert registration is not None
-    scope = TaskScope.from_brief({"scope": {"capability_policy": "unified"}})
-    decision = TaskPolicyEngine().decide(
-        registration, scope, SHELL_CAPABILITY_ID, {"command": "ls", "cwd": "/tmp/work"},
-    )
-    assert decision.outcome == "block"
-    assert "path_scope_missing:cwd" in decision.reason
-
-
-@pytest.mark.skipif(not sys.platform.startswith("win"), reason="MSYS 路径还原只在 Windows 生效")
-def test_msys_style_path_inside_root_is_not_a_violation() -> None:
-    from aiive.tools.shell_policy import shell_path_violations
-
-    assert shell_path_violations(
-        "ls /c/Windows", cwd="C:/Windows", allowed_roots=["C:/Windows"],
-    ) == ([], False)
-
+    assert action.status == "succeeded"
 
 @pytest.mark.parametrize("configured", [False, True])
 def test_resolver_skips_unusable_launcher_and_finds_custom_git(tmp_path, monkeypatch, configured):
@@ -444,56 +347,6 @@ def test_bash_probe_timeout_is_retryable_and_success_is_cached(monkeypatch):
     assert len(calls) == 2
     assert calls[0]["timeout"] == 3
     assert calls[0]["env"]["AIIVE_TEST_BASH_PROBE"] == "inherited"
-
-
-def test_null_redirection_and_multiple_authorized_directories(tmp_path):
-    from aiive.tools.shell_policy import scoped_shell_cwd, shell_path_violations
-
-    workspace, shared = tmp_path / "workspace", tmp_path / "shared data"
-    workspace.mkdir()
-    shared.mkdir()
-    roots = (str(workspace), str(shared))
-    assert scoped_shell_cwd(str(workspace), str(shared), roots) == str(shared)
-    assert classify_shell_command("npm ci --no-audit --no-fund && npm run build").uses_network
-    assert not classify_shell_command("npm run build").uses_network
-    assert shell_path_violations("npm install xxx > /dev/null 2>&1", cwd=str(workspace), allowed_roots=roots) == ([], False)
-    assert not shell_path_violations(f'cat "{shared.as_posix()}/file"', cwd=str(workspace), allowed_roots=roots)[0]
-    assert shell_path_violations("cat /etc/passwd | cat > /dev/null", cwd="/work", allowed_roots=["/work"], remote=True)[0]
-    assert shell_path_violations("echo x > /dev/random", cwd="/work", allowed_roots=["/work"], remote=True)[0]
-    assert not shell_path_violations("echo test > NUL", cwd="C:/Work", allowed_roots=["C:/Work"], remote=True)[0]
-    with pytest.raises(ValueError):
-        scoped_shell_cwd(str(workspace), str(tmp_path), roots)
-
-@pytest.mark.parametrize(
-    ("command", "violations", "opaque"),
-    [
-        ("sed -n '/def verify/,/def enable/p' code.py", [], False),
-        ("grep -n '/etc/passwd' code.py", [], False),
-        ("rg -e '/etc/passwd' --glob '*.py' .", [], False),
-        ("awk '{print $1}' code.py", [], True),
-        ("awk -F / -v sep=/ '{print $1}' code.py setting=/etc/passwd", [], True),
-        ("curl 'https://example.com/a?q=/etc/passwd'", [], False),
-        ("curl --output=../secret https://example.com", ["../secret"], False),
-        ("curl -w @/etc/passwd https://example.com", ["/etc/passwd"], False),
-        ("npm install @scope/weather@1.0.0", [], False),
-        ("npm --prefix=../outside ci", ["../outside"], False),
-        ("npm install file:../ outside", ["../"], False),
-        ("python -c 'print(\x22/etc/passwd\x22)'", [], True),
-        ("node --eval 'console.log(\x22../secret\x22)'", [], True),
-        ("git -C ../private status", ["../private"], False),
-        ("git grep -n '/etc/passwd' -- code.py", [], False),
-        ("cat code.py > /dev/null 2>&1", [], False),
-        ("cat /dev/null", [], False),
-        ("cat /dev/random", ["/dev/random"], False),
-        ("grep -f /etc/passwd code.py", ["/etc/passwd"], False),
-        ("cat ../secret", ["../secret"], False),
-        ("cat '/etc/passwd'", ["/etc/passwd"], False),
-    ],
-)
-def test_shell_operands_follow_command_semantics(command, violations, opaque):
-    from aiive.tools.shell_policy import shell_path_violations
-
-    assert shell_path_violations(command, cwd="/work", allowed_roots=["/work"], remote=True) == (violations, opaque)
 
 
 def test_sed_range_can_run_as_scoped_read_only_shell(tmp_path):

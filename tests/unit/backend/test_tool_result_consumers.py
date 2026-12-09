@@ -31,15 +31,14 @@ def _langchain_tool(registry, capability_id: str):
 
 def test_langchain_tool_message_keeps_failure_and_business_fields(tmp_path) -> None:
     registry = get_tool_registry()
-    target = tmp_path / "outside.txt"
-    target.write_text("secret", encoding="utf-8")
+    target = tmp_path / "missing.txt"
     tool = _langchain_tool(registry, "read_text_file")
 
     content = tool.invoke({"path": str(target)})
     parsed = json.loads(content)
 
     assert parsed["ok"] is False
-    assert parsed["error_type"] == "access_denied"
+    assert parsed["error_type"] == "not_found"
     assert parsed["outcome_known"] is True
     # 业务字段仍然平铺在内容里，模型不需要理解新的嵌套结构。
     assert parsed["path"] == str(target)

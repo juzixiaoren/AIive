@@ -14,25 +14,17 @@ from abc import ABC
 from pathlib import Path
 from typing import Any, override
 
-from aiive.context.run_context import RunContext
 from aiive.tools.base import BaseTool, ToolError, ToolExecutionContext
 
 
-def workspace_path(ctx: RunContext | None, path: str = ".") -> Path:
-    from aiive.control.scope import blocked_local_path
-    from aiive.task_runtime.workspace import default_worker_directory
+def resolve_path(path: str = ".") -> Path:
+    """Resolve a real filesystem path.
 
-    if not ctx or not (ctx.task_workspace or ctx.unrestricted_local):
-        raise ValueError("task_workspace_required")
-    root = Path(ctx.task_workspace or default_worker_directory()).resolve()
-    target = (root / Path(path).expanduser()).resolve()
-    if blocked_local_path(target):
-        raise ValueError(f"protected_system_path:{target}")
-    if ctx.task_workspace and not target.is_relative_to(root):
-        raise ValueError(f"path_outside_task_workspace:{target}; root={root}")
-    if ctx.canonical_source_root and (root / ".git").is_file() and target == root / ".git":
-        raise ValueError("workspace_git_metadata_is_managed")
-    return target
+    Worker file tools operate directly on the server filesystem. OS-level
+    user and filesystem permissions are the only boundary; AIive applies no
+    application-layer root, workspace or protected-path checks here.
+    """
+    return Path(path).expanduser().resolve()
 
 
 def _codec(data: bytes, encoding: str | None) -> tuple[str, bytes]:
@@ -144,17 +136,17 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 class ReadFileTool(BaseTool):
     @override
-    def _run(self, path: str, ctx: RunContext | None = None, **ranges: Any) -> dict[str, Any]:
-        return read_page(workspace_path(ctx, path), **ranges)
+    def _run(self, path: str, **ranges: Any) -> dict[str, Any]:
+        return read_page(resolve_path(path), **ranges)
 
 
 class ListFilesTool(BaseTool):
     @override
     def _run(
         self, path: str = ".", pattern: str = "*", recursive: bool = False,
-        offset: int = 0, limit: int = 100, ctx: RunContext | None = None,
+        offset: int = 0, limit: int = 100,
     ) -> dict[str, Any]:
-        root = workspace_path(ctx, path)
+        root = resolve_path(path)
         rows = _entries(root, pattern, recursive=recursive)
         items = [{"path": str(item), "type": "directory" if item.is_dir() else "file"}
                  for item in rows]
@@ -165,11 +157,11 @@ class SearchFilesTool(BaseTool):
     @override
     def _run(
         self, query: str, path: str = ".", pattern: str = "*", case_sensitive: bool = False,
-        offset: int = 0, limit: int = 50, ctx: RunContext | None = None,
+        offset: int = 0, limit: int = 50,
     ) -> dict[str, Any]:
         from itertools import islice
 
-        root = workspace_path(ctx, path)
+        root = resolve_path(path)
         needle = query if case_sensitive else query.casefold()
 
         def matches():
@@ -189,21 +181,18 @@ class SearchFilesTool(BaseTool):
 
 
 def _entries(root: Path, pattern: str, *, recursive: bool):
-    from aiive.control.scope import blocked_local_path
-
     if not root.is_dir():
         raise ValueError(f"directory_required:{root}")
     remaining = 10_000
     for directory, subdirs, files in os.walk(root, followlinks=False):
         base = Path(directory)
-        subdirs[:] = sorted(name for name in subdirs if name != ".git" and not (base / name).is_symlink()
-                           and not blocked_local_path(base / name))
+        subdirs[:] = sorted(name for name in subdirs if name != ".git" and not (base / name).is_symlink())
         for name in sorted(subdirs + files):
             remaining -= 1
             if remaining < 0:
                 raise ValueError("search_scope_too_large: choose a narrower directory")
             target = base / name
-            if name != ".git" and not target.is_symlink() and not blocked_local_path(target) and (
+            if name != ".git" and not target.is_symlink() and (
                 fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(target.relative_to(root).as_posix(), pattern)
             ):
                 yield target
@@ -216,21 +205,21 @@ def _listing_page(root: Path, items: list[dict[str, Any]], offset: int, limit: i
             "next_offset": offset + limit if offset + limit < len(items) else None}
 
 
-class WorkspaceMutationTool(BaseTool, ABC):
+class FileMutationTool(BaseTool, ABC):
     @override
     def normalize_error(self, error: Exception, context: ToolExecutionContext) -> ToolError:
         if isinstance(error, (OSError, ValueError, LookupError)):
-            return ToolError("workspace_file_error", str(error), retry_hint="correct_arguments")
+            return ToolError("file_error", str(error), retry_hint="correct_arguments")
         return super().normalize_error(error, context)
 
 
-class EditFileTool(WorkspaceMutationTool):
+class EditFileTool(FileMutationTool):
     @override
     def _run(
         self, path: str, old_text: str, new_text: str, expected_sha256: str = "",
-        encoding: str | None = None, ctx: RunContext | None = None,
+        encoding: str | None = None,
     ) -> dict[str, Any]:
-        target = workspace_path(ctx, path)
+        target = resolve_path(path)
         for _ in range(3):
             original = target.read_bytes()
             observed = hashlib.sha256(original).hexdigest()
@@ -260,11 +249,11 @@ class EditFileTool(WorkspaceMutationTool):
         return {"ok": False, "error_type": "edit_conflict", "error": "File changed during edit. Read the current file and retry."}
 
 
-def write_workspace_file(
+def write_file(
     path: str, content: str, encoding: str | None = None,
-    expected_sha256: str = "", ctx: RunContext | None = None,
+    expected_sha256: str = "",
 ) -> dict[str, Any]:
-    target = workspace_path(ctx, path)
+    target = resolve_path(path)
     exists = target.exists()
     original = target.read_bytes() if exists else b""
     if expected_sha256 and hashlib.sha256(original).hexdigest() != expected_sha256:
@@ -277,21 +266,19 @@ def write_workspace_file(
     return {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "changed": changed}
 
 
-class WriteFileTool(WorkspaceMutationTool):
+class WriteFileTool(FileMutationTool):
     @override
     def _run(
         self, path: str, content: str, encoding: str | None = None,
-        expected_sha256: str = "", ctx: RunContext | None = None,
+        expected_sha256: str = "",
     ) -> dict[str, Any]:
-        return write_workspace_file(path, content, encoding, expected_sha256, ctx)
+        return write_file(path, content, encoding, expected_sha256)
 
 
-class ApplyPatchTool(WorkspaceMutationTool):
+class ApplyPatchTool(FileMutationTool):
     @override
-    def _run(self, patch: str, strip: int | None = None, ctx: RunContext | None = None, path: str = ".") -> dict[str, Any]:
-        from aiive.task_runtime.workspace import protected_path
-
-        cwd = workspace_path(ctx, path)
+    def _run(self, patch: str, strip: int | None = None, path: str = ".") -> dict[str, Any]:
+        cwd = resolve_path(path)
         if strip is None:
             strip = int(bool(re.search(r"^(?:diff --git a/|--- a/|\+\+\+ b/)", patch, re.M)))
         argv = ["git", "apply", f"-p{strip}", "--recount", "--whitespace=nowarn"]
@@ -307,9 +294,7 @@ class ApplyPatchTool(WorkspaceMutationTool):
             _, _, relative = entry.split("\t", 2)
             names = [relative] if relative else [next(files), next(files)]
             for name in names:
-                target = workspace_path(ctx, str(cwd / name))
-                if not target.is_relative_to(cwd) or protected_path(target) and not (ctx and ctx.canonical_source_root):
-                    raise ValueError(f"patch_target_outside_workspace:{target}")
+                target = (cwd / name).resolve()
                 targets.append(str(target))
         proc = subprocess.run(
             [*argv, "-"], input=diff, cwd=cwd, env=environment, capture_output=True, timeout=30,

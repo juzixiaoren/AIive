@@ -1,14 +1,16 @@
-"""Task capability/path/network/secret scope 的确定性校验。"""
+"""Task capability/secret scope 的确定性校验。
+
+Worker 的文件与网络访问由真实文件系统与服务器网络环境决定；
+TaskScope 只保留 capability 白名单与密钥授权语义。
+"""
 from __future__ import annotations
 
+import os
 import posixpath
 import re
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
-
 
 # Historical Alembic migration 4f638a2c19de only.
 PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path", "target_file"})
@@ -34,6 +36,7 @@ def _normalize_remote_path(value: str) -> str:
 
 
 def path_within(candidate: str, root: str) -> bool:
+    """Pure path utility retained for historical migrations and diagnostics; not used to gate Worker paths."""
     candidate_n = _normalize_remote_path(candidate)
     root_n = _normalize_remote_path(root)
     if not candidate_n or not root_n:
@@ -42,6 +45,7 @@ def path_within(candidate: str, root: str) -> bool:
 
 
 def blocked_local_path(path: Path) -> bool:
+    """Legacy system-path helper retained for non-Worker diagnostics; Worker tools do not call it."""
     from aiive.config import settings
 
     if os.name == "nt":
@@ -56,21 +60,12 @@ def blocked_local_path(path: Path) -> bool:
 
 @dataclass(frozen=True)
 class TaskScope:
-    allowed_capabilities: frozenset[str]
-    allowed_roots: tuple[str, ...]
-    allowed_hosts: frozenset[str]
-    allow_network: bool = False
+    allowed_capabilities: frozenset[str] = frozenset()
     allow_secrets: bool = False
     env: dict[str, str | None] = field(default_factory=dict)
-    # unified：不按任务类型/技能预置能力白名单，全部可用能力都可被发现和执行，
-    # 真实约束（路径根、域名、密钥、节点可用性、策略/审批）仍然生效。
+    # unified：不按任务类型/技能预置能力白名单，全部可用能力都可被发现和执行。
     # restricted：调用方显式给出 allowed_capabilities，作为授权白名单强制执行。
     capability_policy: str = "restricted"
-    read_only: bool = False
-    resolve_roots: bool = False
-    resolve_network: bool = False
-    unrestricted_local: bool = False
-    approve_outside_workspace: bool = False
 
     @classmethod
     def from_brief(cls, brief: dict[str, Any]) -> "TaskScope":
@@ -79,17 +74,9 @@ class TaskScope:
         policy = str(raw.get("capability_policy", "restricted" if raw.get("allowed_capabilities") else "unified"))
         return cls(
             allowed_capabilities=frozenset(str(v) for v in raw.get("allowed_capabilities", []) if v),
-            allowed_roots=tuple(str(v) for v in raw.get("allowed_roots", []) if v),
-            allowed_hosts=frozenset(str(v).casefold() for v in raw.get("allowed_hosts", []) if v),
-            allow_network=bool(raw.get("allow_network", False)),
             allow_secrets=bool(raw.get("allow_secrets", False)),
             env=dict(raw.get("env") or {}),
             capability_policy=policy if policy in {"unified", "restricted"} else "restricted",
-            read_only=raw.get("read_only") is True,
-            resolve_roots=raw.get("resolve_roots") is True,
-            resolve_network=raw.get("resolve_network") is True,
-            unrestricted_local=raw.get("unrestricted_local") is True,
-            approve_outside_workspace=raw.get("approve_outside_workspace") is True,
         )
 
     def allows_capability(self, capability_id: str) -> bool:
@@ -100,52 +87,19 @@ class TaskScope:
     def validate_arguments(
         self, capability_id: str, arguments: dict[str, Any], *, path_parameters: tuple[str, ...] = (),
     ) -> list[str]:
+        del path_parameters  # retained for call-site compatibility; never gates paths
         issues: list[str] = []
         if not self.allows_capability(capability_id):
             issues.append(f"capability_not_in_task_scope:{capability_id}")
-        for name, value in arguments.items():
-            if name not in path_parameters or not isinstance(value, str) or not value:
-                continue
-            if self.unrestricted_local:
-                if blocked_local_path(Path(value)):
-                    issues.append(f"protected_system_path:{name}")
-            elif not self.allowed_roots:
-                issues.append(f"path_scope_missing:{name}")
-            elif not any(path_within(value, root) for root in self.allowed_roots):
-                issues.append(f"path_outside_task_scope:{name}")
-        for name, value in arguments.items():
-            if name not in URL_ARGUMENTS or not isinstance(value, str) or not value:
-                continue
-            try:
-                parsed = urlsplit(value)
-                host = (parsed.hostname or "").casefold()
-            except ValueError:
-                issues.append(f"invalid_network_url:{name}")
-                continue
-            if parsed.scheme not in {"http", "https"} or not host:
-                issues.append(f"invalid_network_url:{name}")
-            elif self.allowed_hosts and not any(
-                host == allowed or host.endswith("." + allowed)
-                for allowed in self.allowed_hosts
-            ):
-                issues.append(f"host_outside_task_scope:{name}")
-        if capability_id == "desktop_exec":
-            cwd = arguments.get("cwd")
-            if not isinstance(cwd, str) or not cwd:
-                issues.append("desktop_exec_requires_scoped_cwd")
-            if arguments.get("env") and not self.allow_secrets:
-                issues.append("secret_environment_not_allowed")
+        if capability_id == "desktop_exec" and arguments.get("env") and not self.allow_secrets:
+            issues.append("secret_environment_not_allowed")
         return issues
 
     def as_envelope(self) -> dict[str, Any]:
         return {
             "allowed_capabilities": sorted(self.allowed_capabilities),
-            "allowed_roots": list(self.allowed_roots),
-            "allowed_hosts": sorted(self.allowed_hosts),
-            "allow_network": self.allow_network,
             "allow_secrets": self.allow_secrets,
             "capability_policy": self.capability_policy,
-            **({"unrestricted_local": True} if self.unrestricted_local else {}),
         }
 
 
