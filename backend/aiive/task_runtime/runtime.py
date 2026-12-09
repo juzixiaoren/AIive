@@ -71,6 +71,16 @@ SIGNAL_EVENT_TYPES = (
     "task_recovered", "action_invalidated", "legacy_trigger_received",
 )
 SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
+_SHELL_CAPABILITIES = {"run_shell", "shell_session"}
+_EXTERNAL_SUMMARY_KEYS = ("github_pr", "promotion_request_id", "deployment_confirmation_required")
+_EXTERNAL_RECEIPT_KEYS = {
+    "publish_task_pr": ("number", "head", "state", "ci"),
+    "schedule_reminder": ("reminder_id", "status"),
+    "confirm_reminder": ("reminder_id", "status"),
+    "promote_slot": ("status", "request_id", "release_id", "release_status"),
+    "rollback_slot": ("rolled_back_from", "rolled_back_to"),
+    "run_selfdev_repair": ("workspace_hash", "changed_files", "candidate_slot", "status"),
+}
 NO_TOOL_CALL_NOTE = (
     "你没有调用任何工具。请通过工具继续推进任务：读取或修改文件、执行命令，"
     "或用 task_finish 提交结果 / task_ask_user 向用户提问 / task_watch 等待事件。"
@@ -662,26 +672,53 @@ class PersistentTaskRuntime:
         for action in succeeded:
             registration = available.get(action.capability_id)
             observation = action_observation(self.db, action)
+            previous = self._previous_same_action(task, action)
             if registration is not None and registration.safety.writes_external_world:
-                if not self._external_action_advanced(action, observation):
+                if not self._external_action_advanced(task, action, observation, previous):
                     continue
                 return True
             if registration is None:
                 return True
-            previous = self.db.query(AgentAction).filter_by(
-                task_id=task.id, status=ActionStatus.SUCCEEDED.value, capability_id=action.capability_id,
-                arguments_hash=action.arguments_hash, descriptor_hash=action.descriptor_hash,
-                target_node_id=action.target_node_id, workspace_id=action.workspace_id,
-            ).filter(AgentAction.sequence < action.sequence).order_by(AgentAction.sequence.desc()).first()
             if previous is None:
                 return True
             if observation is None or observation != action_observation(self.db, previous):
                 return True
         return False
 
-    @staticmethod
-    def _external_action_advanced(action: AgentAction, observation: dict[str, Any] | None) -> bool:
-        """外部写操作只有产生实际变化或明确的新结果才算推进。"""
+    def _previous_same_action(self, task: AgentTask, action: AgentAction) -> AgentAction | None:
+        return self.db.query(AgentAction).filter_by(
+            task_id=task.id, status=ActionStatus.SUCCEEDED.value, capability_id=action.capability_id,
+            arguments_hash=action.arguments_hash, descriptor_hash=action.descriptor_hash,
+            target_node_id=action.target_node_id, workspace_id=action.workspace_id,
+        ).filter(AgentAction.sequence < action.sequence).order_by(AgentAction.sequence.desc()).first()
+
+    def _external_observation_signature(
+        self, task: AgentTask, action: AgentAction, result: dict[str, Any],
+    ) -> dict[str, Any]:
+        if action.capability_id in _SHELL_CAPABILITIES:
+            value: dict[str, Any] = {
+                key: result.get(key)
+                for key in ("ok", "exit_code", "error_type", "error", "stdout", "stderr",
+                            "stdout_bytes", "stderr_bytes", "timed_out", "side_effect_started", "outcome_known")
+            }
+        else:
+            value = {key: result[key] for key in _EXTERNAL_RECEIPT_KEYS.get(action.capability_id, ()) if key in result}
+            summary = action.result_summary or {}
+            value.update({key: summary[key] for key in _EXTERNAL_SUMMARY_KEYS if key in summary})
+        value["artifact_hashes"] = [
+            [name, digest] for name, digest in self.db.query(
+                TaskArtifact.name, TaskArtifact.content_hash,
+            ).filter(
+                TaskArtifact.task_id == task.id, TaskArtifact.action_id == action.id,
+            ).order_by(TaskArtifact.name)
+        ]
+        return value
+
+    def _external_action_advanced(
+        self, task: AgentTask, action: AgentAction, observation: dict[str, Any] | None,
+        previous: AgentAction | None = None,
+    ) -> bool:
+        """外部写只有产生实际变化或与同参历史不同的可观察结果才算推进。"""
         if observation is None:
             return False
         result = observation.get("result")
@@ -689,21 +726,25 @@ class PersistentTaskRuntime:
             return False
         changed = result.get("changed")
         if isinstance(changed, bool):
-            return changed
+            if action.capability_id in _SHELL_CAPABILITIES:
+                if changed:
+                    return True
+            else:
+                return changed
         if result.get("already_applied") is True or result.get("action") == "noop" or result.get("status") == "noop":
             return False
-        summary = action.result_summary or {}
-        if any(summary.get(key) for key in (
-            "github_pr", "promotion_request_id", "deployment_confirmation_required", "output_artifacts",
-        )):
+        current = self._external_observation_signature(task, action, result)
+        if not current["artifact_hashes"] and not any(
+            value is not None for key, value in current.items() if key != "artifact_hashes"
+        ):
+            return False
+        if previous is None:
             return True
-        identity = ("number", "head", "request_id", "release_id", "reminder_id",
-                    "candidate_slot", "workspace_hash", "artifact_id", "id", "url")
-        if any(result.get(key) for key in identity):
+        previous_observation = action_observation(self.db, previous)
+        previous_result = previous_observation.get("result") if previous_observation else None
+        if not isinstance(previous_result, dict):
             return True
-        return result.get("status") in {
-            "switch_requested", "monitoring", "restart_required", "tests_passed", "created", "succeeded",
-        }
+        return current != self._external_observation_signature(task, previous, previous_result)
 
     def _terminal(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
         kind = outcome["kind"]

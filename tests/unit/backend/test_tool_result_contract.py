@@ -162,6 +162,38 @@ def test_safe_delete_denied_path_is_a_real_failure(tmp_path) -> None:
     assert target.exists()
 
 
+def test_safe_delete_changed_is_true_only_after_actual_move(tmp_path) -> None:
+    from aiive.tools.safe_delete import get_scope_registry
+
+    scope_id = f"unit-{uuid.uuid4().hex}"
+    root = tmp_path / "scope"
+    root.mkdir()
+    target = root / "gone.txt"
+    target.write_text("gone", encoding="utf-8")
+    get_scope_registry().register(scope_id, root)
+    tool = get_tool_registry().get("safe_delete")
+    assert tool is not None
+
+    payload = ToolExecutor.execute_direct(
+        tool,
+        ToolExecutionContext("safe_delete"),
+        {"path": str(target), "scope_id": scope_id, "mode": "trash"},
+        10,
+    )
+    assert payload["ok"] is True
+    assert payload["result"]["changed"] is True
+    assert not target.exists()
+
+    repeated = ToolExecutor.execute_direct(
+        tool,
+        ToolExecutionContext("safe_delete"),
+        {"path": str(target), "scope_id": scope_id, "mode": "trash"},
+        10,
+    )
+    assert repeated["ok"] is False
+    assert "result" not in repeated
+
+
 def test_run_shell_missing_cwd_is_a_real_failure(tmp_path) -> None:
     tool = get_tool_registry().get("run_shell")
     assert tool is not None

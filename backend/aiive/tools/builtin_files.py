@@ -43,7 +43,7 @@ class SafeDeleteTool(BaseTool):
             mode: 删除模式（trash / quarantine）
 
         返回:
-            包含 allowed、reason、resolved_path 的字典
+            包含 allowed、reason、resolved_path、changed 的字典；changed 仅在实际删除移动成功时为 true。
         """
         from aiive.tools.safe_delete import SafeDeleteScopeRegistry, safe_delete as do_safe_delete
         roots = _task_roots(_execution)
@@ -65,6 +65,7 @@ class SafeDeleteTool(BaseTool):
             "allowed": decision.allowed,
             "reason": decision.reason,
             "resolved_path": decision.resolved_path,
+            "changed": decision.allowed,
         }
 
 
