@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import os
-import sys
-from pathlib import Path
 from typing import Any, override
 
 from aiive.context.run_context import RunContext
@@ -21,12 +19,14 @@ class RunShellTool(BaseTool):
     ) -> dict[str, Any]:
         # Worker 可指定任意 cwd；留空时使用进程当前工作目录。
         workdir = cwd or os.getcwd()
-        environment = dict(env or {})
-        environment.setdefault(
-            "PATH", os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", ""))),
-        )
-        if ctx and ctx.task_env:
-            environment.update(ctx.task_env)
+        # Shell 继承服务器进程完整环境；任务环境与调用参数依次覆盖。
+        environment: dict[str, str | None] = dict(os.environ)
+        for layer in (ctx.task_env if ctx else None, env):
+            for name, value in (layer or {}).items():
+                if value is None:
+                    environment.pop(name, None)
+                else:
+                    environment[name] = value
         if background:
             if not ctx or not ctx.task_id:
                 raise ValueError("task_id_required")
@@ -38,7 +38,6 @@ class RunShellTool(BaseTool):
             )
         return run_bash(
             command, cwd=workdir, timeout_seconds=timeout_seconds, env=environment,
-            task_scoped=bool(ctx and ctx.task_id),
             cancel_check=_cancel_check(_execution) if _execution else None,
         )
 

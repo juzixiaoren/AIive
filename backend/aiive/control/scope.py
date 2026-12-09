@@ -19,6 +19,13 @@ TASK_READ_CAPABILITIES = frozenset({
     "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
     "read_experience_episode",
 })
+# Worker 的本机文件与 Shell 基础能力始终可用，不受任务级 allowed_capabilities 限制。
+# IDs 对应 tools/builtin_tools.py 中实际注册的工具；不包含 MCP/Desktop/业务能力。
+WORKER_LOCAL_CAPABILITIES = frozenset({
+    "read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
+    "safe_delete", "read_text_file", "run_shell", "shell_session",
+})
+ALWAYS_ALLOWED_CAPABILITIES = TASK_READ_CAPABILITIES | WORKER_LOCAL_CAPABILITIES
 
 
 def _normalize_remote_path(value: str) -> str:
@@ -80,7 +87,7 @@ class TaskScope:
         )
 
     def allows_capability(self, capability_id: str) -> bool:
-        if self.capability_policy == "unified" or capability_id in TASK_READ_CAPABILITIES:
+        if self.capability_policy == "unified" or capability_id in ALWAYS_ALLOWED_CAPABILITIES:
             return True
         return capability_id in self.allowed_capabilities
 

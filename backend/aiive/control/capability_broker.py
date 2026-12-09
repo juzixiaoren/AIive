@@ -12,7 +12,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.context.run_context import RunContext
-from aiive.control.scope import TASK_READ_CAPABILITIES, TaskScope, action_resource_keys
+from aiive.control.scope import ALWAYS_ALLOWED_CAPABILITIES, TaskScope, action_resource_keys
 from aiive.control.task_policy import ActionPolicyDecision, TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
@@ -53,12 +53,12 @@ class CapabilityBroker:
         self.locks: ResourceLockService = locks or ResourceLockService()
 
     def registry_for(self, task: AgentTask, *, available: ToolRegistry | None = None) -> ToolRegistry:
-        """执行视图：restricted 时裁剪到授权白名单，unified 时返回全部可用能力。"""
+        """执行视图：restricted 时裁剪到授权白名单，Worker 基础本机能力始终保留。"""
         scope = TaskScope.from_brief(task.task_brief or {})
         registry = available if available is not None else self.available_registry(task)
         if scope.capability_policy == "unified":
             return registry
-        return registry.scoped(scope.allowed_capabilities | TASK_READ_CAPABILITIES)
+        return registry.scoped(scope.allowed_capabilities | ALWAYS_ALLOWED_CAPABILITIES)
 
     def available_registry(self, task: AgentTask) -> ToolRegistry:
         """发现视图：内置 + 在线桌面 + MCP 的完整可用能力，不按任务收窄。

@@ -15,7 +15,6 @@ from threading import Thread
 from uuid import UUID, uuid4
 
 from aiive.runtime.tool_output_store import tool_output_root
-from aiive.project_paths import worker_subprocess_env
 from aiive.storage.data_paths import data_path, data_root
 from aiive.tools.local_shell import run_bash
 
@@ -63,7 +62,7 @@ def start_session(
         process = subprocess.Popen(
             [sys.executable, "-m", "aiive.tools.shell_sessions", task_id, session_id],
             cwd=backend, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env={**worker_subprocess_env(), "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
+            env={**os.environ.copy(), "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
@@ -95,7 +94,7 @@ def _run_session(task_id: str, session_id: str) -> None:
         _save(state_path, {"status": "starting", "pid": os.getpid()})
         result = run_bash(
             spec["command"], cwd=spec["cwd"], timeout_seconds=spec["timeout"],
-            env=spec["env"], keep_logs=True, task_scoped=True, background=True,
+            env=spec["env"], keep_logs=True, background=True,
             cancel_check=lambda: (directory / "cancel").exists(),
             on_start=lambda paths: _save(
                 state_path, {"status": "running", "pid": os.getpid(), "streams": paths},

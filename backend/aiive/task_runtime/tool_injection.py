@@ -16,7 +16,8 @@ from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
 
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
-    "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
+    "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file",
+    "apply_patch", "safe_delete", "read_text_file",
     "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
     "read_experience_episode",
 )

@@ -107,9 +107,11 @@ def test_unified_policy_allows_all_and_restricted_limits_capabilities() -> None:
     assert unified.allows_capability("safe_delete")
     assert unified.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == []
     restricted = TaskScope.from_brief({"scope": {"allowed_capabilities": ["echo"]}})
-    assert restricted.allows_capability("echo") and not restricted.allows_capability("safe_delete")
-    assert restricted.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == [
-        "capability_not_in_task_scope:safe_delete"]
+    assert restricted.allows_capability("echo") and restricted.allows_capability("safe_delete")
+    assert not restricted.allows_capability("web_search")
+    assert restricted.validate_arguments("safe_delete", {"path": "/tmp/x"}, path_parameters=("path",)) == []
+    assert restricted.validate_arguments("web_search", {}, path_parameters=()) == [
+        "capability_not_in_task_scope:web_search"]
 
 
 def test_scope_normalization_restricts_only_explicit_grants() -> None:
@@ -149,7 +151,7 @@ def test_worker_prompt_exposes_native_control_tools_not_capability_schemas(db_se
     definitions = [item["function"]["name"] for item in agent.tools[0]]
     assert "task_search_capabilities" in definitions and "task_finish" in definitions
     assert "read_task_evidence" in definitions
-    assert "safe_delete" not in definitions
+    assert "safe_delete" in definitions
     assert all("input_schema" not in definition for definition in agent.tools[0])
     assert "safe_delete" not in str(agent.contexts[0][1].content)
 
