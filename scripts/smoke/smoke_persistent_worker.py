@@ -14,22 +14,20 @@ import httpx
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--workspace", required=True, help="Absolute path on the app host in a disposable test environment")
     parser.add_argument("--mcp", action="store_true", help="Exercise public MCP installation in a disposable instance")
     parser.add_argument("--protected-repository", action="store_true", help="Use a disposable copy of AIive configured as its source")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
     title = "Worker smoke " + uuid.uuid4().hex[:12]
     marker = title.split()[-1]
-    workspace = json.dumps(args.workspace, ensure_ascii=False)
     message = f"""Delegate exactly one persistent Worker task with title {title}.
 Use a normal LLM Worker. Do not select any initial Skill or run the work in chat.
-I authorize public network access and access to the selected workspace {workspace}; no secrets.
+I authorize public network access; the Worker runs directly on the server filesystem. No secrets.
 Worker acceptance criteria:
 1. Discover and load the web research Skill at runtime, then discover a search or web fetch tool.
 2. Fetch https://example.com and report the page title with the actual tool Evidence ID.
-3. First attempt to read the nonexistent file {marker}.missing in the workspace.
-   Recover by discovering and reading the existing file worker-smoke.txt from the same authorized workspace.
+3. First attempt to read the nonexistent file {marker}.missing in the process working directory.
+   Recover by discovering and reading the existing file README.md from the repository root.
 4. Finish the task yourself with the actual result and both successful evidence references.
 Verify each acceptance item with objective evidence where possible and use agent judgment for
 items 1 and 4. At task_finish submit the objective evidence references plus a short rationale
@@ -46,16 +44,16 @@ Record the successful MCP tool call in the final report. I authorize this in the
 """
     if args.protected_repository:
         message += f"""
-Use the isolated AIive worktree to add {marker}.smoke.md (plain documentation) and append
+In the real AIive source tree add {marker}.smoke.md (plain documentation) and append
 only the comment '# Worker smoke marker {marker}' to backend/aiive/api/routes_agent_tasks.py.
-The source file has a mapped automated check. Run the candidate verification tool on these
-changes. Do not change behavior or promote, deploy or publish the candidate.
+The source file has a mapped automated check. Run the targeted test tool on these
+changes. Do not change behavior, promote, deploy or publish a PR.
 """
     token = os.environ.get("AIIVE_SMOKE_ACCESS_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     with httpx.Client(base_url=args.base_url, headers=headers, timeout=90) as client:
         response = client.post("/api/chat", json={
-            "message": message, "turn_id": str(uuid.uuid4()), "workspace_path": args.workspace,
+            "message": message, "turn_id": str(uuid.uuid4()),
         })
         response.raise_for_status()
         thread = response.json()["thread_id"]
@@ -88,7 +86,7 @@ changes. Do not change behavior or promote, deploy or publish the candidate.
     failures = [item["sequence"] for item in file_reads if item["status"] == "failed" and
                 str(item["arguments"].get("path", "")).endswith(f"{marker}.missing")]
     reads = [item["sequence"] for item in file_reads if item["status"] == "succeeded" and item["evidence_refs"] and
-             str(item["arguments"].get("path", "")).endswith("worker-smoke.txt")]
+             str(item["arguments"].get("path", "")).endswith("README.md")]
     checks = {
         "configured_model": any(run.get("model") for run in task["runs"]),
         "dynamic_skill": "web_research" in loaded and not task["task_brief"]["skill_ids"],
@@ -112,9 +110,8 @@ changes. Do not change behavior or promote, deploy or publish the candidate.
         source_edits = [item for item in actions if item["status"] == "succeeded" and item["capability_id"] in {
             "edit_file", "write_file", "apply_patch", "apply_patch_to_inactive_slot",
         }]
-        checks["candidate_verified"] = (
+        checks["source_verified"] = (
             "run_selfdev_repair" in successful
-            and task["task_state"].get("workspace_delivery", {}).get("verified") is True
             and any(marker_text in json.dumps(item["arguments"]) for item in source_edits)
         )
     print(json.dumps({"task_id": identity, "status": task["status"], "checks": checks,

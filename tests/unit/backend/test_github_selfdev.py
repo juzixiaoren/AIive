@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import shutil
@@ -250,6 +251,84 @@ def test_publisher_includes_checks_beyond_first_page(monkeypatch, last_id, concl
     assert result["checks_total"] == 101 and len(result["checks"]) == 100 and result["checks_truncated"]
     if conclusion != "success":
         assert result["checks"][0]["name"] == "101"
+
+
+def test_publish_request_patch_bypasses_candidate_slot(monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    patch = b"diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    head = "a" * 40
+    pr = {"number": 9, "head": {"sha": head}, "state": "open", "merged_at": None}
+    monkeypatch.setattr(
+        publisher, "candidate",
+        lambda *args: (_ for _ in ()).throw(AssertionError("candidate workspace must not be required")),
+    )
+    seen = {}
+
+    def fake_commit(remote, base, branch, source, tree, frozen_patch, token, expected):
+        seen.update(source=source, tree=tree, patch=frozen_patch, expected=expected)
+        return head
+
+    monkeypatch.setattr(publisher, "commit_candidate", fake_commit)
+    monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
+
+    def github(req):
+        if req.url.path.endswith("/pulls") and req.method == "GET":
+            return httpx.Response(200, json=[])
+        if req.url.path.endswith("/pulls") and req.method == "POST":
+            return httpx.Response(201, json=pr)
+        raise AssertionError(req.url.path)
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    request = publisher.PublishRequest(
+        source_commit="b" * 40, tree="c" * 40,
+        patch_sha256=hashlib.sha256(patch).hexdigest(),
+        patch_base64=base64.b64encode(patch).decode("ascii"), expected_head="d" * 40,
+    )
+    result = publisher.github_request("abc", request)
+    assert result["head"] == head and seen["patch"] == patch and seen["expected"] == "d" * 40
+    assert seen["source"] == "b" * 40 and seen["tree"] == "c" * 40
+
+
+def test_publish_request_validates_patch_identity():
+    from aiive.selfdev import github_publisher as publisher
+
+    request = publisher.PublishRequest(
+        source_commit="b" * 40, tree="c" * 40, patch_sha256="0" * 64,
+        patch_base64=base64.b64encode(b"patch").decode("ascii"),
+    )
+    with pytest.raises(HTTPException, match="publish_patch_digest_mismatch"):
+        publisher.candidate_from_request(request)
+    request.patch_base64 = "not-base64!!"
+    with pytest.raises(HTTPException, match="publish_patch_invalid_base64"):
+        publisher.candidate_from_request(request)
+    with pytest.raises(HTTPException, match="publish_patch_incomplete"):
+        publisher.candidate_from_request(publisher.PublishRequest(source_commit="b" * 40))
+
+
+def test_publish_tool_freezes_patch_from_real_source(repo, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    (repo / "backend/aiive/main.py").write_bytes(b"updated\n")
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    captured = {}
+
+    def fake_request(ctx, payload):
+        captured.update(payload or {})
+        return {"ok": True, "head": "f" * 40}
+
+    monkeypatch.setattr(builtin_selfdev, "_github_task_request", fake_request)
+    result = builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    assert result["ok"] is True and "workspace_hash" not in captured
+    patch = base64.b64decode(captured["patch_base64"])
+    assert b"updated" in patch
+    assert hashlib.sha256(patch).hexdigest() == captured["patch_sha256"]
+    assert len(captured["source_commit"]) == 40 and len(captured["tree"]) == 40
 
 
 def test_finish_requires_ci_of_the_published_pr():

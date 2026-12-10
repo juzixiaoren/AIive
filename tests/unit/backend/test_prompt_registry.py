@@ -61,7 +61,7 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
     document = skills.get("document_processing")
     protected = skills.get("protected_source_delivery")
     assert document is not None and document.version == "1.1.0"
-    assert protected is not None and protected.version == "1.1.0"
+    assert protected is not None and protected.version == "1.2.0"
     for text in (worker.content, document.instructions):
         assert all(tool in text for tool in (
             "list_thread_attachments", "read_attachment", "record_attachment_progress",

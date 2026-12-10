@@ -60,6 +60,10 @@ def test_chat_request_rejects_forged_message_source() -> None:
             "message": "普通用户消息",
             "message_source": "system_command",
         })
+    with pytest.raises(ValidationError):
+        ChatRequest.model_validate({
+            "message": "普通用户消息", "workspace_path": "/tmp",
+        })
 
 
 def _running_turn(db) -> TurnRecord:

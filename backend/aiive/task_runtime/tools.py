@@ -52,7 +52,7 @@ class DelegateTaskTool(BaseTool):
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
         *, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
-        capability_gap_task_id: str = "",
+        capability_gap_task_id: str = "", read_only: bool = False,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
         raw_brief: dict[str, Any] = {
@@ -66,6 +66,7 @@ class DelegateTaskTool(BaseTool):
                 **({"allowed_capabilities": allowed_capabilities} if allowed_capabilities is not None else {}),
                 "allow_secrets": allow_secrets,
                 "env": env or {},
+                "read_only": read_only,
             },
             "initial_input": {
                 **({"publish_pr_requested": True} if publish_pr else {}),
@@ -123,6 +124,9 @@ class GetTaskStatusTool(BaseTool):
         details_cursor: str = "",
         evidence_id: str = "",
         evidence_offset: int = 0,
+        artifact_id: str = "",
+        artifact_offset: int = 0,
+        artifact_max_bytes: int = 4096,
         ctx: RunContext | None = None,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
@@ -143,6 +147,15 @@ class GetTaskStatusTool(BaseTool):
                 return {"task_id": task.id, "evidence": read_text_task_file(
                     evidence, EvidenceStore.read, db, evidence_offset, TASK_DETAILS_PAGE_CHARS,
                 )}
+            if artifact_id:
+                from aiive.task_runtime.evidence import ArtifactStore
+                from aiive.task_runtime.read_repository import TaskReadRepository
+                from aiive.tools.task_file_tools import read_text_task_file
+
+                artifact = TaskReadRepository(db).get_artifact(task.id, artifact_id)
+                return {"task_id": task.id, "artifact": read_text_task_file(
+                    artifact, ArtifactStore.read, db, artifact_offset, artifact_max_bytes,
+                )}
             detail = repo.detail(task, include_events=False)
             result: dict[str, Any] = {
                 "task_id": task.id,
@@ -152,6 +165,10 @@ class GetTaskStatusTool(BaseTool):
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 "usage": task.usage or {},
                 "artifact_count": len(detail["artifacts"]),
+                "artifacts": [
+                    {key: item[key] for key in ("id", "name", "artifact_type", "mime_type", "content_size")}
+                    for item in detail["artifacts"][:20]
+                ],
             }
             from aiive.task_runtime.capability_gap import gap_evidence
             source_gap = ((task.task_brief or {}).get("initial_input") or {}).get("capability_gap")
@@ -393,7 +410,9 @@ def build_main_agent_registry() -> ToolRegistry:
         "查询当前对话任务的原始目标、验收标准、状态、用量、报告和待审批项。详情较长时返回 details_page，"
         + "按顺序读取 JSON 文本 content；长目标和验收标准也可能在分页中。用同一 task_id 和 next_cursor 续读。"
         + "如返回 task_details_changed，去掉游标重新查询。"
-        + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。",
+        + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。"
+        + "基础结果中的 artifacts 给出产物 ID；传 artifact_id 可分页读取 Worker 生成的文本产物，"
+        + "按 artifact.next_offset 续读，非文本产物返回工作中心下载提示。",
         {
             "task_id": {"type": "str", "required": True, "minLength": 1},
             "details_cursor": {
@@ -403,6 +422,9 @@ def build_main_agent_registry() -> ToolRegistry:
             },
             "evidence_id": {"type": "str", "minLength": 1, "maxLength": 64},
             "evidence_offset": {"type": "int", "minimum": 0},
+            "artifact_id": {"type": "str", "minLength": 1, "maxLength": 64},
+            "artifact_offset": {"type": "int", "minimum": 0},
+            "artifact_max_bytes": {"type": "int", "minimum": 16, "maximum": 4096},
         },
         GetTaskStatusTool,
     ))

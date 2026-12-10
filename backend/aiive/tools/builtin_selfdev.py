@@ -122,15 +122,60 @@ class RunSelfdevRepairTool(BaseTool):
                 "targeted_test_report": report,
                 "status": "tests_passed" if tests_ok else "tests_failed",
             }
-            if result["ok"] and promote:
-                result["promotion"] = _promote_slot(ctx.task_id)
-                result["ok"] = result["promotion"].get("ok", False)
+            # 测试、PR 发布与部署彼此独立：真实源码测试不假设非活跃槽位已有候选。
             return result
         from aiive.selfdev.repair_loop import SelfDevRepairLoop
         return SelfDevRepairLoop(max_rounds=max_rounds, reader=_reader(workspace)).run(
             goal, promote=promote, files=files, trace_id=ctx.trace_id if ctx else None,
             run_id=(ctx.action_id or None) if ctx else None,
         )
+
+
+def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
+    """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
+    import base64
+    import hashlib
+    import re
+    import subprocess
+    from pathlib import PurePosixPath
+
+    from aiive.project_paths import source_root
+    from aiive.selfdev.git_candidate import MAX_PATCH_BYTES, build_patch
+    from aiive.source_snapshot import excluded_source_path
+    from aiive.task_runtime.worktree import run_git
+
+    root = source_root()
+    try:
+        base = run_git(["rev-parse", "HEAD"], root, check=True).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", base):
+            return {"ok": False, "error": "github_source_commit_unknown"}
+        tracked = run_git(["diff", "--name-only", "-z", base], root, check=True).stdout
+        untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], root, check=True).stdout
+        changed: list[str] = []
+        for raw in (*tracked.split("\0"), *untracked.split("\0")):
+            if not raw or raw in changed:
+                continue
+            if excluded_source_path(PurePosixPath(raw)) or raw.lower().startswith(".github/workflows/"):
+                continue
+            changed.append(raw)
+        if not changed:
+            return {"ok": False, "error": "github_no_git_changes"}
+        patch, tree = build_patch(root, root, base, changed)
+        if not patch:
+            return {"ok": False, "error": "github_no_git_changes"}
+        if len(patch) > MAX_PATCH_BYTES:
+            return {"ok": False, "error": "github_patch_too_large"}
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "github_patch_creation_failed"}
+    payload = {
+        "source_commit": base,
+        "tree": tree,
+        "patch_sha256": hashlib.sha256(patch).hexdigest(),
+        "patch_base64": base64.b64encode(patch).decode("ascii"),
+    }
+    if expected_head:
+        payload["expected_head"] = expected_head
+    return payload
 
 
 def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -162,8 +207,11 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
 
 class PublishTaskPrTool(BaseTool):
     @override
-    def _run(self, expected_head: str | None = None, workspace_hash: str = "", ctx: Any = None):
-        return _github_task_request(ctx, {"expected_head": expected_head})
+    def _run(self, expected_head: str | None = None, ctx: Any = None):
+        payload = _build_publish_payload(expected_head)
+        if not payload.get("source_commit"):
+            return payload
+        return _github_task_request(ctx, payload)
 
 
 class TaskPrStatusTool(BaseTool):

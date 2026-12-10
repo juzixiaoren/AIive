@@ -41,9 +41,9 @@ security_opt:
 {"goal":"修复工作中心的报告分页，并增加回归测试","publish_pr":true}
 ```
 
-该管理接口沿用 `X-AIive-Trusted-Core-Token`。Worker 通过本地验证后，调用 `publish_task_pr` 并使用对应的 `workspace_hash`。标准信任模式下这一步进入审批。工作中心展示 PR 链接、提交和最近查询到的 CI 状态。Worker 用 `get_task_pr_status` 获取检查名称、失败注释及链接，在原工作区修复后重新验证并带原 `expected_head` 更新分支。CI 仍在运行时可用时间监听恢复任务。GitHub 未提供失败注释的检查仍可从作业链接查看完整日志。
+该管理接口沿用 `X-AIive-Trusted-Core-Token`。Worker 通过本地验证后调用 `publish_task_pr`；工具从真实源码冻结 Git 补丁并校验 sha256，不再需要 `workspace_hash`。标准信任模式下这一步进入审批。工作中心展示 PR 链接、提交和最近查询到的 CI 状态。Worker 用 `get_task_pr_status` 获取检查名称、失败注释及链接，在真实源码中修复后重新验证并带原 `expected_head` 更新分支。CI 仍在运行时可用时间监听恢复任务。GitHub 未提供失败注释的检查仍可从作业链接查看完整日志。
 
-本地验证通过后，工作中心的任务成果里会出现可预览或下载的 `changes-*.patch`，包括新增、删除和二进制变更。发布中断时，先查询任务 PR，再重试同一候选。相同树会复用已推送提交。分支变化、PR 关闭或候选已经被另一个任务替换时，会返回明确错误。一次发布支持最大 16 MiB 的 Git 二进制补丁。
+发布时从真实源码生成含新增、删除和二进制变更的 Git 补丁，并在发布回执中记录 PR 链接与提交。发布中断时先查询任务 PR，再从当前源码重新生成补丁并带原 `expected_head` 重试。相同树会复用已推送提交。分支变化、PR 关闭或候选已经被另一个任务替换时，会返回明确错误。一次发布支持最大 16 MiB 的 Git 二进制补丁。
 
 发布端按提交 SHA 分页收集 GitHub Checks。回执中的 `checks_total` 表示总数，`checks` 最多展示 100 项，失败和运行中的检查排在前面。全部检查完成且结果可接受后，CI 状态才会变为 `passed`。
 

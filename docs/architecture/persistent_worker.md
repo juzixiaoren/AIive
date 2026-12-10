@@ -1,6 +1,6 @@
 # 持久任务 Agent
 
-前台对话、持久任务、长期目标和代码维护使用同一个认知图。对话延续单线程流式 Turn。需要后台执行、工作区隔离、审批或外部唤醒的工作可以创建 Task。
+前台对话、持久任务、长期目标和代码维护使用同一个认知图。对话延续单线程流式 Turn。需要后台执行、审批或外部唤醒的工作可以创建 Task。
 
 ```text
 TurnExecutionService → ContextAssembler → AgentGraph
@@ -11,7 +11,7 @@ TaskRepository → Outbox → PersistentTaskRuntime → TaskContextAssembler
   → 前台输出、审批、等待用户或事件、提交任务结果
 ```
 
-`agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。授权工作区、命令和写入操作使用持久任务的资源边界。
+`agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。命令和写入操作由持久任务的资源边界记录；文件与 Shell 直接使用真实服务器环境。
 
 ## Harness 与持久对象
 
@@ -37,10 +37,10 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。控制调用的校验拒绝和被拦截的重试也有回执，恢复时读取历史回执不会增加计数。
 - Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处先清理旧工具结果，再按完整调用批次增量摘要。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
-- 模型提供商的限流按恢复时间处理。Workspace 保留策略以任务终态为准。
+- 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
 - `task_finish` 提交成功、部分完成或失败。Worker 确认当前路径无法推进时可以通过 `partial` 或 `failed` 提交 `stop_reason`，并把已尝试的方法、阻塞原因和待解决事项写入报告。Harness 核实验收声明、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。报告生成可从已提交的结果继续，失败或部分完成的任务可由用户按当前版本恢复。
-- 控制回执区分接口校验、操作结果和可观察进展。Runtime 在任务状态保留最近的确定性拒绝，按规范化参数和实际生效的 Scope、工作区及环境判断是否应拦截同一调用。环境可以重新评估的故障返回恢复指导。重复拒绝发生时先结算同批独立操作，再决定是否以 `deterministic_rejection` 结束当前执行路径。
-- 同批外部写只在实际状态变化或获得新观察时算推进：工具优先用明确的 `changed` 回执表达文件写入、删除等实际操作；`run_shell` 的工作区 `changed=false` 不覆盖执行结果，Runtime 以退出码、错误、stdout/stderr 和日志产物 `content_hash` 与同参历史 Action 比较，忽略易变的产物 ID、执行 ID 和耗时；PR、晋升等按窄业务回执与同参历史比较。通用 `succeeded` 或任意 `id` / `url` 不能单独作为进展依据，重复相同结果不再掩盖确定性拒绝。
+- 控制回执区分接口校验、操作结果和可观察进展。Runtime 在任务状态保留最近的确定性拒绝，按规范化参数和实际生效的 Scope 及环境判断是否应拦截同一调用。环境可以重新评估的故障返回恢复指导。重复拒绝发生时先结算同批独立操作，再决定是否以 `deterministic_rejection` 结束当前执行路径。
+- 同批外部写只在实际状态变化或获得新观察时算推进：工具优先用明确的 `changed` 回执表达文件写入、删除等实际操作；`run_shell` 的 `changed=false` 不覆盖执行结果，Runtime 以退出码、错误、stdout/stderr 和日志产物 `content_hash` 与同参历史 Action 比较，忽略易变的产物 ID、执行 ID 和耗时；PR、晋升等按窄业务回执与同参历史比较。通用 `succeeded` 或任意 `id` / `url` 不能单独作为进展依据，重复相同结果不再掩盖确定性拒绝。
 - Broker 校验 Scope、工具定义、审批、路径和前置条件。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
 ## 能力获取、代码修改和经验

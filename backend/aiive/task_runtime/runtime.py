@@ -1473,8 +1473,13 @@ class PersistentTaskRuntime:
             payload = result.get("result") or {}
             state = task.task_state or {}
             publication = dict(state.get("github_publication") or {})
-            if action.capability_id == "publish_task_pr" and payload.get("head"):
-                publication = {"hash": payload["head"], "head": payload["head"]}
+            if payload.get("head") and (action.capability_id == "publish_task_pr" or not publication):
+                publication = {
+                    "hash": payload["head"], "head": payload["head"],
+                    "ci": payload.get("ci"), "state": payload.get("state"),
+                }
+                if payload.get("ci"):
+                    publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
             elif publication and payload.get("head"):
                 publication["ci"] = payload.get("ci") if payload["head"] == publication["head"] else "head_changed"
                 if payload.get("state") == "closed":

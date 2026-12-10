@@ -182,10 +182,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         # 本机 Shell（常驻核心能力）：真实 bash，无需 Desktop Node。
         ("run_shell", RunShellTool,
          "在 AIive 所在主机上用真实 bash 执行一条命令，返回退出码、stdout、stderr 与超时状态。"
-         + "代码任务默认在当前工作区运行，支持相对 cwd、完整 Bash 和后台会话。"
+         + "省略 cwd 时从后端进程默认工作目录开始；相对 cwd 也按该目录解析。命令继承完整服务器环境，"
+         + "在此之上叠加任务环境与 env 覆盖；支持完整 Bash 和后台会话。"
          + "符号导航用 python -m aiive.tools.code_navigation <definition|references> 文件 行 列，行和 UTF-16 列均从 1 开始。"
          + "stdout/stderr 会流式写入日志，结果里只回填有限预览与总字节数（truncated 标记预览被截）；"
-         + "任务通过结果中的 artifact_id 和 read_task_artifact 续读日志。"
+         + "结果返回 stdout_log/stderr_log 与 stdout_next_offset/stderr_next_offset；落库后可用 "
+         + "output_artifacts 中的 artifact_id 与 read_task_artifact 续读。"
          + "capture_truncated 为 true 表示日志达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
          {
              "command": {
@@ -196,7 +198,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              },
              "cwd": {
                  "type": "str",
-                 "description": "后端 Bash 开始执行的目录。省略时使用任务工作区或默认目录。",
+                 "description": "后端 Bash 开始执行的目录。省略时使用进程默认 cwd；相对路径按进程 cwd 解析。",
                  "minLength": 1,
              },
              "timeout_seconds": {
@@ -205,8 +207,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                  "minimum": 0,
                  "maximum": 86400,
              },
-             "env": {"type": "dict", "description": "在任务环境之上覆盖变量，null 移除变量"},
-             "background": {"type": "bool", "description": "立即返回 session_id，使用 shell_session 查询或取消"},
+             "env": {"type": "dict", "description": "在进程环境与任务环境之上覆盖变量，null 移除变量"},
+             "background": {"type": "bool", "description": "立即返回 session_id，使用 shell_session 查询或取消；仅持久任务可用"},
          }, "medium", True, False),
         ("shell_session", ShellSessionTool, "等待本任务的 Bash 会话输出或结束，按字符偏移续读 stdout/stderr，或请求取消。",
          {"session_id": {"type": "str", "required": True},
@@ -216,8 +218,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                            "description": f"默认 {DEFAULT_WAIT_SECONDS} 秒；有新输出、结束或取消立即返回"},
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
-        ("read_file", ReadFileTool, "按项目相对路径或绝对路径读取任务文件、SHA256、字节数和 mtime_ns。行号从 1 开始，字节偏移从 0 开始。按返回的 next 字段续读。",
-         {"path": {"type": "str", "required": True, "description": "文件的绝对路径或工作区相对路径"},
+        ("read_file", ReadFileTool, "读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；文件不存在或不是普通文件时执行失败。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
+         {"path": {"type": "str", "required": True, "description": "绝对路径，或相对后端进程 cwd 的路径"},
           "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
           "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
           "end_line": {"type": "int", "minimum": 1, "description": "可选的最后一行，包含该行"},
@@ -241,12 +243,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"path": {"type": "str", "required": True}, "old_text": {"type": "str", "minLength": 1, "required": True},
           "new_text": {"type": "str", "required": True}, "expected_sha256": {"type": "str"}, "encoding": {"type": "str"}},
          "medium", True, False),
-        ("write_file", WriteFileTool, "创建或完整写入任务文件。AIive 源码路径映射到任务候选。",
+        ("write_file", WriteFileTool, "在真实文件系统路径创建或完整覆盖写入文件，不映射到任务候选；expected_sha256 可防止覆盖并发改动。",
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
-        ("apply_patch", ApplyPatchTool, "在工作区应用标准 Unified Diff，支持创建、编辑、重命名和删除。",
+        ("apply_patch", ApplyPatchTool, "在指定目录应用标准 Unified Diff，支持创建、编辑、重命名和删除；strip 省略时按补丁头推断。",
          {"patch": {"type": "str", "required": True}, "strip": {"type": "int", "minimum": 0},
-          "path": {"type": "str", "description": "应用补丁的目录，默认为工作目录"}},
+          "path": {"type": "str", "description": "应用补丁的目录，默认进程 cwd"}},
          "medium", True, False),
         # 提醒 / 任务
         ("schedule_reminder", ScheduleReminderTool,
@@ -368,20 +370,20 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "token_budget": {"type": "int", "description": "结果 token 上限，默认 2000", "minimum": 1, "maximum": 20000},
          }, "low", False, False),
         # 文件操作
-        ("safe_delete", SafeDeleteTool, "在允许范围内安全删除文件",
+        ("safe_delete", SafeDeleteTool, "将真实文件移入相邻 .trash / .quarantine；持久任务通道忽略 scope_id",
          {"path": {"type": "str", "minLength": 1, "required": True},
-          "scope_id": {"type": "str", "description": "直接调用默认 test_artifacts；持久任务使用任务工作目录授权"},
+          "scope_id": {"type": "str", "description": "直接调用时用于白名单；持久任务通道忽略此参数"},
           "mode": {
               "type": "str",
               "description": "trash / quarantine",
               "enum": ["trash", "quarantine"],
           }}, "medium", True, True),
         ("read_text_file", ReadTextFileTool,
-         "分页读取任务工作目录中的文本文件。直接调用时使用 ~/Documents 或工具日志目录。"
-         + "单页受字符预算约束，返回 total_lines/total_chars/next_offset；"
+         "分页读取服务器真实路径的 UTF-8 文本文件，文件不存在时返回 not_found。"
+         + "单页受字符预算约束，返回 total_lines/total_chars/next_offset/next_char_offset；"
          + "大文件或大日志必须用 offset/limit 分页读取，不要一次读全文。",
          {
-             "path": {"type": "str", "description": "已授权的文件路径", "minLength": 1, "required": True},
+             "path": {"type": "str", "description": "真实文件路径，绝对路径或相对进程 cwd", "minLength": 1, "required": True},
              "offset": {"type": "int", "description": "起始行号，从 0 开始；默认 0", "minimum": 0},
              "limit": {"type": "int", "description": "本次最多读取行数，默认 50，上限 1000", "minimum": 1, "maximum": 1000},
              "max_chars": {"type": "int", "description": "单页字符预算，默认 1000，上限 8000", "minimum": 1, "maximum": 8000},
@@ -456,20 +458,18 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("get_runtime_identity", RuntimeIdentityTool, "查询运行版本、实际代码与 Prompt 路径、Prompt 审计指纹、活动槽位及重启状态。", {}, "low", False, False),
         ("get_promotion_status", PromotionStatusTool, "读取本任务晋升 Action 的实际启动、观察、成功或回滚结果。",
          {"action_id": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
-        ("publish_task_pr", PublishTaskPrTool, "按任务中的发布意图，将最新验证的候选通过已配置的 GitHub Publisher 提交草稿 PR。",
-         {"workspace_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "required": True},
-          "expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新 PR 时传上次发布的 head"}},
+        ("publish_task_pr", PublishTaskPrTool, "用户明确要求 PR 时，从真实源码冻结 Git 补丁并提交草稿 PR；不依赖候选工作区。",
+         {"expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新 PR 时传上次发布的 head"}},
          "high", True, False),
         ("get_task_pr_status", TaskPrStatusTool, "读取本任务 GitHub PR、提交 SHA、CI 检查及失败注释。", {}, "low", False, False),
         ("rollback_slot", RollbackSlotTool, "回滚到上一个活跃槽位", {}, "high", True, False),
         ("run_selfdev_repair", RunSelfdevRepairTool,
-         "同步当前工作区到非活跃槽位并运行定向测试及安全门。失败后在同一工作区修复并重新提交。promote=True 请求发布。",
+         "在真实源码目录运行定向测试；只验证，不发布 PR、不晋升。部署需在 PR 合并后用 stage_release + promote_slot。",
          {
              "goal": {"type": "str", "minLength": 1, "required": True},
              "workspace": {"type": "str", "description": "当前任务工作区根，省略时自动选择"},
              "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 不使用"},
              "files": {"type": "list", "items": {"type": "string"}, "description": "已知相关文件的项目相对路径"},
-             "promote": {"type": "bool", "description": "默认 false；true 时仍走安全门"},
          }, "medium", True, False),
         # 节奏 / 注意力
         ("query_rhythm", QueryRhythmTool, "获取每日节奏摘要", {}, "low", False, False),

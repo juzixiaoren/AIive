@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import hashlib
 import hmac
 import json
 import os
@@ -17,7 +19,7 @@ import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam
 from pydantic import BaseModel, Field
 
-from aiive.selfdev.git_candidate import read_frozen_patch
+from aiive.selfdev.git_candidate import MAX_PATCH_BYTES, read_frozen_patch
 from aiive.source_snapshot import excluded_source_path
 
 SHA = r"^[0-9a-f]{40}$"
@@ -35,7 +37,13 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Dep
 
 
 class PublishRequest(BaseModel):
-    workspace_hash: str = Field(pattern=DIGEST)
+    # workspace_hash is kept only for the legacy slot path; source changes are published
+    # from an immutable patch carried in the request, never from a candidate workspace.
+    workspace_hash: str | None = Field(default=None, pattern=DIGEST)
+    source_commit: str | None = Field(default=None, pattern=SHA)
+    tree: str | None = Field(default=None, pattern=SHA)
+    patch_sha256: str | None = Field(default=None, pattern=DIGEST)
+    patch_base64: str | None = Field(default=None)
     expected_head: str | None = Field(default=None, pattern=SHA)
 
 
@@ -66,6 +74,23 @@ def candidate(task: str, digest: str) -> tuple[str, str, bytes]:
         if patch is not None:
             return info["source_commit"], info["tree"], patch
     raise HTTPException(409, "validated_github_candidate_required")
+
+
+def candidate_from_request(request: PublishRequest) -> tuple[str, str, bytes]:
+    source, tree, digest, encoded = (
+        request.source_commit, request.tree, request.patch_sha256, request.patch_base64,
+    )
+    if not (source and tree and digest and encoded):
+        raise HTTPException(422, "publish_patch_incomplete")
+    try:
+        patch = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(422, "publish_patch_invalid_base64") from None
+    if not patch or len(patch) > MAX_PATCH_BYTES:
+        raise HTTPException(422, "publish_patch_invalid_size")
+    if hashlib.sha256(patch).hexdigest() != digest:
+        raise HTTPException(422, "publish_patch_digest_mismatch")
+    return source, tree, patch
 
 
 def installation_token(repo: str) -> str:
@@ -154,7 +179,14 @@ def receipt(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
 def github_request(task: str, request: PublishRequest | None = None) -> dict[str, Any]:
     repo, base = github_config()
     branch = f"aiive/task-{task}"
-    frozen = candidate(task, request.workspace_hash) if request else None
+    frozen = None
+    if request:
+        if request.patch_base64 is not None:
+            frozen = candidate_from_request(request)
+        elif request.workspace_hash:
+            frozen = candidate(task, request.workspace_hash)
+        else:
+            raise HTTPException(422, "publish_input_required")
     token = installation_token(repo)
     with httpx.Client(base_url=f"https://api.github.com/repos/{repo}/",
                       headers={"Authorization": f"Bearer {token}"}, timeout=25) as api:
@@ -166,7 +198,7 @@ def github_request(task: str, request: PublishRequest | None = None) -> dict[str
             if not pr:
                 response = api.post("pulls", json={"head": branch, "base": base, "draft": True,
                                                    "title": f"AIive 自开发任务 {task}",
-                                                   "body": f"任务 `{task}` · 已通过槽位验证。\n\n基线 `{frozen[0]}`。"})
+                                                   "body": f"任务 `{task}` · 已通过定向验证。\n\n基线 `{frozen[0]}`。"})
                 if response.status_code == 422:
                     pr = find_pr(api, repo, base, branch)
                 if not pr:

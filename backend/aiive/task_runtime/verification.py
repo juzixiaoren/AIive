@@ -55,11 +55,20 @@ def _test_passed(
     if not isinstance(result, dict) or result.get("ok") is False:
         return False
     if action.capability_id == "run_selfdev_repair":
-        report = result.get("targeted_test_report") or {}
-        gate = result.get("gate") or {}
-        return (capability_id in {"", action.capability_id} and isinstance(report, dict) and report.get("ok") is True
-                and any(isinstance(row, dict) and row.get("result") == "passed" for row in report.get("results") or [])
-                and isinstance(gate, dict) and gate.get("ok") is True)
+        if capability_id not in {"", action.capability_id}:
+            return False
+        report = result.get("targeted_test_report")
+        if not isinstance(report, dict) or report.get("ok") is not True:
+            return False
+        if not any(isinstance(row, dict) and row.get("result") == "passed"
+                   for row in report.get("results") or []):
+            # No mapped test, all skipped/deferred and empty changes are not evidence.
+            return False
+        # Legacy repair-loop receipts carry a deployment gate; worker test receipts do not.
+        if "gate" in result:
+            gate = result["gate"]
+            return isinstance(gate, dict) and gate.get("ok") is True
+        return True
     if action.capability_id == "shell_session":
         identity = result.get("session_id")
         if (capability_id not in {"", "run_shell", "shell_session"} or not isinstance(identity, str)

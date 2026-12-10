@@ -30,7 +30,7 @@ Worker 使用原生工具调用：本轮绑定控制工具、常驻能力和已�
 
 Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才执行工具；每个调用的结果作为独立 Tool 消息按 `tool_call_id` 回到对话。`task_finish`、`task_ask_user`、`task_watch` 会结束当前执行，必须单独调用。
 
-控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`，以及计划、Skill、笔记、来源查阅、工作区、Handoff 与 `spawn_subagent` / `task_get_subagent` 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ControlDecision`，具体完成、提问、观察、发现与子任务处理仍由 Runtime 处理。
+控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`、`task_describe_capability`，以及计划、Skill、笔记、来源查阅、Handoff 与 `spawn_subagent` / `task_get_subagent` 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ControlDecision`，具体完成、提问、观察、发现与子任务处理仍由 Runtime 处理。
 
 内部 `ActionProposal` DTO 已移除。Worker 不使用 JSON mode、文本 JSON 解析或 JSON Repair，不保留旧 JSON 协议回退。模型必须支持 Function Calling；协议不合法时给出结构化纠错，耗尽后安全收敛。
 

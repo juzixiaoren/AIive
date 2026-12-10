@@ -6,7 +6,10 @@
 import shutil
 from pathlib import Path
 
-from aiive.selfdev.targeted_test_runner import CODING_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST, TargetedTestRunner
+from aiive.selfdev.targeted_test_runner import (
+    CODING_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST, SUPERVISOR_LIFECYCLE_TEST,
+    TEST_MAPPING, TargetedTestRunner,
+)
 
 
 class TestTargetedTestRunner:
@@ -42,6 +45,11 @@ class TestTargetedTestRunner:
             assert MCP_PIPELINE_TEST in runner._select_tests([path]), path
         assert runner._select_tests(list(paths)).count(MCP_PIPELINE_TEST) == 1
         assert MCP_PIPELINE_TEST not in runner._select_tests(["backend/aiive/tools/builtin_shell.py"])
+
+    def test_all_mapped_tests_exist(self):
+        root = Path(__file__).resolve().parents[3]
+        mapped = {path for files in TEST_MAPPING.values() for path in files}
+        assert [path for path in sorted(mapped) if not (root / path).is_file()] == []
 
     def test_no_tests_for_frontend_changes(self):
         """前端变更不应对应后端测试。"""
@@ -100,7 +108,7 @@ class TestTargetedTestRunner:
         runner = TargetedTestRunner()
         assert CODING_TEST in runner._select_tests(["backend/aiive/task_runtime/runtime.py"])
         assert SELFDEV_FLOW_TEST in runner._select_tests(["backend/aiive/selfdev/workspace_delivery.py"])
-        assert SELFDEV_FLOW_TEST in runner._select_tests(["backend/aiive/supervisor/standalone.py"])
+        assert SUPERVISOR_LIFECYCLE_TEST in runner._select_tests(["backend/aiive/supervisor/standalone.py"])
         assert SELFDEV_FLOW_TEST not in runner._select_tests(["backend/aiive/memory/memory_store.py"])
 
     def test_docker_unavailable_defers_candidate_validation(self, tmp_path, monkeypatch):

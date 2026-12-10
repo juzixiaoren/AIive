@@ -249,6 +249,34 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     }
 
 
+def test_delegate_task_accepts_read_only_as_task_intent(db_session) -> None:
+    from aiive.context.run_context import RunContext
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    delegate = build_langchain_tools(
+        build_main_agent_registry(),
+        RunContext(thread_id=thread.id, trace_id="delegate-read-only"),
+        ["delegate_task"],
+    )[0]
+    delegated = json.loads(delegate.invoke({"goal": "审查源码", "read_only": True}))
+    task = db_session.get(AgentTask, delegated["task_id"])
+    assert task.task_brief["scope"]["read_only"] is True
+
+    plain = json.loads(delegate.invoke({"goal": "普通任务"}))
+    assert db_session.get(AgentTask, plain["task_id"]).task_brief["scope"]["read_only"] is False
+
+
+def test_read_only_task_brief_reaches_worker_context(db_session) -> None:
+    task = _task(
+        db_session, _thread(db_session),
+        task_brief={"scope": {"allowed_capabilities": ["get_runtime_identity"], "read_only": True}},
+    )
+    agent = ScriptedWorkerAgent(worker_call('finish', {'summary': "done"}))
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert "只读：不得修改任何文件或外部状态" in str(agent.contexts[0])
+
+
 def test_usage_is_pure_statistics_and_never_stops_the_task(db_session) -> None:
     task = _task(db_session, _thread(db_session))
     task.usage = {**task.usage, "runs": 200, "model_calls": 300, "actions": 500,
@@ -279,6 +307,85 @@ def test_main_agent_can_read_own_task_evidence_only(db_session) -> None:
     assert json.loads(other_tool.invoke(args))["ok"] is False
     another_task = _task(db_session, thread)
     assert not json.loads(own_tool.invoke({**args, "task_id": another_task.id}))["evidence"]["ok"]
+
+
+def test_main_agent_can_page_worker_artifact(db_session) -> None:
+    from aiive.context.run_context import RunContext
+    from aiive.db.models import TaskArtifact
+    from aiive.storage.object_store import put_content_addressed
+    from aiive.task_runtime.read_repository import inherit_sources
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    other_thread = _thread(db_session)
+    task = _task(db_session, thread)
+    content = ("Worker 大报告正文" * 400).encode("utf-8")
+    ref, digest = put_content_addressed("task-artifacts", content, {})
+    artifact = TaskArtifact(
+        task_id=task.id, artifact_type="file", name="report.txt",
+        object_bucket=ref.bucket, object_key=ref.key, content_hash=digest,
+        content_size=len(content), mime_type="text/plain",
+    )
+    db_session.add(artifact)
+    db_session.flush()
+    inherit_sources(db_session, "task_artifact", artifact.id, [("agent_task", task.id)])
+
+    registry = build_main_agent_registry()
+    own = build_langchain_tools(
+        registry, RunContext(thread_id=thread.id, trace_id="artifact"), ["get_task_status"],
+    )[0]
+    foreign = build_langchain_tools(
+        registry, RunContext(thread_id=other_thread.id, trace_id="artifact-other"), ["get_task_status"],
+    )[0]
+    status = json.loads(own.invoke({"task_id": task.id}))
+    assert status["artifact_count"] == 1
+    assert any(item["id"] == artifact.id for item in status["artifacts"])
+
+    offset = 0
+    fragments = []
+    while True:
+        page = json.loads(own.invoke({
+            "task_id": task.id, "artifact_id": artifact.id, "artifact_offset": offset,
+        }))["artifact"]
+        assert page["ok"] and page["id"] == artifact.id
+        fragments.append(page["content"])
+        if page["next_offset"] is None:
+            break
+        offset = page["next_offset"]
+    assert "".join(fragments).encode("utf-8") == content
+    assert json.loads(foreign.invoke({
+        "task_id": task.id, "artifact_id": artifact.id,
+    }))["ok"] is False
+    assert json.loads(own.invoke({
+        "task_id": task.id, "artifact_id": "missing",
+    }))["artifact"]["ok"] is False
+
+
+def test_pr_status_recovers_publication_without_publish_action(db_session, monkeypatch) -> None:
+    from aiive.control.capability_broker import CapabilityBroker
+
+    task = _task(
+        db_session, _thread(db_session),
+        task_brief={
+            "scope": {"allowed_capabilities": ["get_task_pr_status"]},
+            "initial_input": {"publish_pr_requested": True},
+        },
+    )
+    monkeypatch.setattr(
+        CapabilityBroker, "dispatch",
+        lambda self, task, run, action, trust=None: {
+            "ok": True,
+            "result": {"ok": True, "head": "f" * 40, "ci": "passed", "state": "open"},
+        },
+    )
+    agent = ScriptedWorkerAgent(
+        worker_call("get_task_pr_status", {}),
+        worker_call('finish', {'summary': "done"}),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert result["status"] == TaskStatus.SUCCEEDED.value
+    assert task.task_state["github_publication"]["head"] == "f" * 40
+    assert task.task_state["github_publication"]["ci"] == "passed"
 
 
 def test_create_task_goal_cannot_be_overridden_by_brief(db_session) -> None:

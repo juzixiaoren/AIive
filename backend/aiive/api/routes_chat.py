@@ -104,7 +104,6 @@ class ChatRequest(BaseModel):
     turn_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list, max_length=5)
     timezone: str | None = Field(default=None, max_length=100)
-    workspace_path: str | None = Field(default=None, max_length=4096)
 
 
 class SystemChatRequest(BaseModel):
@@ -117,17 +116,8 @@ class SystemChatRequest(BaseModel):
 
 
 def _user_turn_service(client: LLMClient, request: ChatRequest) -> TurnExecutionService:
-    from aiive.task_runtime.workspace import validate_workspace_selection
-
-    workspace = None
-    if request.workspace_path:
-        try:
-            workspace = validate_workspace_selection(request.workspace_path)
-        except (ValueError, OSError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
     return TurnExecutionService(
         client, message_source="user", attachment_ids=request.attachment_ids, device_timezone=request.timezone,
-        workspace_path=workspace,
     )
 
 

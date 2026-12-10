@@ -67,12 +67,13 @@ class ActionStatus(StrEnum):
 
 
 class TaskScopeModel(BaseModel):
-    # Historical scope keys (allowed_roots/allow_network/read_only/...) are ignored,
-    # never enforced: Worker path/network access is governed by the OS only.
+    # Historical scope keys (allowed_roots/allow_network/...) are ignored, never enforced.
+    # read_only is a task-intent hint injected into Worker context; it is not a permission gate.
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore")
 
     allowed_capabilities: list[str] = Field(default_factory=list, max_length=128)
     allow_secrets: bool = False
+    read_only: bool = False
     env: dict[str, str | None] = Field(default_factory=dict)
     capability_policy: Literal["unified", "restricted"] = "unified"
 

@@ -147,6 +147,44 @@ def test_verification_rejects_missing_contract_and_checks_actual_test_exit(db_se
     assert verify_finish(db, task, [claim("tested", verified), claim("read", read_result)], succeeded=True) == []
 
 
+def test_verification_accepts_worker_targeted_test_receipt_without_gate(db_session):
+    db = db_session
+    repo, task, run = task_run(db, acceptance_criteria=["Targeted tests"], verification_contract={
+        "criteria": [criterion("tested", "test", "run_selfdev_repair", 1)],
+    })
+    passed_rows = [{"file": "tests/unit/backend/test_x.py", "result": "passed"}]
+    report = {"ok": True, "tests_run": ["tests/unit/backend/test_x.py"],
+              "total": 1, "passed": 1, "failed": 0, "results": passed_rows}
+    args = {"files": ["backend/aiive/x.py"]}
+
+    def worker_receipt(result):
+        action = settled(repo, task, run, "run_selfdev_repair", args, "succeeded")
+        return receipt(db, task, run, action, {"ok": True, "result": result})
+
+    real_tests = worker_receipt({
+        "ok": True, "status": "tests_passed", "changed_files": args["files"],
+        "targeted_test_report": report,
+    })
+    assert verify_finish(db, task, [claim("tested", real_tests)], succeeded=True) == []
+
+    legacy = worker_receipt({
+        "ok": True, "targeted_test_report": report, "gate": {"ok": True},
+    })
+    assert verify_finish(db, task, [claim("tested", legacy)], succeeded=True) == []
+    for rejected in (
+        worker_receipt({"ok": True, "targeted_test_report": report, "gate": {"ok": False}}),
+        worker_receipt({"ok": True, "targeted_test_report": {
+            "ok": True, "tests_run": [], "reason": "No tests mapped, skipped"}}),
+        worker_receipt({"ok": True, "targeted_test_report": {
+            "ok": False, "degraded": True, "results": []}}),
+        worker_receipt({"ok": True, "targeted_test_report": {
+            "ok": True, "results": [{"file": "t.py", "result": "skipped"}]}}),
+    ):
+        assert "invalid_verification_reference:tested" in verify_finish(
+            db, task, [claim("tested", rejected)], succeeded=True,
+        )
+
+
 def test_replay_distinguishes_transient_resources_and_changed_parameters(db_session, tmp_path, monkeypatch):
     db = db_session
     repo, task, run = task_run(db)

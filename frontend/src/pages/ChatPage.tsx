@@ -51,7 +51,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
   const [attachmentKey, setAttachmentKey] = useState(0);
   const attachmentChanged = useCallback((files: Attachment[], blocked: boolean) => { setAttachments(files); setAttachmentBlocked(blocked); }, []);
   const [input, setInput] = useState("");
-  const [workspacePath, setWorkspacePath] = useState("");
   // localStorage 只提供展示缓存：Thread 权威来源是服务器，启动阶段不信任本地 ID。
   const [threadId, setThreadId] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(false);
@@ -498,8 +497,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
       return;
     }
 
-    const workspace = workspacePath.trim() || undefined;
-    const draftKey = JSON.stringify([threadId, text, attachments.map(file => file.id).sort(), workspace]);
+    const draftKey = JSON.stringify([threadId, text, attachments.map(file => file.id).sort()]);
     if (pendingTurnRef.current?.key !== draftKey) pendingTurnRef.current = { key: draftKey, id: randomId() };
     inFlightRef.current = true;
     historyGenerationRef.current += 1;
@@ -610,7 +608,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
         ac.signal,
         attachments.map(file => file.id),
         pendingTurnRef.current.id,
-        workspace,
       );
 
       pendingTurnRef.current = null;
@@ -1112,12 +1109,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
         )}
 
         <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL("api/attachments", window.location.href).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
-        <details className="mb-2 text-xs text-muted">
-          <summary className="cursor-pointer">任务工作区{workspacePath.trim() ? ` · ${workspacePath.trim()}` : ""}</summary>
-          <input aria-label="后端工作区绝对路径" placeholder="后端工作区绝对路径（可选）" value={workspacePath}
-            onChange={(event) => setWorkspacePath(event.target.value)} disabled={execState !== "idle"}
-            className="mt-1 w-full rounded-lg border border-divider bg-surface px-3 py-2 text-sm text-content" />
-        </details>
         {/* 输入区域 */}
         <div className="flex gap-2 items-end">
           <textarea
