@@ -369,7 +369,7 @@ def build_main_agent_registry() -> ToolRegistry:
     registry.register(_registration(
         "search_worker_capabilities",
         "空参数列出已登记电脑的名称、节点 ID、在线状态和工具命名空间。按关键词搜索能力或按 capability_id 查看完整参数。"
-        + "包含内置工具、在线桌面与已启用的 MCP。本轮可绑定已验证的 JSON 转换。需要工作区、网络或设备授权的能力可用于持久任务。",
+        + "包含内置工具、在线桌面与已启用的 MCP。本轮可绑定已验证的 JSON 转换。需要设备授权的能力可用于持久任务；本机文件与网络访问由服务器环境决定。",
         {
             "query": {"type": "str", "description": "工具关键词、用途或命名空间名称"},
             "capability_id": {"type": "str", "description": "精确能力 ID，返回完整定义"},

@@ -211,7 +211,17 @@ class PublishTaskPrTool(BaseTool):
         payload = _build_publish_payload(expected_head)
         if not payload.get("source_commit"):
             return payload
-        return _github_task_request(ctx, payload)
+        result = _github_task_request(ctx, payload)
+        if result.get("ok"):
+            digest = payload["patch_sha256"]
+            result = {**result, "artifacts": [{
+                "name": f"changes-{digest[:10]}.patch",
+                "content_base64": payload["patch_base64"],
+                "mime_type": "text/x-diff",
+                "artifact_type": "workspace_patch",
+                "summary": f"本次发布的 Git 差异，补丁 {digest[:10]}",
+            }]}
+        return result
 
 
 class TaskPrStatusTool(BaseTool):

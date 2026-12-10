@@ -108,7 +108,7 @@ changes. Do not change behavior, promote, deploy or publish a PR.
     if args.protected_repository:
         marker_text = f"# Worker smoke marker {marker}"
         source_edits = [item for item in actions if item["status"] == "succeeded" and item["capability_id"] in {
-            "edit_file", "write_file", "apply_patch", "apply_patch_to_inactive_slot",
+            "edit_file", "write_file", "apply_patch",
         }]
         checks["source_verified"] = (
             "run_selfdev_repair" in successful

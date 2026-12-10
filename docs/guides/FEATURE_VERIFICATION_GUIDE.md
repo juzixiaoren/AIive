@@ -28,4 +28,4 @@ npm --prefix apps/desktop run test:node-host
 ./scripts/build-app.sh android debug
 ~~~
 
-CI 的 Android 候选验证包含 Capacitor 同步、TypeScript、Vite 和 Gradle APK 编译。Desktop Node 验证路径授权、互斥、持久日志和实际取消。Compose 冒烟验证启动、Web 和迁移，并重建后端容器检查对象和认证密钥持久化。自开发发布测试使用本地 Git 仓库、真实安全门与 Supervisor 候选进程。
+CI 的 Android 候选验证包含 Capacitor 同步、TypeScript、Vite 和 Gradle APK 编译。Desktop Node 验证路径授权、互斥、持久日志和实际取消。Compose 冒烟验证启动、Web 和迁移，并重建后端容器检查对象和认证密钥持久化。自开发发布测试使用本地 Git 仓库、定向测试与 Supervisor 候选进程。

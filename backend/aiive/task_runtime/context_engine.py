@@ -1,7 +1,7 @@
 """Worker 上下文引擎：稳定前缀 + 持久化对话。
 
 模型输入由三部分组成，顺序稳定：
-1. 稳定前缀（System）：Worker 行为说明 + 任务上下文（目标、约束、验收、工作区、计划、笔记）+ 已加载 Skill；
+1. 稳定前缀（System）：Worker 行为说明 + 任务上下文（目标、约束、验收、计划、笔记）+ 已加载 Skill；
 2. 持久化对话：user_message / assistant_message / tool_message，来自 ConversationStore；
 3. 本轮绑定的工具定义，由调用方传入。
 

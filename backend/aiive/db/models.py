@@ -2013,7 +2013,7 @@ class TaskArtifact(Base):
 
 
 class TaskResourceLock(Base):
-    """跨 Worker 的资源/工作区/前台 GUI 租约。"""
+    """跨 Worker 的资源/前台 GUI 租约。"""
 
     __tablename__: str = "task_resource_locks"
 

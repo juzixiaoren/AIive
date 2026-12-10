@@ -277,6 +277,24 @@ def test_read_only_task_brief_reaches_worker_context(db_session) -> None:
     assert "只读：不得修改任何文件或外部状态" in str(agent.contexts[0])
 
 
+def test_worker_tool_schema_matches_publish_contract() -> None:
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from aiive.tools.langchain_adapter import build_langchain_tools
+    from aiive.tools.registry import get_tool_registry
+
+    tools = build_langchain_tools(
+        get_tool_registry(), visible_tool_ids=["publish_task_pr", "run_selfdev_repair"],
+    )
+    params = {
+        convert_to_openai_tool(tool)["function"]["name"]:
+        convert_to_openai_tool(tool)["function"]["parameters"]
+        for tool in tools
+    }
+    assert set(params["publish_task_pr"]["properties"]) == {"expected_head"}
+    assert "promote" not in params["run_selfdev_repair"]["properties"]
+
+
 def test_usage_is_pure_statistics_and_never_stops_the_task(db_session) -> None:
     task = _task(db_session, _thread(db_session))
     task.usage = {**task.usage, "runs": 200, "model_calls": 300, "actions": 500,
@@ -360,6 +378,22 @@ def test_main_agent_can_page_worker_artifact(db_session) -> None:
         "task_id": task.id, "artifact_id": "missing",
     }))["artifact"]["ok"] is False
 
+    from aiive.storage.object_store import put_content_addressed
+
+    binary_ref, binary_digest = put_content_addressed("task-artifacts", b"\x00\xff", {})
+    binary = TaskArtifact(
+        task_id=task.id, artifact_type="file", name="raw.bin",
+        object_bucket=binary_ref.bucket, object_key=binary_ref.key,
+        content_hash=binary_digest, content_size=2, mime_type="application/octet-stream",
+    )
+    db_session.add(binary)
+    db_session.flush()
+    inherit_sources(db_session, "task_artifact", binary.id, [("agent_task", task.id)])
+    binary_page = json.loads(own.invoke({
+        "task_id": task.id, "artifact_id": binary.id,
+    }))["artifact"]
+    assert binary_page["download_in_work_center"] is True
+
 
 def test_pr_status_recovers_publication_without_publish_action(db_session, monkeypatch) -> None:
     from aiive.control.capability_broker import CapabilityBroker
@@ -386,6 +420,88 @@ def test_pr_status_recovers_publication_without_publish_action(db_session, monke
     assert result["status"] == TaskStatus.SUCCEEDED.value
     assert task.task_state["github_publication"]["head"] == "f" * 40
     assert task.task_state["github_publication"]["ci"] == "passed"
+
+
+def test_main_agent_cannot_read_forgotten_artifact(db_session) -> None:
+    from aiive.context.run_context import RunContext
+    from aiive.db.models import Event, TaskArtifact
+    from aiive.forget.durable_sources import persist_sources
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.storage.object_store import put_content_addressed
+    from aiive.task_runtime.read_repository import inherit_sources
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    source_event = Event(
+        id=str(uuid.uuid4()), thread_id=thread.id, trace_id="trace",
+        event_type="user_message", payload={"content": "SECRET"},
+    )
+    db_session.add(source_event)
+    db_session.flush()
+    task = _task(db_session, thread)
+    task.source_event_id = source_event.id
+    db_session.flush()
+    ref, digest = put_content_addressed("task-artifacts", b"secret report", {})
+    artifact = TaskArtifact(
+        task_id=task.id, artifact_type="file", name="secret.txt",
+        object_bucket=ref.bucket, object_key=ref.key, content_hash=digest,
+        content_size=13, mime_type="text/plain",
+    )
+    db_session.add(artifact)
+    db_session.flush()
+    persist_sources(db_session, "task_artifact", artifact.id, {"source_event_id": source_event.id})
+    inherit_sources(db_session, "task_artifact", artifact.id, [("agent_task", task.id)])
+    db_session.flush()
+    tool = build_langchain_tools(
+        build_main_agent_registry(),
+        RunContext(thread_id=thread.id, trace_id="forget-artifact"),
+        ["get_task_status"],
+    )[0]
+    args = {"task_id": task.id, "artifact_id": artifact.id}
+    assert json.loads(tool.invoke(args))["artifact"]["ok"] is True
+
+    execute_phase_a_shield(
+        db_session, mode="history_only", event_ids=[source_event.id],
+        requested_by=str(uuid.uuid4()),
+    )
+    db_session.commit()
+    forgotten = json.loads(tool.invoke(args))
+    assert forgotten.get("ok") is False or forgotten["artifact"]["ok"] is False
+
+
+def test_pr_status_marks_head_change_and_closed_pr(db_session, monkeypatch) -> None:
+    from aiive.control.capability_broker import CapabilityBroker
+
+    thread = _thread(db_session)
+    changed = _task(db_session, thread, task_brief={
+        "scope": {"allowed_capabilities": ["get_task_pr_status"]},
+        "initial_input": {"publish_pr_requested": True},
+    })
+    changed.task_state = {"github_publication": {"head": "a" * 40, "ci": "passed"}}
+    db_session.flush()
+    answers = iter([
+        {"ok": True, "head": "b" * 40, "ci": "passed", "state": "open"},
+        {"ok": True, "head": "c" * 40, "ci": "failed", "state": "closed"},
+    ])
+    monkeypatch.setattr("aiive.task_runtime.verification.verify_finish", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        CapabilityBroker, "dispatch",
+        lambda self, task, run, action, trust=None: {"ok": True, "result": next(answers)},
+    )
+    for expected in ("head_changed", "pull_request_closed"):
+        task = changed if expected == "head_changed" else _task(db_session, thread, task_brief={
+            "scope": {"allowed_capabilities": ["get_task_pr_status"]},
+            "initial_input": {"publish_pr_requested": True},
+        })
+        if expected == "pull_request_closed":
+            task.task_state = {"github_publication": {"head": "c" * 40, "ci": "passed"}}
+            db_session.flush()
+        agent = ScriptedWorkerAgent(
+            worker_call("get_task_pr_status", {}),
+            worker_call('finish', {'summary': "done"}),
+        )
+        PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+        assert task.task_state["github_publication"]["ci"] == expected
 
 
 def test_create_task_goal_cannot_be_overridden_by_brief(db_session) -> None:

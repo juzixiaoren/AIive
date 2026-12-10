@@ -219,7 +219,7 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
                   <code>{tool.identity.capability_id}</code>
                   <span>{tool.description}</span>
                   {tool.standard_approval_condition === "non_read_only_command" && <strong>
-                    勾选后，所有 Shell 命令均免审批。工作区和任务范围限制仍然有效。
+                    勾选后，所有 Shell 命令均免审批。任务范围限制仍然有效；本机文件与网络访问由服务器环境决定。
                   </strong>}
                 </span>
               </label>)}

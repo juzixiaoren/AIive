@@ -25,6 +25,7 @@ SELFDEV_FLOW_TEST = "tests/unit/backend/test_release_manager.py"
 SUPERVISOR_LIFECYCLE_TEST = "tests/unit/backend/test_supervisor_lifecycle.py"
 REPAIR_GUARD_TEST = "tests/unit/backend/test_selfdev_repair_guard.py"
 MCP_PIPELINE_TEST = "tests/integration/backend/test_mcp_pipeline.py"
+GITHUB_SELFDEV_TEST = "tests/unit/backend/test_github_selfdev.py"
 TEST_MAPPING = {
     "backend/aiive/tools/code_navigation.py": ["tests/unit/backend/test_code_navigation.py"],
     "backend/aiive/selfdev/git": ["tests/unit/backend/test_github_selfdev.py"],
@@ -32,7 +33,7 @@ TEST_MAPPING = {
     "backend/aiive/core/function_calling.py": [
         CODING_TEST, WORKER_CONTRACT_TEST, "tests/unit/backend/test_function_calling.py",
     ],
-    "backend/aiive/task_runtime/workspace.py": [REPAIR_GUARD_TEST],
+    "backend/aiive/task_runtime/workspace.py": [CODING_TEST, GITHUB_SELFDEV_TEST, REPAIR_GUARD_TEST],
     "backend/aiive/task_runtime/agent_executor.py": [WORKER_CONTRACT_TEST],
     "backend/aiive/task_runtime/runtime.py": [WORKER_CONTRACT_TEST],
     "backend/aiive/tools/builtin_shell.py": [CODING_TEST],
@@ -40,9 +41,11 @@ TEST_MAPPING = {
     "backend/aiive/tools/workspace_files.py": [CODING_TEST],
     "backend/aiive/supervisor/daemon.py": [SELFDEV_FLOW_TEST, SUPERVISOR_LIFECYCLE_TEST],
     "backend/aiive/supervisor/slot_manager.py": [SELFDEV_FLOW_TEST, SUPERVISOR_LIFECYCLE_TEST],
-    "backend/aiive/supervisor/standalone.py": [SUPERVISOR_LIFECYCLE_TEST],
+    "backend/aiive/supervisor/standalone.py": [SUPERVISOR_LIFECYCLE_TEST, SELFDEV_FLOW_TEST],
     "backend/aiive/supervisor/release_manager.py": [SELFDEV_FLOW_TEST, SUPERVISOR_LIFECYCLE_TEST],
-    "backend/aiive/selfdev/workspace_delivery.py": [REPAIR_GUARD_TEST, SELFDEV_FLOW_TEST],
+    "backend/aiive/selfdev/workspace_delivery.py": [
+        GITHUB_SELFDEV_TEST, REPAIR_GUARD_TEST, SELFDEV_FLOW_TEST,
+    ],
     "backend/aiive/selfdev/targeted_test_runner.py": ["tests/unit/backend/test_targeted_test_runner.py"],
     "backend/Dockerfile": [SELFDEV_FLOW_TEST],
     "backend/aiive/": ["tests/unit/backend/test_health.py"],

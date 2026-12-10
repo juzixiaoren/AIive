@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import base64
+import base64
 import hashlib
 import json
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -329,6 +331,95 @@ def test_publish_tool_freezes_patch_from_real_source(repo, monkeypatch):
     assert b"updated" in patch
     assert hashlib.sha256(patch).hexdigest() == captured["patch_sha256"]
     assert len(captured["source_commit"]) == 40 and len(captured["tree"]) == 40
+    artifacts = result.get("artifacts") or []
+    assert len(artifacts) == 1 and artifacts[0]["name"].startswith("changes-")
+    assert base64.b64decode(artifacts[0]["content_base64"]) == patch
+
+
+def test_publish_tool_reports_patch_preparation_failure(tmp_path, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: tmp_path)
+    result = builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    assert result == {"ok": False, "error": "github_patch_creation_failed"}
+
+
+def test_publish_tool_filters_restricted_paths(repo, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    (repo / ".github/workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github/workflows/ci.yml").write_text("name: blocked\n", encoding="utf-8")
+    (repo / ".env").write_bytes(b"changed\n")
+    (repo / "backend/aiive/main.py").write_bytes(b"safe\n")
+    captured = {}
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    monkeypatch.setattr(
+        builtin_selfdev, "_github_task_request",
+        lambda ctx, payload: captured.update(payload) or {"ok": True, "head": "f" * 40},
+    )
+    builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    patch = base64.b64decode(captured["patch_base64"])
+    assert b"backend/aiive/main.py" in patch
+    assert b"workflows" not in patch and b".env" not in patch
+
+
+def test_publish_result_writes_patch_artifact(db_session, repo, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.db.models import TaskArtifact, Thread
+    from aiive.task_runtime.evidence import ArtifactStore, EvidenceStore
+    from aiive.task_runtime.repository import TaskRepository
+    from aiive.tools import builtin_selfdev
+
+    thread = Thread(id=str(uuid.uuid4()), title="artifact")
+    db_session.add(thread)
+    db_session.flush()
+    repository = TaskRepository(db_session)
+    task = repository.create_task(thread_id=thread.id, goal="publish", enqueue=False)
+    _, run = repository.start_run(task.id, trigger="test")
+    action = repository.create_action(
+        task=task, run=run, capability_id="publish_task_pr", arguments={},
+        descriptor_hash="v1", risk_level="high", requires_approval=False,
+    )
+    (repo / "backend/aiive/main.py").write_bytes(b"changed\n")
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    monkeypatch.setattr(
+        builtin_selfdev, "_github_task_request",
+        lambda ctx, payload: {
+            "ok": True, "number": 7, "repository": "owner/project",
+            "head": "a" * 40, "state": "open",
+        },
+    )
+    result = builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id=task.id, thread_id=thread.id, trace_id="trace"),
+    )
+    evidence = EvidenceStore().capture_result(
+        db_session, task_id=task.id, run_id=run.id, action=action,
+        result={"ok": True, "result": result},
+    )
+    artifact = db_session.query(TaskArtifact).filter_by(task_id=task.id).one()
+    assert artifact.name.startswith("changes-") and artifact.mime_type == "text/x-diff"
+    data, _ = ArtifactStore.read(db_session, artifact, 0, 4096)
+    assert b"backend/aiive/main.py" in data
+    assert "content_base64" not in json.dumps(evidence.inline_payload or {})
+
+
+def test_publish_request_rejects_oversized_patch():
+    from aiive.selfdev import github_publisher as publisher
+    from aiive.selfdev.git_candidate import MAX_PATCH_BYTES
+
+    request = publisher.PublishRequest(
+        source_commit="b" * 40, tree="c" * 40,
+        patch_sha256=hashlib.sha256(b"x").hexdigest(),
+        patch_base64=base64.b64encode(b"x" * (MAX_PATCH_BYTES + 1)).decode("ascii"),
+    )
+    with pytest.raises(HTTPException, match="publish_patch_invalid_size"):
+        publisher.candidate_from_request(request)
 
 
 def test_finish_requires_ci_of_the_published_pr():

@@ -72,7 +72,7 @@ def isolate_object_store(monkeypatch, root: Path) -> Path:
 # 控制调用的简写：finish -> task_finish 等。
 WORKER_CONTROL_SHORTCUTS = frozenset({
     "finish", "ask_user", "watch", "search_capabilities", "describe_capability", "search_skills",
-    "load_skill", "unload_skill", "update_plan", "update_handoff", "request_workspace",
+    "load_skill", "unload_skill", "update_plan", "update_handoff",
     "find_sources", "read_history", "read_handoff_message",
 })
 

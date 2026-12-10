@@ -188,7 +188,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "stdout/stderr 会流式写入日志，结果里只回填有限预览与总字节数（truncated 标记预览被截）；"
          + "结果返回 stdout_log/stderr_log 与 stdout_next_offset/stderr_next_offset；落库后可用 "
          + "output_artifacts 中的 artifact_id 与 read_task_artifact 续读。"
-         + "capture_truncated 为 true 表示日志达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
+         + "capture_truncated 按 stdout/stderr 分别标记日志是否达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
          {
              "command": {
                  "type": "str",
@@ -439,13 +439,13 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("plan_capability", PlanCapabilityTool, "搜索 MCP 候选并生成风险与安装计划。",
          {"goal": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
         # 自进化
-        ("create_selfdev_plan", CreateSelfdevPlanTool, "收集当前工作区的规划上下文，Worker 负责制定计划。",
+        ("create_selfdev_plan", CreateSelfdevPlanTool, "收集真实源码目录的规划上下文，Worker 负责制定计划。",
          {"goal": {"type": "str", "minLength": 1, "required": True},
           "files": {"type": "list", "items": {"type": "string"}}, "workspace": {"type": "str"}}, "low", False, False),
-        ("apply_patch_to_inactive_slot", ApplyPatchToInactiveSlotTool, "应用旧版文件操作列表到当前任务工作区。优先使用 edit_file 或 apply_patch。",
+        ("apply_patch_to_inactive_slot", ApplyPatchToInactiveSlotTool, "旧版文件操作入口，直接写入真实源码路径。优先使用 edit_file 或 apply_patch。",
          {"operations": {
              "type": "list",
-             "description": "项目相对路径的文件操作列表，修改累积于工作区",
+             "description": "项目相对路径的文件操作列表，直接修改真实文件系统",
              "items": {"type": "object", "required": ["target_file"],
                        "properties": {"operation": {"type": "string", "enum": ["add_file", "modify_file", "delete_file"], "default": "add_file"},
                                       "target_file": {"type": "string", "minLength": 1},
@@ -454,7 +454,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                        "additionalProperties": True},
              "required": True,
          }}, "medium", True, False),
-        ("promote_slot", PromoteSlotTool, "健康检查通过后提升非活跃槽位为活跃", {}, "high", True, False),
+        ("promote_slot", PromoteSlotTool, "用户明确要求部署后，健康检查通过时提升已准备的部署候选槽位为活跃版本", {}, "high", True, False),
         ("get_runtime_identity", RuntimeIdentityTool, "查询运行版本、实际代码与 Prompt 路径、Prompt 审计指纹、活动槽位及重启状态。", {}, "low", False, False),
         ("get_promotion_status", PromotionStatusTool, "读取本任务晋升 Action 的实际启动、观察、成功或回滚结果。",
          {"action_id": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
@@ -464,10 +464,10 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("get_task_pr_status", TaskPrStatusTool, "读取本任务 GitHub PR、提交 SHA、CI 检查及失败注释。", {}, "low", False, False),
         ("rollback_slot", RollbackSlotTool, "回滚到上一个活跃槽位", {}, "high", True, False),
         ("run_selfdev_repair", RunSelfdevRepairTool,
-         "在真实源码目录运行定向测试；只验证，不发布 PR、不晋升。部署需在 PR 合并后用 stage_release + promote_slot。",
+         "在真实源码目录运行定向测试；只验证，不发布 PR、不晋升。部署须由用户明确要求，经 Supervisor 晋升已合并 Commit 的候选。",
          {
              "goal": {"type": "str", "minLength": 1, "required": True},
-             "workspace": {"type": "str", "description": "当前任务工作区根，省略时自动选择"},
+             "workspace": {"type": "str", "description": "可选源码目录；省略时使用真实源码根目录"},
              "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 不使用"},
              "files": {"type": "list", "items": {"type": "string"}, "description": "已知相关文件的项目相对路径"},
          }, "medium", True, False),

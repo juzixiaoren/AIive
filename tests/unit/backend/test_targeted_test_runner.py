@@ -7,8 +7,8 @@ import shutil
 from pathlib import Path
 
 from aiive.selfdev.targeted_test_runner import (
-    CODING_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST, SUPERVISOR_LIFECYCLE_TEST,
-    TEST_MAPPING, TargetedTestRunner,
+    CODING_TEST, GITHUB_SELFDEV_TEST, MCP_PIPELINE_TEST, SELFDEV_FLOW_TEST,
+    SUPERVISOR_LIFECYCLE_TEST, TEST_MAPPING, TargetedTestRunner,
 )
 
 
@@ -107,8 +107,10 @@ class TestTargetedTestRunner:
     def test_coding_and_release_workflows_are_mapped_selectively(self):
         runner = TargetedTestRunner()
         assert CODING_TEST in runner._select_tests(["backend/aiive/task_runtime/runtime.py"])
-        assert SELFDEV_FLOW_TEST in runner._select_tests(["backend/aiive/selfdev/workspace_delivery.py"])
+        assert GITHUB_SELFDEV_TEST in runner._select_tests(["backend/aiive/selfdev/workspace_delivery.py"])
+        assert GITHUB_SELFDEV_TEST in runner._select_tests(["backend/aiive/task_runtime/workspace.py"])
         assert SUPERVISOR_LIFECYCLE_TEST in runner._select_tests(["backend/aiive/supervisor/standalone.py"])
+        assert SELFDEV_FLOW_TEST in runner._select_tests(["backend/aiive/supervisor/standalone.py"])
         assert SELFDEV_FLOW_TEST not in runner._select_tests(["backend/aiive/memory/memory_store.py"])
 
     def test_docker_unavailable_defers_candidate_validation(self, tmp_path, monkeypatch):

@@ -127,7 +127,7 @@ class EvidenceStore:
             raise ValueError("forget_source_blocked")
         result = result if isinstance(result, dict) else {"value": result}
         artifact_result = result
-        if action.capability_id == "desktop_fs_deliver" and isinstance(result.get("result"), dict):
+        if action.capability_id in {"desktop_fs_deliver", "publish_task_pr"} and isinstance(result.get("result"), dict):
             result = {**result, "result": {k: v for k, v in result["result"].items() if k != "artifacts"}}
         if action.capability_id in {"run_shell", "shell_session"}:
             result = self._capture_shell_logs(db, task_id, action, result)
@@ -196,7 +196,10 @@ class EvidenceStore:
                 elif promotion.get("ok") and promotion.get("release_status") in {"monitoring", "restart_required"}:
                     summary["deployment_confirmation_required"] = True
         action.result_summary = summary
-        self._capture_declared_artifacts(db, task_id, action, artifact_result if action.capability_id == "desktop_fs_deliver" else result)
+        self._capture_declared_artifacts(
+            db, task_id, action,
+            artifact_result if action.capability_id in {"desktop_fs_deliver", "publish_task_pr"} else result,
+        )
         db.flush()
         return evidence
 
@@ -253,17 +256,6 @@ class EvidenceStore:
         inner = payload if isinstance(payload, dict) else result
         declared = inner.get("artifacts")
         raw_artifacts: list[Any] = list(declared) if isinstance(declared, list) else []
-        if action.capability_id == "run_selfdev_repair" and inner.get("ok") and inner.get("candidate_slot") in {"A", "B"}:
-            from aiive.project_paths import slots_root
-            from aiive.selfdev.git_candidate import read_frozen_patch
-
-            info = inner.get("github_candidate") or {}
-            if digest := info.get("patch_sha256"):
-                patch = read_frozen_patch(slots_root() / inner["candidate_slot"], digest)
-                if patch is not None:
-                    raw_artifacts.insert(0, {"name": f"changes-{digest[:10]}.patch", "frozen_patch": patch,
-                                      "mime_type": "text/x-diff", "artifact_type": "workspace_patch",
-                                      "summary": f"已验证的 Git 差异，涉及 {len(inner['changed_files'])} 个路径"})
         captured: list[TaskArtifact] = []
         for index, raw in enumerate(raw_artifacts[:32]):
             if not isinstance(raw, dict):

@@ -52,17 +52,17 @@ _DETAILS = {
         "tags": ("web research", "pagination"),
     },
     "create_selfdev_plan": {
-        "aliases": ("补丁计划", "plan a code change", "self improvement"),
-        "output_concepts": ("patch operations", "candidate test plan"),
+        "aliases": ("源码调查", "plan a code change", "self improvement"),
+        "output_concepts": ("真实源码上下文", "用户目标"),
     },
     "apply_patch_to_inactive_slot": {
         "aliases": ("修改 AIive 源码", "应用补丁", "patch worker runtime", "edit AIive code"),
-        "output_concepts": ("inactive slot", "candidate tests"),
+        "output_concepts": ("真实文件系统修改", "已应用操作"),
     },
     "run_selfdev_repair": {
-        "aliases": ("AIive 自进化", "自主修复", "self repair", "repair AIive itself"),
-        "use_cases": ("读取活跃槽位、修改候选代码、运行测试并按失败反馈自动修复",),
-        "output_concepts": ("candidate ready", "evaluation gate"),
+        "aliases": ("AIive 自进化", "自主修复", "定向测试", "self repair", "repair AIive itself"),
+        "use_cases": ("在真实源码目录运行定向测试并报告执行结果",),
+        "output_concepts": ("targeted_test_report", "tests_passed"),
     },
     "promote_slot": {"aliases": ("发布候选", "promote candidate", "switch active slot")},
     "get_promotion_status": {"aliases": ("部署进度", "promotion status", "deployment status")},

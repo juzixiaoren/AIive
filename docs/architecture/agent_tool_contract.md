@@ -36,7 +36,7 @@ Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才
 
 ## 联网工具执行与上下文
 
-主 Agent 的 Turn 注册表使用 `QuickWebSearchTool`，安全属性继承全局 `web_search`。工具只接受查询词，用于直接回答简单时效性问题。Worker 通过 Task Scope 和 Broker 使用全局 `WebSearchTool` 与 `fetch_web_page` 完成深度调研，执行仍遵循默认网络超时、Task Scope 和 Evidence 契约。
+主 Agent 的 Turn 注册表使用 `QuickWebSearchTool`，安全属性继承全局 `web_search`。工具只接受查询词，用于直接回答简单时效性问题。Worker 通过 Task Scope 和 Broker 使用全局 `WebSearchTool` 与 `fetch_web_page` 完成深度调研，执行仍遵循默认网络超时和 Evidence 契约；网络访问由服务器环境决定。
 
 两者共用腾讯元宝 SearchPro 的请求构造、响应大小限制和解析。主 Agent 的 HTTP 请求使用可取消的异步传输，从连接到读完响应共 15 秒。工具使用 18 秒整体截止时间，运行中的请求完成取消与连接清理后才返回。每个 Turn 的 `RunContext` 在请求前原子预留额度，跨推理轮次和并行工具调用最多发出两次。发出后即计入额度，适用于无命中、失败和超时。工具用独立状态报告额度耗尽，失败也通过结构化 ToolMessage 反馈。
 

@@ -370,7 +370,7 @@ class PersistentTaskRuntime:
                 if name in CONTROL_NAMES:
                     store.append(tool_error(call, control_error(
                         "control_outcome_unknown", "interrupted",
-                        "上次运行中断，缺少此调用的回执。请先核对任务、工作区或目标对象的当前状态。",
+                        "上次运行中断，缺少此调用的回执。请先核对任务或目标对象的当前状态。",
                         state_changed=None, outcome_known=False,
                     )))
                 else:
@@ -864,7 +864,7 @@ class PersistentTaskRuntime:
             payload = exception_receipt(error)
             if payload["state_changed"] is None and proposal.decision in {"watch", "spawn_subagent"}:
                 payload = control_error(
-                    "control_outcome_unknown", payload["error"], "请先核对此调用涉及的工作区、监听或子任务状态。",
+                    "control_outcome_unknown", payload["error"], "请先核对此调用涉及的监听或子任务状态。",
                     state_changed=None, outcome_known=False,
                 )
         return payload, None
