@@ -1,6 +1,6 @@
 # 让 Worker 通过 GitHub 交付自修改
 
-启用后，你和 Worker 共同维护目标分支。Worker 的每个任务使用一个 `aiive/task-<任务 ID>` 分支和草稿 PR。合并后，从目标分支的完整提交 SHA 准备备用槽，再通过原有 Supervisor 发布。快速回滚仍然切回旧槽。
+启用后，你和 Worker 共同维护目标分支。所有 SelfDev 任务共享服务器真实源码，统一使用 `aiive/selfdev` 分支和一个草稿 PR 聚合尚未合并的修改；每个任务只在事件、Action、Evidence 和 PR 正文中保留审计信息。PR 合并后，下一次发布以目标分支最新 Commit 为新基线开启下一轮统一 PR；部署时从该完整提交 SHA 准备备用槽，再通过原有 Supervisor 发布。快速回滚仍然切回旧槽。
 
 ## 一次性设置
 
@@ -11,14 +11,14 @@
 | 环境变量 | 设置位置 | 值 |
 | --- | --- | --- |
 | `AIIVE_GITHUB_REPOSITORY` | 发布端 | 目标仓库，例如 `juzixiaoren/AIive` |
-| `AIIVE_GITHUB_BASE_BRANCH` | 发布端、部署命令 | 默认 `main` |
+| `AIIVE_GITHUB_BASE_BRANCH` | 发布端、Worker、部署命令 | 默认 `main`；Worker 用它读取目标分支最新 Commit 作为补丁基线 |
 | `AIIVE_GITHUB_APP_ID`、`AIIVE_GITHUB_INSTALLATION_ID` | 发布端 | App 和安装 ID |
 | `AIIVE_GITHUB_APP_PRIVATE_KEY_FILE` | 发布端 | PEM 文件绝对路径 |
 | `AIIVE_SLOTS_ROOT` | 发布端、AIive 和部署命令 | 同一套槽位，可用不同挂载路径 |
 | `AIIVE_GITHUB_PUBLISHER_SECRET` | 发布端和 AIive | 同一个随机密钥，用于两端认证 |
 | `AIIVE_GITHUB_PUBLISHER_URL` | AIive API、Worker 和 Supervisor | 例如 `http://127.0.0.1:8417` |
 
-设置发布端地址会启用 GitHub 交付模式，PR 内容从真实源码冻结的 Git 补丁生成。直接晋升这类候选会返回 `github_release_requires_merged_commit`。未配置发布端的安装沿用原有槽位流程。用于自开发的源目录需要是目标仓库的 Git checkout。发布端只向配置的仓库创建任务分支，工作流文件变更由维护者提交。
+设置发布端地址会启用 GitHub 交付模式，PR 内容从真实源码冻结的 Git 补丁生成。直接晋升这类候选会返回 `github_release_requires_merged_commit`。未配置发布端的安装沿用原有槽位流程。用于自开发的源目录需要是目标仓库的 Git checkout。发布端只向配置的仓库创建统一的 `aiive/selfdev` 分支，工作流文件变更由维护者提交。
 
 ### Docker 中的候选隔离
 
@@ -41,9 +41,9 @@ security_opt:
 {"goal":"修复工作中心的报告分页，并增加回归测试","publish_pr":true}
 ```
 
-该管理接口沿用 `X-AIive-Trusted-Core-Token`。Worker 通过本地验证后调用 `publish_task_pr`；工具从真实源码冻结 Git 补丁并校验 sha256，不再需要 `workspace_hash`。标准信任模式下这一步进入审批。工作中心展示 PR 链接、提交和最近查询到的 CI 状态。Worker 用 `get_task_pr_status` 获取检查名称、失败注释及链接，在真实源码中修复后重新验证并带原 `expected_head` 更新分支。CI 仍在运行时可用时间监听恢复任务。GitHub 未提供失败注释的检查仍可从作业链接查看完整日志。
+该管理接口沿用 `X-AIive-Trusted-Core-Token`。Worker 通过本地验证后调用 `publish_task_pr`；工具以远端目标分支最新 Commit 为基线，从真实源码冻结 Git 补丁并校验 sha256，已合并的修改不会重复进入补丁，也不再需要 `workspace_hash`。标准信任模式下这一步进入审批。工作中心展示 PR 链接、提交和最近查询到的 CI 状态。Worker 用 `get_task_pr_status` 获取检查名称、失败注释及链接，在真实源码中修复后重新验证并带原 `expected_head` 更新分支。CI 仍在运行时可用时间监听恢复任务。GitHub 未提供失败注释的检查仍可从作业链接查看完整日志。
 
-发布时从真实源码生成含新增、删除和二进制变更的 Git 补丁，并在发布回执中记录 PR 链接与提交。发布中断时先查询任务 PR，再从当前源码重新生成补丁并带原 `expected_head` 重试。相同树会复用已推送提交。分支变化、PR 关闭或补丁与预期 head 不一致时，会返回明确错误。一次发布支持最大 16 MiB 的 Git 二进制补丁。
+发布时从真实源码生成含新增、删除和二进制变更的 Git 补丁，并在发布回执中记录 PR 链接与提交。发布中断时先查询统一 PR，再从当前源码以最新远端基线重新生成补丁并带原 `expected_head` 重试。相同树会复用已推送提交。统一 PR 被人为关闭、或补丁与预期 head 不一致时，会返回明确错误；已合并的 PR 视为上一轮完成，下一次发布自动开启新一轮统一 PR。一次发布支持最大 16 MiB 的 Git 二进制补丁。
 
 发布端按提交 SHA 分页收集 GitHub Checks。回执中的 `checks_total` 表示总数，`checks` 最多展示 100 项，失败和运行中的检查排在前面。全部检查完成且结果可接受后，CI 状态才会变为 `passed`。
 
@@ -55,7 +55,7 @@ security_opt:
 python -m aiive.selfdev.git_release export-baseline <原提交的完整SHA> legacy-slot.patch
 ```
 
-命令打印有差异的路径，在有差异时新建补丁文件。核对清单，在从该 SHA 创建的迁移分支上用 `git apply --index --binary legacy-slot.patch` 导入并检查暂存区，单独提交迁移 PR。基线未知时先人工核对历史版本。完成迁移部署后创建新的自开发任务，它会记录新的基线。无 Git 历史的安装可使用已克隆的仓库作为 `AIIVE_SOURCE_ROOT`，同时继续指向原槽位目录。
+命令打印有差异的路径，在有差异时新建补丁文件。核对清单，在从该 SHA 创建的迁移分支上用 `git apply --index --binary legacy-slot.patch` 导入并检查暂存区，单独提交迁移 PR。基线未知时先人工核对历史版本。完成迁移部署后，后续发布自动以远端目标分支最新 Commit 为新基线继续聚合。无 Git 历史的安装可使用已克隆的仓库作为 `AIIVE_SOURCE_ROOT`，同时继续指向原槽位目录。
 
 ## 部署合并后的代码
 

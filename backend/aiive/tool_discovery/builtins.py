@@ -24,7 +24,7 @@ _GROUPS = (
      ("web_search", "fetch_web_page")),
     ("integrations", "MCP 集成管理", "搜索官方 Registry 与内置目录，规划、安装、验证和启用 MCP",
      ("search_mcp", "install_mcp_sandbox", "plan_capability", "manage_mcp_capability")),
-    ("selfdev", "AIive 维护", "维护 AIive 自身的补丁与部署槽位",
+    ("selfdev", "AIive 维护", "维护 AIive 源码、定向验证、统一 PR 与部署后核验",
      ("create_selfdev_plan", "apply_patch_to_inactive_slot", "promote_slot",
       "get_promotion_status", "get_runtime_identity", "rollback_slot", "run_selfdev_repair",
       "publish_task_pr", "get_task_pr_status")),
@@ -56,8 +56,8 @@ _DETAILS = {
         "output_concepts": ("真实源码上下文", "用户目标"),
     },
     "apply_patch_to_inactive_slot": {
-        "aliases": ("修改 AIive 源码", "应用补丁", "patch worker runtime", "edit AIive code"),
-        "output_concepts": ("真实文件系统修改", "已应用操作"),
+        "aliases": ("旧版槽位补丁", "legacy slot patch"),
+        "output_concepts": ("部署候选槽位", "已应用操作"),
     },
     "run_selfdev_repair": {
         "aliases": ("AIive 自进化", "自主修复", "定向测试", "self repair", "repair AIive itself"),

@@ -174,7 +174,8 @@ def test_verification_accepts_worker_targeted_test_receipt_without_gate(db_sessi
     for rejected in (
         worker_receipt({"ok": True, "targeted_test_report": report, "gate": {"ok": False}}),
         worker_receipt({"ok": True, "targeted_test_report": {
-            "ok": True, "tests_run": [], "reason": "No tests mapped, skipped"}}),
+            "ok": False, "status": "tests_skipped", "tests_run": [], "results": [],
+            "reason": "No tests mapped, skipped"}}),
         worker_receipt({"ok": True, "targeted_test_report": {
             "ok": False, "degraded": True, "results": []}}),
         worker_receipt({"ok": True, "targeted_test_report": {

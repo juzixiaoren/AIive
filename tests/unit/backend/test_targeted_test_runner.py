@@ -81,11 +81,14 @@ class TestTargetedTestRunner:
         assert len(tests) == len(set(tests))
 
     def test_run_for_empty_changed_files(self):
-        """空变更列表应返回成功且无测试运行。"""
+        """空变更列表不得报告测试通过。"""
         runner = TargetedTestRunner()
         result = runner.run_for_changed_files([])
-        assert result["ok"] is True
-        assert result["tests_run"] == []
+        assert result["ok"] is False
+        assert result["status"] == "tests_skipped"
+        assert result["degraded"] is True
+        assert result["tests_run"] == [] and result["results"] == []
+        assert result["passed"] == 0 and result["failed"] == 0
 
     def test_missing_mapped_test_fails_closed_even_when_another_test_passes(self, tmp_path, monkeypatch):
         runner = TargetedTestRunner(repo_root=tmp_path)

@@ -61,7 +61,14 @@ TEST_MAPPING = {
         "tests/unit/backend/test_mcp_runtime_client.py", MCP_PIPELINE_TEST,
     ],
     "backend/aiive/tools/builtin_mcp.py": [MCP_PIPELINE_TEST],
-    "backend/aiive/tools/builtin_tools.py": [MCP_PIPELINE_TEST],
+    "backend/aiive/tools/builtin_selfdev.py": [
+        GITHUB_SELFDEV_TEST, "tests/unit/backend/test_unified_worker_verification.py",
+    ],
+    "backend/aiive/tools/builtin_tools.py": [
+        MCP_PIPELINE_TEST, GITHUB_SELFDEV_TEST, "tests/unit/backend/test_tool_registry.py",
+    ],
+    "backend/aiive/selfdev/github_publisher.py": [GITHUB_SELFDEV_TEST],
+    "backend/aiive/selfdev/git_candidate.py": [GITHUB_SELFDEV_TEST],
     "backend/aiive/tools/registry.py": [MCP_PIPELINE_TEST],
     "backend/aiive/tools/tool_validation.py": [MCP_PIPELINE_TEST],
     "backend/aiive/api/routes_mcp": [MCP_PIPELINE_TEST],
@@ -177,10 +184,12 @@ class TargetedTestRunner:
             ]))
         checks.extend(self._docker_checks(compose, dockerfiles))
         if not tests and not checks:
+            skipped = {"ok": False, "degraded": True, "tests_run": [], "results": [],
+                       "total": 0, "passed": 0, "failed": 0, "deferred": 0,
+                       "status": "tests_skipped"}
             if changed_files:
-                return {"ok": False, "degraded": True, "tests_run": [],
-                        "reason": "No validation mapped for changed files"}
-            return {"ok": True, "tests_run": [], "reason": "No tests mapped, skipped"}
+                return {**skipped, "reason": "No validation mapped for changed files"}
+            return {**skipped, "reason": "No tests mapped, skipped"}
         report = self._run_tests(tests, None) if tests else {"results": []}
         results = report["results"] + checks
         passed = sum(item["result"] == "passed" for item in results)

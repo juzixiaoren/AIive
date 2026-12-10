@@ -120,7 +120,9 @@ class RunSelfdevRepairTool(BaseTool):
                 "ok": tests_ok,
                 "changed_files": list(files or []),
                 "targeted_test_report": report,
-                "status": "tests_passed" if tests_ok else "tests_failed",
+                "status": "tests_passed" if tests_ok else (
+                    "tests_skipped" if report.get("status") == "tests_skipped" else "tests_failed"
+                ),
             }
             # 测试、PR 发布与部署彼此独立：真实源码测试不假设非活跃槽位已有候选。
             return result
@@ -135,6 +137,7 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
     """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
     import base64
     import hashlib
+    import os
     import re
     import subprocess
     from pathlib import PurePosixPath
@@ -146,9 +149,21 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
 
     root = source_root()
     try:
-        base = run_git(["rev-parse", "HEAD"], root, check=True).stdout.strip()
-        if not re.fullmatch(r"[0-9a-f]{40}", base):
-            return {"ok": False, "error": "github_source_commit_unknown"}
+        target = os.environ.get("AIIVE_GITHUB_BASE_BRANCH", "main")
+        if not re.fullmatch(r"[\w-][\w./-]*", target):
+            return {"ok": False, "error": "github_target_branch_invalid"}
+        listing = run_git(
+            ["ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{target}"],
+            root, check=False,
+        )
+        remote = listing.stdout.split()
+        if listing.returncode or not remote or not re.fullmatch(r"[0-9a-f]{40}", remote[0]):
+            return {"ok": False, "error": "github_target_tip_unavailable"}
+        base = remote[0]
+        if run_git(["cat-file", "-e", f"{base}^{{commit}}"], root, check=False).returncode:
+            fetched = run_git(["fetch", "--no-tags", "origin", base], root, check=False)
+            if fetched.returncode:
+                return {"ok": False, "error": "github_target_commit_unavailable"}
         tracked = run_git(["diff", "--name-only", "-z", base], root, check=True).stdout
         untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], root, check=True).stdout
         changed: list[str] = []

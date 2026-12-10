@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import base64
 import hashlib
 import json
 import shutil
@@ -15,7 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from aiive.selfdev.git_candidate import PATCH_FILE, build_patch, freeze_git_candidate
-from aiive.selfdev.github_publisher import app, candidate, commit_candidate
+from aiive.selfdev.github_publisher import SELFDEV_BRANCH, app, commit_candidate
 from aiive.selfdev.git_release import export_baseline, stage_release
 from aiive.task_runtime.workspace import create_workspace
 
@@ -23,6 +22,14 @@ from aiive.task_runtime.workspace import create_workspace
 def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                                     *args], cwd=repo, encoding="utf-8").strip()
+
+
+def add_origin(repo: Path, tmp_path: Path) -> Path:
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    git(repo, "remote", "add", "origin", str(remote))
+    git(repo, "push", "-u", "origin", "main")
+    return remote
 
 
 @pytest.fixture
@@ -62,7 +69,7 @@ def test_publish_retry_update_and_concurrent_developer(repo, tmp_path):
     git(repo, "add", "human.txt")
     git(repo, "commit", "-m", "developer change")
     git(repo, "push", "origin", "main")
-    branch = "aiive/task-abc"
+    branch = SELFDEV_BRANCH
 
     def publish(patch, tree, expected=None):
         return commit_candidate(str(remote), "main", branch, base, tree, patch, "", expected)
@@ -102,25 +109,13 @@ def test_legacy_slot_drift_is_separate_from_task(repo, tmp_path):
         export_baseline(repo, clean["source_commit"], output)
 
 
-def test_candidate_identity_and_digest(repo, tmp_path, monkeypatch):
-    digest = "a" * 64
-    slot = tmp_path / "slots/B"
-    slot.mkdir(parents=True)
-    patch = b"verified"
-    info = {"source_commit": "b" * 40, "tree": "c" * 40, "patch_sha256": hashlib.sha256(patch).hexdigest()}
-    common = {"workspace_task_id": "abc", "workspace_hash": digest}
-    (slot / "version_manifest.json").write_text(json.dumps({**common, "workspace_action_id": "r", "github_candidate": info}))
-    (slot / "candidate_state.json").write_text(json.dumps({**common, "run_id": "r", "gate_ok": True, "promotable": True}))
-    (slot / PATCH_FILE).write_bytes(patch)
-    assert candidate("abc", digest) == (info["source_commit"], info["tree"], patch)
-    for task, value in [("other", digest), ("abc", "d" * 64)]:
-        with pytest.raises(HTTPException, match="validated_github_candidate_required"):
-            candidate(task, value)
-    (slot / PATCH_FILE).write_bytes(b"replaced")
-    with pytest.raises(HTTPException, match="validated_github_candidate_required"):
-        candidate("abc", digest)
+def test_publisher_has_no_legacy_workspace_hash_path(monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    assert "workspace_hash" not in publisher.PublishRequest.model_fields
+    assert not hasattr(publisher, "candidate")
     monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "test")
-    assert TestClient(app).post("/tasks/abc/pr", json={"workspace_hash": digest}).status_code == 403
+    assert TestClient(app).post("/tasks/abc/pr", json={"source_commit": "b" * 40}).status_code == 403
 
 
 def test_git_normalized_line_endings_do_not_require_migration(repo, monkeypatch):
@@ -195,7 +190,7 @@ def test_publisher_http_pr_and_ci_receipts(monkeypatch):
     def github(req):
         path = req.url.path
         if path.endswith("/pulls") and req.method == "GET":
-            assert req.url.params["head"] == "owner:aiive/task-abc"
+            assert req.url.params["head"] == f"owner:{SELFDEV_BRANCH}"
             return httpx.Response(200, json=opened)
         if path.endswith("/pulls") and req.method == "POST":
             assert json.loads(req.content)["draft"] is True
@@ -212,10 +207,13 @@ def test_publisher_http_pr_and_ci_receipts(monkeypatch):
     client = httpx.Client
     monkeypatch.setattr(publisher.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(github), **kwargs))
     monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
-    monkeypatch.setattr(publisher, "candidate", lambda *args: ("b" * 40, "c" * 40, b"patch"))
-    monkeypatch.setattr(publisher, "commit_candidate", lambda *args: head)
+    monkeypatch.setattr(publisher, "commit_candidate", lambda *args, **kwargs: head)
     monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
-    request = publisher.PublishRequest(workspace_hash="1" * 64)
+    patch = b"patch"
+    request = publisher.PublishRequest(
+        source_commit="b" * 40, tree="c" * 40, patch_sha256=hashlib.sha256(patch).hexdigest(),
+        patch_base64=base64.b64encode(patch).decode("ascii"),
+    )
     first = publisher.github_request("abc", request)
     assert publisher.github_request("abc", request) == first and len(opened) == 1
     result = publisher.github_request("abc")
@@ -255,20 +253,17 @@ def test_publisher_includes_checks_beyond_first_page(monkeypatch, last_id, concl
         assert result["checks"][0]["name"] == "101"
 
 
-def test_publish_request_patch_bypasses_candidate_slot(monkeypatch):
+def test_publish_request_uses_patch_payload_and_shared_branch(monkeypatch):
     from aiive.selfdev import github_publisher as publisher
 
     patch = b"diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"
     head = "a" * 40
     pr = {"number": 9, "head": {"sha": head}, "state": "open", "merged_at": None}
-    monkeypatch.setattr(
-        publisher, "candidate",
-        lambda *args: (_ for _ in ()).throw(AssertionError("candidate workspace must not be required")),
-    )
     seen = {}
 
-    def fake_commit(remote, base, branch, source, tree, frozen_patch, token, expected):
-        seen.update(source=source, tree=tree, patch=frozen_patch, expected=expected)
+    def fake_commit(remote, base, branch, source, tree, frozen_patch, token, expected, new_round=False):
+        seen.update(source=source, tree=tree, patch=frozen_patch, expected=expected,
+                    branch=branch, new_round=new_round)
         return head
 
     monkeypatch.setattr(publisher, "commit_candidate", fake_commit)
@@ -292,6 +287,7 @@ def test_publish_request_patch_bypasses_candidate_slot(monkeypatch):
     result = publisher.github_request("abc", request)
     assert result["head"] == head and seen["patch"] == patch and seen["expected"] == "d" * 40
     assert seen["source"] == "b" * 40 and seen["tree"] == "c" * 40
+    assert seen["branch"] == SELFDEV_BRANCH and seen["new_round"] is False
 
 
 def test_publish_request_validates_patch_identity():
@@ -310,10 +306,11 @@ def test_publish_request_validates_patch_identity():
         publisher.candidate_from_request(publisher.PublishRequest(source_commit="b" * 40))
 
 
-def test_publish_tool_freezes_patch_from_real_source(repo, monkeypatch):
+def test_publish_tool_freezes_patch_from_real_source(repo, tmp_path, monkeypatch):
     from aiive.context.run_context import RunContext
     from aiive.tools import builtin_selfdev
 
+    add_origin(repo, tmp_path)
     (repo / "backend/aiive/main.py").write_bytes(b"updated\n")
     monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
     captured = {}
@@ -344,13 +341,14 @@ def test_publish_tool_reports_patch_preparation_failure(tmp_path, monkeypatch):
     result = builtin_selfdev.PublishTaskPrTool._run(
         None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
     )
-    assert result == {"ok": False, "error": "github_patch_creation_failed"}
+    assert result == {"ok": False, "error": "github_target_tip_unavailable"}
 
 
-def test_publish_tool_filters_restricted_paths(repo, monkeypatch):
+def test_publish_tool_filters_restricted_paths(repo, tmp_path, monkeypatch):
     from aiive.context.run_context import RunContext
     from aiive.tools import builtin_selfdev
 
+    add_origin(repo, tmp_path)
     (repo / ".github/workflows").mkdir(parents=True, exist_ok=True)
     (repo / ".github/workflows/ci.yml").write_text("name: blocked\n", encoding="utf-8")
     (repo / ".env").write_bytes(b"changed\n")
@@ -369,7 +367,7 @@ def test_publish_tool_filters_restricted_paths(repo, monkeypatch):
     assert b"workflows" not in patch and b".env" not in patch
 
 
-def test_publish_result_writes_patch_artifact(db_session, repo, monkeypatch):
+def test_publish_result_writes_patch_artifact(db_session, repo, tmp_path, monkeypatch):
     from aiive.context.run_context import RunContext
     from aiive.db.models import TaskArtifact, Thread
     from aiive.task_runtime.evidence import ArtifactStore, EvidenceStore
@@ -386,6 +384,7 @@ def test_publish_result_writes_patch_artifact(db_session, repo, monkeypatch):
         task=task, run=run, capability_id="publish_task_pr", arguments={},
         descriptor_hash="v1", risk_level="high", requires_approval=False,
     )
+    add_origin(repo, tmp_path)
     (repo / "backend/aiive/main.py").write_bytes(b"changed\n")
     monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
     monkeypatch.setattr(
@@ -441,3 +440,127 @@ def test_finish_requires_ci_of_the_published_pr():
     assert not _resource_issues(task)
 
 
+
+
+def test_unified_pr_aggregates_multiple_tasks(monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    patch = b"diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    first_head, second_head = "a" * 40, "b" * 40
+    pr = {"number": 12, "head": {"sha": first_head}, "state": "open", "merged_at": None}
+    opened = []
+    commits = []
+
+    def github(req):
+        path = req.url.path
+        if path.endswith("/pulls") and req.method == "GET":
+            return httpx.Response(200, json=opened)
+        if path.endswith("/pulls") and req.method == "POST":
+            assert json.loads(req.content)["head"] == SELFDEV_BRANCH
+            opened.append(pr)
+            return httpx.Response(201, json=pr)
+        raise AssertionError(path)
+
+    def fake_commit(remote, base, branch, source, tree, frozen_patch, token, expected, new_round=False):
+        commits.append((branch, expected, new_round))
+        return first_head if len(commits) == 1 else second_head
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
+    monkeypatch.setattr(publisher, "commit_candidate", fake_commit)
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    request = publisher.PublishRequest(
+        source_commit="c" * 40, tree="d" * 40, patch_sha256=hashlib.sha256(patch).hexdigest(),
+        patch_base64=base64.b64encode(patch).decode("ascii"),
+    )
+    first = publisher.github_request("task-a", request)
+    second = publisher.github_request("task-b", request.model_copy(update={"expected_head": first_head}))
+    assert first["number"] == second["number"] == 12 and len(opened) == 1
+    assert commits == [(SELFDEV_BRANCH, None, False), (SELFDEV_BRANCH, first_head, False)]
+
+
+def test_unified_pr_opens_new_round_after_merge(monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    patch = b"patch"
+    old_head, new_head = "a" * 40, "b" * 40
+    merged = {"number": 12, "head": {"sha": old_head}, "state": "closed",
+              "merged_at": "2026-12-10T00:00:00Z", "merge_commit_sha": old_head}
+    next_pr = {"number": 13, "head": {"sha": new_head}, "state": "open", "merged_at": None}
+    posted = []
+    seen = {}
+
+    def github(req):
+        path = req.url.path
+        if path.endswith("/pulls") and req.method == "GET":
+            return httpx.Response(200, json=[merged])
+        if path.endswith("/pulls") and req.method == "POST":
+            assert json.loads(req.content)["head"] == SELFDEV_BRANCH
+            posted.append(next_pr)
+            return httpx.Response(201, json=next_pr)
+        raise AssertionError(path)
+
+    def fake_commit(remote, base, branch, source, tree, frozen_patch, token, expected, new_round=False):
+        seen.update(new_round=new_round, expected=expected)
+        return new_head
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
+    monkeypatch.setattr(publisher, "commit_candidate", fake_commit)
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    request = publisher.PublishRequest(
+        source_commit="c" * 40, tree="d" * 40, patch_sha256=hashlib.sha256(patch).hexdigest(),
+        patch_base64=base64.b64encode(patch).decode("ascii"), expected_head=old_head,
+    )
+    result = publisher.github_request("task-b", request)
+    assert result["number"] == 13 and len(posted) == 1
+    assert seen["new_round"] is True
+
+
+def test_unified_pr_closed_is_reported(monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    patch = b"patch"
+    closed = {"number": 12, "head": {"sha": "a" * 40}, "state": "closed", "merged_at": None}
+
+    def github(req):
+        if req.url.path.endswith("/pulls") and req.method == "GET":
+            return httpx.Response(200, json=[closed])
+        raise AssertionError(req.url.path)
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    monkeypatch.setattr(publisher, "installation_token", lambda repo: "fixture")
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    request = publisher.PublishRequest(
+        source_commit="b" * 40, tree="c" * 40, patch_sha256=hashlib.sha256(patch).hexdigest(),
+        patch_base64=base64.b64encode(patch).decode("ascii"),
+    )
+    with pytest.raises(HTTPException, match="task_pull_request_closed"):
+        publisher.github_request("task-b", request)
+
+
+def test_remote_baseline_excludes_already_merged_changes(repo, tmp_path, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    add_origin(repo, tmp_path)
+    (repo / "backend/aiive/runtime.py").write_bytes(b"merged change\n")
+    git(repo, "add", "backend/aiive/runtime.py")
+    git(repo, "commit", "-m", "merged A")
+    git(repo, "push", "origin", "main")
+    merged_head = git(repo, "rev-parse", "HEAD")
+    (repo / "backend/aiive/builtin_tools.py").write_bytes(b"new change\n")
+    captured = {}
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    monkeypatch.setattr(builtin_selfdev, "_github_task_request", lambda ctx, payload: captured.update(payload) or {"ok": True, "head": "f" * 40})
+    builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    patch = base64.b64decode(captured["patch_base64"])
+    assert captured["source_commit"] == merged_head
+    assert b"builtin_tools.py" in patch and b"runtime.py" not in patch
+    assert git(repo, "rev-parse", "HEAD") == merged_head
+    assert (repo / "backend/aiive/builtin_tools.py").read_bytes() == b"new change\n"

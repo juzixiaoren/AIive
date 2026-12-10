@@ -5,7 +5,6 @@ import base64
 import binascii
 import hashlib
 import hmac
-import json
 import os
 import re
 import subprocess
@@ -19,11 +18,12 @@ import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam
 from pydantic import BaseModel, Field
 
-from aiive.selfdev.git_candidate import MAX_PATCH_BYTES, read_frozen_patch
+from aiive.selfdev.git_candidate import MAX_PATCH_BYTES
 from aiive.source_snapshot import excluded_source_path
 
 SHA = r"^[0-9a-f]{40}$"
 DIGEST = r"^[0-9a-f]{64}$"
+SELFDEV_BRANCH = "aiive/selfdev"
 TaskId = Annotated[str, PathParam(pattern=r"^[A-Za-z0-9-]{1,64}$")]
 
 
@@ -37,43 +37,11 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Dep
 
 
 class PublishRequest(BaseModel):
-    # workspace_hash is kept only for the legacy slot path; source changes are published
-    # from an immutable patch carried in the request, never from a candidate workspace.
-    workspace_hash: str | None = Field(default=None, pattern=DIGEST)
     source_commit: str | None = Field(default=None, pattern=SHA)
     tree: str | None = Field(default=None, pattern=SHA)
     patch_sha256: str | None = Field(default=None, pattern=DIGEST)
     patch_base64: str | None = Field(default=None)
     expected_head: str | None = Field(default=None, pattern=SHA)
-
-
-def candidate(task: str, digest: str) -> tuple[str, str, bytes]:
-    slots = Path(os.environ["AIIVE_SLOTS_ROOT"]).resolve()
-    for name in ("A", "B"):
-        slot = slots / name
-        manifest_file = slot / "version_manifest.json"
-        state_file = slot / "candidate_state.json"
-        if slot.resolve() != slot or any(p.resolve() != p for p in (manifest_file, state_file)):
-            continue
-        if not manifest_file.is_file() or not state_file.is_file():
-            continue
-        manifest = json.loads(manifest_file.read_bytes())
-        state = json.loads(state_file.read_bytes())
-        if (manifest.get("workspace_task_id") != task or state.get("workspace_task_id") != task
-                or manifest.get("workspace_hash") != digest or state.get("workspace_hash") != digest
-                or not state.get("run_id") or state["run_id"] != manifest.get("workspace_action_id")
-                or state.get("gate_ok") is not True or state.get("promotable") is not True):
-            continue
-        info = manifest.get("github_candidate") or {}
-        if info.get("error") in {"github_slot_baseline_diverged", "github_source_commit_unknown",
-                                "github_no_git_changes", "github_patch_too_large", "github_patch_creation_failed"}:
-            raise HTTPException(409, info["error"])
-        if not all(re.fullmatch(SHA, str(info.get(k, ""))) for k in ("source_commit", "tree")):
-            break
-        patch = read_frozen_patch(slot, info.get("patch_sha256", ""))
-        if patch is not None:
-            return info["source_commit"], info["tree"], patch
-    raise HTTPException(409, "validated_github_candidate_required")
 
 
 def candidate_from_request(request: PublishRequest) -> tuple[str, str, bytes]:
@@ -116,7 +84,7 @@ def github_config() -> tuple[str, str]:
 
 
 def commit_candidate(remote: str, base: str, branch: str, source: str, tree: str, patch: bytes,
-                     token: str, expected_head: str | None) -> str:
+                     token: str, expected_head: str | None, new_round: bool = False) -> str:
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
@@ -141,32 +109,41 @@ def commit_candidate(remote: str, base: str, branch: str, source: str, tree: str
                 raise HTTPException(409, "restricted_publish_path")
         ref = f"refs/heads/{branch}"
         listing = git("ls-remote", "--heads", "origin", ref)
+        lease = listing.split()[0] if listing else ""
         parent = source
-        marker = f"AIive task {branch.removeprefix('aiive/task-')}\n\nSource-Commit: {source}"
+        marker = f"AIive SelfDev\n\nSource-Commit: {source}"
         if listing:
-            head = listing.split()[0]
+            head = lease
             git("fetch", "--no-tags", "origin", ref)
-            if git("show", "-s", "--format=%B", head) != marker:
+            if not new_round and git("show", "-s", "--format=%B", head) != marker:
                 raise HTTPException(409, "task_branch_modified_externally")
-            if git("rev-parse", f"{head}^{{tree}}") == tree:
+            if not new_round and git("rev-parse", f"{head}^{{tree}}") == tree:
                 return head
-            if head != expected_head:
+            if not new_round and head != expected_head:
                 raise HTTPException(409, "task_branch_head_changed")
-            parent = head
-        elif expected_head:
+            if not new_round:
+                parent = head
+        elif expected_head and not new_round:
             raise HTTPException(409, "task_branch_removed")
         head = git("-c", "user.name=AIive Worker", "-c", "user.email=worker@aiive.local",
                    "commit-tree", tree, "-p", parent, "-m", marker)
         # An explicit lease also protects a concurrently created or deleted task branch.
-        git("push", "--no-verify", f"--force-with-lease={ref}:{parent if listing else ''}", "origin", f"{head}:{ref}")
+        git("push", "--no-verify", f"--force-with-lease={ref}:{lease}", "origin", f"{head}:{ref}")
         return head
 
 
 def find_pr(api: httpx.Client, repo: str, base: str, branch: str) -> dict[str, Any]:
-    response = api.get("pulls", params={"head": f"{repo.split('/')[0]}:{branch}", "base": base,
-                                        "state": "all", "sort": "created", "direction": "desc", "per_page": 1})
+    params = {"head": f"{repo.split('/')[0]}:{branch}", "base": base,
+              "sort": "created", "direction": "desc", "per_page": 1}
+    response = api.get("pulls", params={**params, "state": "open"})
     response.raise_for_status()
-    return next(iter(response.json()), {})
+    rows = response.json()
+    if rows:
+        return rows[0]
+    response = api.get("pulls", params={**params, "state": "all"})
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else {}
 
 
 def receipt(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
@@ -178,27 +155,24 @@ def receipt(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
 
 def github_request(task: str, request: PublishRequest | None = None) -> dict[str, Any]:
     repo, base = github_config()
-    branch = f"aiive/task-{task}"
-    frozen = None
-    if request:
-        if request.patch_base64 is not None:
-            frozen = candidate_from_request(request)
-        elif request.workspace_hash:
-            frozen = candidate(task, request.workspace_hash)
-        else:
-            raise HTTPException(422, "publish_input_required")
+    branch = SELFDEV_BRANCH
+    frozen = candidate_from_request(request) if request else None
     token = installation_token(repo)
     with httpx.Client(base_url=f"https://api.github.com/repos/{repo}/",
                       headers={"Authorization": f"Bearer {token}"}, timeout=25) as api:
         pr = find_pr(api, repo, base, branch)
         if request and frozen:
-            if pr and pr["state"] != "open":
+            new_round = bool(pr and pr.get("merged_at"))
+            if pr and not new_round and pr["state"] != "open":
                 raise HTTPException(409, "task_pull_request_closed")
-            head = commit_candidate(f"https://github.com/{repo}.git", base, branch, *frozen, token, request.expected_head)
+            if new_round:
+                pr = {}
+            head = commit_candidate(f"https://github.com/{repo}.git", base, branch, *frozen,
+                                    token, request.expected_head, new_round)
             if not pr:
                 response = api.post("pulls", json={"head": branch, "base": base, "draft": True,
-                                                   "title": f"AIive 自开发任务 {task}",
-                                                   "body": f"任务 `{task}` · 已通过定向验证。\n\n基线 `{frozen[0]}`。"})
+                                                   "title": "AIive SelfDev 聚合交付",
+                                                   "body": f"本 PR 聚合 AIive SelfDev 尚未合并的源码修改。\n\n最近发布任务 `{task}`；基线 `{frozen[0]}`。"})
                 if response.status_code == 422:
                     pr = find_pr(api, repo, base, branch)
                 if not pr:

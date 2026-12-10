@@ -42,7 +42,17 @@ def test_selfdev_is_discoverable_without_embeddings():
 
     service = DiscoveryService()
     registry = get_tool_registry()
-    assert ids(service.search(registry, "patch worker runtime"))[0] == "apply_patch_to_inactive_slot"
+    from aiive.tool_discovery.builtins import builtin_discovery
+
+    legacy = builtin_discovery("apply_patch_to_inactive_slot")
+    assert not {"修改 AIive 源码", "应用补丁", "patch worker runtime", "edit AIive code"} & set(legacy.aliases)
+    assert ids(service.search(registry, "patch worker runtime"))[0] != "apply_patch_to_inactive_slot"
+    found = ids(service.search(registry, "应用补丁"))
+    base = next((item for item in found if item in {"edit_file", "write_file", "apply_patch"}), None)
+    assert base is not None
+    if "apply_patch_to_inactive_slot" in found:
+        assert found.index(base) < found.index("apply_patch_to_inactive_slot")
+    assert ids(service.search(registry, "edit AIive code"))[0] != "apply_patch_to_inactive_slot"
     assert ids(service.search(registry, "自主修复"))[0] == "run_selfdev_repair"
 
 
