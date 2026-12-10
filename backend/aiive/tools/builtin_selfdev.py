@@ -140,10 +140,13 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
     import os
     import re
     import subprocess
+    import tempfile
     from pathlib import PurePosixPath
 
     from aiive.project_paths import source_root
-    from aiive.selfdev.git_candidate import MAX_PATCH_BYTES, build_patch
+    from aiive.selfdev.git_candidate import (
+        MAX_PATCH_BYTES, MergeConflict, build_patch, materialize_merged_tree,
+    )
     from aiive.source_snapshot import excluded_source_path
     from aiive.task_runtime.worktree import run_git
 
@@ -164,7 +167,10 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
             fetched = run_git(["fetch", "--no-tags", "origin", base], root, check=False)
             if fetched.returncode:
                 return {"ok": False, "error": "github_target_commit_unavailable"}
-        tracked = run_git(["diff", "--name-only", "-z", base], root, check=True).stdout
+        local_head = run_git(["rev-parse", "HEAD"], root, check=True).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", local_head):
+            return {"ok": False, "error": "github_source_commit_unknown"}
+        tracked = run_git(["diff", "--name-only", "-z", local_head], root, check=True).stdout
         untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], root, check=True).stdout
         changed: list[str] = []
         for raw in (*tracked.split("\0"), *untracked.split("\0")):
@@ -175,7 +181,13 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
             changed.append(raw)
         if not changed:
             return {"ok": False, "error": "github_no_git_changes"}
-        patch, tree = build_patch(root, root, base, changed)
+        with tempfile.TemporaryDirectory(prefix="aiive-merge-") as temporary:
+            try:
+                merged = materialize_merged_tree(root, local_head, base, changed, Path(temporary))
+            except MergeConflict as conflict:
+                return {"ok": False, "error": "github_publish_merge_conflict",
+                        "paths": conflict.paths[:20]}
+            patch, tree = build_patch(root, merged, base, changed)
         if not patch:
             return {"ok": False, "error": "github_no_git_changes"}
         if len(patch) > MAX_PATCH_BYTES:

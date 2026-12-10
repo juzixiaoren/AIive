@@ -90,17 +90,17 @@ def commit_candidate(remote: str, base: str, branch: str, source: str, tree: str
            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}"}
     with tempfile.TemporaryDirectory(prefix="aiive-publisher-") as temp:
-        def git(*args: str, data: bytes | None = None, check: bool = True) -> str:
+        def git(*args: str, data: bytes | None = None, check: bool = True, error: str = "") -> str:
             result = subprocess.run(["git", *args], cwd=temp, env=env, input=data, capture_output=True, timeout=120)
             if check and result.returncode:
-                raise HTTPException(409, f"publisher_git_{args[0]}_failed")
+                raise HTTPException(409, error or f"publisher_git_{args[0]}_failed")
             return result.stdout.decode("utf-8").strip()
 
         git("clone", "--bare", "--single-branch", "--branch", base, "--filter=blob:none", "--no-tags", remote, ".")
         if git("merge-base", source, f"refs/heads/{base}", check=False) != source:
             raise HTTPException(409, "source_commit_not_on_target_branch")
         git("read-tree", source)
-        git("apply", "--cached", "--whitespace=nowarn", "-", data=patch)
+        git("apply", "--cached", "--whitespace=nowarn", "-", data=patch, error="publish_patch_conflict")
         if git("write-tree") != tree:
             raise HTTPException(409, "published_tree_does_not_match_candidate")
         paths = git("diff", "--cached", "--no-renames", "--name-only", "-z", source).rstrip("\0").split("\0")
@@ -111,18 +111,17 @@ def commit_candidate(remote: str, base: str, branch: str, source: str, tree: str
         listing = git("ls-remote", "--heads", "origin", ref)
         lease = listing.split()[0] if listing else ""
         parent = source
-        marker = f"AIive SelfDev\n\nSource-Commit: {source}"
+        marker = "AIive SelfDev"
         if listing:
             head = lease
             git("fetch", "--no-tags", "origin", ref)
-            if not new_round and git("show", "-s", "--format=%B", head) != marker:
+            if not new_round and not git("show", "-s", "--format=%B", head).startswith(marker):
                 raise HTTPException(409, "task_branch_modified_externally")
-            if not new_round and git("rev-parse", f"{head}^{{tree}}") == tree:
+            if (not new_round and git("rev-parse", f"{head}^{{tree}}") == tree
+                    and git("rev-parse", f"{head}^", check=False) == source):
                 return head
             if not new_round and head != expected_head:
                 raise HTTPException(409, "task_branch_head_changed")
-            if not new_round:
-                parent = head
         elif expected_head and not new_round:
             raise HTTPException(409, "task_branch_removed")
         head = git("-c", "user.name=AIive Worker", "-c", "user.email=worker@aiive.local",

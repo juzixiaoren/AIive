@@ -83,7 +83,7 @@ def test_publish_retry_update_and_concurrent_developer(repo, tmp_path):
     with pytest.raises(HTTPException, match="task_branch_head_changed"):
         publish(patch, tree)
     fixed = publish(patch, tree, first)
-    assert git(remote, "rev-parse", fixed + "^") == first
+    assert git(remote, "rev-parse", fixed + "^") == base
     git(repo, "fetch", "origin", branch)
     git(repo, "merge", "--no-edit", "FETCH_HEAD")
     assert (repo / "human.txt").exists() and (repo / changed[2]).read_bytes() == b"\x00\xff"
@@ -564,3 +564,175 @@ def test_remote_baseline_excludes_already_merged_changes(repo, tmp_path, monkeyp
     assert b"builtin_tools.py" in patch and b"runtime.py" not in patch
     assert git(repo, "rev-parse", "HEAD") == merged_head
     assert (repo / "backend/aiive/builtin_tools.py").read_bytes() == b"new change\n"
+
+
+def test_publish_replays_local_changes_onto_advanced_remote(repo, tmp_path, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    (repo / "backend/aiive/runtime.py").write_bytes(b"base version\n")
+    git(repo, "add", "backend/aiive/runtime.py")
+    git(repo, "commit", "-m", "add runtime")
+    add_origin(repo, tmp_path)
+    old_head = git(repo, "rev-parse", "HEAD")
+    developer = tmp_path / "developer"
+    subprocess.run(["git", "clone", "-b", "main", str(tmp_path / "remote.git"), str(developer)],
+                   check=True, capture_output=True)
+    (developer / "backend/aiive/runtime.py").write_bytes(b"remote merged\n")
+    git(developer, "add", "backend/aiive/runtime.py")
+    git(developer, "commit", "-m", "merge A")
+    git(developer, "push", "origin", "main")
+    remote_tip = git(developer, "rev-parse", "HEAD")
+    (repo / "backend/aiive/main.py").write_bytes(b"local change\n")
+    captured = {}
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    monkeypatch.setattr(
+        builtin_selfdev, "_github_task_request",
+        lambda ctx, payload: captured.update(payload) or {"ok": True, "head": "f" * 40},
+    )
+    result = builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    assert result["ok"] is True and captured["source_commit"] == remote_tip
+    patch = base64.b64decode(captured["patch_base64"])
+    assert b"local change" in patch and b"remote merged" not in patch
+    assert git(repo, "rev-parse", "HEAD") == old_head
+    assert (repo / "backend/aiive/runtime.py").read_bytes() == b"base version\n"
+    status = git(repo, "status", "--porcelain")
+    assert "runtime.py" not in status and "main.py" in status
+
+
+def test_publish_reports_merge_conflict_without_touching_worktree(repo, tmp_path, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools import builtin_selfdev
+
+    add_origin(repo, tmp_path)
+    old_head = git(repo, "rev-parse", "HEAD")
+    developer = tmp_path / "developer"
+    subprocess.run(["git", "clone", "-b", "main", str(tmp_path / "remote.git"), str(developer)],
+                   check=True, capture_output=True)
+    (developer / "existing.txt").write_bytes(b"remote version\n")
+    git(developer, "add", "existing.txt")
+    git(developer, "commit", "-m", "remote edit")
+    git(developer, "push", "origin", "main")
+    (repo / "existing.txt").write_bytes(b"local version\n")
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+
+    def unexpected(ctx, payload):
+        raise AssertionError("conflicting patch must not be sent")
+
+    monkeypatch.setattr(builtin_selfdev, "_github_task_request", unexpected)
+    result = builtin_selfdev.PublishTaskPrTool._run(
+        None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
+    )
+    assert result["ok"] is False and result["error"] == "github_publish_merge_conflict"
+    assert "existing.txt" in result["paths"]
+    assert (repo / "existing.txt").read_bytes() == b"local version\n"
+    assert git(repo, "rev-parse", "HEAD") == old_head
+
+
+def test_publish_update_commit_parent_follows_latest_baseline(repo, tmp_path):
+    from aiive.selfdev.github_publisher import commit_candidate
+
+    add_origin(repo, tmp_path)
+    remote = str(tmp_path / "remote.git")
+    first_base = git(repo, "rev-parse", "HEAD")
+    frozen = tmp_path / "frozen-first"
+    shutil.copytree(repo, frozen, ignore=shutil.ignore_patterns(".git", ".env"))
+    (frozen / "backend/aiive/main.py").write_bytes(b"change A\n")
+    patch_a, tree_a = build_patch(repo, frozen, first_base, ["backend/aiive/main.py"])
+    first = commit_candidate(remote, "main", SELFDEV_BRANCH, first_base, tree_a, patch_a, "", None)
+    assert git(remote, "rev-parse", first + "^") == first_base
+
+    (repo / "backend/aiive/runtime.py").write_bytes(b"merged B\n")
+    git(repo, "add", "backend/aiive/runtime.py")
+    git(repo, "commit", "-m", "merge B")
+    git(repo, "push", "origin", "main")
+    second_base = git(repo, "rev-parse", "HEAD")
+    frozen_b = tmp_path / "frozen-second"
+    shutil.copytree(repo, frozen_b, ignore=shutil.ignore_patterns(".git", ".env"))
+    (frozen_b / "existing.txt").write_bytes(b"change B\n")
+    patch_b, tree_b = build_patch(repo, frozen_b, second_base, ["existing.txt"])
+    updated = commit_candidate(remote, "main", SELFDEV_BRANCH, second_base, tree_b, patch_b, "", first)
+
+    assert git(remote, "rev-parse", updated + "^") == second_base
+    assert git(remote, "merge-base", "main", updated) == second_base
+    assert git(remote, "rev-parse", updated + "^{tree}") == tree_b
+    changed = git(remote, "diff", "--name-only", f"{second_base}...{updated}").splitlines()
+    assert "existing.txt" in changed and "backend/aiive/runtime.py" not in changed
+
+
+def test_publisher_reports_patch_conflict_on_stale_patch(repo, tmp_path):
+    from aiive.selfdev.github_publisher import commit_candidate
+
+    add_origin(repo, tmp_path)
+    remote = str(tmp_path / "remote.git")
+    old_base = git(repo, "rev-parse", "HEAD")
+    frozen = tmp_path / "frozen-stale"
+    shutil.copytree(repo, frozen, ignore=shutil.ignore_patterns(".git", ".env"))
+    (frozen / "existing.txt").write_bytes(b"local edit\n")
+    patch, tree = build_patch(repo, frozen, old_base, ["existing.txt"])
+    (repo / "existing.txt").write_bytes(b"remote edit\n")
+    git(repo, "add", "existing.txt")
+    git(repo, "commit", "-m", "remote edit")
+    git(repo, "push", "origin", "main")
+    new_base = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(HTTPException, match="publish_patch_conflict"):
+        commit_candidate(remote, "main", SELFDEV_BRANCH, new_base, tree, patch, "", None)
+
+
+def test_publish_reopens_after_merge_with_real_git_history(repo, tmp_path, monkeypatch):
+    from aiive.selfdev import github_publisher as publisher
+
+    add_origin(repo, tmp_path)
+    remote = str(tmp_path / "remote.git")
+    first_base = git(repo, "rev-parse", "HEAD")
+    frozen = tmp_path / "frozen-first"
+    shutil.copytree(repo, frozen, ignore=shutil.ignore_patterns(".git", ".env"))
+    (frozen / "existing.txt").write_bytes(b"first change\n")
+    patch_a, tree_a = build_patch(repo, frozen, first_base, ["existing.txt"])
+    first = commit_candidate(remote, "main", SELFDEV_BRANCH, first_base, tree_a, patch_a, "", None)
+
+    git(repo, "fetch", "origin", SELFDEV_BRANCH)
+    git(repo, "merge", "--no-ff", "FETCH_HEAD", "-m", "merge PR")
+    git(repo, "push", "origin", "main")
+    merged_base = git(repo, "rev-parse", "HEAD")
+    frozen_b = tmp_path / "frozen-reopen"
+    shutil.copytree(repo, frozen_b, ignore=shutil.ignore_patterns(".git", ".env"))
+    (frozen_b / "delete.txt").unlink()
+    patch_b, tree_b = build_patch(repo, frozen_b, merged_base, ["delete.txt"])
+
+    merged = {"number": 7, "head": {"sha": first}, "state": "closed",
+              "merged_at": "2026-12-10T00:00:00Z", "merge_commit_sha": merged_base}
+    new_pr = {"number": 8, "head": {"sha": "f" * 40}, "state": "open", "merged_at": None}
+    posted = []
+
+    def github(req):
+        path = req.url.path
+        if path.endswith("/pulls") and req.method == "GET":
+            return httpx.Response(200, json=[merged])
+        if path.endswith("/pulls") and req.method == "POST":
+            posted.append(new_pr)
+            return httpx.Response(201, json=new_pr)
+        raise AssertionError(path)
+
+    client = httpx.Client
+    monkeypatch.setattr(publisher.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(github), **kw))
+    real_commit = publisher.commit_candidate
+    monkeypatch.setattr(
+        publisher, "commit_candidate",
+        lambda remote_url, base, branch, source, tree, patch_data, token, expected, new_round=False:
+        real_commit(remote, base, branch, source, tree, patch_data, token, expected, new_round),
+    )
+    monkeypatch.setattr(publisher, "installation_token", lambda repo_name: "fixture")
+    monkeypatch.setenv("AIIVE_GITHUB_REPOSITORY", "owner/project")
+    request = publisher.PublishRequest(
+        source_commit=merged_base, tree=tree_b,
+        patch_sha256=hashlib.sha256(patch_b).hexdigest(),
+        patch_base64=base64.b64encode(patch_b).decode("ascii"), expected_head=first,
+    )
+    result = publisher.github_request("task-b", request)
+    assert result["number"] == 8 and len(posted) == 1
+    branch_head = git(remote, "rev-parse", f"refs/heads/{SELFDEV_BRANCH}")
+    assert branch_head == result["head"]
+    assert git(remote, "rev-parse", branch_head + "^") == merged_base
