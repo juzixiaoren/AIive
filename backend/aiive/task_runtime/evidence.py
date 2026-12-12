@@ -89,6 +89,7 @@ def _mcp_search_summary(value: Any) -> str | None:
 
 FULL_OBSERVATION_TOOLS = frozenset({
     "read_file", "list_files", "search_files", "shell_session", "run_selfdev_repair",
+    "desktop_fs_read_text", "desktop_fs_list", "desktop_fs_search",
     "read_attachment", "list_thread_attachments", "record_attachment_progress",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence", "read_experience_episode",
     "read_document", "search_knowledge", "read_knowledge_chunk",
@@ -214,11 +215,14 @@ class EvidenceStore:
                     summary["promotion_request_id"] = promotion["request_id"]
                 elif promotion.get("ok") and promotion.get("release_status") in {"monitoring", "restart_required"}:
                     summary["deployment_confirmation_required"] = True
-        action.result_summary = summary
-        self._capture_declared_artifacts(
+        declared = self._capture_declared_artifacts(
             db, task_id, action,
             artifact_result if action.capability_id in {"desktop_fs_deliver", "publish_task_pr"} else result,
         )
+        if declared:
+            summary["artifacts"] = [{"artifact_id": item.id, "name": item.name, "size": item.content_size}
+                                    for item in declared]
+        action.result_summary = summary
         db.flush()
         return evidence
 

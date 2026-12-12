@@ -248,6 +248,10 @@ class GetTaskStatusTool(BaseTool):
                 "report": task.report,
                 "pending_approvals": approvals,
             }
+            if detail["subagents"]:
+                details["subagents"] = [
+                    {key: item[key] for key in ("task_id", "title", "status")} for item in detail["subagents"]
+                ]
             if len(artifacts) > 5:
                 details["remaining_artifacts"] = artifacts[5:]
             if task.status == "blocked_user":
@@ -479,7 +483,7 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "get_task_status",
-        "查询当前对话任务的原始目标、验收标准、状态、用量、报告和待审批项。详情较长时返回 details_page，"
+        "查询当前对话任务的原始目标、验收标准、状态、用量、报告、子任务和待审批项。详情较长时返回 details_page，"
         + "按顺序读取 JSON 文本 content；长目标和验收标准也可能在分页中。用同一 task_id 和 next_cursor 续读。"
         + "如返回 task_details_changed，去掉游标重新查询。"
         + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。"

@@ -185,6 +185,119 @@ def test_child_terminal_event_wakes_only_the_parent_watch(db_session):
     assert parent.status == "queued" and other.status == "blocked_user"
 
 
+def test_parent_receives_child_question_then_answers_and_reads_full_report(db_session):
+    from aiive.task_runtime.goal_events import DISPATCH_JOB_TYPE, event_from_job_payload
+    from aiive.task_runtime.subagents import spawn_subagent, subagent_result, answer_subagent
+    from aiive.task_runtime.watchers import WatcherService
+
+    repo, parent = task_for(db_session)
+    child_id = spawn_subagent(repo, parent, delegation_id="review", goal="Inspect",
+                               expected_result="Findings", context_refs=[], read_only=True)["subagent_id"]
+    watch = {"watch_type": "event", "config": {"event_type": "task_completed", "task_id": child_id}}
+    waiting = ScriptedWorkerAgent(worker_call("watch", {"watch": watch}))
+    assert PersistentTaskRuntime(db_session, agent_executor=waiting).run(parent.id)["status"] == "blocked_user"
+    child_agent = ScriptedWorkerAgent(worker_call("ask_user", {"question": "Which revision?"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=child_agent).run(child_id)["status"] == "blocked_user"
+    job = db_session.query(OutboxJob).filter_by(job_type=DISPATCH_JOB_TYPE).one()
+    assert "Which revision?" not in str(job.payload)
+    watcher = WatcherService(db_session)
+    event = event_from_job_payload(job.payload)
+    assert watcher.deliver_event(event) == 1 and watcher.deliver_event(event) == 0
+    assert parent.status == "queued"
+    question = subagent_result(repo, parent, child_id)
+    assert question["question"] == "Which revision?"
+    seq = question["question_sequence"]
+    with pytest.raises(ValueError, match="subagent_question_changed"):
+        answer_subagent(repo, parent, child_id, seq+1, "stale")
+    relay = ScriptedWorkerAgent(
+        worker_call("task_get_subagent", {"subagent_id": child_id}),
+        worker_call("task_answer_subagent", {"subagent_id": child_id, "question_sequence": seq, "answer": "Use main."}),
+        worker_call("watch", {"watch": watch}),
+    )
+    db_session.commit()
+    assert PersistentTaskRuntime(db_session, agent_executor=relay).run(parent.id)["status"] == "blocked_user"
+    assert "subagent_question" in str(relay.contexts[0]) and "Which revision?" in str(relay.contexts[1])
+    assert repo.get_task(child_id).status == "queued"
+    assert watcher.deliver_event(event) == 0
+    long_report = "Detailed findings. " * 1000 + "END"
+    resumed = ScriptedWorkerAgent(worker_call("finish", {"summary": "Reviewed"}), report=long_report)
+    assert PersistentTaskRuntime(db_session, agent_executor=resumed).run(child_id)["status"] == "succeeded"
+    assert any("【父任务答复】Use main." in str(m.content) for m in resumed.contexts[0])
+    assert not any("【用户补充】Use main." in str(m.content) for m in resumed.contexts[0])
+    terminal = db_session.query(OutboxJob).filter_by(job_type=DISPATCH_JOB_TYPE).filter(OutboxJob.id != job.id).one()
+    assert watcher.deliver_event(event_from_job_payload(terminal.payload)) == 1
+    cursor = ""
+    parts = []
+    while True:
+        page = subagent_result(repo, parent, child_id, cursor)["result"]
+        parts.append(page["conclusions"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert len(parts) > 1 and "".join(parts) == long_report
+
+
+def test_child_question_arriving_before_watch_does_not_leave_parent_asleep(db_session):
+    from aiive.task_runtime.subagents import spawn_subagent
+
+    repo, parent = task_for(db_session)
+    child = spawn_subagent(repo, parent, delegation_id="first", goal="Inspect",
+                            expected_result="Findings", context_refs=[], read_only=True)
+    ask = ScriptedWorkerAgent(worker_call("ask_user", {"question": "Which project?"}))
+    PersistentTaskRuntime(db_session, agent_executor=ask).run(child["task_id"])
+    watch = {"watch_type": "event", "config": {"event_type": "task_completed", "task_id": child["task_id"]}}
+    agent = ScriptedWorkerAgent(
+        worker_call("watch", {"watch": watch}),
+        worker_call("task_get_subagent", {"subagent_id": child["task_id"]}),
+        worker_call("ask_user", {"question": "Which project?"}),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(parent.id)
+    assert result["question"] == "Which project?"
+    assert "subagent_question_pending" in str(agent.contexts[1])
+    assert "question_sequence" in str(agent.contexts[2])
+
+
+def test_worker_recovers_long_input_pages_and_never_reads_internal_messages_as_history(db_session):
+    repo, task = task_for(db_session)
+    text = "长任务新约束" * 900 + "终点"
+    repo.send_input(task.id, text)
+    row = TaskReadRepository(db_session).signals(task.id, ["user_input_received"])[0]
+    private = ConversationStore(repo, task).note("not in the public event history")
+    db_session.commit()
+    agent = ScriptedWorkerAgent(
+        worker_call("read_history", {"inputs_only": True}),
+        worker_call("read_history", {"sequence": row.sequence}),
+        worker_call("read_history", {"sequence": row.sequence, "offset": 4000}),
+        worker_call("read_history", {"sequence": private.sequence}),
+        worker_call("finish", {"summary": "OK"}),
+    )
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    receipts = [json.loads(m.content) for m in agent.contexts[-1] if isinstance(m, ToolMessage)]
+    assert [item["sequence"] for item in receipts[0]["events"]] == [row.sequence]
+    assert receipts[1]["next_offset"] == 4000 and receipts[2]["next_offset"] is None
+    assert json.loads(receipts[1]["content"] + receipts[2]["content"])["content"] == text
+    assert receipts[3]["error_type"] == "history_event_unavailable"
+
+
+def test_skill_budget_exposes_all_selected_skills_and_continuation(db_session, monkeypatch):
+    from aiive.skills.catalog import SkillService, SkillDefinition
+
+    skills = {key: SkillDefinition(skill_id=key, name=key, version="1", description=key, capabilities=(),
+                                   instructions=key * 7000 + "END") for key in ("alpha", "beta")}
+    monkeypatch.setattr(SkillService, "get", lambda self, key: skills.get(key))
+    _, task = task_for(db_session, brief={"skill_ids": list(skills)})
+    agent = ScriptedWorkerAgent(
+        worker_call("load_skill", {"skill_id": "alpha", "offset": 6000}),
+        worker_call("finish", {"summary": "Read"}),
+    )
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    block = next(str(m.content) for m in agent.contexts[0] if "## Skill" in str(m.content))
+    assert "skill_id=alpha，offset=6000" in block and "skill_id=beta，offset=6000" in block
+    receipt = json.loads(next(m.content for m in agent.contexts[-1] if isinstance(m, ToolMessage)))
+    assert receipt["next_offset"] == 10000
+    assert receipt["skill"]["instructions"] == skills["alpha"].instructions[6000:10000]
+
+
 def test_child_cannot_read_a_sibling_result_and_parent_cancel_stops_children(db_session):
     from aiive.task_runtime.subagents import spawn_subagent, subagent_result
 

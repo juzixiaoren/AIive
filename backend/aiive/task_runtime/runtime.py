@@ -66,7 +66,7 @@ SETTLED_ACTION_STATES = frozenset({
 })
 # 需要进入对话的外部信号：用户补充、监听触发、审批被拒、恢复等。
 SIGNAL_EVENT_TYPES = (
-    "user_input_received", "watch_triggered", "watch_failed", "approval_denied",
+    "user_input_received", "parent_input_received", "watch_triggered", "watch_failed", "approval_denied",
     "task_recovered", "action_invalidated", "legacy_trigger_received",
 )
 SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
@@ -486,6 +486,8 @@ class PersistentTaskRuntime:
             payload = row.payload or {}
             if row.event_type == "user_input_received":
                 text = f"【用户补充】{payload.get('content', '')}"
+            elif row.event_type == "parent_input_received":
+                text = f"【父任务答复】{payload.get('content', '')}"
             elif row.event_type == "watch_triggered":
                 text = "【监听已触发】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
             elif row.event_type == "watch_failed":
@@ -757,6 +759,19 @@ class PersistentTaskRuntime:
                 task, TaskStatus.BLOCKED_USER.value, event_type="task_blocked_user",
                 event_payload={"question": outcome["question"]}, visibility="conversation",
             )
+            if task.parent_task_id:
+                from aiive.task_runtime.goal_events import SUBAGENT_QUESTION, publish_goal_event
+                from aiive.task_runtime.read_repository import TaskReadRepository
+                from aiive.task_runtime.subagents import pending_question
+
+                question = pending_question(TaskReadRepository(self.db), task)
+                if question:
+                    publish_goal_event(
+                        self.db, event_type=SUBAGENT_QUESTION, event_id=question.id, source="subagent",
+                        thread_id=task.thread_id, require_subscribers=False,
+                        payload={"task_id": task.id, "parent_task_id": task.parent_task_id,
+                                 "question_sequence": question.sequence},
+                    )
             self.repo.finish_run(run, summary={"blocked": "user", "question": outcome["question"]})
             self.repo.checkpoint(task.id, reason="blocked_user")
             self.db.commit()
@@ -825,7 +840,8 @@ class PersistentTaskRuntime:
                 }}
             if proposal.decision == "ask_user":
                 return {
-                    "ok": True, "blocked": "user", "instruction": "问题已发给用户，任务暂停等待回答。",
+                    "ok": True, "blocked": "user",
+                    "instruction": "问题已提交父任务，等待答复。" if task.parent_task_id else "问题已发给用户，任务暂停等待回答。",
                 }, {"kind": "ask_user", "question": proposal.question}
             if proposal.decision == "watch":
                 from aiive.task_runtime.watchers import WatcherService
@@ -838,9 +854,9 @@ class PersistentTaskRuntime:
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 broker, catalog, _ = self._registries(task)
                 payload = self._record_discovery(task, run, proposal, broker, catalog)
-            elif proposal.decision in {"spawn_subagent", "get_subagent", "list_subagents"}:
+            elif proposal.decision in {"spawn_subagent", "get_subagent", "answer_subagent", "list_subagents"}:
                 from aiive.task_runtime.read_repository import TaskReadRepository
-                from aiive.task_runtime.subagents import list_subagents, spawn_subagent, subagent_result
+                from aiive.task_runtime.subagents import answer_subagent, list_subagents, spawn_subagent, subagent_result
 
                 if proposal.decision == "spawn_subagent":
                     payload = spawn_subagent(
@@ -850,7 +866,10 @@ class PersistentTaskRuntime:
                     )
                     payload["state_changed"] = True
                 elif proposal.decision == "get_subagent":
-                    payload = subagent_result(self.repo, task, proposal.subagent_id)
+                    payload = subagent_result(self.repo, task, proposal.subagent_id, proposal.cursor)
+                elif proposal.decision == "answer_subagent":
+                    payload = answer_subagent(self.repo, task, proposal.subagent_id,
+                                              proposal.question_sequence, proposal.answer)
                 else:
                     payload = {"ok": True, "subagents": list_subagents(TaskReadRepository(self.db), task)}
             else:
@@ -983,7 +1002,7 @@ class PersistentTaskRuntime:
             if instruction:
                 payload["instruction"] = instruction
         payload.update({key: summary[key] for key in (
-            "github_pr", "output_artifacts", "promotion_request_id", "deployment_confirmation_required",
+            "github_pr", "output_artifacts", "artifacts", "promotion_request_id", "deployment_confirmation_required",
             "exit_code", "diagnostics",
             "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started", "previous_failure",
         ) if key in summary})
@@ -1072,7 +1091,9 @@ class PersistentTaskRuntime:
                 ids = list(dict.fromkeys([*ids, skill.skill_id]))
                 if len(ids) > 6:
                     raise ValueError("loaded_skill_limit")
-                payload = {"ok": True, "skill": skill.as_dict(include_instructions=True)}
+                end = proposal.offset + 4000
+                payload = {"ok": True, "skill": {**skill.as_dict(), "instructions": skill.instructions[proposal.offset:end]},
+                           "offset": proposal.offset, "next_offset": end if end < len(skill.instructions) else None}
             else:
                 ids = [key for key in ids if key != proposal.skill_id]
                 payload = {"ok": True}
@@ -1088,12 +1109,25 @@ class PersistentTaskRuntime:
         elif proposal.decision == "read_history":
             from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 
-            rows = TaskReadRepository(self.db).events(task.id, proposal.after_sequence, limit=7)
+            if proposal.offset and not proposal.sequence:
+                return control_error("invalid_control_arguments", "missing_sequence",
+                                     "续读原文时同时传 sequence 和 offset。浏览下一页事件使用 after_sequence。")
+            rows = TaskReadRepository(self.db).events(task.id, proposal.after_sequence, limit=7,
+                                                      inputs_only=proposal.inputs_only, sequence=proposal.sequence)
             page = rows[:6]
             inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id) for row in page])
+            if proposal.sequence is not None:
+                if not page:
+                    return control_error("history_event_unavailable", "history_event_unavailable",
+                                         "省略 sequence 和 offset 查找当前可见的事件序号。")
+                row = page[0]
+                raw = json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)
+                end = proposal.offset + 4000
+                return {"ok": True, "sequence": row.sequence, "event_type": row.event_type, "offset": proposal.offset,
+                        "content": raw[proposal.offset:end], "next_offset": end if end < len(raw) else None}
             payload = {"ok": True, "events": [
                 {"sequence": row.sequence, "event_type": row.event_type,
-                 "preview": json.dumps(row.payload or {}, ensure_ascii=False, default=str)[:500]}
+                 "preview": json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)[:500]}
                 for row in page
             ], "next_sequence": page[-1].sequence if len(rows) > len(page) else None}
         elif proposal.decision == "find_sources":
@@ -1213,7 +1247,7 @@ class PersistentTaskRuntime:
     def _has_new_input(self, task: AgentTask) -> bool:
         return self.db.query(AgentTaskEvent.id).filter(
             AgentTaskEvent.task_id == task.id,
-            AgentTaskEvent.event_type.in_(("user_input_received", "watch_triggered", "watch_failed")),
+            AgentTaskEvent.event_type.in_(("user_input_received", "parent_input_received", "watch_triggered", "watch_failed")),
             AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
         ).first() is not None
 

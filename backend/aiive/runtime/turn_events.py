@@ -280,7 +280,7 @@ def trigger_event_sources(
         parents.append(("agent_task_event", step_event.id))
     elif event_type in SUPPORTED_EVENT_TYPES:
         data = payload or {}
-        if event_type in {"task_completed", "task_cancelled"}:
+        if event_type in {"task_completed", "task_cancelled", "subagent_question"}:
             task_id = data.get("task_id")
             task = reader.get_task(task_id) if isinstance(task_id, str) else None
             if task is None:

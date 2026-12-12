@@ -42,6 +42,9 @@ class WatcherService:
         config = parsed.config.model_dump(exclude_none=True)
         next_check = _parse_time(parsed.next_check_at) or utcnow()
         if isinstance(parsed, EventWatch) and parsed.config.task_id:
+            from aiive.task_runtime.read_repository import TaskReadRepository
+            from aiive.task_runtime.subagents import pending_question
+
             target = self.repo.get_task(parsed.config.task_id, for_update=True)
             if target is None or target.id == task.id or target.thread_id != task.thread_id:
                 raise ValueError("event_watch_target_unavailable")
@@ -49,6 +52,8 @@ class WatcherService:
                 raise ValueError("event_watch_target_unavailable")
             if target.completed_at is not None:
                 raise ValueError(f"event_watch_target_already_terminal:{target.status}")
+            if target.parent_task_id == task.id and pending_question(TaskReadRepository(self.db), target):
+                raise ValueError("subagent_question_pending")
         if isinstance(parsed, TimeWatch):
             next_check = parse_instant(parsed.config.at)
         if isinstance(parsed, FileWatch):
@@ -79,17 +84,24 @@ class WatcherService:
             cursor={}, next_check_at=utcnow() + timedelta(seconds=15),
         ))
 
-    @staticmethod
-    def _file_config(task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
+    def _file_config(self, task: AgentTask, config: dict[str, Any]) -> dict[str, Any]:
         value = str(config.get("path") or "")
         desktop = TaskScope.from_brief(task.task_brief or {})
         capable = desktop.allows_capability("desktop_fs_stat")
-        in_desktop = bool(task.target_node_id and config.get("location") == "desktop")
-        location = config.get("location")
-        if location == "desktop" or (location is None and in_desktop):
-            if not capable or config.get("node_id", task.target_node_id) != task.target_node_id:
+        location = config.get("location") or ("desktop" if task.target_node_id else "backend")
+        if location == "desktop":
+            node_id = task.target_node_id or config.get("node_id")
+            if not node_id:
+                from aiive.desktop.node_service import desktop_node_service
+
+                binding = self.db.get(ThreadDesktopBinding, task.thread_id)
+                node = desktop_node_service.resolve_online_node(self.db, task.thread_id) if not binding else None
+                node_id = binding.node_id if binding else node.id if node else None
+            if not node_id:
+                raise ValueError("desktop_node_or_capability_unavailable")
+            if not capable or config.get("node_id", node_id) != node_id:
                 raise ValueError("desktop_watch_node_changed")
-            return {**config, "location": "desktop", "node_id": task.target_node_id}
+            return {**config, "location": "desktop", "node_id": node_id}
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("watch_path_requires_absolute_backend_path")
@@ -130,20 +142,26 @@ class WatcherService:
         data = result["result"]
         if data.get("exists") is False:
             return {"exists": False}
-        return {"exists": True, "modified_at": data["modified_at"], "size": data["size"]}
+        return {"exists": True, "modified_at": data["modified_at"], "size": data["size"],
+                **{key: data[key] for key in ("mtime_ns", "file_id") if key in data}}
 
     def deliver_event(self, event: GoalEvent) -> int:
         from aiive.task_runtime.read_repository import inherit_sources
-        from aiive.task_runtime.goal_events import TASK_CANCELLED, TASK_COMPLETED
+        from aiive.task_runtime.goal_events import SUBAGENT_QUESTION, TASK_CANCELLED, TASK_COMPLETED
         from aiive.worker.job_source_guard import task_sources_visible
 
+        # A parent waiting for its child's completion also needs to handle questions and cancellation.
+        child_update = event.source == "subagent" and event.event_type in {
+            SUBAGENT_QUESTION, TASK_CANCELLED, TASK_COMPLETED,
+        }
+        event_types = {event.event_type, TASK_COMPLETED} if child_update else {event.event_type}
         watches = self.db.query(AgentTaskWatch).join(AgentTask).filter(
             AgentTaskWatch.watch_type == "event",
             or_(AgentTaskWatch.status == "active", (
                 (AgentTaskWatch.status == "paused")
                 & AgentTaskWatch.cursor["paused_by_input_at"].as_string().is_not(None)
             )),
-            AgentTaskWatch.config["event_type"].as_string() == event.event_type,
+            AgentTaskWatch.config["event_type"].as_string().in_(event_types),
             AgentTaskWatch.created_at <= event.occurred_at,
         )
         if event.thread_id:
@@ -171,10 +189,20 @@ class WatcherService:
             source = event.payload.get("task_id")
             if watch.config.get("task_id") and watch.config["task_id"] != source:
                 continue
-            if watch.config.get("status") and watch.config["status"] != event.payload.get("status"):
+            if not child_update and watch.config.get("status") and watch.config["status"] != event.payload.get("status"):
                 continue
+            if event.event_type == SUBAGENT_QUESTION:
+                from aiive.task_runtime.read_repository import TaskReadRepository
+                from aiive.task_runtime.subagents import pending_question
+
+                child = self.repo.get_task(source) if source else None
+                if child is None or child.parent_task_id != task.id:
+                    continue
+                question = pending_question(TaskReadRepository(self.db), child)
+                if question is None or question.sequence != event.payload.get("question_sequence"):
+                    continue
             parents = []
-            if event.event_type in {TASK_CANCELLED, TASK_COMPLETED}:
+            if event.event_type in {TASK_CANCELLED, TASK_COMPLETED, SUBAGENT_QUESTION}:
                 if not source or source == task.id or not task_sources_visible(self.db, source):
                     continue
                 parents = [("agent_task", source), ("goal_plan", source)]
@@ -187,6 +215,8 @@ class WatcherService:
                 "watch_id": watch.id, "event_type": event.event_type, "source_task_id": source,
                 "source_status": status if status in ("succeeded", "failed", "partial", "cancelled") else None,
                 "domain_event_id": event.event_id, "occurred_at": event.occurred_at.isoformat(),
+                **({"subagent_id": source, "instruction": "用 task_get_subagent 读取问题或最终结果。"}
+                   if child_update else {}),
             })
             watch.status = "completed"
             if task.status in {

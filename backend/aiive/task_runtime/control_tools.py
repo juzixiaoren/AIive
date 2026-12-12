@@ -65,6 +65,10 @@ class SkillArgs(_Args):
     skill_id: str = Field(min_length=1, max_length=128, description="task_search_skills 返回的 Skill ID。")
 
 
+class LoadSkillArgs(SkillArgs):
+    offset: int = Field(default=0, ge=0, description="续读长说明时传 next_offset，单位为字符。")
+
+
 class UpdatePlanArgs(_Args):
     plan: list[str] = Field(
         default_factory=list, max_length=32,
@@ -84,6 +88,9 @@ class FindSourcesArgs(_Args):
 
 class ReadHistoryArgs(_Args):
     after_sequence: int = Field(default=0, ge=0, description="从该事件序号之后开始读取。")
+    inputs_only: bool = Field(default=False, description="只查用户补充和父任务答复，找回摘要未保留的细节。")
+    sequence: int | None = Field(default=None, ge=1, description="读取某条事件的完整内容时传其 sequence。")
+    offset: int = Field(default=0, ge=0, description="与 sequence 一起使用，按 next_offset 续读同一事件。")
 
 
 class ReadHandoffMessageArgs(_Args):
@@ -105,6 +112,13 @@ class SpawnSubagentArgs(_Args):
 
 class GetSubagentArgs(_Args):
     subagent_id: str = Field(min_length=1, max_length=36)
+    cursor: str = Field(default="", max_length=100, description="续读子任务报告时传 result.next_cursor。")
+
+
+class AnswerSubagentArgs(_Args):
+    subagent_id: str = Field(min_length=1, max_length=36)
+    question_sequence: int = Field(ge=1, description="task_get_subagent 返回的当前问题序号。")
+    answer: str = Field(min_length=1, max_length=8000, pattern=r"\S", description="根据已知事实或用户回复给子任务的答复。")
 
 
 # 工具名 -> (内部决策名, 参数模型, 描述)
@@ -115,16 +129,17 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并加载已授权的工具定义。定义变更时用 task_describe_capability 刷新。"),
     "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
     "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
-    "task_load_skill": ("load_skill", SkillArgs, "开始使用一个 Skill；它的说明会进入后续上下文。"),
+    "task_load_skill": ("load_skill", LoadSkillArgs, "加载一个 Skill，按 next_offset 续读说明。"),
     "task_unload_skill": ("unload_skill", SkillArgs, "停止使用一个 Skill。"),
     "task_update_plan": ("update_plan", UpdatePlanArgs, "替换或清空工作计划。"),
     "task_update_handoff": ("update_handoff", UpdateHandoffArgs, "保存或替换 Worker 的工作笔记，引用可见的来源 ID。"),
     "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
-    "task_read_history": ("read_history", ReadHistoryArgs, "分页读取任务自己的事件历史。"),
+    "task_read_history": ("read_history", ReadHistoryArgs, "按 after_sequence 分页查任务事件。传 sequence 和 offset 读取该事件原文。"),
     "task_read_input": ("read_input", ReadInputArgs, "分页读取 task.inputs 中被截断的原始输入。"),
     "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),
     "spawn_subagent": ("spawn_subagent", SpawnSubagentArgs, "委派独立子任务。子 Agent 使用独立对话和继承的权限，返回 ID 后父任务可以继续工作。"),
-    "task_get_subagent": ("get_subagent", GetSubagentArgs, "查询直接子任务状态，完成后读取结论与证据引用。"),
+    "task_get_subagent": ("get_subagent", GetSubagentArgs, "读取直接子任务的状态和待答问题。完成后按 result.next_cursor 续读报告。"),
+    "task_answer_subagent": ("answer_subagent", AnswerSubagentArgs, "答复直接子任务当前的问题并恢复执行。需要用户决定时先用 task_ask_user 提问。"),
     "task_list_subagents": ("list_subagents", _Args, "列出当前任务的直接子任务及状态。"),
 }
 CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)

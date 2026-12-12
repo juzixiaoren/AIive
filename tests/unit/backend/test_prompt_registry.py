@@ -51,7 +51,8 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
     from aiive.task_runtime.control_tools import ControlRegistry
 
     worker = get_prompt_registry().render("task_runtime.worker_system")
-    assert worker.audit_ref.startswith("task_runtime.worker_system@4.4.0#")
+    assert worker.audit_ref.startswith("task_runtime.worker_system@4.5.0#")
+    assert "task_answer_subagent" in worker.content and "question_sequence" in worker.content
     assert "连续三次" in worker.content and "主动用 task_finish" in worker.content
     finish = next(definition["function"] for definition in ControlRegistry().definitions()
                   if definition["function"]["name"] == "task_finish")

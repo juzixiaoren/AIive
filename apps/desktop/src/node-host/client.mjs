@@ -28,9 +28,11 @@ const protocolVersion = 2;
 if (!nodeId) throw new Error("AIIVE_DESKTOP_NODE_ID is required");
 
 const capabilities = [
-  { name: "desktop_fs_search", description: "在授权目录中递归按文件名片段查找文件。",
+  { name: "desktop_fs_search", description: "在指定目录中递归按文件名或正文搜索，使用 next_offset 续页。",
     input_schema: { type: "object", properties: {
       path: { type: "string" }, query: { type: "string", minLength: 1 },
+      offset: { type: "integer", minimum: 0, default: 0 },
+      include_dependencies: { type: "boolean", default: false },
       mode: { type: "string", enum: ["name", "content"], default: "name" },
       limit: { type: "integer", minimum: 1, maximum: 200, default: 80 },
     }, required: ["path", "query"], additionalProperties: false } },
@@ -58,6 +60,7 @@ const capabilities = [
       type: "object",
       properties: {
         path: { type: "string", minLength: 1, description: "本地目录路径" },
+        offset: { type: "integer", minimum: 0, default: 0 },
         limit: { type: "integer", minimum: 1, maximum: 2000, default: 200 },
       },
       required: ["path"],
@@ -72,7 +75,7 @@ const capabilities = [
       properties: {
         path: { type: "string", minLength: 1, description: "本地文本文件路径" },
         offset: { type: "integer", minimum: 0, default: 0 },
-        max_bytes: { type: "integer", minimum: 1, maximum: 262144, default: 65536 },
+        max_bytes: { type: "integer", minimum: 1, maximum: 262144, default: 8192 },
       },
       required: ["path"],
       additionalProperties: false,
@@ -272,15 +275,19 @@ async function statFile(params) {
 
 async function listDirectory(params) {
   const requestedPath = absolute(params.path);
+  const offset = Math.max(0, Number(params.offset ?? 0));
   const limit = Math.max(1, Math.min(2000, Number(params.limit ?? 200)));
   const entries = await fs.readdir(requestedPath, { withFileTypes: true });
+  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const next = offset + limit < entries.length ? offset + limit : null;
   return {
     path: requestedPath,
-    entries: entries.slice(0, limit).map((entry) => ({
+    offset, next_offset: next,
+    entries: entries.slice(offset, offset + limit).map((entry) => ({
       name: entry.name,
       type: entry.isFile() ? "file" : entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "other",
     })),
-    truncated: entries.length > limit,
+    truncated: next !== null,
     total_entries: entries.length,
   };
 }
@@ -288,7 +295,7 @@ async function listDirectory(params) {
 async function readText(params) {
   const requestedPath = absolute(params.path);
   const offset = Math.max(0, Number(params.offset ?? 0));
-  const maxBytes = Math.max(1, Math.min(262144, Number(params.max_bytes ?? 65536)));
+  const maxBytes = Math.max(1, Math.min(262144, Number(params.max_bytes ?? 8192)));
   const handle = await fs.open(requestedPath, "r");
   try {
     const stat = await handle.stat();
@@ -296,13 +303,26 @@ async function readText(params) {
     const length = Math.min(maxBytes, available);
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    // Only advance across complete UTF-8 characters. The next call rereads any partial suffix.
+    let content;
+    try {
+      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        buffer.subarray(0, bytesRead), { stream: offset + bytesRead < stat.size },
+      );
+    } catch {
+      throw new Error("invalid_utf8: use the previous next_offset or desktop_fs_read_binary for other encodings");
+    }
+    const consumed = Buffer.byteLength(content);
+    if (bytesRead && !consumed) throw new Error("short_utf8_page: set max_bytes to at least 4");
+    const next = consumed && offset + consumed < stat.size ? offset + consumed : null;
     return {
       path: requestedPath,
       offset,
-      bytes_read: bytesRead,
+      bytes_read: consumed,
       total_bytes: stat.size,
-      truncated: offset + bytesRead < stat.size,
-      content: buffer.subarray(0, bytesRead).toString("utf8"),
+      next_offset: next,
+      truncated: next !== null,
+      content,
     };
   } finally {
     await handle.close();
@@ -326,6 +346,7 @@ async function readBinary(params) {
       total_bytes: stat.size,
       truncated: offset + bytesRead < stat.size,
       content_base64: buffer.subarray(0, bytesRead).toString("base64"),
+      next_offset: offset + bytesRead < stat.size ? offset + bytesRead : null,
       chunk_sha256: crypto.createHash("sha256").update(buffer.subarray(0, bytesRead)).digest("hex"),
     };
   } finally {
@@ -386,12 +407,20 @@ async function editText(params) {
   const destination = absolute(params.path);
   await assertExpectedHash(destination, params.expected_sha256);
   const original = await fs.readFile(destination, "utf8");
-  if (!original.includes(params.old_text)) throw new Error("old_text_not_found");
-  const updated = params.replace_all
-    ? original.split(params.old_text).join(params.new_text)
-    : original.replace(params.old_text, () => params.new_text);
+  const eol = original.match(/\r\n|\n|\r/)?.[0] ?? "\n";
+  const normalize = text => text.replace(/\r\n|\n|\r/g, eol);
+  const needle = original.includes(params.old_text) ? params.old_text : normalize(params.old_text);
+  if (!needle || !original.includes(needle)) {
+    throw new Error("old_text_not_found: read the current file with desktop_fs_read_text and use an exact excerpt");
+  }
+  const parts = original.split(needle);
+  if (parts.length > 2 && !params.replace_all) {
+    throw new Error("ambiguous_old_text: " + (parts.length - 1) + " matches, include surrounding lines or set replace_all=true");
+  }
+  const updated = parts.join(normalize(params.new_text));
+  if (updated === original) return { path: destination, changed: false, replacements: 0, sha256: await sha256File(destination) };
   const result = await atomicWrite(destination, updated, false);
-  return { ...result, replacements: params.replace_all ? original.split(params.old_text).length - 1 : 1 };
+  return { ...result, changed: true, replacements: parts.length - 1 };
 }
 
 async function makeDirectory(params) {

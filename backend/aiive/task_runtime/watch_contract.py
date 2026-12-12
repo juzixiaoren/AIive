@@ -38,7 +38,9 @@ class FileConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     path: str = Field(min_length=1, description="Absolute file path on the backend or selected desktop node.")
-    location: Literal["backend", "desktop"] | None = None
+    location: Literal["backend", "desktop"] | None = Field(
+        default=None, description="任务指定目标电脑时默认 desktop，否则默认 backend。可显式选择执行位置。",
+    )
     condition: Literal["exists", "missing", "changed"] = Field(
         default="changed", description="changed compares existence, size and modification time.",
     )

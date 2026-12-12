@@ -51,6 +51,26 @@ def _shell_result(lines: int) -> dict:
     }
 
 
+def test_desktop_delivery_returns_persisted_artifact_id_to_worker(db_session, tmp_path, monkeypatch):
+    from aiive.db.models import TaskArtifact
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.db.models import AgentTaskEvent
+
+    monkeypatch.setenv("AIIVE_DATA_DIR", str(tmp_path))
+    task, run, action = _action(db_session, "desktop_fs_deliver")
+    action.tool_call_id = "deliver"
+    action.status = "succeeded"
+    EvidenceStore().capture_result(db_session, task_id=task.id, run_id=run.id, action=action,
+        result={"ok": True, "result": {"artifacts": [{"name": "note.txt", "content": "hello"}]}})
+    db_session.refresh(action)
+    PersistentTaskRuntime(db_session)._record_tool_result(task, action)
+    event = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="tool_message").one()
+    payload = json.loads(ConversationStore.decode(event).content)
+    artifact = db_session.query(TaskArtifact).filter_by(action_id=action.id).one()
+    assert payload["artifacts"] == [{"artifact_id": artifact.id, "name": "note.txt", "size": 5}]
+
+
 # 1. 大结果：Evidence 摘要走统一守卫，落盘 + 结构化摘要，可在预算内
 def test_large_result_summary_is_guarded_and_offloaded(db_session, output_dir) -> None:
     task, run, action = _action(db_session)

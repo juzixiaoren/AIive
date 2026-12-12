@@ -47,7 +47,7 @@ def clear_tool_results(messages: list[BaseMessage]) -> list[BaseMessage]:
             continue
         if not isinstance(receipt, dict) or not receipt.get("evidence_id") or len(message.content) < 600:
             continue
-        reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts")
+        reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts", "artifacts", "exit_code")
                      if key in receipt}
         reference.update(ok=True, cleared=True, instruction="需要完整结果时续读 read_task_evidence 或输出产物。")
         result[index] = message.model_copy(update={"content": json.dumps(reference, ensure_ascii=False)})

@@ -60,9 +60,11 @@ _HASH = {"type": "string"}
 DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
     "desktop_fs_search": DesktopCapabilityDefinition(
         path_parameters=("path",),
-        description="递归查找文件名，或用 mode=content 按字面量搜索各语言 UTF-8 文本，返回文件、行号和片段。注意 skipped、unreadable 和 truncated。",
+        description="递归查找文件名，或用 mode=content 搜索 UTF-8 文本。按 next_offset 续页。默认跳过依赖和缓存目录。",
         input_schema=_object({"path": _PATH, "query": {"type": "string", "minLength": 1},
                               "mode": {"type": "string", "enum": ["name", "content"], "default": "name"},
+                              "offset": {"type": "integer", "minimum": 0, "default": 0},
+                              "include_dependencies": {"type": "boolean", "default": False},
                               "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 80}}, ("path", "query")),
     ),
     "desktop_fs_deliver": DesktopCapabilityDefinition(
@@ -81,19 +83,20 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
     ),
     "desktop_fs_list": DesktopCapabilityDefinition(
         path_parameters=("path",),
-        description="有界列出目标电脑目录。",
+        description="列出目标电脑目录，按 next_offset 续页。",
         input_schema=_object({
             "path": _PATH,
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200},
         }, ("path",)),
     ),
     "desktop_fs_read_text": DesktopCapabilityDefinition(
         path_parameters=("path",),
-        description="按偏移有界读取目标电脑 UTF-8 文本。",
+        description="按字节偏移读取目标电脑 UTF-8 文本，下一页必须使用返回的 next_offset，避免拆开多字节字符。",
         input_schema=_object({
             "path": _PATH,
             "offset": {"type": "integer", "minimum": 0, "default": 0},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144, "default": 65536},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144, "default": 8192},
         }, ("path",)),
     ),
     "desktop_fs_read_binary": DesktopCapabilityDefinition(
@@ -125,7 +128,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
     ),
     "desktop_fs_edit_text": DesktopCapabilityDefinition(
         path_parameters=("path",),
-        description="在目标电脑文本文件中执行精确替换。",
+        description="在目标电脑文本文件中精确替换唯一匹配的片段，保留原有换行风格。替换所有匹配时传 replace_all=true。",
         input_schema=_object({
             "path": _PATH, "old_text": {"type": "string", "minLength": 1},
             "new_text": {"type": "string"}, "replace_all": {"type": "boolean", "default": False},

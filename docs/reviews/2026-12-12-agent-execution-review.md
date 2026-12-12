@@ -33,6 +33,15 @@
 | 定时、提醒、监听和任务中心 | 调度入队后检查实际投递事件。到时提醒由后台处理器更新收件箱，等待中的 Worker 由事件唤醒。工作中心的状态、模型收到的消息和用户最终看到的报告分别检查。 |
 | 多端与部署 | Web 和 Android 共享信任设置，桌面端另有本地执行进程。升级时需同步更新桌面端。构建新镜像不会替换持久卷里已经初始化的运行槽位，实际加载的代码用 `get_runtime_identity` 核实。 |
 
+## 第二轮复查
+
+本轮从 `b7dddb1` 继续追踪长任务在多次模型请求间的交接。
+
+- 父 Worker 等待指定子任务的 `task_completed` 时，子任务提问、取消或完成都会触发唤醒。若提问早于监听，父任务在登记监听时直接收到提示。用 `task_get_subagent` 查询当前问题和 `question_sequence`，再通过 `task_answer_subagent` 答复。旧问题的答复不能唤醒新的等待。子任务在后续上下文里看到标明来源的父任务答复。
+- 子任务报告使用 `result.next_cursor` 分页。主 Agent 通过 `get_task_status` 查看分工与状态。Worker 可用 `task_read_history(inputs_only=true)` 找回补充要求，按事件序号和字符偏移读取原文。多个 Skill 的说明按可用空间分配，长说明给出续读位置。
+- 桌面目录、搜索和 UTF-8 文本用 `next_offset` 续页。文本偏移按字节计算，目录按条目计算，搜索按匹配项计算。搜索遇到扫描上限时应缩小目录。编辑存在多处匹配时需要提供唯一上下文，或显式替换全部。目标电脑已指定时，文件监听默认跟随该电脑，服务器路径可指定 `location=backend`。
+- 桌面客户端和服务端需要一起升级。旧版客户端不支持新增的目录和搜索偏移参数。
+
 ## 回归与边界
 
 | 功能 | 回归入口 |
@@ -40,6 +49,7 @@
 | 只传目标、参数纠正、真实读写、检查、提交和推送 | [test_worker_filesystem_access.py](../../tests/integration/backend/test_worker_filesystem_access.py) 使用脚本模型和临时本地裸仓库，比对提交 ID 和远端文件。 |
 | 消息恢复、报告竞态、超长输入、文件监听、产物分页和回滚 | [test_persistent_task_runtime.py](../../tests/unit/backend/test_persistent_task_runtime.py) 检查下一次模型请求与最终任务状态。 |
 | 桌面工作目录和命令回执 | [cancellation-host.test.mjs](../../apps/desktop/src/node-host/cancellation-host.test.mjs) 启动真实 Node Host，替换 WebSocket 传输，在没有工作区列表的情况下执行文件改写与 Shell 验证。 |
+| 父子任务与上下文续读 | [test_worker_harness_phases.py](../../tests/unit/backend/test_worker_harness_phases.py) 覆盖监听前后提问、重复投递、答复恢复、长报告、历史输入和 Skill 分页。 |
 | 工具定义、嵌套校验、发现和能力修复 | [test_function_calling.py](../../tests/unit/backend/test_function_calling.py)、[test_worker_tool_injection.py](../../tests/unit/backend/test_worker_tool_injection.py) 与 [test_agent_contract_recovery.py](../../tests/integration/backend/test_agent_contract_recovery.py)。 |
 | 前台大结果、来源失效、任务回传 | [test_tool_normalizer.py](../../tests/unit/backend/test_tool_normalizer.py)、[test_memory_audit_followup.py](../../tests/integration/backend/test_memory_audit_followup.py) 与 [test_main_agent_task_terminal.py](../../tests/integration/backend/test_main_agent_task_terminal.py)。 |
 | 分叉历史、补丁冲突与 PR 状态 | [test_github_selfdev.py](../../tests/unit/backend/test_github_selfdev.py) 使用临时 Git 仓库和模拟的发布服务。 |

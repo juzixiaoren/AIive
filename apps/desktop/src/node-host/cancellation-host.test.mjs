@@ -76,6 +76,29 @@ test("Worker can use the desktop without an assigned workspace", async () => {
     });
     assert.equal(check.stdout, "done");
     assert.equal(check.exit_code, 0);
+    const sample = path.join(directory, "sample.txt");
+    const source = "中😀文\r\nsame\r\nsame\r\n";
+    await run("desktop_fs_write_text", ["path"], { path: sample, content: source });
+    let content = "";
+    let offset = 0;
+    do {
+      const page = await run("desktop_fs_read_text", ["path"], { path: sample, offset, max_bytes: 5 });
+      assert.equal(page.bytes_read, Buffer.byteLength(page.content));
+      assert.ok(page.next_offset === null || page.next_offset > offset);
+      offset = page.next_offset;
+      content += page.content;
+    } while (offset !== null);
+    assert.equal(content, source);
+    const change = await run("desktop_fs_edit_text", ["path"], {
+      path: sample, old_text: "中😀文\nsame", new_text: "改\nnew",
+    });
+    assert.equal(change.replacements, 1);
+    assert.equal(await fs.readFile(sample, "utf8"), "改\r\nnew\r\nsame\r\n");
+    const listing = await run("desktop_fs_list", ["path"], { path: directory, limit: 1 });
+    assert.equal(listing.next_offset, 1);
+    const more = await run("desktop_fs_list", ["path"], { path: directory, offset: listing.next_offset });
+    assert.notEqual(listing.entries[0].name, more.entries[0].name);
+    assert.equal(more.next_offset, null);
   } finally {
     await node.stop();
     await fs.rm(directory, { recursive: true, force: true });
@@ -135,6 +158,22 @@ test("desktop project edits, searches and delivers a Go source file", async () =
       "scope_path_denied");
     await run("desktop_fs_move", { source: path.join(directory, "outside.go"), destination: copied },
       "scope_path_denied");
+    await run("desktop_fs_write_text", { path: copied, content: "one\none\n" });
+    await run("desktop_fs_edit_text", { path: copied, old_text: "one", new_text: "two" }, "ambiguous_old_text");
+    assert.equal(await fs.readFile(copied, "utf8"), "one\none\n");
+    const replaced = await run("desktop_fs_edit_text", {
+      path: copied, old_text: "one", new_text: "two", replace_all: true,
+    });
+    assert.equal(replaced.replacements, 2);
+    await run("desktop_fs_write_text", { path: path.join(project, "node_modules", "lib.js"), content: "two" });
+    const search = { path: project, mode: "content", query: "two", limit: 1 };
+    const first = await run("desktop_fs_search", search);
+    const next = await run("desktop_fs_search", { ...search, offset: first.next_offset });
+    assert.equal(first.matches[0].line, 1);
+    assert.equal(next.matches[0].line, 2);
+    assert.equal(next.next_offset, null);
+    const complete = await run("desktop_fs_search", { ...search, include_dependencies: true, limit: 10 });
+    assert.equal(complete.matches.length, 3);
     const delivery = await run("desktop_fs_deliver", { path: found.matches[0] });
     assert.deepEqual(Buffer.from(delivery.artifacts[0].content_base64, "base64"), await fs.readFile(file));
     assert.match(await fs.readFile(file, "utf8"), /\$& world/);

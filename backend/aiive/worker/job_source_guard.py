@@ -377,7 +377,7 @@ def _resolve_domain_event(db: Session, claimed: ClaimedJob, sources: JobSources)
     if not isinstance(data, dict):
         sources.unresolved = "domain_event_missing_source"
         return
-    if event_type in {"task_completed", "task_cancelled"}:
+    if event_type in {"task_completed", "task_cancelled", "subagent_question"}:
         _resolve_task(db, replace(claimed, payload=data), sources)
     elif event_type.startswith("knowledge_maintenance_"):
         op = data.get("operation_id")

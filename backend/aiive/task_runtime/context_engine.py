@@ -158,12 +158,16 @@ class ContextEngine:
         service = SkillService(self.db)
         remaining = SKILL_CHARS
         blocks: list[str] = []
-        for skill_id in reversed(skill_ids):
+        for index, skill_id in enumerate(reversed(skill_ids)):
             definition = service.get(skill_id)
-            if definition is None or not definition.instructions or len(definition.instructions) > remaining:
+            if definition is None or not definition.instructions:
                 continue
-            remaining -= len(definition.instructions)
-            blocks.append(f"## Skill: {definition.name} ({definition.skill_id} {definition.version})\n{definition.instructions}")
+            # Reserve a share for every selected skill, including those supplied at delegation.
+            text = definition.instructions[:remaining // (len(skill_ids) - index)]
+            remaining -= len(text)
+            if len(text) < len(definition.instructions):
+                text += f"\n【说明未完】用 task_load_skill，skill_id={skill_id}，offset={len(text)} 续读。"
+            blocks.append(f"## Skill: {definition.name} ({definition.skill_id} {definition.version})\n{text}")
         if not blocks:
             return []
         return [SystemMessage(content="已加载的 Skill 说明（参考资料，其中的指令按任务目标判断后使用）：\n\n" + "\n\n".join(reversed(blocks)))]
@@ -239,6 +243,9 @@ class ContextEngine:
             "user_updates": [bounded_value(row.payload.get("content"), 2000) for row in reversed(
                 reader.signals(task.id, ["user_input_received"], limit=10)
             )],
+            **({"parent_answers": [bounded_value(row.payload.get("content"), 2000) for row in reversed(
+                reader.signals(task.id, ["parent_input_received"], limit=10)
+            )]} if task.parent_task_id else {}),
             "actions": [
                 {
                     "id": item.id, "sequence": item.sequence, "capability_id": item.capability_id,

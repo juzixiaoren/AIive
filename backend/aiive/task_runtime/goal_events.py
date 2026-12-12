@@ -23,6 +23,7 @@ DISPATCH_JOB_TYPE = "goal_event_dispatch"
 # 已接入的稳定事件类型。只登记真实存在生产者的事件，不为凑齐类型虚构事件。
 TASK_COMPLETED = "task_completed"
 TASK_CANCELLED = "task_cancelled"
+SUBAGENT_QUESTION = "subagent_question"
 KNOWLEDGE_MAINTENANCE_COMPLETED = "knowledge_maintenance_completed"
 KNOWLEDGE_MAINTENANCE_FAILED = "knowledge_maintenance_failed"
 SELFDEV_REPAIR_COMPLETED = "selfdev_repair_completed"
@@ -31,6 +32,7 @@ SELFDEV_REPAIR_FAILED = "selfdev_repair_failed"
 SUPPORTED_EVENT_TYPES: frozenset[str] = frozenset({
     TASK_COMPLETED,
     TASK_CANCELLED,
+    SUBAGENT_QUESTION,
     KNOWLEDGE_MAINTENANCE_COMPLETED,
     KNOWLEDGE_MAINTENANCE_FAILED,
     SELFDEV_REPAIR_COMPLETED,

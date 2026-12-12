@@ -240,7 +240,7 @@ class ControlDecision(BaseModel):
     decision: Literal[
         "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
         "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "read_handoff_message", "read_history", "find_sources",
-        "spawn_subagent", "get_subagent", "list_subagents", "read_input",
+        "spawn_subagent", "get_subagent", "answer_subagent", "list_subagents", "read_input",
     ]
     capability_id: str = ""
     summary: str = Field(default="", description="task_finish 的结果摘要。")
@@ -261,6 +261,8 @@ class ControlDecision(BaseModel):
     handoff_update: HandoffContext | None = None
     reference_id: str = Field(default="", max_length=36)
     after_sequence: int = Field(default=0, ge=0)
+    inputs_only: bool = False
+    sequence: int | None = None
     offset: int = Field(default=0, ge=0)
     input_key: TaskInputKey | None = None
     question: str = ""
@@ -269,6 +271,9 @@ class ControlDecision(BaseModel):
     expected_result: str = ""
     context_refs: list[HandoffReference] = Field(default_factory=list)
     subagent_id: str = ""
+    cursor: str = ""
+    question_sequence: int = 0
+    answer: str = ""
     read_only: bool = True
 
     @model_validator(mode="after")

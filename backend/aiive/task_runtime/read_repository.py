@@ -394,20 +394,24 @@ class TaskReadRepository:
         return item if item is not None and self.visible_child("agent_task_event", item) else None
 
     def events(
-        self, task_id: str, after_sequence: int = 0, limit: int = 200
+        self, task_id: str, after_sequence: int = 0, limit: int = 200, *,
+        inputs_only: bool = False, sequence: int | None = None,
     ) -> list[AgentTaskEvent]:
         from aiive.task_runtime.conversation import CONVERSATION_EVENT_TYPES
 
+        events = self.db.query(AgentTaskEvent).filter(
+            AgentTaskEvent.task_id == task_id, AgentTaskEvent.event_type.notin_(CONVERSATION_EVENT_TYPES),
+        )
+        if inputs_only:
+            events = events.filter(AgentTaskEvent.event_type.in_(("user_input_received", "parent_input_received")))
+        if sequence is not None:
+            return self.filter_children("agent_task_event", events.filter_by(sequence=sequence).all())
         result: list[AgentTaskEvent] = []
         cursor = after_sequence
         scanned = 0
         while len(result) < limit and scanned < 4096:
             batch = (
-                self.db.query(AgentTaskEvent)
-                .filter(
-                    AgentTaskEvent.task_id == task_id, AgentTaskEvent.sequence > cursor,
-                    AgentTaskEvent.event_type.notin_(CONVERSATION_EVENT_TYPES),
-                )
+                events.filter(AgentTaskEvent.sequence > cursor)
                 .order_by(AgentTaskEvent.sequence)
                 .limit(128)
                 .all()

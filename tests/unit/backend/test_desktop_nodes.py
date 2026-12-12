@@ -351,7 +351,8 @@ def test_remote_cancel_policy_requires_node_support(db_session, monkeypatch, adv
 
 
 
-def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(db_session, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("explicit_node", "location"), [(True, "desktop"), (True, None), (False, "desktop")])
+def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(db_session, monkeypatch, tmp_path, explicit_node, location):
     from aiive.desktop.schemas import DesktopCapability
     from aiive.task_runtime.repository import TaskRepository, utcnow
     from aiive.task_runtime.watchers import WatcherService
@@ -367,12 +368,12 @@ def test_file_watch_routes_to_the_desktop_workspace_and_waits_for_reconnection(d
     remote = r"D:\Projects\demo"
     path = remote + r"\probe.txt"
     task = TaskRepository(db_session).create_task(
-        thread_id=thread.id, goal="Wait until a file exists.", enqueue=False, target_node_id=hello.node_id,
+        thread_id=thread.id, goal="Wait until a file exists.", enqueue=False, target_node_id=hello.node_id if explicit_node else None,
         task_brief={"scope": {"capability_policy": "unified"}},
     )
     watcher = WatcherService(db_session)
     watch = watcher.create_from_proposal(task, {"watch_type": "file", "config": {
-        "path": path, "condition": "exists", "location": "desktop",
+        "path": path, "condition": "exists", **({"location": location} if location else {}),
     }})
     assert watch.config["node_id"] == hello.node_id
     assert watcher.poll_due(now=utcnow()) == 0

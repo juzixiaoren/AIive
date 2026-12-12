@@ -26,7 +26,9 @@ async function readSearchText(file, remaining) {
   }
 }
 
-export async function searchFiles({ path: root, query, mode = "name", limit = 80 }) {
+const dependencyDirs = new Set([".venv", "node_modules", "__pycache__", ".pytest_cache", ".git"]);
+
+export async function searchFiles({ path: root, query, mode = "name", limit = 80, offset = 0, include_dependencies = false }) {
   const needle = mode === "content" ? query : query.trim().toLowerCase();
   if (!needle) throw new Error("filename_query_required");
   const matches = [];
@@ -36,15 +38,31 @@ export async function searchFiles({ path: root, query, mode = "name", limit = 80
   let unreadable = 0;
   let skipped = 0;
   let remaining = 16 * 1024 * 1024;
-  const result = truncated => ({ mode, matches, scanned, unreadable, skipped, truncated });
+  let found = 0;
+  const add = match => {
+    if (found++ < offset) return false;
+    if (matches.length === limit) return true;
+    matches.push(match);
+    return false;
+  };
+  const result = (truncated, reason = "") => ({
+    mode, matches, scanned, unreadable, skipped, offset, truncated,
+    next_offset: truncated && !reason ? offset + matches.length : null,
+    ...(reason ? { reason, instruction: "Narrow the path to a subdirectory or use desktop_exec with git grep." } : {}),
+  });
   for (let i = 0; i < directories.length; i++) {
     const directory = directories[i];
     try {
       if (await fs.realpath(directory) !== directory) continue;
-      for await (const entry of await fs.opendir(directory)) {
-        if (++scanned > 20000 || Date.now() >= deadline) return result(true);
+      const entries = await fs.readdir(directory, { withFileTypes: true });
+      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      for (const entry of entries) {
+        if (++scanned > 20000 || Date.now() >= deadline) return result(true, "scan_limit");
         const file = path.join(directory, entry.name);
-        if (entry.isDirectory()) directories.push(file);
+        if (entry.isDirectory()) {
+          if (include_dependencies || !dependencyDirs.has(entry.name)) directories.push(file);
+          else skipped++;
+        }
         if (!entry.isFile()) continue;
         if (mode === "content") {
           let item;
@@ -61,14 +79,13 @@ export async function searchFiles({ path: root, query, mode = "name", limit = 80
             for (const [index, line] of lines.entries()) {
               const column = line.indexOf(needle);
               if (column < 0) continue;
-              matches.push({ path: file, line: index + 1, preview: line.slice(Math.max(0, column - 60), column + 160) });
-              if (matches.length >= limit) return result(true);
+              if (add({ path: file, line: index + 1, column: column + 1,
+                preview: line.slice(Math.max(0, column - 60), column + 160) })) return result(true);
             }
           }
-          if (remaining <= 0) return result(true);
+          if (remaining <= 0) return result(true, "byte_limit");
         } else if (entry.name.toLowerCase().includes(needle)) {
-          matches.push(file);
-          if (matches.length >= limit) return result(true);
+          if (add(file)) return result(true);
         }
       }
     } catch (error) {

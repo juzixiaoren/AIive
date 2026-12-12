@@ -41,6 +41,12 @@ def exception_receipt(error: Exception) -> dict[str, Any]:
     if isinstance(error, ValidationError):
         return control_error("invalid_control_arguments", reason, "请按工具 Schema 修正参数。")
     if isinstance(error, ValueError):
+        if reason in {"subagent_question_changed", "subagent_question_pending", "invalid_report_cursor"}:
+            return control_error("subagent_state_changed", reason,
+                                 "用 task_get_subagent 重新查询子任务，不传 cursor。按最新问题序号答复或读取报告。")
+        if reason.startswith("event_watch_target_already_terminal:"):
+            return control_error("control_reference_unavailable", reason,
+                                 "该任务已结束，无需等待。直接子任务用 task_get_subagent 读取报告。")
         if reason in _SCOPE_DENIALS:
             return control_error(_SCOPE_DENIALS[reason], reason,
                                  "请检查目标资源后重试。本次请求未保存。")
@@ -146,7 +152,7 @@ def observe_control_result(task: AgentTask, name: str, receipt: dict[str, Any]) 
         "task_read_handoff_message": "content",
         "task_find_sources": "items",
         "task_list_subagents": "subagents",
-        "task_read_history": "events",
+        "task_read_history": "content" if "sequence" in receipt else "events",
         "task_read_input": "content",
     }
     if name == "task_get_subagent":
