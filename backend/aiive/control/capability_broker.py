@@ -145,7 +145,8 @@ class CapabilityBroker:
             return PreparedCapability(None, ActionPolicyDecision("block", "capability_disabled"))
         if not validate_tool_params(registration, arguments).ok:
             return PreparedCapability(registration, ActionPolicyDecision("block", "invalid_tool_arguments"))
-        scope = TaskScope.from_brief(task.task_brief or {})
+        trust = trust or ToolTrustPolicy.load(self.db)
+        scope = TaskScope.from_brief(task.task_brief or {}, full_trust=trust.mode == "full_trust")
         if capability_id == "manage_mcp_capability" and arguments.get("action") in {"verify", "enable"}:
             managed = self.db.query(Capability).filter_by(capability_id=arguments.get("capability_id")).one_or_none()
             if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
@@ -156,7 +157,6 @@ class CapabilityBroker:
             return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)))
         if lifecycle_block := self._lifecycle_block(task, capability_id, arguments):
             return PreparedCapability(registration, ActionPolicyDecision("block", lifecycle_block), resolved)
-        trust = trust or ToolTrustPolicy.load(self.db)
         decision = self.policy.decide(registration, scope, capability_id, resolved, trust=trust)
         return PreparedCapability(registration, decision, resolved)
 
@@ -265,6 +265,7 @@ class CapabilityBroker:
             return {"ok": False, "error": "forget_source_blocked", "error_type": "source_blocked"}
         available = self.available_registry(task)
         registry = self.registry_for(task, available=available)
+        trust = trust or ToolTrustPolicy.load(self.db)
         prepared = self.prepare(task, action.capability_id, action.arguments or {}, available=available, trust=trust)
         registration = prepared.registration
         if registration is None:
@@ -288,7 +289,7 @@ class CapabilityBroker:
             return {"ok": False, "error": prepared.decision.reason, "error_type": "policy_denied",
                     "error_code": prepared.decision.error_code}
         arguments = action.arguments or {}
-        scope = TaskScope.from_brief(task.task_brief or {})
+        scope = TaskScope.from_brief(task.task_brief or {}, full_trust=trust.mode == "full_trust")
         resource_arguments = prepared.workspace_arguments if prepared.workspace_arguments is not None else arguments
         issues = self.validate_preconditions(action, prepared)
         if issues:

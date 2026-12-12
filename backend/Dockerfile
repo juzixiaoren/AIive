@@ -19,7 +19,7 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
             /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true; \
     fi; \
     apt-get update && apt-get install -y --no-install-recommends \
-    build-essential gcc curl bash git ripgrep bubblewrap \
+    build-essential gcc curl bash git openssh-client ripgrep bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 
 # 先复制依赖声明与迁移文件，最大化利用 Docker 层缓存
@@ -36,7 +36,7 @@ COPY scripts ./scripts
 COPY deploy ./deploy
 COPY shared ./shared
 COPY .github ./.github
-COPY .gitignore .gitattributes .dockerignore .env.example docker-compose.yml LICENSE README.md ./
+COPY .gitignore .gitattributes .dockerignore .env.example docker-compose.yml docker-compose.selfdev.yml LICENSE README.md ./
 
 # 安装依赖（默认腾讯云 PyPI 镜像加速，适配国内服务器）
 RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" ".[dev]"

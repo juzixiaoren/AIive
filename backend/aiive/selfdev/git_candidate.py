@@ -79,97 +79,24 @@ class MergeConflict(Exception):
         super().__init__(", ".join(paths))
 
 
-def materialize_merged_tree(workspace: Path, head: str, remote_base: str,
-                            changed: list[str], temp: Path) -> Path:
-    """Materialize remote_base + local uncommitted changes into a temporary tree.
-
-    Only a temporary index and temporary directory are written; the real worktree,
-    real index and HEAD are never touched.
-    """
-    import shutil
-
-    git_dir = run_git(["rev-parse", "--absolute-git-dir"], workspace, check=True).stdout.strip()
-    target = temp / "merged"
-    target.mkdir()
-    env = {**worker_subprocess_env(), "GIT_INDEX_FILE": str(temp / "merge.index"),
-           "GIT_LITERAL_PATHSPECS": "1"}
-
-    def git(*args: str, cwd: Path = target, check: bool = True) -> subprocess.CompletedProcess[bytes]:
-        result = subprocess.run(
-            ["git", "--git-dir", git_dir, "--work-tree", str(target), *args],
-            cwd=cwd, env=env, capture_output=True, check=False, timeout=60,
-        )
-        if check and result.returncode:
-            raise RuntimeError(f"git {args[0]} failed")
-        return result
-
-    def blob(commit: str, path: str) -> bytes | None:
-        result = subprocess.run(
-            ["git", "--git-dir", git_dir, "cat-file", "blob", f"{commit}:{path}"],
-            cwd=workspace, env=env, capture_output=True, check=False, timeout=60,
-        )
-        return result.stdout if result.returncode == 0 else None
-
-    git("read-tree", remote_base)
-    git("checkout-index", "--all", "--force")
-
-    conflicts: list[str] = []
-    for path in changed:
-        ours_path = target / path
-        local_path = workspace / path
-        ours = ours_path.read_bytes() if ours_path.is_file() else None
-        theirs = local_path.read_bytes() if local_path.is_file() else None
-        base_bytes = blob(head, path)
-        destination = target / path
-
-        if theirs is None:
-            if ours is not None and ours != base_bytes:
-                conflicts.append(path)
-            elif destination.exists():
-                destination.unlink()
-            continue
-        if base_bytes is None:
-            if ours is not None and ours != theirs:
-                conflicts.append(path)
-                continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(theirs)
-            if local_path.is_file():
-                shutil.copymode(local_path, destination)
-            continue
-        if ours is None:
-            if theirs != base_bytes:
-                conflicts.append(path)
-            continue
-        if ours == theirs or theirs == base_bytes:
-            continue
-        if ours == base_bytes:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(theirs)
-            if local_path.is_file():
-                shutil.copymode(local_path, destination)
-            continue
-        if any(b"\0" in data for data in (ours, base_bytes, theirs)):
-            conflicts.append(path)
-            continue
-        ours_file = temp / "ours"
-        base_file = temp / "base"
-        theirs_file = temp / "theirs"
-        ours_file.write_bytes(ours)
-        base_file.write_bytes(base_bytes)
-        theirs_file.write_bytes(theirs)
-        merged = subprocess.run(
-            ["git", "merge-file", "-p", "-L", "remote", "-L", "base", "-L", "local",
-             str(ours_file), str(base_file), str(theirs_file)],
-            cwd=workspace, env=env, capture_output=True, check=False, timeout=60,
-        )
-        if merged.returncode:
-            conflicts.append(path)
-            continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(merged.stdout)
-        if ours_path.is_file():
-            shutil.copymode(ours_path, destination)
-    if conflicts:
-        raise MergeConflict(conflicts)
-    return target
+def build_merged_patch(root: Path, ancestor: str, remote: str, changed: list[str]) -> tuple[bytes, str]:
+    """Merge the selected local paths onto the remote tip without checking out either side."""
+    patch, local_tree = build_patch(root, root, ancestor, changed)
+    if remote == ancestor:
+        return patch, local_tree
+    snapshot = run_git([
+        "-c", "user.name=AIive", "-c", "user.email=aiive@localhost", "commit-tree",
+        local_tree, "-p", ancestor, "-m", "Local publication snapshot",
+    ], root, check=True).stdout.strip()
+    result = run_git(["merge-tree", "--write-tree", "--name-only", "-z", remote, snapshot], root, check=False)
+    fields = result.stdout.split("\0")
+    if result.returncode == 1:
+        paths = fields[1:]
+        raise MergeConflict(paths[:paths.index("")] if "" in paths else paths)
+    result.check_returncode()
+    tree = fields[0].strip()
+    diff = subprocess.run([
+        "git", "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", remote, tree,
+    ], cwd=root, env=worker_subprocess_env(), check=True, capture_output=True, timeout=60)
+    return diff.stdout, tree

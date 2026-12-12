@@ -7,6 +7,8 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from aiive.tools.base import ToolError
+
 
 DESKTOP_PROTOCOL_VERSION = 2
 
@@ -70,7 +72,7 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
         requires_confirmation=True, risk_level="high",
     ),
     "desktop_system_info": DesktopCapabilityDefinition(
-        description="读取目标电脑的系统信息。", input_schema=_object(), resource_kind="system",
+        description="读取目标电脑的平台、用户主目录 home_directory 和临时目录 temp_directory。", input_schema=_object(), resource_kind="system",
     ),
     "desktop_fs_stat": DesktopCapabilityDefinition(
         path_parameters=("path",),
@@ -167,14 +169,14 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
     "desktop_exec": DesktopCapabilityDefinition(
         path_parameters=("cwd",),
         description=(
-            '在目标电脑指定工作目录运行 Shell 命令。Windows cmd 查符号引用示例：python "%AIIVE_CODE_NAVIGATOR%" '
+            '在目标电脑运行系统 Shell 命令。省略 cwd 时从用户主目录启动，指定目录时用目标电脑的绝对路径。Windows cmd 查符号引用示例：python "%AIIVE_CODE_NAVIGATOR%" '
             'references src/main.go 12 5。查定义用 definition。行和 UTF-16 列均从 1 开始。'
         ),
         input_schema=_object({
             "command": {"type": "string", "minLength": 1}, "cwd": _PATH,
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 120},
             "env": {"type": "object"},
-        }, ("command", "cwd")),
+        }, ("command",)),
         risk_level="high", requires_confirmation=True, writes_external_world=True,
         effect_mode="non_repeatable_external", resource_kind="shell",
         timeout_seconds=660,
@@ -184,6 +186,22 @@ DESKTOP_CAPABILITIES: dict[str, DesktopCapabilityDefinition] = {
 
 def definition_for(capability_id: str) -> DesktopCapabilityDefinition | None:
     return DESKTOP_CAPABILITIES.get(capability_id)
+
+
+def desktop_command_error(capability_id: str, result: Any) -> ToolError | None:
+    """Node 的 committed 表示已写入日志，命令是否成功由退出码决定。"""
+    if capability_id != "desktop_exec" or not isinstance(result, dict):
+        return None
+    code = result.get("exit_code")
+    if code == 0:
+        return None
+    terminated = code is None
+    return ToolError(
+        "shell_terminated" if terminated else "shell_exit_nonzero",
+        f"Desktop shell stopped ({result.get('signal') or 'no exit code'})" if terminated
+        else f"Desktop shell exited with code {code}",
+        side_effect_started=True, details=result,
+    )
 
 
 class DesktopActionEnvelope(BaseModel):

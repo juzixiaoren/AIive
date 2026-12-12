@@ -72,6 +72,7 @@ def _make_handler(registry: ToolRegistry, capability_id: str, run_context: RunCo
                 "retryable": result.get("retryable", False),
                 "issues": result.get("issues", []),
             })
+            payload.update({key: result[key] for key in ("instruction", "retry_hint", "retry_after") if key in result})
             # default=str：业务 details 里可能含 Path/datetime，不能让序列化
             # 异常把一次明确的失败变成调用崩溃。
             return json.dumps(payload, ensure_ascii=False, default=str)

@@ -139,12 +139,14 @@ def test_broker_guards_still_apply_without_workspace_limits(db_session, tmp_path
         ("run_shell", {"command": "curl https://example.invalid"}),
     ):
         assert broker.prepare(task, name, arguments, available=registry, trust=full).decision.outcome == "allow"
-    for name, arguments, reason in (
-        ("write_file", {"path": "new.txt", "content": 1}, "invalid_tool_arguments"),
-        ("desktop_exec", {"command": "ls", "cwd": str(tmp_path), "env": {"TOKEN": "x"}}, "secret_environment_not_allowed"),
-    ):
-        decision = broker.prepare(task, name, arguments, available=registry, trust=full).decision
-        assert decision.outcome == "block" and decision.reason.startswith(reason)
+    invalid = broker.prepare(task, "write_file", {"path": "new.txt", "content": 1}, available=registry, trust=full)
+    assert invalid.decision.outcome == "block" and invalid.decision.reason == "invalid_tool_arguments"
+    arguments = {"command": "ls", "cwd": str(tmp_path), "env": {"CI": "true"}}
+    assert broker.prepare(task, "desktop_exec", arguments, available=registry, trust=full).decision.outcome == "allow"
+    assert broker.prepare(task, "desktop_exec", arguments, available=registry).decision.reason == "secret_environment_not_allowed"
+    task.task_brief = {"scope": {"capability_policy": "unified", "allow_secrets": False}}
+    denied = broker.prepare(task, "desktop_exec", arguments, available=registry, trust=full).decision
+    assert (denied.outcome, denied.reason) == ("block", "secret_environment_not_allowed")
     db_session.add(Capability(name="filesystem", capability_id="mcp:filesystem", state="disabled"))
     db_session.flush()
     decision = broker.prepare(task, "mcp_server_filesystem_write_file", {}, available=registry, trust=full).decision

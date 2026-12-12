@@ -45,18 +45,20 @@ class ApplyPatchToInactiveSlotTool(BaseTool):
 
         frozen = operations or []
         if ctx and ctx.task_id:
-            from aiive.tools.workspace_files import resolve_path, write_file
+            from aiive.project_paths import source_root
+            from aiive.tools.workspace_files import write_file
 
             applied = []
             for operation in frozen:
                 relative = operation["target_file"]
+                target = source_root() / relative
                 action = operation.get("operation", "add_file")
                 if operation.get("not_allowed_yet"):
                     continue
                 if action == "delete_file":
-                    resolve_path(relative).unlink()
+                    target.unlink()
                 elif action in {"add_file", "modify_file"}:
-                    write_file(relative, operation["content"])
+                    write_file(str(target), operation["content"])
                 else:
                     return {"ok": False, "error": "unsupported_file_operation", "operations_applied": applied}
                 applied.append(relative)
@@ -140,12 +142,11 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
     import os
     import re
     import subprocess
-    import tempfile
     from pathlib import PurePosixPath
 
     from aiive.project_paths import source_root
     from aiive.selfdev.git_candidate import (
-        MAX_PATCH_BYTES, MergeConflict, build_patch, materialize_merged_tree,
+        MAX_PATCH_BYTES, MergeConflict, build_merged_patch,
     )
     from aiive.source_snapshot import excluded_source_path
     from aiive.task_runtime.worktree import run_git
@@ -155,22 +156,34 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
         target = os.environ.get("AIIVE_GITHUB_BASE_BRANCH", "main")
         if not re.fullmatch(r"[\w-][\w./-]*", target):
             return {"ok": False, "error": "github_target_branch_invalid"}
+        # 源码目录可能只是运行槽位的文件副本。先确认 Git 根和命名远端，
+        # 避免使用上级仓库，或把不存在的 origin 当成 URL 发起网络请求。
+        top = run_git(["rev-parse", "--show-toplevel"], root, check=False)
+        if (top.returncode or Path(top.stdout.strip()).resolve() != root.resolve()
+                or run_git(["remote", "get-url", "origin"], root, check=False).returncode):
+            return {"ok": False, "error": "github_target_tip_unavailable",
+                    "instruction": "检查 runtime.canonical_source_root 是否为 Git 仓库根目录，使用 git remote -v 核对 origin。"}
         listing = run_git(
-            ["ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{target}"],
+            ["-c", "credential.interactive=false", "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{target}"],
             root, check=False,
         )
         remote = listing.stdout.split()
         if listing.returncode or not remote or not re.fullmatch(r"[0-9a-f]{40}", remote[0]):
-            return {"ok": False, "error": "github_target_tip_unavailable"}
+            return {"ok": False, "error": "github_target_tip_unavailable",
+                    "instruction": f"确认 origin 可访问、已登录并且远端分支 {target} 存在。"}
         base = remote[0]
         if run_git(["cat-file", "-e", f"{base}^{{commit}}"], root, check=False).returncode:
-            fetched = run_git(["fetch", "--no-tags", "origin", base], root, check=False)
+            fetched = run_git(["-c", "credential.interactive=false", "fetch", "--no-tags", "origin", base], root, check=False)
             if fetched.returncode:
                 return {"ok": False, "error": "github_target_commit_unavailable"}
         local_head = run_git(["rev-parse", "HEAD"], root, check=True).stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{40}", local_head):
             return {"ok": False, "error": "github_source_commit_unknown"}
-        tracked = run_git(["diff", "--name-only", "-z", local_head], root, check=True).stdout
+        ancestor = run_git(["merge-base", local_head, base], root, check=False)
+        if ancestor.returncode:
+            return {"ok": False, "error": "github_common_ancestor_unavailable"}
+        merge_base = ancestor.stdout.strip()
+        tracked = run_git(["diff", "--no-renames", "--name-only", "-z", merge_base], root, check=True).stdout
         untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], root, check=True).stdout
         changed: list[str] = []
         for raw in (*tracked.split("\0"), *untracked.split("\0")):
@@ -181,13 +194,10 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
             changed.append(raw)
         if not changed:
             return {"ok": False, "error": "github_no_git_changes"}
-        with tempfile.TemporaryDirectory(prefix="aiive-merge-") as temporary:
-            try:
-                merged = materialize_merged_tree(root, local_head, base, changed, Path(temporary))
-            except MergeConflict as conflict:
-                return {"ok": False, "error": "github_publish_merge_conflict",
-                        "paths": conflict.paths[:20]}
-            patch, tree = build_patch(root, merged, base, changed)
+        try:
+            patch, tree = build_merged_patch(root, merge_base, base, changed)
+        except MergeConflict as conflict:
+            return {"ok": False, "error": "github_publish_merge_conflict", "paths": conflict.paths[:20]}
         if not patch:
             return {"ok": False, "error": "github_no_git_changes"}
         if len(patch) > MAX_PATCH_BYTES:

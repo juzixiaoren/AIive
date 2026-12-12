@@ -45,8 +45,8 @@ EMBEDDING_BASE_URL = "http://127.0.0.1:8081/v1"
 def _embedding_service_ready() -> bool:
     """探测本地 Embedding 服务是否可用（不可用则整模块跳过）。"""
     try:
-        response = httpx.get(f"{EMBEDDING_BASE_URL}/health", timeout=2.0)
-        return response.status_code < 500
+        response = httpx.get(f"{EMBEDDING_BASE_URL.removesuffix('/v1')}/health", timeout=2.0)
+        return response.is_success
     except Exception:  # noqa: BLE001 - 探测失败即视为不可用
         return False
 

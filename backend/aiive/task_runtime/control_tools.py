@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
 from aiive.task_runtime.schemas import (
-    ControlDecision, HandoffContext, HandoffReference, ReportNote, VerificationClaim, WorkerStopReason,
+    ControlDecision, HandoffContext, HandoffReference, ReportNote, TaskInputKey, VerificationClaim, WorkerStopReason,
 )
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
@@ -88,7 +88,12 @@ class ReadHistoryArgs(_Args):
 
 class ReadHandoffMessageArgs(_Args):
     reference_id: str = Field(min_length=1, max_length=36, description="task_find_sources 或 handoff 中可见的消息 ID。")
-    offset: int = Field(default=0, ge=0, le=100_000)
+    offset: int = Field(default=0, ge=0)
+
+
+class ReadInputArgs(_Args):
+    input_key: TaskInputKey = Field(description="task.inputs 中需要续读的字段名。")
+    offset: int = Field(default=0, ge=0, description="从该 JSON 字符偏移开始，下一页使用 next_offset。")
 
 
 class SpawnSubagentArgs(_Args):
@@ -116,6 +121,7 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_update_handoff": ("update_handoff", UpdateHandoffArgs, "保存或替换 Worker 的工作笔记，引用可见的来源 ID。"),
     "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
     "task_read_history": ("read_history", ReadHistoryArgs, "分页读取任务自己的事件历史。"),
+    "task_read_input": ("read_input", ReadInputArgs, "分页读取 task.inputs 中被截断的原始输入。"),
     "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),
     "spawn_subagent": ("spawn_subagent", SpawnSubagentArgs, "委派独立子任务。子 Agent 使用独立对话和继承的权限，返回 ID 后父任务可以继续工作。"),
     "task_get_subagent": ("get_subagent", GetSubagentArgs, "查询直接子任务状态，完成后读取结论与证据引用。"),

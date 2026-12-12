@@ -168,6 +168,8 @@ def _resource_issues(task: AgentTask) -> list[str]:
             return [f"github_ci_{publication.get('ci') or 'unchecked'}:get_task_pr_status"]
     if initial.get("promote_requested") and not state.get("promotion_completed"):
         return ["promotion_missing:promote_slot"]
+    if initial.get("rollback_requested") and not state.get("rollback_accepted"):
+        return ["rollback_missing:rollback_slot"]
     return []
 
 

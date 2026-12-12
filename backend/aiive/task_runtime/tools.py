@@ -43,7 +43,7 @@ class DelegateTaskTool(BaseTool):
         constraints: list[str] | None = None,
         allowed_capabilities: list[str] | None = None,
         required_capabilities: list[str] | None = None,
-        allow_secrets: bool = False,
+        allow_secrets: bool | None = None,
         env: dict[str, str | None] | None = None,
         target_node_id: str = "",
         attachment_ids: list[str] | None = None,
@@ -116,6 +116,53 @@ class DelegateTaskTool(BaseTool):
 
 
 
+class ReadToolResultTool(BaseTool):
+    """续读前台工具输出。Worker 的 TaskArtifact 由 get_task_status 单独处理。"""
+
+    @override
+    def _run(self, artifact_ref: str, offset: int = 0, ctx: RunContext | None = None) -> dict[str, Any]:
+        from sqlalchemy import func
+
+        from aiive.db.models import Artifact
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+        from aiive.forget.durable_sources import persist_sources, references_visible
+
+        run = _require_context(ctx)
+        with SessionLocal() as db:
+            acquire_forget_shared_lock(db)
+            row = db.query(
+                Artifact.turn_record_id, func.substr(Artifact.content, offset + 1, TASK_DETAILS_PAGE_CHARS + 1),
+            ).filter_by(thread_id=run.thread_id, ref=artifact_ref, kind="tool_result").first()
+            source_turn, text = row if row is not None else (None, "")
+            if not source_turn or not references_visible(db, {"turn_record": [source_turn]}):
+                return {"ok": False, "error": "tool_result_unavailable",
+                        "instruction": "使用本会话前台工具返回的 artifact_ref。Worker 产物请用 get_task_status 和 artifact_id。"}
+            if run.turn_record_id and source_turn != run.turn_record_id:
+                persist_sources(db, "experience_turn_context", run.turn_record_id, {"source_turn_record_id": source_turn})
+                db.commit()
+            return {"artifact_ref": artifact_ref, "offset": offset, "content": text[:TASK_DETAILS_PAGE_CHARS],
+                    "next_offset": offset + TASK_DETAILS_PAGE_CHARS if len(text) > TASK_DETAILS_PAGE_CHARS else None}
+
+
+class FindTasksTool(BaseTool):
+    @override
+    def _run(self, query: str = "", ctx: RunContext | None = None) -> dict[str, Any]:
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+        from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
+
+        run = _require_context(ctx)
+        with SessionLocal() as db:
+            acquire_forget_shared_lock(db)
+            rows = TaskReadRepository(db).tasks(run.thread_id, limit=11, query_text=query.strip())
+            if run.turn_record_id:
+                inherit_sources(db, "experience_turn_context", run.turn_record_id,
+                                [("agent_task", task.id) for task in rows[:10]])
+            result = {"tasks": [{"task_id": task.id, "title": task.title[:120], "status": task.status}
+                                for task in rows[:10]], "more_matches": len(rows) > 10}
+            db.commit()
+            return result
+
+
 class GetTaskStatusTool(BaseTool):
     @override
     def _run(
@@ -157,6 +204,12 @@ class GetTaskStatusTool(BaseTool):
                     artifact, ArtifactStore.read, db, artifact_offset, artifact_max_bytes,
                 )}
             detail = repo.detail(task, include_events=False)
+            # Shell 每次执行都可能产生两份日志。优先展示最近交付的文件，
+            # 其余引用随详情分页，避免日志把实际产物挤出模型上下文。
+            artifacts = [
+                {key: item[key] for key in ("id", "name", "artifact_type", "mime_type", "content_size")}
+                for item in sorted(reversed(detail["artifacts"]), key=lambda item: item["artifact_type"] == "shell_log")
+            ]
             result: dict[str, Any] = {
                 "task_id": task.id,
                 "title": task.title,
@@ -164,11 +217,8 @@ class GetTaskStatusTool(BaseTool):
                 "created_at": task.created_at.isoformat(),
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 "usage": task.usage or {},
-                "artifact_count": len(detail["artifacts"]),
-                "artifacts": [
-                    {key: item[key] for key in ("id", "name", "artifact_type", "mime_type", "content_size")}
-                    for item in detail["artifacts"][:20]
-                ],
+                "artifact_count": len(artifacts),
+                "artifacts": artifacts[:5],
             }
             from aiive.task_runtime.capability_gap import gap_evidence
             source_gap = ((task.task_brief or {}).get("initial_input") or {}).get("capability_gap")
@@ -198,6 +248,16 @@ class GetTaskStatusTool(BaseTool):
                 "report": task.report,
                 "pending_approvals": approvals,
             }
+            if len(artifacts) > 5:
+                details["remaining_artifacts"] = artifacts[5:]
+            if task.status == "blocked_user":
+                from aiive.task_runtime.read_repository import TaskReadRepository
+
+                signals = TaskReadRepository(db).signals(task.id, [
+                    "task_blocked_user", "task_watching", "task_execution_paused", "user_input_received",
+                ], limit=1)
+                if signals and signals[0].event_type != "user_input_received":
+                    details["waiting_for"] = {"event": signals[0].event_type, **signals[0].payload}
             if task.last_error:
                 details["last_error"] = task.last_error
             request = {"goal": task.goal, "acceptance_criteria": (task.task_brief or {}).get("acceptance_criteria") or []}
@@ -267,7 +327,7 @@ class SendTaskInputTool(BaseTool):
             task = repo.get_task(task_id)
             if task is None or task.thread_id != run_ctx.thread_id:
                 raise ValueError("task_not_found")
-            task = repo.send_input(task_id, content)
+            task = repo.send_input(task_id, content, user_event_id=run_ctx.source_event_ids[0] if run_ctx.source_event_ids else "")
             db.commit()
             return {"task_id": task.id, "status": task.status, "input_accepted": True}
         except Exception:
@@ -385,15 +445,15 @@ def build_main_agent_registry() -> ToolRegistry:
         "把用户目标委派给后台 Worker 持续执行并交付。系统自动带入来源会话中的用户原话和可见材料，"
         + "Worker 自行调查目录、工具和 Skill，并自行决定如何验证。",
         {
-            "goal": {"type": "str", "required": True, "minLength": 1,
+            "goal": {"type": "str", "required": True, "minLength": 1, "maxLength": 20000, "pattern": r"\S",
                      "description": "用户目标，写清用户想要的结果。"},
             "constraints": {
                 "type": "list",
-                "description": "用户明确说过的约束；用户没有说过的不写。",
+                "maxItems": 64, "description": "用户明确说过的约束；用户没有说过的不写。",
             },
             "acceptance_criteria": {
                 "type": "list",
-                "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
+                "maxItems": 64, "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
             },
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，提交经验证的草稿 PR 并检查 CI。"},
@@ -406,12 +466,24 @@ def build_main_agent_registry() -> ToolRegistry:
         DelegateTaskTool,
     ))
     registry.register(_registration(
+        "read_tool_result", "分页读取本会话中大型前台工具结果的原文，首次只传 artifact_ref，后续按 next_offset 续读。",
+        {
+            "artifact_ref": {"type": "str", "required": True, "pattern": "^artifact://[0-9a-f]{12}$"},
+            "offset": {"type": "int", "minimum": 0, "description": "原文字符偏移"},
+        },
+        ReadToolResultTool,
+    ))
+    registry.register(_registration(
+        "find_tasks", "查找本会话已委派任务的 ID、标题与状态，按最近更新排序。空参数查最近任务，匹配超过十项时用更具体的关键词。",
+        {"query": {"type": "str", "description": "任务标题或目标中的连续文字"}}, FindTasksTool,
+    ))
+    registry.register(_registration(
         "get_task_status",
         "查询当前对话任务的原始目标、验收标准、状态、用量、报告和待审批项。详情较长时返回 details_page，"
         + "按顺序读取 JSON 文本 content；长目标和验收标准也可能在分页中。用同一 task_id 和 next_cursor 续读。"
         + "如返回 task_details_changed，去掉游标重新查询。"
         + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。"
-        + "基础结果中的 artifacts 给出产物 ID；传 artifact_id 可分页读取 Worker 生成的文本产物，"
+        + "artifacts 列出优先交付的产物 ID，剩余项在详情 remaining_artifacts 中。传 artifact_id 可分页读取文本产物，"
         + "按 artifact.next_offset 续读，非文本产物返回工作中心下载提示。",
         {
             "task_id": {"type": "str", "required": True, "minLength": 1},
@@ -434,7 +506,7 @@ def build_main_agent_registry() -> ToolRegistry:
         CancelTaskTool,
     ))
     registry.register(_registration(
-        "send_task_input", "向等待用户信息的持久任务追加输入并唤醒它。",
+        "send_task_input", "向进行中的任务转交用户补充或回答。正在执行的 Worker 在下一轮收到，等待回答的 Worker 自动恢复。",
         {
             "task_id": {"type": "str", "required": True, "minLength": 1},
             "content": {"type": "str", "required": True, "minLength": 1},

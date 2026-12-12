@@ -22,6 +22,7 @@ from aiive.runtime.token_models import TokenCount
 logger = logging.getLogger(__name__)
 
 SINGLE_TOOL_RESULT_INLINE_LIMIT = 2000  # token 上限
+PAGED_TOOL_RESULTS = frozenset({"get_task_status", "read_tool_result"})
 
 
 @dataclass
@@ -97,6 +98,7 @@ class ToolResultNormalizer:
             existing = (
                 db.query(Artifact)
                 .filter(
+                    Artifact.thread_id == thread_id,
                     Artifact.turn_record_id == (turn_record_id or None),
                     Artifact.tool_call_id == (tool_call_id or None),
                 )
@@ -104,7 +106,7 @@ class ToolResultNormalizer:
                 .first()
             )
             if existing is not None:
-                preview = self._build_deterministic_preview(result_text, existing.ref)
+                preview = self._build_deterministic_preview(existing.content, existing.ref)
                 return ToolResultView(is_reference=True, reference=preview)
             # 极端情况：冲突但查不到（并发删除），降级为错误预览
             return ToolResultView(
@@ -149,7 +151,7 @@ class ToolResultNormalizer:
         for d in turn_dicts:
             if d.get("type") == "tool_result" and not d.get("web_search_compacted"):
                 tool_name = str(d.get("tool_name") or d.get("name") or "")
-                if tool_name == "get_task_status":
+                if tool_name in PAGED_TOOL_RESULTS:
                     result.append(d)
                     continue
                 raw = d.get("tool_result", {})
@@ -196,6 +198,8 @@ class ToolResultNormalizer:
             "content_hash": hashlib.sha256(result_text.encode()).hexdigest(),
             "byte_count": len(result_text.encode("utf-8")),
         }
+        if artifact_ref not in {"artifact://historical", "artifact://sparse"}:
+            preview["instruction"] = "用 read_tool_result 传入 artifact_ref 读取正文，再按 next_offset 续读。"
 
         # 短文本直接放
         if len(result_text) <= 500:

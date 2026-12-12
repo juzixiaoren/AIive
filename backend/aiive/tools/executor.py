@@ -162,6 +162,7 @@ class DesktopAdapter:
             DesktopDispatchError,
             desktop_connection_manager,
         )
+        from aiive.desktop.protocol import desktop_command_error
 
         try:
             result = desktop_connection_manager.dispatch_action_sync(
@@ -171,7 +172,9 @@ class DesktopAdapter:
                 else None,
             )
             if result.get("ok"):
-                return ToolResult(result.get("result"))
+                payload = result.get("result")
+                failure = desktop_command_error(context.capability_id, payload)
+                return ToolResult(error=failure) if failure else ToolResult(payload)
             code = str(result.get("error_type", "execution_failed"))
             unknown = code in UNKNOWN_OUTCOME_CODES
             return ToolResult(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import operator
+import re
 import types
 import typing
 from dataclasses import dataclass, field
@@ -60,7 +61,7 @@ class ToolValidationResult:
             "issues": [issue.as_dict() for issue in self.issues[:12]],
             "instruction": (
                 "请只修正上述参数后重新调用工具；不要声称工具已经执行。"
-                "如果缺少必要信息，请向用户询问，不要猜测。"
+                "从本轮工具定义、会话或查询工具取得缺少的字段和 ID。"
             ),
         }
 
@@ -242,25 +243,52 @@ def validate_tool_params(registration: Any, params: object) -> ToolValidationRes
 
     schema = canonical_tool_schema(registration)
     issues = []
+    missing_paths: set[tuple[Any, ...]] = set()
+
     def error_sort_key(error: Any) -> str:
         return str(list(error.path))
-    for error in sorted(strict_validator(schema).iter_errors(params), key=error_sort_key):
+
+    # 只展开与判别字段相符的分支，避免把其他类型的必填项也交给模型。
+    errors = sorted(strict_validator(schema).iter_errors(params), key=error_sort_key, reverse=True)
+    while errors:
+        error = errors.pop()
         path = ".".join(str(part) for part in error.absolute_path)
+        discriminator = error.schema.get("discriminator", {}) if isinstance(error.schema, dict) else {}
+        if (error.validator == "oneOf" and isinstance(discriminator, dict) and discriminator.get("propertyName")
+                and discriminator.get("mapping") and isinstance(error.instance, dict)):
+            field_name = discriminator["propertyName"]
+            mapping = discriminator.get("mapping", {})
+            selected = mapping.get(str(error.instance.get(field_name)))
+            branches = [i for i, branch in enumerate(error.validator_value)
+                        if selected and isinstance(branch, dict) and branch.get("$ref") == selected]
+            children = [child for child in error.context if child.schema_path and child.schema_path[0] in branches]
+            if children:
+                errors.extend(reversed(children))
+                continue
+            if not branches:
+                issues.append(ToolArgumentIssue(path=".".join(filter(None, [path, field_name])), code="enum",
+                                                message="选择一种有效的类型", expected=", ".join(mapping)))
+                continue
         if error.validator == "additionalProperties" and isinstance(error.instance, dict):
-            extras = set(error.instance) - set(error.schema.get("properties", {}))
+            properties = error.schema.get("properties", {})
+            patterns = error.schema.get("patternProperties", {})
+            extras = [key for key in error.instance if key not in properties and not any(re.search(p, key) for p in patterns)]
+            expected = ", ".join(properties) or ("keys matching " + ", ".join(patterns) if patterns else "{}")
             for name in sorted(extras):
                 issues.append(ToolArgumentIssue(
                     path=".".join(filter(None, [path, name])), code="extra_forbidden",
-                    message="不允许的额外参数", expected="no additional properties",
+                    message="删除额外字段，或改用此对象接受的字段名", expected=expected[:500],
                     received=type(error.instance[name]).__name__,
                 ))
             continue
         if error.validator == "required":
             for name in error.validator_value:
-                if name not in error.instance:
+                location = (*error.absolute_path, name)
+                if name not in error.instance and location not in missing_paths:
+                    missing_paths.add(location)
                     issues.append(ToolArgumentIssue(
                         path=".".join(filter(None, [path, name])), code="missing",
-                        message="缺少必填参数", expected=str(error.schema.get("properties", {}).get(name, {})),
+                        message="缺少必填参数", expected=str(error.schema.get("properties", {}).get(name, {}))[:300],
                         received="missing",
                     ))
             continue

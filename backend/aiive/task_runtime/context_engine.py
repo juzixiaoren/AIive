@@ -13,18 +13,21 @@ import hashlib
 import json
 import platform
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, get_args
 
 from langchain_core.messages import BaseMessage, SystemMessage
 from sqlalchemy.orm import Session
 
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
-from aiive.db.models import AgentRun, AgentTask, AgentTaskEvent, TaskEvidence
+from aiive.db.models import AgentTask, AgentTaskEvent, TaskEvidence
+from aiive.project_paths import source_root
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
+from aiive.task_runtime.schemas import TaskInputKey
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
@@ -33,7 +36,8 @@ SKILL_CHARS = 12_000
 def worker_environment() -> dict[str, str | None]:
     from aiive.tools.local_shell import resolve_bash
 
-    return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash()}
+    return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
+            "cwd": str(Path.cwd()), "canonical_source_root": str(source_root())}
 
 
 def bounded_value(value: Any, max_chars: int) -> Any:
@@ -61,6 +65,8 @@ class ContextEngine:
             raise TaskContentUnavailable("task_unavailable")
         from aiive.task_runtime.continuation import continuation_context
         from aiive.task_runtime.project_guidance import project_guidance
+        from aiive.control.scope import TaskScope
+        from aiive.control.tool_trust import ToolTrustPolicy
 
         continuation = continuation_context(reader, task)
         brief = dict(task.task_brief or {})
@@ -71,14 +77,16 @@ class ContextEngine:
         if state.get("imported_goal") and not reader.plan_visible(task):
             state.pop("imported_goal")
         scope = dict(brief.get("scope") or {})
+        mode = ToolTrustPolicy.load(self.db).mode
+        scope["allow_secrets"] = TaskScope.from_brief(brief, full_trust=mode == "full_trust").allow_secrets
         scope["env"] = sorted((scope.get("env") or {}).keys())
-        run = self.db.get(AgentRun, task.current_run_id) if task.current_run_id else None
-        now = as_utc(run.started_at) if run and run.started_at else datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "project_guidance": project_guidance(task),
             "skills": [skill.as_dict() for skill in SkillService(self.db).list()][:64],
             "runtime": worker_environment(),
+            "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),
@@ -96,6 +104,8 @@ class ContextEngine:
             "task": {
                 "id": task.id,
                 "goal": task.goal,
+                "target_node_id": task.target_node_id,
+                "inputs": {key: bounded_value(initial[key], 4000) for key in get_args(TaskInputKey) if initial.get(key)},
                 "status": task.status,
                 "constraints": brief.get("constraints", []),
                 "acceptance_criteria": brief.get("acceptance_criteria", []),
@@ -161,24 +171,29 @@ class ContextEngine:
     # ------------------------------------------------------------------ 模型输入
     def build(
         self, task: AgentTask, *, execution: ToolRegistry, available: ToolRegistry,
+        tools: list[dict[str, Any]] | None = None,
     ) -> tuple[list[BaseMessage], list[str], list[AgentTaskEvent], list[dict[str, Any]]]:
         from aiive.task_runtime.conversation import ConversationStore
         from aiive.task_runtime.repository import TaskRepository
 
         experience = self.experience(task, execution, available)
-        prefix, prompt_refs, _ = self.prefix(task, experience=experience)
+        prefix, prompt_refs, context = self.prefix(task, experience=experience)
+        if tools is not None:
+            self.record_configuration(task, tools, context=context)
         store = ConversationStore(TaskRepository(self.db), task)
         events = store.events()
-        conversation = store.load(events)
-        return [*prefix, *conversation], prompt_refs, events, experience
+        return [*prefix, *store.load(events)], prompt_refs, events, experience
 
-    def record_configuration(self, task: AgentTask, tools: list[dict[str, Any]]) -> None:
+    def record_configuration(
+        self, task: AgentTask, tools: list[dict[str, Any]], *, context: dict[str, Any] | None = None,
+    ) -> None:
         from aiive.control.tool_trust import ToolTrustPolicy
         from aiive.task_runtime.repository import TaskRepository, sha256_json
 
         if task.current_run_id is None:
             return
-        context = self.task_context(task)
+        if context is None:
+            context = self.task_context(task)
         configuration = {key: context[key] for key in ("runtime",)}
         configuration["scope"] = context["task"]["scope"]
         trust = ToolTrustPolicy.load(self.db)
@@ -221,6 +236,9 @@ class ContextEngine:
                 "usage": task.usage or {},
             },
             "outcome": outcome,
+            "user_updates": [bounded_value(row.payload.get("content"), 2000) for row in reversed(
+                reader.signals(task.id, ["user_input_received"], limit=10)
+            )],
             "actions": [
                 {
                     "id": item.id, "sequence": item.sequence, "capability_id": item.capability_id,

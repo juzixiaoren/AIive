@@ -70,14 +70,14 @@ SIGNAL_EVENT_TYPES = (
     "task_recovered", "action_invalidated", "legacy_trigger_received",
 )
 SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
-_SHELL_CAPABILITIES = {"run_shell", "shell_session"}
+_SHELL_CAPABILITIES = {"run_shell", "desktop_exec", "shell_session"}
 _EXTERNAL_SUMMARY_KEYS = ("github_pr", "promotion_request_id", "deployment_confirmation_required")
 _EXTERNAL_RECEIPT_KEYS = {
     "publish_task_pr": ("number", "head", "state", "ci"),
     "schedule_reminder": ("reminder_id", "status"),
     "confirm_reminder": ("reminder_id", "status"),
     "promote_slot": ("status", "request_id", "release_id", "release_status"),
-    "rollback_slot": ("rolled_back_from", "rolled_back_to"),
+    "rollback_slot": ("status", "request_id", "rolled_back_from", "rolled_back_to"),
     "run_selfdev_repair": ("changed_files", "commit", "status"),
 }
 NO_TOOL_CALL_NOTE = (
@@ -498,8 +498,10 @@ class PersistentTaskRuntime:
                 text = f"【运行中断后已恢复】{payload.get('reason', '')}。此前的工具结果以对话中的实际记录为准。"
             else:
                 text = f"【{row.event_type}】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+            # 任务事件与会话 Event 的 ID 属于不同的表。沿用信号本身的来源，
+            # 把任务事件 ID 当作 source_event_id 会让整条消息在装载时被隐藏。
             note = store.note(text, kind="signal", dedupe_key=f"signal:{row.id}",
-                              meta={"source_event_id": row.id, "event_type": row.event_type})
+                              meta={"source_task_event_id": row.id, "event_type": row.event_type})
             inherit_sources(self.db, "agent_task_event", note.id, [("agent_task_event", row.id)])
         if rows:
             latest = self.repo.get_task(task.id, for_update=True)
@@ -549,7 +551,7 @@ class PersistentTaskRuntime:
                 validation = self.controls.validate(name, arguments) if error is None else None
                 if validation is None or not validation.ok:
                     feedback = validation.error_payload(name) if validation is not None else (error or {})
-                    receipt = {**feedback, "ok": False, "retryable": False, "state_changed": False}
+                    receipt = {"retryable": False, **feedback, "ok": False, "state_changed": False}
                     self._record_control_result(task, run, store, call, receipt)
                     if first_error is None:
                         first_error = receipt
@@ -789,13 +791,9 @@ class PersistentTaskRuntime:
         from aiive.task_runtime.verification import verify_finish
 
         name = str(call["name"])
-        if name in {"task_ask_user", "task_watch"} and self.db.query(AgentTaskEvent.id).filter(
-            AgentTaskEvent.task_id == task.id,
-            AgentTaskEvent.event_type.in_(("user_input_received", "watch_triggered", "watch_failed")),
-            AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
-        ).first():
+        if name in TERMINAL_CONTROLS and self._has_new_input(task):
             return control_error("task_signal_arrived", "task_signal_arrived",
-                                 "已有用户补充或监听结果，读取后再决定是否需要等待。"), None
+                                 "已有新的用户补充或监听结果。先读取新消息，再决定下一步。"), None
         payload: dict[str, Any]
         try:
             if proposal.decision == "finish":
@@ -838,9 +836,8 @@ class PersistentTaskRuntime:
                 task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
                 return payload, {"kind": "watch", "watch": proposal.watch}
             if proposal.decision in {"search_capabilities", "describe_capability"}:
-                broker, catalog, execution = self._registries(task)
-                available = catalog if proposal.decision == "describe_capability" else execution
-                payload = self._record_discovery(task, run, proposal, broker, available)
+                broker, catalog, _ = self._registries(task)
+                payload = self._record_discovery(task, run, proposal, broker, catalog)
             elif proposal.decision in {"spawn_subagent", "get_subagent", "list_subagents"}:
                 from aiive.task_runtime.read_repository import TaskReadRepository
                 from aiive.task_runtime.subagents import list_subagents, spawn_subagent, subagent_result
@@ -926,6 +923,9 @@ class PersistentTaskRuntime:
         if duplicate or failure:
             if failure:
                 self._append_replay_block(task, run, capability_id, failure)
+                action.result_summary = {"previous_failure": {
+                    key: failure.get(key) for key in ("action_id", "reason", "classification", "retry_after")
+                }}
             reason = "duplicate_action_in_batch" if duplicate else "action_replay_blocked"
             self.repo.transition_action(action, ActionStatus.FAILED.value, error=reason,
                                         payload={"reason": reason, "outcome": reason})
@@ -967,9 +967,6 @@ class PersistentTaskRuntime:
             }
             if payload["truncated"]:
                 payload["instruction"] = "使用 evidence_id 分段续读，已有输出产物时通过其引用读取。"
-            for key in ("github_pr", "output_artifacts", "promotion_request_id"):
-                if summary.get(key):
-                    payload[key] = summary[key]
         else:
             payload = {
                 "ok": False, "status": action.status, "error": action.error_message or action.status,
@@ -979,6 +976,17 @@ class PersistentTaskRuntime:
                 payload["summary"] = summary["summary"]
             if action.evidence_refs:
                 payload["evidence_id"] = action.evidence_refs[-1].get("evidence_id")
+            instruction = summary.get("instruction", "")
+            if summary.get("truncated"):
+                payload["truncated"] = True
+                instruction += "用 read_task_evidence 查看完整错误，有日志产物时用 read_task_artifact 续读。"
+            if instruction:
+                payload["instruction"] = instruction
+        payload.update({key: summary[key] for key in (
+            "github_pr", "output_artifacts", "promotion_request_id", "deployment_confirmation_required",
+            "exit_code", "diagnostics",
+            "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started", "previous_failure",
+        ) if key in summary})
         message = ToolMessage(
             content=json.dumps(payload, ensure_ascii=False, default=str),
             tool_call_id=action.tool_call_id, name=worker_tool_name(action.capability_id),
@@ -1069,6 +1077,14 @@ class PersistentTaskRuntime:
                 ids = [key for key in ids if key != proposal.skill_id]
                 payload = {"ok": True}
             task.task_state = {**state, "loaded_skill_ids": ids}
+        elif proposal.decision == "read_input":
+            initial = (task.task_brief or {}).get("initial_input") or {}
+            if proposal.input_key not in initial:
+                return control_error("missing_task_input", "missing_task_input", "使用 task.inputs 中列出的字段名。")
+            raw = json.dumps(initial[proposal.input_key], ensure_ascii=False, sort_keys=True, default=str)
+            end = proposal.offset + 4000
+            payload = {"ok": True, "input_key": proposal.input_key, "content": raw[proposal.offset:end],
+                       "next_offset": end if end < len(raw) else None}
         elif proposal.decision == "read_history":
             from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 
@@ -1123,20 +1139,20 @@ class PersistentTaskRuntime:
                        for item in available.catalog()),
                 ensure_ascii=False,
             ).encode()).hexdigest()
-            searched = dict(state.get("searched_tool_queries") or {})
-            key = json.dumps([query, namespace_ids], ensure_ascii=False)
-            already_searched = key not in searched and any(
-                normalize_query(str(item.get("query") or "")) == query
-                and (item.get("namespace_ids") or []) == namespace_ids for item in discovery["queries"]
-            )
+            cached = next((item for item in reversed(discovery["queries"])
+                           if item.get("query") == query and item.get("namespace_ids") == namespace_ids
+                           and item.get("catalog_hash") == fingerprint and item.get("limit") == proposal.limit), None)
             payload = {"ok": True, "query": query, "namespace_ids": namespace_ids}
-            if searched.get(key) == fingerprint or already_searched:
-                payload.update(reason="duplicate_query", instruction="同样的搜索最近已做过，结果与上次相同。")
+            if cached is not None:
+                payload.update(cached["receipt"])
+                payload["reason"] = "duplicate_query"
+                for key in payload["loaded"]:
+                    definition = execution.definition(key)
+                    if definition is not None:
+                        discovery = record_definition(merge_state(state, discovery), key, definition["descriptor_hash"])
             else:
                 search = broker.search_capabilities(task, query, namespace_ids=namespace_ids, limit=proposal.limit, available=available)
                 usage["discovery_queries"] = int(usage.get("discovery_queries", 0)) + 1
-                searched[key] = fingerprint
-                state["searched_tool_queries"] = searched
                 matched = [item["capability_id"] for item in search["tools"]]
                 namespaces = [item["namespace_id"] for item in search["namespaces"]]
                 discovery = record_search(
@@ -1157,9 +1173,13 @@ class PersistentTaskRuntime:
                 if search.get("experience_uses"):
                     payload["uses"] = search["experience_uses"]
                 if not matched:
-                    payload["instruction"] = "没有匹配的工具。"
+                    payload["instruction"] = "没有匹配的工具。换一个关键词或命名空间，已知准确 ID 时用 task_describe_capability。"
                 elif not any(item["in_scope"] for item in search["tools"]):
                     payload["instruction"] = "匹配的工具都不在本任务的授权范围内。"
+                if search["status"] in {"ready", "disabled", "empty_catalog"}:
+                    discovery["queries"][-1].update(catalog_hash=fingerprint, limit=proposal.limit, receipt={
+                        key: value for key, value in payload.items() if key != "uses"
+                    })
         else:
             capability_id = proposal.capability_id.strip()
             definition = broker.describe_capability(task, capability_id, available=available)
@@ -1179,6 +1199,7 @@ class PersistentTaskRuntime:
             else:
                 payload = control_error("unknown_capability", "unknown_capability",
                                         "请用 task_search_capabilities 查找当前可用的工具。")
+            payload.update(capability_id=capability_id, found=definition is not None, in_scope=in_scope)
         from aiive.experience.capture import discovery_classification
 
         payload["experience_classification"] = discovery_classification(self.db, event_type, payload)
@@ -1189,6 +1210,13 @@ class PersistentTaskRuntime:
         return payload
 
     # ------------------------------------------------------------------ 报告与收尾
+    def _has_new_input(self, task: AgentTask) -> bool:
+        return self.db.query(AgentTaskEvent.id).filter(
+            AgentTaskEvent.task_id == task.id,
+            AgentTaskEvent.event_type.in_(("user_input_received", "watch_triggered", "watch_failed")),
+            AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
+        ).first() is not None
+
     def _finish_report(self, task: AgentTask, run: AgentRun, outcome: dict[str, Any]) -> dict[str, Any]:
         from aiive.task_runtime.read_repository import TaskReadRepository
         from aiive.worker.outbox_execution_auth import require_execution_authorization
@@ -1213,7 +1241,13 @@ class PersistentTaskRuntime:
             active = renew()
             if usage:
                 run.token_usage = self._merge_usage(run.token_usage or {}, usage)
-        if not active:
+        locked = self.repo.get_task(task.id, for_update=True)
+        if locked is None:
+            from aiive.task_runtime.read_repository import TaskContentUnavailable
+
+            raise TaskContentUnavailable("task_unavailable_after_report")
+        task = locked
+        if not active or task.status == TaskStatus.CANCELLED.value:
             self.repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
                                  token_usage=run.token_usage, model=run.model)
             self.db.commit()
@@ -1221,6 +1255,13 @@ class PersistentTaskRuntime:
         state = dict(task.task_state or {})
         state.pop("pending_report", None)
         task.task_state = state
+        if self._has_new_input(task):
+            self.repo.finish_run(run, summary={"continued": "new_task_input"}, token_usage=run.token_usage, model=run.model)
+            self.repo.transition_task(task, TaskStatus.QUEUED.value)
+            self.repo.enqueue_run(task, trigger="user_input")
+            self.repo.checkpoint(task.id, reason="new_input_during_report")
+            self.db.commit()
+            return {"status": task.status, "task_id": task.id, "continued": True}
         from aiive.task_runtime.schemas import VerificationClaim
         from aiive.task_runtime.verification import verification_report, verify_finish
 
@@ -1491,6 +1532,12 @@ class PersistentTaskRuntime:
             promotion = payload.get("promotion") if action.capability_id == "run_selfdev_repair" else payload
             if isinstance(promotion, dict) and promotion.get("ok"):
                 task.task_state = {**(task.task_state or {}), "promotion_completed": True}
+        if outcome == "succeeded" and action.capability_id == "rollback_slot":
+            rollback = result.get("result") or {}
+            if rollback.get("ok") and rollback.get("rolled_back_to"):
+                requested = rollback.get("status") == "switch_requested"
+                if not requested or rollback.get("request_id"):
+                    task.task_state = {**(task.task_state or {}), "rollback_accepted": True}
         if outcome == "succeeded":
             evidence = self.evidence.capture_result(
                 self.db, task_id=task.id, run_id=run.id, action=action, result=result,
@@ -1608,15 +1655,19 @@ class PersistentTaskRuntime:
             status = "partial"
             summary = "附件全文处理尚未完成。" + summary
             unresolved = [*(unresolved or []), "attachment_processing_incomplete"]
-        verified_promotion = None
+        verified_switch = None
         if status == "succeeded" and run is not None:
             from aiive.supervisor.promotion_status import promotion_status
             from aiive.task_runtime.watchers import WatcherService
 
-            latest = self.db.query(AgentAction).filter(
-                AgentAction.task_id == task.id, AgentAction.capability_id.in_(["promote_slot", "run_selfdev_repair"]),
+            switches = self.db.query(AgentAction).filter(
+                AgentAction.task_id == task.id, AgentAction.capability_id.in_(["promote_slot", "rollback_slot", "run_selfdev_repair"]),
                 AgentAction.status == ActionStatus.SUCCEEDED.value,
-            ).order_by(AgentAction.sequence.desc()).first()
+            ).order_by(AgentAction.sequence.desc())
+            # 旧版 repair 可以发起部署。新版纯测试回执不能覆盖此前尚待确认的切换请求。
+            latest = next((row for row in switches if row.capability_id != "run_selfdev_repair"
+                           or (row.result_summary or {}).get("promotion_request_id")
+                           or (row.result_summary or {}).get("deployment_confirmation_required")), None)
             deployment = (latest.result_summary or {}) if latest else {}
             request = deployment.get("promotion_request_id")
             if deployment.get("deployment_confirmation_required"):
@@ -1639,15 +1690,16 @@ class PersistentTaskRuntime:
                         self.repo.checkpoint(task.id, reason="awaiting_promotion_result")
                         self.db.commit()
                         return {"status": task.status, "task_id": task.id, "promotion": promotion}
-                if promotion == "promoted":
-                    verified_promotion = latest.id
+                rollback = latest.capability_id == "rollback_slot"
+                if promotion == ("rolled_back" if rollback else "promoted"):
+                    verified_switch = latest
                 else:
                     status = "partial"
-                    summary = {
+                    summary = "回滚未获确认。" if rollback else {
                         "rolled_back": "部署已回滚。",
                         "failed": "部署未完成。",
                     }.get(promotion, "修复结果已保留，部署结果仍待确认。")
-                    unresolved = [*(unresolved or []), f"promotion_{promotion}"]
+                    unresolved = [*(unresolved or []), f"rollback_{promotion}" if rollback else f"promotion_{promotion}"]
         if run is not None and task.status == TaskStatus.QUEUED.value:
             self.repo.transition_task(task, TaskStatus.DISPATCHING.value)
             self.repo.transition_task(task, TaskStatus.RUNNING.value)
@@ -1692,10 +1744,11 @@ class PersistentTaskRuntime:
                 self.repo.append_event(task.id, "task_outcome_verified", {
                     "method": "objective_acceptance", "criteria": sorted(required),
                 }, run_id=run.id if run else None, visibility="internal")
-        if status == "succeeded" and verified_promotion is not None:
+        if status == "succeeded" and verified_switch is not None:
+            method = "confirmed_rollback" if verified_switch.capability_id == "rollback_slot" else "confirmed_promotion"
             self.repo.append_event(
-                task.id, "task_outcome_verified", {"method": "confirmed_promotion"},
-                action_id=verified_promotion, run_id=run.id if run else None, visibility="internal",
+                task.id, "task_outcome_verified", {"method": method},
+                action_id=verified_switch.id, run_id=run.id if run else None, visibility="internal",
             )
         self.repo.checkpoint(task.id, reason=f"completed_{status}")
         from aiive.experience.capture import enqueue_capture

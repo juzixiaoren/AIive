@@ -1,4 +1,4 @@
-"""Interpret a single promotion receipt and its observation window."""
+"""Interpret a supervisor switch receipt and its observation window."""
 import re
 
 from aiive.supervisor.client import SupervisorClient
@@ -11,6 +11,8 @@ def promotion_status(request_id: str) -> str:
     receipt = client.result(request_id)
     if not receipt:
         return "requested"
+    if receipt.get("kind") == "rollback":
+        return "rolled_back" if receipt.get("ok") and receipt.get("status") == "rolled_back" else "failed"
     if receipt.get("kind") != "promote":
         return "unavailable"
     if receipt.get("status") in {"promoted", "rolled_back", "failed"}:

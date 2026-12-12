@@ -1,6 +1,19 @@
 # 让 Worker 通过 GitHub 交付自修改
 
-启用后，你和 Worker 共同维护目标分支。所有 SelfDev 任务共享服务器真实源码，统一使用 `aiive/selfdev` 分支和一个草稿 PR 聚合尚未合并的修改；每个任务只在事件、Action、Evidence 和 PR 正文中保留审计信息。PR 合并后，下一次发布以目标分支最新 Commit 为新基线开启下一轮统一 PR；部署时从该完整提交 SHA 准备备用槽，再通过原有 Supervisor 发布。快速回滚仍然切回旧槽。
+Worker 可以在真实仓库中直接执行 Git 命令。只需要提交或推送时，把仓库、目标分支和交付要求写入任务即可。启用 GitHub 发布端后，还可以使用 `aiive/selfdev` 分支和一个草稿 PR 聚合尚未合并的修改。PR 合并后，下一次发布以目标分支最新提交为新基线。部署时从该完整提交 SHA 准备备用槽，再通过 Supervisor 发布。
+
+## 在 Docker 中使用真实仓库
+
+基础镜像只含构建时的源码副本。需要让 Worker 直接改动宿主机仓库时，从包含 `.git` 的 AIive 仓库根运行以下命令。
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.selfdev.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.selfdev.yml exec backend git -C /source status --short --branch
+```
+
+该配置把整个仓库以读写方式挂到后端的 `/source`，包括本地未提交的文件。可用 `AIIVE_SELFDEV_CHECKOUT` 指定另一份完整的 AIive 克隆。使用完全信任模式时留意同一目录中其他人的改动。运行槽位与工作目录分开，提交源码后仍需部署才能切换运行版本。以后重建服务也要带上两个配置文件。
+
+Git 提交需要有效的作者名和邮箱，推送还需要容器内能访问 `origin` 并通过认证。宿主机的登录会话不会随源码挂载。直接 Git 推送遵循目标分支规则。使用草稿 PR 交付时按下节配置独立发布端。
 
 ## 一次性设置
 

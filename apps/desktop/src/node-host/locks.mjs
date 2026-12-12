@@ -1,3 +1,4 @@
+import os from "node:os";
 import path from "node:path";
 
 
@@ -19,7 +20,8 @@ function within(candidate, root) {
 function pathOperands(request) {
   if (!Array.isArray(request.path_parameters)) throw new Error("scope_path_definition_required");
   return request.path_parameters.flatMap((name) => {
-    const value = request.params?.[name];
+    const value = request.params?.[name] ||
+      (request.capability_id === "desktop_exec" && name === "cwd" ? os.homedir() : undefined);
     return typeof value === "string" && value ? [[name, value]] : [];
   });
 }
@@ -28,23 +30,23 @@ export function assertTaskScope(request) {
   const scope = request.scope && typeof request.scope === "object" ? request.scope : {};
   const capabilities = new Set(Array.isArray(scope.allowed_capabilities) ? scope.allowed_capabilities : []);
   if (scope.capability_policy !== "unified" && !capabilities.has(request.capability_id)) throw new Error("scope_capability_denied");
-  const roots = (Array.isArray(scope.allowed_roots) ? scope.allowed_roots : []).map(normalized);
-  for (const [name, value] of pathOperands(request)) {
-    const candidate = normalized(value);
-    if (roots.length === 0 || !roots.some((root) => within(candidate, root))) {
-      throw new Error(`scope_path_denied:${name}`);
-    }
-  }
   if (request.capability_id === "desktop_exec") {
-    if (!request.params?.cwd) throw new Error("scope_exec_cwd_required");
+    if (scope.allowed_roots !== undefined && !request.params?.cwd) throw new Error("scope_exec_cwd_required");
     if (request.params?.env && !scope.allow_secrets) throw new Error("scope_secret_environment_denied");
+  }
+  // TaskScope.as_envelope() no longer requires a workspace. Honor older explicit root lists.
+  if (scope.allowed_roots === undefined) return;
+  const roots = scope.allowed_roots.map(normalized);
+  for (const [name, value] of pathOperands(request)) {
+    if (!roots.some((root) => within(normalized(value), root))) throw new Error(`scope_path_denied:${name}`);
   }
 }
 
 export async function assertResolvedPathScope(request, fs) {
   const scope = request.scope && typeof request.scope === "object" ? request.scope : {};
+  if (scope.allowed_roots === undefined) return;
   const roots = [];
-  for (const value of Array.isArray(scope.allowed_roots) ? scope.allowed_roots : []) {
+  for (const value of scope.allowed_roots) {
     const lexical = normalized(value);
     try { roots.push(normalized(await fs.realpath(lexical))); }
     catch { roots.push(lexical); }

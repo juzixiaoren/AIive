@@ -23,7 +23,7 @@ WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
 )
 FULL_INJECTION_MAX_CHARS = 36_000
 MAX_LOADED_DEFINITIONS = 16
-# Bound only the results shown in Context. The deduplication index and event history survive across Runs.
+# 仅保留最近几次搜索的精简回执，完整历史在任务事件中。
 RECENT_QUERY_RESULTS = 6
 STATE_KEY = "tool_discovery"
 
@@ -71,7 +71,7 @@ def record_search(
     *, namespace_ids: list[str] | None = None, matched_namespace_ids: list[str] | None = None,
     loaded: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """记录一次目录检索结果（只存 id，Schema 每次重新解析，避免陈旧缓存）。"""
+    """记录匹配与装载的 ID，工具 Schema 每次按当前注册表重新解析。"""
     state = discovery_state(task_state)
     entry = {
         "query": normalize_query(query),
@@ -129,9 +129,8 @@ def select_search_definitions(
     bound_resident = set()
     for definition in resident_definitions(execution, resident_ids):
         size = _definition_size(definition)
-        if size <= remaining:
-            remaining -= size
-            bound_resident.add(definition["capability_id"])
+        remaining -= size
+        bound_resident.add(definition["capability_id"])
     selected = []
     for candidate in candidates:
         if candidate.get("in_scope") is not True:
@@ -175,7 +174,7 @@ def bound_capabilities(
         remaining -= _definition_size(definition)
         selected.append(registration)
     loaded = list(discovery.get("loaded") or [])
-    for index, item in enumerate(loaded):
+    for index, item in enumerate(reversed(loaded)):
         capability_id = str(item.get("capability_id") or "")
         expected = str(item.get("descriptor_hash") or "")
         registration = execution.get(capability_id) if capability_id else None
@@ -183,7 +182,7 @@ def bound_capabilities(
         if registration is None or definition is None or definition["descriptor_hash"] != expected or capability_id in seen:
             continue
         size = _definition_size(definition)
-        if size > remaining and index != len(loaded) - 1:
+        if size > remaining and index != 0:
             continue
         seen.add(capability_id)
         remaining -= size

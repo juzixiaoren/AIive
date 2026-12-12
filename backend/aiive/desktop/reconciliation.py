@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, DesktopActionReceipt
-from aiive.desktop.protocol import DesktopJournalEntry, classify_pending_error
+from aiive.desktop.protocol import DesktopJournalEntry, classify_pending_error, desktop_command_error
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, utcnow
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
@@ -122,7 +122,8 @@ class DesktopReconciliationService:
             ActionStatus.UNKNOWN.value, ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value,
         }:
             return True
-        if mapped == "committed":
+        failure = desktop_command_error(action.capability_id, entry.result) if mapped == "committed" else None
+        if mapped == "committed" and not failure:
             evidence = EvidenceStore().capture_result(
                 db,
                 task_id=task.id,
@@ -137,12 +138,13 @@ class DesktopReconciliationService:
             )
         elif mapped == "cancelled":
             repo.transition_action(action, ActionStatus.CANCELLED.value, error="execution_cancelled", payload={"reconciled": True})
-        elif mapped == "failed":
+        elif mapped == "failed" or failure:
             from aiive.task_runtime.action_failures import record_failure
 
-            error = entry.error or "desktop_action_failed"
-            result = {"ok": False, "outcome_known": True, "error": error,
-                      "error_type": error_type, "reconciled": True}
+            error = failure.message if failure else entry.error or "desktop_action_failed"
+            error_type = failure.code if failure else error_type
+            result = {**(failure.payload() if failure else {}), "ok": False, "outcome_known": True,
+                      "error": error, "error_type": error_type, "reconciled": True}
             from aiive.desktop.protocol import definition_for
 
             definition = definition_for(action.capability_id)

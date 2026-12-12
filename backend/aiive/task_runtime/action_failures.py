@@ -173,6 +173,9 @@ def previous_failure(
             if action is not None and action.task_id == task.id and action.status == "unknown":
                 return row
             continue
+        # A command depends on arbitrary files, including edits that leave cwd's mtime unchanged.
+        if row.get("capability") in {"run_shell", "desktop_exec"} and row.get("error_type") == "shell_exit_nonzero":
+            continue
         # Some old failures with a generic error type still carry an errno in the message.
         if row.get("classification") == "transient":
             legacy_type = str(row.get("error_type") or "")

@@ -48,6 +48,40 @@ async function host(directory) {
   } };
 }
 
+test("Worker can use the desktop without an assigned workspace", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiive-no-workspace-"));
+  const node = await host(directory);
+  const scope = { capability_policy: "unified", allowed_capabilities: [], allow_secrets: true };
+  async function run(capability_id, path_parameters, params) {
+    const id = crypto.randomUUID();
+    node.send({ type: "operation.request", data: {
+      request_id: id, action_id: id, run_id: "run", task_id: "default", idempotency_key: id,
+      arguments_hash: crypto.createHash("sha256").update(stableStringify(params)).digest("hex"),
+      fencing_token: id, capability_id, params, path_parameters, preconditions: {}, scope,
+    } });
+    const receipt = await node.wait("operation.result", value => value.action_id === id);
+    assert.equal(receipt.status, "committed", receipt.error);
+    return receipt.result;
+  }
+  try {
+    const info = await run("desktop_system_info", [], {});
+    const initial = await run("desktop_exec", ["cwd"], { command: "echo ready" });
+    assert.equal(initial.exit_code, 0);
+    assert.equal(initial.cwd, info.home_directory);
+    const file = path.join(directory, "test.txt");
+    await run("desktop_fs_write_text", ["path"], { path: file, content: "first" });
+    await run("desktop_fs_edit_text", ["path"], { path: file, old_text: "first", new_text: "done" });
+    const check = await run("desktop_exec", ["cwd"], {
+      command: process.platform === "win32" ? "type test.txt" : "cat test.txt", cwd: directory,
+    });
+    assert.equal(check.stdout, "done");
+    assert.equal(check.exit_code, 0);
+  } finally {
+    await node.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("desktop project edits, searches and delivers a Go source file", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiive-project-"));
   const node = await host(directory);

@@ -71,7 +71,7 @@ from aiive.runtime.tool_events import (
 )
 from aiive.tools.langchain_adapter import build_langchain_tools
 from aiive.tools.registry import ToolRegistry
-from aiive.runtime.tool_normalizer import ToolResultNormalizer
+from aiive.runtime.tool_normalizer import PAGED_TOOL_RESULTS, ToolResultNormalizer
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.working_state import WorkingStateService
 from aiive.runtime.message_normalizer import normalize_tool_call, normalize_tool_result
@@ -1045,9 +1045,9 @@ class AgentGraph:
                             and ("report" in status_view or "details_page" in status_view)):
                         task_status_reads[status_view["task_id"]] = status_view["status"]
 
-                # 任务状态工具已在源头分页，保持每页的状态、用量及续读游标。
+                # 已在源头分页。再次引用化会使模型只能拿到新引用，无法读到正文和游标。
                 artifact_ref = ""
-                if tm is not None and normalizer is not None and tool_name != "get_task_status":
+                if tm is not None and normalizer is not None and tool_name not in PAGED_TOOL_RESULTS:
                     norm: ToolResultNormalizer = normalizer
                     try:
                         view = norm.normalize(

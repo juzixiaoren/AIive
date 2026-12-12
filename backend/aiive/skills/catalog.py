@@ -94,7 +94,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "skill_id": "protected_source_delivery",
         "name": "AIive 源码开发与交付",
         "description": "在服务器真实源码目录修复 AIive 并运行定向测试；按需发布 GitHub PR；部署只针对已合并指定提交。",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "capabilities": ("read_file", "write_file", "edit_file", "apply_patch", "run_shell",
                          "run_selfdev_repair", "publish_task_pr", "get_task_pr_status", "promote_slot"),
     },

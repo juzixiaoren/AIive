@@ -81,8 +81,8 @@ def _task(db_session, thread: Thread, **kwargs):
 def test_main_agent_has_task_reminder_memory_and_privacy_entrypoints() -> None:
     registry = build_main_agent_registry()
     assert {item["capability_id"] for item in registry.list_all()} == {
-        "list_skills", "search_worker_capabilities", "delegate_task", "get_task_status", "cancel_task", "send_task_input",
-        "list_thread_attachments", "read_attachment",
+        "list_skills", "search_worker_capabilities", "delegate_task", "find_tasks", "get_task_status", "cancel_task", "send_task_input",
+        "list_thread_attachments", "read_attachment", "read_tool_result",
         "get_runtime_identity", "schedule_reminder", "list_reminders", "cancel_reminder",
         "confirm_reminder", "snooze_reminder", "memory_search", "memory_timeline", "remember_or_update",
         "history_search", "read_experience_episode", "get_tool_operation_status", "forget", "forget_status",
@@ -327,6 +327,86 @@ def test_main_agent_can_read_own_task_evidence_only(db_session) -> None:
     assert not json.loads(own_tool.invoke({**args, "task_id": another_task.id}))["evidence"]["ok"]
 
 
+def test_main_agent_finds_waiting_task_and_delivers_answer(db_session):
+    from aiive.context.run_context import RunContext
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    task = _task(db_session, thread, goal="发布桌面包")
+    _task(db_session, _thread(db_session), goal="发布桌面包")
+    agent = ScriptedWorkerAgent(worker_call("ask_user", {"question": "发布哪个版本？"}), worker_call("finish"))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    task_id = task.id
+    assert runtime.run(task_id)["status"] == "blocked_user"
+    tools = {tool.name: tool for tool in build_langchain_tools(
+        build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="resume"),
+        ["find_tasks", "get_task_status", "send_task_input"],
+    )}
+    found = json.loads(tools["find_tasks"].invoke({"query": "桌面包"}))["tasks"]
+    assert [row["task_id"] for row in found] == [task_id]
+    status = json.loads(tools["get_task_status"].invoke({"task_id": found[0]["task_id"]}))
+    assert status["waiting_for"]["question"] == "发布哪个版本？"
+    receipt = json.loads(tools["send_task_input"].invoke({"task_id": task_id, "content": "发布 2.0"}))
+    assert receipt["input_accepted"]
+    assert runtime.run(task_id)["status"] == "succeeded"
+    assert [m.content for m in agent.contexts[-1] if m.type == "human"].count("【用户补充】发布 2.0") == 1
+    assert ContextEngine(db_session).report_context(db_session.get(AgentTask, task_id), {})["user_updates"] == ["发布 2.0"]
+
+
+def test_worker_processes_input_arriving_during_final_report(db_session):
+    task = _task(db_session, _thread(db_session))
+
+    class Agent(ScriptedWorkerAgent):
+        def generate_report(self, current, outcome, *, renew):
+            if not self.report_outcomes:
+                TaskRepository(db_session).send_input(current.id, "补充：交付 JSON")
+            return super().generate_report(current, outcome, renew=renew)
+
+    agent = Agent(worker_call("finish"), worker_call("finish"))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    assert runtime.run(task.id)["continued"]
+    assert runtime.run(task.id)["status"] == "succeeded"
+    assert any(msg.content == "【用户补充】补充：交付 JSON" for msg in agent.contexts[-1])
+
+
+def test_large_input_is_recoverable_from_worker_messages(db_session):
+    files = [f"source/module-{i}.py" for i in range(240)]
+    task = _task(db_session, _thread(db_session), task_brief={
+        "initial_input": {"files": files, "private_hint": "internal value"},
+    })
+    agent = ScriptedWorkerAgent(
+        worker_call("task_read_input", {"input_key": "files"}),
+        worker_call("task_read_input", {"input_key": "files", "offset": 4000}),
+        worker_call("finish"),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    inputs = json.loads(agent.contexts[0][1].content)["task"]["inputs"]
+    assert inputs["files"]["truncated"] and "private_hint" not in inputs
+    pages = [json.loads(msg.content) for msg in agent.contexts[-1] if msg.type == "tool"]
+    assert [page["next_offset"] for page in pages] == [4000, None]
+    assert json.loads("".join(page["content"] for page in pages)) == files
+
+
+@pytest.mark.parametrize(("confirmed", "expected"), [(True, "succeeded"), (False, "partial")])
+def test_rollback_requires_supervisor_result(db_session, monkeypatch, confirmed, expected):
+    from aiive.supervisor.client import SupervisorClient
+    from aiive.supervisor.release_manager import ReleaseManager
+
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    task = _task(db_session, _thread(db_session), task_brief={"initial_input": {"rollback_requested": True}})
+    monkeypatch.setattr(ReleaseManager, "rollback", lambda self: {
+        "ok": True, "status": "switch_requested", "request_id": "a" * 32, "rolled_back_to": "A",
+    })
+    monkeypatch.setattr(SupervisorClient, "result", lambda self, request_id: {
+        "kind": "rollback", "ok": confirmed, "status": "rolled_back" if confirmed else "rollback_failed",
+    })
+    agent = ScriptedWorkerAgent(worker_call("finish"), worker_call("rollback_slot"), worker_call("finish"))
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert "rollback_missing:rollback_slot" in str(agent.contexts[1][-1].content)
+    assert json.loads(agent.contexts[2][-1].content)["promotion_request_id"] == "a" * 32
+    assert result["status"] == expected
+
+
 def test_main_agent_can_page_worker_artifact(db_session) -> None:
     from aiive.context.run_context import RunContext
     from aiive.db.models import TaskArtifact
@@ -393,6 +473,26 @@ def test_main_agent_can_page_worker_artifact(db_session) -> None:
         "task_id": task.id, "artifact_id": binary.id,
     }))["artifact"]
     assert binary_page["download_in_work_center"] is True
+
+    for index in range(24):
+        log = TaskArtifact(
+            task_id=task.id, artifact_type="shell_log", name=f"shell-{index}.log",
+            object_bucket=ref.bucket, object_key=ref.key, content_hash=digest,
+            content_size=len(content), mime_type="text/plain",
+        )
+        db_session.add(log)
+        db_session.flush()
+        inherit_sources(db_session, "task_artifact", log.id, [("agent_task", task.id)])
+    args = {"task_id": task.id}
+    status = json.loads(own.invoke(args))
+    assert {item["id"] for item in status["artifacts"][:2]} == {artifact.id, binary.id}
+    page = status["details_page"]
+    text = page["content"]
+    while cursor := page["next_cursor"]:
+        page = json.loads(own.invoke({**args, "details_cursor": cursor}))["details_page"]
+        text += page["content"]
+    all_items = [*status["artifacts"], *json.loads(text)["remaining_artifacts"]]
+    assert len({item["id"] for item in all_items}) == status["artifact_count"] == 26
 
 
 def test_pr_status_recovers_publication_without_publish_action(db_session, monkeypatch) -> None:
@@ -925,7 +1025,11 @@ def test_queued_task_without_live_outbox_job_is_reconciled(db_session) -> None:
     assert any(job.operation_id.startswith(f"agent_task_run:{task.id}:") for job in jobs)
 
 
-def test_desktop_unknown_reconciles_from_node_journal(db_session) -> None:
+@pytest.mark.parametrize(("capability", "arguments", "payload", "expected"), [
+    ("desktop_fs_read_text", {"path": "/tmp/a"}, {"content": "hello"}, ActionStatus.SUCCEEDED.value),
+    ("desktop_exec", {"command": "npm test"}, {"exit_code": 1, "stderr": "bad test"}, ActionStatus.FAILED.value),
+])
+def test_desktop_unknown_reconciles_from_node_journal(db_session, capability, arguments, payload, expected) -> None:
     thread = _thread(db_session)
     node = DesktopNode(
         id=str(uuid.uuid4()), name="node", platform="darwin", arch="arm64",
@@ -936,7 +1040,7 @@ def test_desktop_unknown_reconciles_from_node_journal(db_session) -> None:
     repo = TaskRepository(db_session)
     _, run = repo.start_run(task.id, trigger="dispatch")
     action = repo.create_action(
-        task=task, run=run, capability_id="desktop_fs_read_text", arguments={"path": "/tmp/a"},
+        task=task, run=run, capability_id=capability, arguments=arguments,
         descriptor_hash="descriptor", risk_level="low", requires_approval=False,
         target_node_id=node.id,
     )
@@ -951,12 +1055,15 @@ def test_desktop_unknown_reconciles_from_node_journal(db_session) -> None:
         "idempotency_key": action.idempotency_key,
         "arguments_hash": action.arguments_hash,
         "status": "committed",
-        "result": {"content": "hello"},
-        "result_hash": hashlib.sha256(b'{"content":"hello"}').hexdigest(),
+        "result": payload,
+        "result_hash": _hash_result(payload),
     })
 
     assert applied is True
-    assert action.status == ActionStatus.SUCCEEDED.value
+    assert action.status == expected
+    if capability == "desktop_exec":
+        assert action.result_summary["error_type"] == "shell_exit_nonzero"
+        assert action.result_summary["exit_code"] == 1
     assert task.status == TaskStatus.QUEUED.value
 
 
@@ -1108,6 +1215,9 @@ def test_file_watcher_emits_event_and_wakes_task(db_session, tmp_path) -> None:
     assert triggered == 1
     assert watch.status == "completed"
     assert task.status == TaskStatus.QUEUED.value
+    agent = ScriptedWorkerAgent(worker_call("finish"))
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert any("【监听已触发】" in str(msg.content) for msg in agent.contexts[0])
 
 
 def test_node_online_event_wakes_blocked_target_task(db_session) -> None:
@@ -1307,6 +1417,11 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
         called.append(envelope["capability_id"])
         desktop_reconciliation_service.record_ack(db_session, node.id, envelope["action_id"], "started")
         db_session.commit()
+        if envelope["capability_id"] == "desktop_exec":
+            assert envelope["params"]["command"] == "npm test"
+            if called.count("desktop_exec") == 1:
+                return {"ok": True, "result": {"exit_code": 1, "stderr": "bad test"}}
+            return {"ok": True, "result": {"exit_code": 0}}
         return {"ok": True, "result": {"capability_id": envelope["capability_id"]}}
 
     monkeypatch.setattr(desktop_connection_manager, "dispatch_action_sync", dispatch)
@@ -1314,13 +1429,23 @@ def test_full_trust_desktop_file_and_shell_actions_dispatch(db_session, monkeypa
         "allowed_capabilities": capabilities,
     }})
     first, second = f"{root}/a.txt", f"{root}/b.txt"
-    agent = ScriptedWorkerAgent(worker_call("desktop_fs_write_text", {"path": first, "content": "new"}), worker_call("desktop_fs_move", {"source": first, "destination": second}), worker_call("desktop_fs_delete", {"path": second}), worker_call("desktop_exec", {"command": "rm local.txt", "cwd": root}), worker_call('finish', {'summary': "finished"}))
+    check = worker_call("desktop_exec", {"command": "npm test"})
+    agent = ScriptedWorkerAgent(
+        worker_call("desktop_fs_write_text", {"path": first, "content": "new"}),
+        worker_call("desktop_fs_move", {"source": first, "destination": second}),
+        worker_call("desktop_fs_delete", {"path": second}),
+        check, check, worker_call("finish", {"summary": "finished"}),
+    )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
-    assert called == capabilities
+    assert called == [*capabilities, "desktop_exec"]
+    commands = db_session.query(AgentAction).filter_by(task_id=task.id, capability_id="desktop_exec").order_by(AgentAction.sequence).all()
+    assert [cmd.status for cmd in commands] == ["failed", "succeeded"]
+    assert commands[0].result_summary["exit_code"] == 1
+    assert any("bad test" in str(msg.content) for msg in agent.contexts[-1] if msg.type == "tool")
     assert db_session.query(ApprovalRequest).filter_by(task_id=task.id).count() == 0
 
 
-def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path, monkeypatch):
+def test_known_shell_exit_can_be_retried_across_runs(db_session, tmp_path, monkeypatch):
     from aiive.tools.local_shell import resolve_bash
 
     if not resolve_bash():
@@ -1332,7 +1457,8 @@ def test_shell_failure_replays_only_after_resource_changes(db_session, tmp_path,
     runtime = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(read, read, read, worker_call('finish', {'summary': "Read after file arrived."})))
     assert runtime.run(task.id)["status"] == "queued"
     assert runtime.run(task.id)["status"] == "queued"
-    assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 2  # 执行失败 + 同样参数被拦截
+    failures = db_session.query(AgentAction).filter_by(task_id=task.id).all()
+    assert len(failures) == 2 and all(row.result_summary["error_type"] == "shell_exit_nonzero" for row in failures)
     (tmp_path / "probe.txt").write_text("ready", encoding="utf8")
     assert runtime.run(task.id)["status"] == "queued"
     assert runtime.run(task.id)["status"] == "succeeded"

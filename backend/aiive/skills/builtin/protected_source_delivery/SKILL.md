@@ -1,6 +1,6 @@
 # AIive 源码开发与交付
 
-用普通文件工具直接读写服务器真实文件系统上的源码目录（例如 `/app/backend/aiive`），用 Shell 在该目录运行 Git、pytest 和构建命令。相对路径以进程工作目录为基准，绝对路径直接使用；不需要工作区申请、候选目录或源码回执。
+从 Task Context 的 `runtime.canonical_source_root` 取得 AIive 真实源码目录。用普通文件工具读写该目录下的文件，用 Shell 的 cwd 参数指定源码目录后执行 Git、pytest 和构建命令。普通文件系统相对路径以 runtime.cwd 为基准。
 
 按需发现验证与交付工具。用 Shell 或测试工具验证改动，按真实测试结果修复后重试。MCP 的核验、启用和实际工具调用可在同一任务中进行，按需发现相应工具和 Skill。
 

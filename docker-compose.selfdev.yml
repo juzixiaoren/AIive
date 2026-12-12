@@ -1,0 +1,17 @@
+# 从仓库根运行 docker compose -f docker-compose.yml -f docker-compose.selfdev.yml up -d --build
+services:
+  backend:
+    environment:
+      AIIVE_SOURCE_ROOT: /source
+      AIIVE_SLOTS_ROOT: /app/.data/slots
+      AIIVE_RUNTIME_DIR: /app/.data/runtime
+      # 容器用户和宿主机 checkout 的 UID 可能不同。
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /source
+    volumes:
+      - type: bind
+        source: ${AIIVE_SELFDEV_CHECKOUT:-.}
+        target: /source
+        bind:
+          create_host_path: false

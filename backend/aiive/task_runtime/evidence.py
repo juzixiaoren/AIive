@@ -182,13 +182,32 @@ class EvidenceStore:
             "truncated": evidence.summary != json.dumps(result, ensure_ascii=False, default=str),
         }
         shell_result = result.get("result", result.get("details", result))
+        if not summary["ok"]:
+            summary.update({key: result[key] for key in (
+                "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
+            ) if key in result})
+            if isinstance(shell_result, dict) and shell_result.get("instruction"):
+                summary["instruction"] = str(shell_result["instruction"])[:500]
         if action.capability_id in {"publish_task_pr", "get_task_pr_status"} and isinstance(shell_result, dict):
             if shell_result.get("ok") and shell_result.get("number"):
                 summary["github_pr"] = {key: shell_result[key] for key in ("repository", "number", "head", "state")}
                 summary["github_pr"]["ci"] = shell_result.get("ci", "pending")
-        if action.capability_id in {"run_shell", "shell_session"} and isinstance(shell_result, dict) and shell_result.get("output_artifacts"):
-            summary["output_artifacts"] = shell_result["output_artifacts"]
-        if action.capability_id in {"promote_slot", "run_selfdev_repair"} and isinstance(shell_result, dict):
+        if action.capability_id in {"run_shell", "desktop_exec", "shell_session"} and isinstance(shell_result, dict):
+            if shell_result.get("output_artifacts"):
+                summary["output_artifacts"] = shell_result["output_artifacts"]
+            streams = shell_result.get("truncated")
+            if (isinstance(streams, dict) and any(streams.values())) or any(
+                shell_result.get(key) for key in ("stdout_truncated", "stderr_truncated")
+            ):
+                summary["truncated"] = True
+            # 统一错误封套将 stdout / stderr 放入 details。大结果引用化后，
+            # 下一轮仍需要可直接判断失败原因的退出码和诊断片段。
+            if "exit_code" in shell_result:
+                summary["exit_code"] = shell_result["exit_code"]
+            if not summary["ok"] and summary["truncated"]:
+                summary["diagnostics"] = {key: str(shell_result[key])[-600:]
+                                          for key in ("stdout", "stderr") if shell_result.get(key)}
+        if action.capability_id in {"promote_slot", "rollback_slot", "run_selfdev_repair"} and isinstance(shell_result, dict):
             promotion = shell_result.get("promotion") if action.capability_id == "run_selfdev_repair" else shell_result
             if isinstance(promotion, dict):
                 if promotion.get("status") == "switch_requested" and promotion.get("request_id"):

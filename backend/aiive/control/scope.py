@@ -75,13 +75,16 @@ class TaskScope:
     capability_policy: str = "restricted"
 
     @classmethod
-    def from_brief(cls, brief: dict[str, Any]) -> "TaskScope":
+    def from_brief(cls, brief: dict[str, Any], *, full_trust: bool = False) -> "TaskScope":
         raw = brief.get("scope")
         raw = raw if isinstance(raw, dict) else {}
         policy = str(raw.get("capability_policy", "restricted" if raw.get("allowed_capabilities") else "unified"))
+        allow_secrets = raw.get("allow_secrets")
+        if allow_secrets is None:
+            allow_secrets = full_trust and policy == "unified" and not raw.get("read_only")
         return cls(
             allowed_capabilities=frozenset(str(v) for v in raw.get("allowed_capabilities", []) if v),
-            allow_secrets=bool(raw.get("allow_secrets", False)),
+            allow_secrets=bool(allow_secrets),
             env=dict(raw.get("env") or {}),
             capability_policy=policy if policy in {"unified", "restricted"} else "restricted",
         )

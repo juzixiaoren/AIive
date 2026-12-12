@@ -24,7 +24,7 @@ cp .env.example .env
 - 持久任务可使用验收契约、执行证据与报告，并由外部事件唤醒。
 - Memory 管理长期事实和用户偏好，知识库索引导入文档。Forget 屏蔽来源及派生内容，再清理原始记录和投影。
 - Agent 按需发现内置工具、Skill、已启用的 MCP 和 Desktop 能力。自进化中心展示经历、反馈与候选工作方法。
-- 自开发任务直接修改服务器真实源码、运行定向验证，并在用户要求时提交 GitHub PR。部署使用 PR 合并后的指定提交，经 Supervisor 晋升并支持回滚。
+- 自开发任务可修改源码、运行验证、提交与推送 Git，也可按要求发起 GitHub PR。使用容器时按[自开发配置](docs/architecture/selfdev-github.md#在-docker-中使用真实仓库)挂载真实仓库。部署使用 PR 合并后的指定提交，经 Supervisor 晋升并支持回滚。
 
 ## 开发
 

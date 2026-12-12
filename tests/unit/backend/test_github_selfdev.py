@@ -341,7 +341,8 @@ def test_publish_tool_reports_patch_preparation_failure(tmp_path, monkeypatch):
     result = builtin_selfdev.PublishTaskPrTool._run(
         None, ctx=RunContext(task_id="abc", thread_id="thread", trace_id="trace"),
     )
-    assert result == {"ok": False, "error": "github_target_tip_unavailable"}
+    assert result["ok"] is False and result["error"] == "github_target_tip_unavailable"
+    assert "origin" in result["instruction"]
 
 
 def test_publish_tool_filters_restricted_paths(repo, tmp_path, monkeypatch):
@@ -583,6 +584,11 @@ def test_publish_replays_local_changes_onto_advanced_remote(repo, tmp_path, monk
     git(developer, "commit", "-m", "merge A")
     git(developer, "push", "origin", "main")
     remote_tip = git(developer, "rev-parse", "HEAD")
+    (repo / "committed.txt").write_bytes(b"worker commit\n")
+    git(repo, "add", "committed.txt")
+    git(repo, "commit", "-m", "local worker commit")
+    local_tip = git(repo, "rev-parse", "HEAD")
+    assert local_tip != old_head
     (repo / "backend/aiive/main.py").write_bytes(b"local change\n")
     captured = {}
     monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
@@ -596,7 +602,8 @@ def test_publish_replays_local_changes_onto_advanced_remote(repo, tmp_path, monk
     assert result["ok"] is True and captured["source_commit"] == remote_tip
     patch = base64.b64decode(captured["patch_base64"])
     assert b"local change" in patch and b"remote merged" not in patch
-    assert git(repo, "rev-parse", "HEAD") == old_head
+    assert b"worker commit" in patch
+    assert git(repo, "rev-parse", "HEAD") == local_tip
     assert (repo / "backend/aiive/runtime.py").read_bytes() == b"base version\n"
     status = git(repo, "status", "--porcelain")
     assert "runtime.py" not in status and "main.py" in status

@@ -180,3 +180,35 @@ def test_context_function_and_langchain_export_identical_safety_contract(db_sess
     assert exported == definition == bound
     assert definition["description"] == f"Probe rows (side_effect: true) (risk: {risk})"
     assert definition["parameters"] == original.input_schema
+
+
+def test_all_registered_model_schemas_cover_required_handler_arguments():
+    import inspect
+
+    from jsonschema import Draft202012Validator
+    from aiive.runtime.turn_tool_surface import build_turn_tool_registry
+    from aiive.tools.registry import get_tool_registry
+
+    main = build_turn_tool_registry([object()])
+    exported = {tool.name: convert_to_openai_tool(tool)["function"]["parameters"]
+                for tool in build_langchain_tools(main)}
+    for catalog in (main, get_tool_registry()):
+        for tool in catalog.registrations():
+            key = tool.safety.capability_id
+            schema = function_definition(tool)["parameters"]
+            Draft202012Validator.check_schema(schema)
+            properties = set(schema.get("properties", {}))
+            required = set(schema.get("required", []))
+            params = inspect.signature(tool._run).parameters
+            injected = {"db", "ctx", "_execution", "tool_call_id"}
+            mandatory = {name for name, param in params.items()
+                         if param.default is inspect.Parameter.empty
+                         and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)}
+            assert mandatory - injected <= required, key
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                assert properties <= params.keys(), key
+            if catalog is main:
+                assert set(exported[key].get("required", [])) == required, key
+                assert set(exported[key].get("properties", {})) == properties, key
+    for tool in ControlRegistry().definitions():
+        Draft202012Validator.check_schema(tool["function"]["parameters"])

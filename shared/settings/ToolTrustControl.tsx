@@ -201,7 +201,7 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
           </label>)}
         </fieldset>
         {draft.mode === "full_trust" && <p className="tool-trust-warning">
-          <strong>所有工具都将跳过 AIive 人工审批。</strong> 这包括第三方 MCP 安装、Shell、桌面操作、发布和回滚。待审批的任务操作会在派发前重新检查。任务范围、发布意图和外部登录授权仍然有效。
+          <strong>所有工具都将跳过 AIive 人工审批。</strong> 这包括第三方 MCP 安装、Shell、桌面操作、发布和回滚。普通任务的桌面命令可继承完整环境，MCP 可使用已配置的环境密钥。派发时会重新检查信任模式。显式任务限制、发布意图和外部登录授权仍然有效。
         </p>}
         {draft.mode === "partial_trust" && <fieldset className="tool-trust-options" disabled={saving}>
           <legend>勾选需要免审批的工具</legend>

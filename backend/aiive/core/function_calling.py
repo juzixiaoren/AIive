@@ -151,7 +151,9 @@ def validate_calls(message: AIMessage, registry: ToolRegistry | FunctionSpecs, *
             continue
         registration = registry.get(call["name"])
         if registration is None:
-            errors[call_id] = output_error("unknown_function", path="name", expected="a currently bound function", received="str")
+            bound = [item.safety.capability_id for item in registry.registrations()]
+            errors[call_id] = output_error("unknown_function", path="name", expected=", ".join(bound)[:1000],
+                                           received=call["name"])
             continue
         result = validate_tool_params(registration, call["args"])
         if not result.ok:

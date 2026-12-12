@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 from abc import ABC
+from itertools import islice
 from pathlib import Path
 from typing import Any, override
 
@@ -49,7 +50,7 @@ def read_page(
     limit: int = 8000, encoding: str | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
-        raise ValueError("regular_file_required")
+        raise ValueError(f"regular_file_required:{path} (use list_files on the parent directory to locate the file)")
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -147,32 +148,34 @@ class ListFilesTool(BaseTool):
         offset: int = 0, limit: int = 100,
     ) -> dict[str, Any]:
         root = resolve_path(path)
-        rows = _entries(root, pattern, recursive=recursive)
+        rows = islice(_entries(root, pattern, recursive=recursive), offset, offset + limit + 1)
         items = [{"path": str(item), "type": "directory" if item.is_dir() else "file"}
                  for item in rows]
-        return _listing_page(root, items, offset, limit)
+        return {"root": str(root), "items": items[:limit], "next_offset": offset + limit if len(items) > limit else None}
 
 
 class SearchFilesTool(BaseTool):
     @override
     def _run(
         self, query: str, path: str = ".", pattern: str = "*", case_sensitive: bool = False,
-        offset: int = 0, limit: int = 50,
+        offset: int = 0, limit: int = 50, include_dependencies: bool = False,
     ) -> dict[str, Any]:
-        from itertools import islice
-
         root = resolve_path(path)
         needle = query if case_sensitive else query.casefold()
 
         def matches():
-            for item in _entries(root, pattern, recursive=True):
+            ignored = set() if include_dependencies else {".venv", "node_modules", "__pycache__", ".pytest_cache"}
+            for item in _entries(root, pattern, recursive=True, ignored=ignored):
                 try:
                     if not item.is_file() or item.stat().st_size > 4 * 1024 * 1024:
                         continue
                     with item.open(encoding="utf-8") as text:
                         for line_no, line in enumerate(text, 1):
-                            if needle in (line if case_sensitive else line.casefold()):
-                                yield {"path": str(item), "line": line_no, "preview": line.rstrip()[:400]}
+                            index = (line if case_sensitive else line.casefold()).find(needle)
+                            if index >= 0:
+                                start = max(0, index - 120)
+                                yield {"path": str(item), "line": line_no, "char_offset": start,
+                                       "preview": line[start:start + 400].rstrip()}
                 except (OSError, UnicodeDecodeError):
                     continue
 
@@ -180,29 +183,23 @@ class SearchFilesTool(BaseTool):
         return {"root": str(root), "items": window[:limit], "next_offset": offset + limit if len(window) > limit else None}
 
 
-def _entries(root: Path, pattern: str, *, recursive: bool):
+def _entries(root: Path, pattern: str, *, recursive: bool, ignored: set[str] | None = None):
     if not root.is_dir():
-        raise ValueError(f"directory_required:{root}")
-    remaining = 10_000
+        raise ValueError(f"directory_required:{root} (use read_file for a single file)")
+    excluded = {".git"} | (ignored or set())
+    pattern = pattern.replace("\\", "/")
+    patterns = (pattern, pattern[3:]) if pattern.startswith("**/") else (pattern,)
     for directory, subdirs, files in os.walk(root, followlinks=False):
         base = Path(directory)
-        subdirs[:] = sorted(name for name in subdirs if name != ".git" and not (base / name).is_symlink())
+        subdirs[:] = sorted(name for name in subdirs if name not in excluded and not (base / name).is_symlink())
         for name in sorted(subdirs + files):
-            remaining -= 1
-            if remaining < 0:
-                raise ValueError("search_scope_too_large: choose a narrower directory")
             target = base / name
             if name != ".git" and not target.is_symlink() and (
-                fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(target.relative_to(root).as_posix(), pattern)
+                fnmatch.fnmatch(name, pattern) or any(fnmatch.fnmatch(target.relative_to(root).as_posix(), p) for p in patterns)
             ):
                 yield target
         if not recursive:
             break
-
-
-def _listing_page(root: Path, items: list[dict[str, Any]], offset: int, limit: int) -> dict[str, Any]:
-    return {"root": str(root), "items": items[offset:offset + limit],
-            "next_offset": offset + limit if offset + limit < len(items) else None}
 
 
 class FileMutationTool(BaseTool, ABC):

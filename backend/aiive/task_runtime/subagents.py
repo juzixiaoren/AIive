@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from aiive.db.models import AgentTask
-from aiive.task_runtime.handoff import declared_reference, file_owner, visible_message
+from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner, visible_message
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository
 from aiive.task_runtime.schemas import HandoffContext, HandoffReference, TaskBrief
@@ -32,9 +32,7 @@ def spawn_subagent(
         return {"ok": True, **_state(previous)}
     for reference in context_refs:
         if reference.kind == "message":
-            allowed = declared_reference(parent, "message", reference.id) or (
-                (parent.task_state or {}).get("source_message_id") == reference.id
-            )
+            allowed = conversation_origin(parent) or declared_reference(parent, "message", reference.id)
             if not allowed or visible_message(repo.db, parent, reference) is None:
                 raise ValueError("subagent_context_message_unavailable")
         else:

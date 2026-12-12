@@ -210,7 +210,7 @@ const capabilities = [
   {
     name: "desktop_exec",
     cancellation_policy: "remote",
-    description: "在桌面电脑上通过系统 Shell 执行命令，返回退出码、stdout 和 stderr。每次调用必须由用户确认。",
+    description: "在桌面电脑上通过系统 Shell 执行命令，默认从用户主目录启动，返回退出码、stdout 和 stderr。",
     risk_level: "high",
     requires_confirmation: true,
     writes_external_world: true,

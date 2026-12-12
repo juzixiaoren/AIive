@@ -420,18 +420,26 @@ class TaskReadRepository:
         return result[:limit]
 
     def tasks(
-        self, thread_id: str | None = None, status: str | None = None, limit: int = 100
+        self, thread_id: str | None = None, status: str | None = None, limit: int = 100, *, query_text: str = ""
     ) -> list[AgentTask]:
         query = self.db.query(AgentTask).filter(AgentTask.parent_task_id.is_(None))
         if thread_id:
             query = query.filter_by(thread_id=thread_id)
         if status:
             query = query.filter_by(status=status)
-        rows = (
-            query.order_by(AgentTask.updated_at.desc(), AgentTask.id).limit(4096).all()
-        )
-        visible = self.task_visible_many(rows)
-        return [task for task in rows if task.id in visible][:limit]
+        if query_text:
+            query = query.filter(AgentTask.title.icontains(query_text, autoescape=True)
+                                 | AgentTask.goal.icontains(query_text, autoescape=True))
+        ordered = query.order_by(AgentTask.updated_at.desc(), AgentTask.id)
+        result: list[AgentTask] = []
+        size = min(max(32, limit), 128)
+        with closing(self.db.scalars(ordered.statement.execution_options(yield_per=size))) as rows:
+            for batch in rows.partitions(size):
+                visible = self.task_visible_many(batch)
+                result.extend(task for task in batch if task.id in visible)
+                if len(result) >= limit:
+                    break
+        return result[:limit]
 
 
     def task_candidates(self, thread_id: str, before: tuple[datetime, str] | None = None, limit: int = 128) -> list[AgentTask]:

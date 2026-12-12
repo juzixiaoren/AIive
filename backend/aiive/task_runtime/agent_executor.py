@@ -70,9 +70,8 @@ class TaskAgentExecutor:
         task_id = task.id
         revision = forget_revision(self.db)
         engine = ContextEngine(self.db)
-        engine.record_configuration(task, tools)
         messages, prompt_refs, events, experience = engine.build(
-            task, execution=execution or ToolRegistry(), available=available or ToolRegistry(),
+            task, execution=execution or ToolRegistry(), available=available or ToolRegistry(), tools=tools,
         )
         budget = ContextBudget.default()
         store = ConversationStore(TaskRepository(self.db), task)

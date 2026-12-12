@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
 
 ReportNote = Annotated[str, Field(min_length=1, max_length=500)]
+TaskInputKey = Literal["files", "capability_gap", "expected_result", "improvement_candidate_id",
+                       "improvement_evidence", "experience_refs"]
 
 
 class FilePreconditions(BaseModel):
@@ -72,7 +74,8 @@ class TaskScopeModel(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="ignore")
 
     allowed_capabilities: list[str] = Field(default_factory=list, max_length=128)
-    allow_secrets: bool = False
+    # 未指定时按派发当下的信任模式决定，显式限制始终保留。
+    allow_secrets: bool | None = None
     read_only: bool = False
     env: dict[str, str | None] = Field(default_factory=dict)
     capability_policy: Literal["unified", "restricted"] = "unified"
@@ -237,7 +240,7 @@ class ControlDecision(BaseModel):
     decision: Literal[
         "finish", "ask_user", "watch", "search_capabilities", "describe_capability",
         "search_skills", "load_skill", "unload_skill", "update_handoff", "update_plan", "read_handoff_message", "read_history", "find_sources",
-        "spawn_subagent", "get_subagent", "list_subagents",
+        "spawn_subagent", "get_subagent", "list_subagents", "read_input",
     ]
     capability_id: str = ""
     summary: str = Field(default="", description="task_finish 的结果摘要。")
@@ -258,7 +261,8 @@ class ControlDecision(BaseModel):
     handoff_update: HandoffContext | None = None
     reference_id: str = Field(default="", max_length=36)
     after_sequence: int = Field(default=0, ge=0)
-    offset: int = Field(default=0, ge=0, le=100_000)
+    offset: int = Field(default=0, ge=0)
+    input_key: TaskInputKey | None = None
     question: str = ""
     watch: dict[str, Any] = Field(default_factory=dict)
     goal: str = ""

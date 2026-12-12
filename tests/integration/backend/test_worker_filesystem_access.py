@@ -1,6 +1,9 @@
 """Worker must reach the real filesystem through the full execution chain."""
 from __future__ import annotations
 
+import json
+import subprocess
+
 from aiive.db.models import AgentAction
 from aiive.project_paths import source_root
 from aiive.task_runtime.runtime import PersistentTaskRuntime
@@ -30,6 +33,38 @@ def test_read_absolute_path_without_workspace(db_session, tmp_path):
     ))
     assert result["status"] == "succeeded"
     assert _succeeded_actions(db_session, task, "read_file")
+
+
+def test_source_search_includes_root_matches_and_shows_long_line_hits(tmp_path):
+    from aiive.tools.registry import get_tool_registry
+
+    tool = get_tool_registry().get("search_files")
+    (tmp_path / "main.py").write_text("x" * 800 + "match_here", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "lib.py").write_text("match_here", encoding="utf-8")
+    args = {"query": "match_here", "path": str(tmp_path), "pattern": "**/*.py"}
+    hit, = tool._run(**args)["items"]
+    assert "match_here" in hit["preview"] and hit["char_offset"] > 0
+    page = tool._run(**args, include_dependencies=True, limit=1)
+    assert page["next_offset"] == 1
+    last = tool._run(**args, include_dependencies=True, offset=page["next_offset"])
+    assert last["items"][0]["path"].endswith("lib.py") and last["next_offset"] is None
+
+
+def test_worker_environment_follows_current_trust_unless_explicitly_restricted(db_session):
+    from aiive.control.scope import TaskScope
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.task_runtime.context_engine import ContextEngine
+
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {}})
+    for mode in ("full_trust", "standard"):
+        ToolTrustPolicy.save(db_session, mode, None)
+        context = ContextEngine(db_session).task_context(task)
+        scope = TaskScope.from_brief(task.task_brief, full_trust=mode == "full_trust")
+        assert context["task"]["scope"]["allow_secrets"] == (mode == "full_trust")
+        assert bool(scope.validate_arguments("desktop_exec", {"env": {"CI": "true"}})) == (mode == "standard")
+    for explicit in ({"allow_secrets": False}, {"read_only": True}, {"capability_policy": "restricted"}):
+        assert not TaskScope.from_brief({"scope": explicit}, full_trust=True).allow_secrets
 
 
 def test_write_outside_any_allowed_root_without_approval(db_session, tmp_path):
@@ -64,6 +99,106 @@ def test_read_aiive_source_root(db_session):
     ))
     assert result["status"] == "succeeded"
     assert _succeeded_actions(db_session, task, "read_file")
+
+
+def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp_path, monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from aiive.context.run_context import RunContext
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.task_runtime.agent_executor import TaskAgentExecutor
+    from aiive.task_runtime.tools import build_main_agent_registry
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    root = tmp_path / "project"
+    remote = tmp_path / "remote.git"
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(remote))
+    git("init", "-b", "main")
+    git("config", "user.name", "Worker Test")
+    git("config", "user.email", "test@localhost")
+    git("config", "commit.gpgsign", "false")
+    git("remote", "add", "origin", "../remote.git")
+    (root / "check.sh").write_text("exit 1\n", encoding="utf-8")
+    git("add", "check.sh")
+    git("commit", "-m", "initial")
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(root))
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    ctx = RunContext(thread_id=_thread(db_session).id, trace_id="coding")
+    delegate = build_langchain_tools(build_main_agent_registry(), ctx, ["delegate_task"])[0]
+    goal = "修复本项目 check.sh，检查通过后提交并推送到 origin 的 main"
+    task_id = json.loads(delegate.invoke({"goal": goal}))["task_id"]
+
+    class CodingModel:
+        def bind_tools(self, tools, **kwargs):
+            self.names = {tool["function"]["name"] for tool in tools}
+            return self
+
+        def invoke(self, messages, **kwargs):
+            if kwargs["config"]["run_name"] == "task_report":
+                return AIMessage(content="Checked and pushed.")
+            context = json.loads(messages[1].content)
+            assert context["task"]["goal"] == goal
+            assert context["tool_trust_mode"] == "full_trust" and context["task"]["scope"]["allow_secrets"]
+            cwd = context["runtime"]["canonical_source_root"]
+            receipts = [json.loads(m.content) for m in messages if m.type == "tool"]
+            if not receipts:
+                call = worker_call("read_file", {"filename": "check.sh"})
+            elif len(receipts) == 1:
+                errors = {item["path"]: item for item in receipts[-1]["issues"]}
+                assert errors["path"]["code"] == "missing" and "path" in errors["filename"]["expected"]
+                call = worker_call("read_file", {"path": cwd + "/check.sh"})
+            elif len(receipts) == 2:
+                source = json.loads(receipts[-1]["summary"])["result"]
+                call = worker_call("edit_file", {"path": source["path"], "old_text": source["content"],
+                                                  "new_text": "exit 0\n", "expected_sha256": source["sha256"]})
+            elif len(receipts) == 3:
+                assert receipts[-1]["ok"]
+                call = worker_call("run_shell", {"cwd": cwd, "command": "bash check.sh"})
+            elif len(receipts) == 4:
+                assert receipts[-1]["ok"]
+                call = worker_call("run_shell", {"cwd": cwd, "command":
+                                   'git add check.sh && git commit -m fix && git push origin HEAD:main'})
+            else:
+                assert len(receipts) == 5 and receipts[-1]["ok"]
+                call = worker_call("finish", {"summary": "Checked and pushed."})
+            assert call["name"] in self.names
+            return AIMessage(content="", tool_calls=[call])
+
+    executor = TaskAgentExecutor(db_session, chat_model=CodingModel())
+    result = PersistentTaskRuntime(db_session, agent_executor=executor).run(task_id)
+    assert result["status"] == "succeeded"
+    assert git("status", "--porcelain") == ""
+    assert git("--git-dir", str(remote), "show", "main:check.sh") == "exit 0"
+    assert git("--git-dir", str(remote), "rev-parse", "main") == git("rev-parse", "HEAD")
+
+
+def test_selfdev_worker_reads_supplied_files_and_retries_same_command(db_session, tmp_path, monkeypatch):
+    from aiive.config import settings
+    from aiive.task_runtime.router import enqueue_selfdev_task
+
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(tmp_path))
+    monkeypatch.setattr(settings, "shell_output_preview_chars", 2000)
+    check = tmp_path / "check.sh"
+    check.write_text("printf '%3000s' x\necho fix-this-check >&2\nexit 1\n", encoding="utf-8")
+    task = enqueue_selfdev_task(db_session, "修复失败的检查", files=["check.sh"])
+    run = worker_call("run_shell", {"command": "bash check.sh", "cwd": str(tmp_path)})
+    agent = ScriptedWorkerAgent(run, worker_call("edit_file", {
+        "path": str(check), "old_text": "exit 1", "new_text": "exit 0",
+    }), run, worker_call("finish", {"summary": "检查已通过"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    context = json.loads(agent.contexts[0][1].content)
+    assert context["task"]["inputs"]["files"] == ["check.sh"]
+    assert context["runtime"]["canonical_source_root"] == str(tmp_path)
+    failure = next(json.loads(msg.content) for msg in agent.contexts[1] if msg.type == "tool")
+    assert failure["error_type"] == "shell_exit_nonzero"
+    assert failure["exit_code"] == 1 and "fix-this-check" in failure["diagnostics"]["stderr"]
+    assert failure["output_artifacts"]["stdout"]["artifact_id"]
+    assert len(_succeeded_actions(db_session, task, "run_shell")) == 1
 
 
 def test_restricted_scope_keeps_worker_local_capabilities(db_session, tmp_path):

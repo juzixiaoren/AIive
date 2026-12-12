@@ -51,7 +51,7 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
     from aiive.task_runtime.control_tools import ControlRegistry
 
     worker = get_prompt_registry().render("task_runtime.worker_system")
-    assert worker.audit_ref.startswith("task_runtime.worker_system@4.3.0#")
+    assert worker.audit_ref.startswith("task_runtime.worker_system@4.4.0#")
     assert "连续三次" in worker.content and "主动用 task_finish" in worker.content
     finish = next(definition["function"] for definition in ControlRegistry().definitions()
                   if definition["function"]["name"] == "task_finish")
@@ -61,7 +61,7 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
     document = skills.get("document_processing")
     protected = skills.get("protected_source_delivery")
     assert document is not None and document.version == "1.1.0"
-    assert protected is not None and protected.version == "1.2.0"
+    assert protected is not None and protected.version == "1.3.0"
     for text in (worker.content, document.instructions):
         assert all(tool in text for tool in (
             "list_thread_attachments", "read_attachment", "record_attachment_progress",

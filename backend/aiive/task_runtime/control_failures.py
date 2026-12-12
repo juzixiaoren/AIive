@@ -147,6 +147,7 @@ def observe_control_result(task: AgentTask, name: str, receipt: dict[str, Any]) 
         "task_find_sources": "items",
         "task_list_subagents": "subagents",
         "task_read_history": "events",
+        "task_read_input": "content",
     }
     if name == "task_get_subagent":
         value = {key: value for key, value in receipt.items() if key != "instruction"}

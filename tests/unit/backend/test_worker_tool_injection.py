@@ -211,6 +211,27 @@ def test_control_arguments_are_strict() -> None:
     assert not ControlRegistry().validate("task_search_capabilities", {"query": "  "}).ok
     assert not ControlRegistry().validate("task_describe_capability", {"capability_id": ""}).ok
     assert ControlRegistry().validate("task_search_capabilities", {"query": "web"}).ok
+    watch = ControlRegistry().validate("task_watch", {"watch": {"watch_type": "time", "config": {"when": "now"}}})
+    assert {(issue.path, issue.code) for issue in watch.issues} == {
+        ("watch.config.when", "extra_forbidden"), ("watch.config.at", "missing"),
+    }
+
+
+def test_repeated_search_reloads_results_and_missing_id_reaches_repair(db_session):
+    from aiive.task_runtime.capability_gap import gap_evidence
+
+    task = _task(db_session, {})
+    search = worker_call("search_capabilities", {"query": "get_runtime_identity"})
+    agent = ScriptedWorkerAgent(search, search,
+        worker_call("describe_capability", {"capability_id": "missing_export_widget"}),
+        worker_call("finish", {"report_status": "partial", "summary": "Export unavailable"}))
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    first, second = [json.loads(msg.content) for msg in agent.contexts[2] if msg.type == "tool"]
+    assert first["matched_tools"] == second["matched_tools"]
+    assert "get_runtime_identity" in second["loaded"]
+    assert "get_runtime_identity" in {item["function"]["name"] for item in agent.tools[2]}
+    gap = gap_evidence(db_session, task)
+    assert gap["missing"] == ["missing_export_widget"]
 
 
 def test_execution_does_not_depend_on_injection(db_session) -> None:
