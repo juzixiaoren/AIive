@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy import func
 
 from aiive.core.llm_client import LLMClient, LLMClientError, default_llm_client
@@ -249,6 +249,21 @@ def _shared_token_counter(model: str) -> LiteLLMTokenCounter:
 @lru_cache(maxsize=8)
 def _shared_normalizer(model: str) -> ToolResultNormalizer:
     return ToolResultNormalizer(_shared_token_counter(model), _shared_profile(model).full_name)
+
+
+def _lock_finalize_rows(db: Session, turn: TurnRecord, execution_id: str) -> TurnRecord | None:
+    """Serialize snapshot rotation and cancellation without blocking Worker foreign keys."""
+    # Match thread admission order. PostgreSQL FOR NO KEY UPDATE still excludes
+    # competing writers, but permits KEY SHARE on both Worker parent references.
+    db.query(Thread.id).filter(Thread.id == turn.thread_id).with_for_update(key_share=True).one()
+    return db.query(TurnRecord).options(
+        load_only(TurnRecord.cancel_requested_at, TurnRecord.lease_expires_at),
+    ).filter(
+        TurnRecord.id == turn.id,
+        TurnRecord.thread_id == turn.thread_id,
+        TurnRecord.execution_id == execution_id,
+        TurnRecord.status == "running",
+    ).populate_existing().with_for_update(key_share=True).one_or_none()
 
 
 class TurnExecutionService:
@@ -1168,11 +1183,7 @@ class TurnExecutionService:
             acquire_forget_shared_lock(db)
             # 取消与完成收口的竞态：取消信号已落库就必须走取消路径，
             # 不能把本轮标成 completed 或产生记忆抽取任务。
-            locked_turn = db.query(TurnRecord.cancel_requested_at, TurnRecord.lease_expires_at).filter(
-                TurnRecord.id == turn.id,
-                TurnRecord.execution_id == execution_id,
-                TurnRecord.status == "running",
-            ).with_for_update().one_or_none()
+            locked_turn = _lock_finalize_rows(db, turn, execution_id)
             if locked_turn is None:
                 raise FencingViolationError("fencing violation")
             if locked_turn.cancel_requested_at is not None:
@@ -1403,8 +1414,7 @@ class TurnExecutionService:
         self, db: Session, turn: TurnRecord,
         ag_result: AgentGraphResult, assembled_ctx: AssembledContext | None,
     ) -> str:
-        """Atomic snapshot rotation by turn_sequence."""
-        db.query(Thread).with_for_update().filter(Thread.id == turn.thread_id).one()
+        """Rotate under the thread lock already held by _lock_finalize_rows."""
 
         current = db.query(ContextSnapshot).filter(
             ContextSnapshot.thread_id == turn.thread_id,
