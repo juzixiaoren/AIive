@@ -4,6 +4,7 @@ No execution, database transactions, or hidden model retry loop lives here.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -25,6 +26,26 @@ from aiive.tools.tool_validation import canonical_tool_schema, validate_tool_par
 
 
 FUNCTION_NAME_PATTERN = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def model_function_name(capability_id: str) -> str:
+    """Provider-compatible function name for capability IDs containing namespaces or versions."""
+    if FUNCTION_NAME_PATTERN.fullmatch(capability_id):
+        return capability_id
+    stem = re.sub(r"[^a-zA-Z0-9_-]", "_", capability_id)[:47]
+    suffix = hashlib.sha256(capability_id.encode("utf-8")).hexdigest()[:16]
+    return f"{stem}_{suffix}"
+
+
+def function_name_hint(names: list[str]) -> str:
+    """Keep complete callable names even when the feedback budget is exhausted."""
+    hint = ""
+    for name in names:
+        candidate = f"{hint}, {name}" if hint else name
+        if len(candidate) > 1000:
+            break
+        hint = candidate
+    return hint
 
 
 def build_chat_model(client: LLMClient, *, streaming: bool = False) -> ChatOpenAI | AIiveChatDeepSeek:
@@ -151,10 +172,12 @@ def validate_calls(message: AIMessage, registry: ToolRegistry | FunctionSpecs, *
             continue
         registration = registry.get(call["name"])
         if registration is None:
-            bound = [item.safety.capability_id for item in registry.registrations()]
-            errors[call_id] = output_error("unknown_function", path="name", expected=", ".join(bound)[:1000],
-                                           received=call["name"])
-            continue
+            bound = {model_function_name(item.safety.capability_id): item for item in registry.registrations()}
+            registration = bound.get(call["name"])
+            if registration is None:
+                errors[call_id] = output_error("unknown_function", path="name", expected=function_name_hint(list(bound)),
+                                               received=call["name"])
+                continue
         result = validate_tool_params(registration, call["args"])
         if not result.ok:
             errors[call_id] = result.error_payload(call["name"])

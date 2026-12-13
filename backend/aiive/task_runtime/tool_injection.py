@@ -4,13 +4,11 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import unicodedata
 from typing import Any
 
-from aiive.core.function_calling import FUNCTION_NAME_PATTERN
+from aiive.core.function_calling import model_function_name
 from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
@@ -28,13 +26,7 @@ RECENT_QUERY_RESULTS = 6
 STATE_KEY = "tool_discovery"
 
 
-def worker_tool_name(capability_id: str) -> str:
-    """Provider-compatible function name for capability IDs containing namespaces or versions."""
-    if FUNCTION_NAME_PATTERN.fullmatch(capability_id):
-        return capability_id
-    stem = re.sub(r"[^a-zA-Z0-9_-]", "_", capability_id)[:47]
-    suffix = hashlib.sha256(capability_id.encode("utf-8")).hexdigest()[:16]
-    return f"{stem}_{suffix}"
+worker_tool_name = model_function_name
 
 
 def normalize_query(query: str) -> str:

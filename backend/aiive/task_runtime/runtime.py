@@ -24,7 +24,7 @@ from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker, PreparedCapability
 from aiive.control.task_policy import ActionPolicyDecision
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.core.function_calling import correction_allowed, function_definition
+from aiive.core.function_calling import correction_allowed, function_definition, function_name_hint
 from aiive.core.llm_client import LLMClientError
 from aiive.core.message_time import as_utc
 from aiive.db.models import (
@@ -262,7 +262,10 @@ class PersistentTaskRuntime:
             recovery = {k: run.input_snapshot[k] for k in ("checkpoint_id", "after_event_sequence") if k in run.input_snapshot}
             run.input_snapshot = {**recovery, **decision.input_snapshot, "prompt_refs": decision.prompt_refs}
             self.db.commit()
-            outcome = self._apply_decision(task, run, decision, correction_failures, descriptors, names)
+            bound_names = [item["function"]["name"] for item in definitions]
+            # Keep namespaced aliases ahead of familiar controls in bounded retry hints.
+            bound_names.sort(key=lambda name: names.get(name, name) == name)
+            outcome = self._apply_decision(task, run, decision, correction_failures, descriptors, names, bound_names)
             if isinstance(outcome, int):
                 correction_failures = outcome
                 return {"next_node": "continue"}
@@ -513,7 +516,7 @@ class PersistentTaskRuntime:
     # ------------------------------------------------------------------ 处理一次模型响应
     def _apply_decision(
         self, task: AgentTask, run: AgentRun, decision: AgentDecision, correction_failures: int,
-        descriptors: dict[str, str], names: dict[str, str],
+        descriptors: dict[str, str], names: dict[str, str], bound_names: list[str],
     ) -> dict[str, Any] | int | None:
         """持久化 Assistant 消息、逐个校验调用、创建 Action、处理控制调用。
 
@@ -576,6 +579,8 @@ class PersistentTaskRuntime:
                 self._record_control_result(task, run, store, call, receipt, advanced=advanced)
                 continue
             if error := call_errors.get(call["id"]):
+                if any(issue.get("code") == "invalid_function_name" for issue in error.get("issues", [])):
+                    error = {**error, "available_functions": function_name_hint(bound_names)}
                 rejected.append(tool_error(call, error))
                 continue
             capability_id = names.get(name, name)
@@ -583,7 +588,8 @@ class PersistentTaskRuntime:
             if registration is None:
                 rejected.append(tool_error(call, {
                     "ok": False, "error_type": "unknown_tool", "error": f"{name} is not available",
-                    "instruction": "该工具不存在或不可用：先用 task_search_capabilities 查找可用能力。",
+                    "available_functions": function_name_hint(bound_names),
+                    "instruction": "用本轮绑定的 function_name 重试。未列出时用 task_search_capabilities 查找能力。",
                 }))
                 continue
             if execution.get(capability_id) is None:
