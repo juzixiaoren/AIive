@@ -213,18 +213,7 @@ class ReadAttachmentTool(BaseTool):
                 chunks = document_chunks(row.id, row.sha256, row.object_key, row.filename)
                 if not query and chunk_index >= len(chunks):
                     raise ValueError("invalid_chunk_index")
-                if run.task_id and not query:
-                    task = db.get(AgentTask, run.task_id)
-                    progress = (
-                        ((task.task_state or {}).get("attachment_processing") or {}).get(
-                            row.id, {}
-                        )
-                        if task
-                        else {}
-                    )
-                    expected = int(progress.get("next_chunk_index", 0))
-                    if chunk_index != expected:
-                        raise ValueError(f"attachment_resume_at_chunk:{expected}")
+                limit = max(1, min(max_chunks, 8))
                 if query:
                     terms = set(re.findall(r"[\w]+", query.casefold()))
                     terms.update(
@@ -247,9 +236,12 @@ class ReadAttachmentTool(BaseTool):
                         ((score, c) for score, c in scores if score > 0),
                         key=lambda item: (-item[0], item[1].chunk_index),
                     )
-                    selected = [c for _, c in ranked[: max(1, min(max_chunks, 2))]]
+                    available = len(ranked)
+                    selected = [c for _, c in ranked[chunk_index : chunk_index + limit]]
                 else:
-                    selected = chunks[chunk_index : chunk_index + 1]
+                    available = len(chunks)
+                    selected = chunks[chunk_index : chunk_index + limit]
+                end = chunk_index + len(selected)
                 result.update(
                     chunks=[
                         {k: v for k, v in asdict(c).items() if k != "parts"}
@@ -257,21 +249,28 @@ class ReadAttachmentTool(BaseTool):
                     ],
                     matched=bool(selected),
                     total_chunks=len(chunks),
-                    next_chunk_index=chunk_index + 1
-                    if not query and chunk_index + 1 < len(chunks)
-                    else None,
+                    next_chunk_index=end if end < available else None,
                 )
-                if run.task_id and not query:
+                if run.task_id and selected:
                     task = (
                         db.query(AgentTask)
                         .filter_by(id=run.task_id)
                         .with_for_update()
+                        .populate_existing()
                         .one()
                     )
                     state = dict(task.task_state or {})
                     receipts = dict(state.get("attachment_read_receipts") or {})
+                    previous = receipts.get(row.id, {})
+                    ranges = previous.get("ranges", []) if previous.get("sha256") == row.sha256 else []
+                    merged: list[list[int]] = []
+                    for start, stop in sorted([*ranges, *[[c.chunk_index, c.chunk_index + 1] for c in selected]]):
+                        if merged and start <= merged[-1][1]:
+                            merged[-1][1] = max(merged[-1][1], stop)
+                        else:
+                            merged.append([start, stop])
                     receipts[row.id] = {
-                        "chunk_index": chunk_index,
+                        "sha256": row.sha256, "ranges": merged,
                         "total_chunks": len(chunks),
                     }
                     task.task_state = {**state, "attachment_read_receipts": receipts}
@@ -289,7 +288,7 @@ class ReadAttachmentTool(BaseTool):
             ):
                 raise ValueError("attachment_source_changed")
             if run.task_id:
-                task = db.query(AgentTask).filter_by(id=run.task_id).with_for_update().one()
+                task = db.query(AgentTask).filter_by(id=run.task_id).with_for_update().populate_existing().one()
                 state = dict(task.task_state or {})
                 completed_images = dict(state.get("attachment_image_receipts") or {})
                 completed_images[row.id] = {"sha256": row.sha256, "model": model}
@@ -300,58 +299,7 @@ class ReadAttachmentTool(BaseTool):
         return result
 
 
-
-class RecordAttachmentProgressTool(BaseTool):
-    @override
-    def _run(self,
-        attachment_id: str,
-        next_chunk_index: int,
-        total_chunks: int,
-        rolling_summary: str,
-        ctx: RunContext | None = None,
-    ) -> dict[str, Any]:
-        with _session(ctx) as (db, run):
-            if not run.task_id:
-                raise ValueError("attachment_progress_requires_worker")
-            row = _authorized_attachment(db, run, attachment_id)
-            if not row.event_id:
-                raise ValueError("attachment_not_bound")
-            _sources(db, run, [row.event_id])
-            from aiive.task_runtime.repository import TaskRepository
-
-            task = db.query(AgentTask).filter_by(id=run.task_id).with_for_update().one()
-            state = dict(task.task_state or {})
-            progress = dict(state.get("attachment_processing") or {})
-            previous = progress.get(attachment_id, {})
-            old = int(previous.get("next_chunk_index", 0))
-            if next_chunk_index <= old and previous:
-                return previous
-            receipt = (state.get("attachment_read_receipts") or {}).get(attachment_id, {})
-            if (
-                next_chunk_index != old + 1
-                or total_chunks != receipt.get("total_chunks")
-                or receipt.get("chunk_index") != old
-                or next_chunk_index > total_chunks
-                or len(rolling_summary) > 12000
-            ):
-                raise ValueError("invalid_attachment_progress")
-            value = {
-                "attachment_id": attachment_id,
-                "next_chunk_index": next_chunk_index,
-                "total_chunks": total_chunks,
-                "rolling_summary": rolling_summary,
-                "processed_chunk_count": next_chunk_index,
-            }
-            progress[attachment_id] = value
-            state["attachment_processing"] = progress
-            task.task_state = state
-            db.flush()
-            TaskRepository(db).checkpoint(task.id, reason="attachment_chunk_processed")
-            return value
-
-
-
-def register_attachment_tools(registry: ToolRegistry, *, worker: bool = False) -> None:
+def register_attachment_tools(registry: ToolRegistry) -> None:
     definitions: list[tuple[str, type[BaseTool], str, dict[str, Any]]] = [
         (
             "list_thread_attachments",
@@ -366,29 +314,15 @@ def register_attachment_tools(registry: ToolRegistry, *, worker: bool = False) -
         (
             "read_attachment",
             ReadAttachmentTool,
-            "按需读取当前对话附件；query 检索最多2块，chunk_index 顺序每次1块。图片返回视觉分析文字。",
+            "按需读取当前对话附件；chunk_index 为从 0 开始的块号（有 query 时为匹配排名），max_chunks 每次 1–8 块，可跳读和回读。图片返回视觉分析文字。",
             {
                 "attachment_id": {"type": "str", "required": True},
                 "query": {"type": "str"},
                 "chunk_index": {"type": "int", "minimum": 0},
-                "max_chunks": {"type": "int", "minimum": 1, "maximum": 2},
+                "max_chunks": {"type": "int", "minimum": 1, "maximum": 8},
             },
         ),
     ]
-    if worker:
-        definitions.append(
-            (
-                "record_attachment_progress",
-                RecordAttachmentProgressTool,
-                "处理完一块后持久记录累计摘要与下次读取位置；禁止跳块。",
-                {
-                    "attachment_id": {"type": "str", "required": True},
-                    "next_chunk_index": {"type": "int", "required": True},
-                    "total_chunks": {"type": "int", "required": True},
-                    "rolling_summary": {"type": "str", "required": True},
-                },
-            )
-        )
     for name, tool_type, description, parameters in definitions:
         registry.register(
             tool_type(ToolDefinition(

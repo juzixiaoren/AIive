@@ -1,28 +1,17 @@
-"""Control receipts and replay guards for failures tied to observable policy inputs."""
+"""Normalize control errors for the Worker conversation."""
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
 
-from aiive.control.scope import TaskScope
-from aiive.db.models import AgentAction, AgentTask
-from aiive.task_runtime.repository import sha256_json
-from aiive.task_runtime.schemas import ControlDecision
 
-_MAX_RECEIPTS = 32
 _SCOPE_DENIALS = {
     "watch_scope_denied": "watch_scope_denied",
 }
 _ARGUMENT_ERRORS = {
     "watch_path_requires_absolute_backend_path", "node_watch_requires_node_id",
-}
-_FIXED_VERIFICATION_ISSUES = {
-    "unknown_criterion", "duplicate_verification_claim", "agent_judgment_rationale_required",
-    "acceptance_contract_missing", "required_criterion_missing",
 }
 
 
@@ -71,123 +60,3 @@ def exception_receipt(error: Exception) -> dict[str, Any]:
                              retryable=True, retry_after=30, state_changed=None)
     return control_error("control_failed", reason, "请检查当前状态和错误原因，再选择是否修正参数或改用其他路径。",
                          state_changed=None)
-
-
-def _local_path(value: str) -> tuple[bool, str]:
-    path = Path(value).expanduser()
-    return path.is_absolute(), str(path.resolve())
-
-
-def control_replay_inputs(db: Session, task: AgentTask, proposal: ControlDecision) -> tuple[str, str] | None:
-    """Fingerprint only controls whose deterministic rejections we can safely re-evaluate."""
-    brief = task.task_brief or {}
-    scope = TaskScope.from_brief(brief)
-    node = task.target_node_id
-    try:
-        if proposal.decision == "watch" and proposal.watch.get("watch_type") == "file":
-            arguments = proposal.watch
-            environment: list[Any] = [node, scope.as_envelope(),
-                                      _local_path(str(proposal.watch["config"]["path"]))]
-        elif proposal.decision == "describe_capability":
-            from aiive.control.capability_broker import CapabilityBroker
-
-            capability = proposal.capability_id.strip()
-            registration = CapabilityBroker(db).available_registry(task).get(capability)
-            if registration is None:
-                return None
-            arguments = capability
-            environment = [scope.as_envelope(), node, registration.safety.descriptor_hash]
-        elif proposal.decision == "finish":
-            arguments = [proposal.report_status, [claim.model_dump(mode="json") for claim in proposal.verification_claims]]
-            environment = [scope.as_envelope(), brief.get("verification_contract"), brief.get("acceptance_criteria")]
-        else:
-            return None
-    except (OSError, ValueError, RuntimeError):
-        return None
-    return sha256_json([proposal.decision, arguments]), sha256_json(environment)
-
-
-def previous_control_rejection(task: AgentTask, inputs: tuple[str, str] | None) -> dict[str, Any] | None:
-    if inputs is None:
-        return None
-    operation, environment = inputs
-    records = (task.task_state or {}).get("control_failure_receipts", [])
-    record = next((row for row in records if row["operation"] == operation), None)
-    if not record or record["fingerprint"] != sha256_json([environment, record["receipt"]["error_type"]]):
-        return None
-    receipt = record["receipt"]
-    return {**receipt, "repeated": True, "instruction": receipt["instruction"] +
-            "相同条件下的拒绝已记录，本次未再次执行。请改用独立路径，或结束当前执行。"}
-
-
-def remember_control_rejection(
-    task: AgentTask, inputs: tuple[str, str] | None, receipt: dict[str, Any],
-) -> bool:
-    replayable = _SCOPE_DENIALS.keys() | _ARGUMENT_ERRORS | {"capability_not_in_task_scope"}
-    issues = receipt.get("issues", []) if receipt["error_type"] == "verification_rejected" else []
-    # Evidence and delivery checks can change independently of the finish call.
-    fixed_verification = bool(issues) and all(issue.partition(":")[0] in _FIXED_VERIFICATION_ISSUES for issue in issues)
-    if inputs is None or not (receipt["error"] in replayable or fixed_verification):
-        return False
-    operation, environment = inputs
-    state = dict(task.task_state or {})
-    records = [row for row in state.get("control_failure_receipts", []) if row["operation"] != operation]
-    records.append({"operation": operation, "fingerprint": sha256_json([environment, receipt["error_type"]]),
-                    "receipt": receipt})
-    task.task_state = {**state, "control_failure_receipts": records[-_MAX_RECEIPTS:]}
-    return True
-
-
-def observe_control_result(task: AgentTask, name: str, receipt: dict[str, Any]) -> bool:
-    """Identify changed resources and novel observations for a mixed batch's replay decision."""
-    if not receipt["ok"]:
-        return False
-    if receipt.get("state_changed"):
-        return True
-    observations = {
-        "task_search_capabilities": "matched_tools" if receipt.get("any_in_scope") else "",
-        "task_describe_capability": "descriptor_hash",
-        "task_search_skills": "results",
-        "task_load_skill": "skill",
-        "task_read_handoff_message": "content",
-        "task_find_sources": "items",
-        "task_list_subagents": "subagents",
-        "task_read_history": "content" if "sequence" in receipt else "events",
-        "task_read_input": "content",
-    }
-    if name == "task_get_subagent":
-        value = {key: value for key, value in receipt.items() if key != "instruction"}
-    else:
-        value = receipt.get(observations.get(name, ""))
-    if not value:
-        return False
-    signature = sha256_json([name, value])
-    state = dict(task.task_state or {})
-    seen = state.get("control_observations", [])
-    if signature in seen:
-        return False
-    task.task_state = {**state, "control_observations": [*seen, signature][-_MAX_RECEIPTS:]}
-    return True
-
-
-def action_observation(db: Session, action: AgentAction) -> dict[str, Any] | None:
-    """Read the completed observation without per-execution transport metadata."""
-    import json
-
-    from aiive.task_runtime.evidence import EvidenceStore
-    from aiive.task_runtime.read_repository import TaskReadRepository
-
-    reference = next((ref for ref in reversed(action.evidence_refs or []) if ref.get("kind") == "tool_result"), None)
-    if reference is None:
-        return None
-    evidence = TaskReadRepository(db).get_evidence(action.task_id, reference["evidence_id"])
-    if evidence is None:
-        return None
-    try:
-        data, more = EvidenceStore.read(db, evidence, 0, 1_048_576)
-        receipt = json.loads(data) if not more else None
-    except (OSError, ValueError, RuntimeError):
-        return None
-    if not isinstance(receipt, dict):
-        return None
-    return {key: value for key, value in receipt.items() if key != "execution_id"}

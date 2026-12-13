@@ -71,10 +71,12 @@ def files(db_session, tmp_path, monkeypatch):
     return rows, RunContext(thread_id=thread.id, trace_id="attachment-test")
 
 
-def task_for(db, ctx, ids=None, skill="document_processing", goal="全文处理"):
+def task_for(db, ctx, ids=None, skill="document_processing", goal="全文处理", full=False):
     initial = {"skill_id": skill}
     if ids is not None:
         initial["attachment_ids"] = ids
+        if full:
+            initial["full_read_attachment_ids"] = ids
     task = TaskRepository(db).create_task(
         thread_id=ctx.thread_id,
         goal=goal,
@@ -95,12 +97,8 @@ def test_explicit_allowlist_list_read_progress_and_main(files, db_session):
     ] == [a.id]
     with pytest.raises(ValueError, match="attachment_not_authorized"):
         invoke_test_tool(tools.ReadAttachmentTool, b.id, ctx=worker)
-    with pytest.raises(ValueError, match="attachment_not_authorized"):
-        invoke_test_tool(tools.RecordAttachmentProgressTool, b.id, 1, 1, "not allowed", ctx=worker)
     page = invoke_test_tool(tools.ReadAttachmentTool, a.id, ctx=worker)
-    invoke_test_tool(tools.RecordAttachmentProgressTool,
-        a.id, 1, page["total_chunks"], "First payment lines 3", ctx=worker
-    )
+    assert page["chunks"] and task.task_state["attachment_read_receipts"][a.id]["ranges"] == [[0, 1]]
     assert {
         r["attachment_id"]
         for r in invoke_test_tool(tools.ListThreadAttachmentsTool, ctx=main)["attachments"]
@@ -124,8 +122,6 @@ def test_missing_grant_cannot_be_supplied_by_skill(files, db_session, skill):
     error = "attachment_not_authorized"
     with pytest.raises(ValueError, match=error):
         invoke_test_tool(tools.ReadAttachmentTool, a.id, ctx=worker)
-    with pytest.raises(ValueError, match=error):
-        invoke_test_tool(tools.RecordAttachmentProgressTool, a.id, 1, 1, "x", ctx=worker)
 
 
 def test_multiple_grants_and_forget_before_cache_access(files, db_session, monkeypatch):
@@ -133,9 +129,7 @@ def test_multiple_grants_and_forget_before_cache_access(files, db_session, monke
     task, worker = task_for(db_session, main, [a.id, b.id])
     for row in [a, b]:
         page = invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=worker)
-        invoke_test_tool(tools.RecordAttachmentProgressTool,
-            row.id, 1, page["total_chunks"], row.filename, ctx=worker
-        )
+        assert page["chunks"]
     event_id, turn_id, aid, bid = a.event_id, a.turn_record_id, a.id, b.id
     # Sources are recorded at creation, even if no tool ever read this second task.
     unstarted, other = task_for(db_session, main, [aid])
@@ -335,19 +329,12 @@ def test_structured_required_ids_drive_full_completion(files, db_session, finish
 
     (a, b), main = files
     task, worker = task_for(
-        db_session, main, [a.id, b.id], goal="完整分析所有已授权文档"
+        db_session, main, [a.id, b.id], goal="完整分析所有已授权文档", full=True
     )
     for row in [a, b] if finish_all else [a]:
         total = invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=worker)["total_chunks"]
         for i in range(total):
             invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=i, ctx=worker)
-            invoke_test_tool(tools.RecordAttachmentProgressTool,
-                row.id,
-                i + 1,
-                total,
-                f"processed {row.filename} through {i}",
-                ctx=worker,
-            )
     result = PersistentTaskRuntime(
         db_session,
         agent_executor=ScriptedWorkerAgent(worker_call('finish', {'report_status': "succeeded", 'summary': "完整分析"}), worker_call('finish', {'report_status': "partial", 'summary': "还有附件待处理。"})),
@@ -395,7 +382,7 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert origin["user_message"] == "Use B and save a one-line result."
     assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
     assert task.task_state["required_attachment_ids"] == []
-    attachment_tools = {"list_thread_attachments", "read_attachment", "record_attachment_progress"}
+    attachment_tools = {"list_thread_attachments", "read_attachment"}
     agent = ScriptedWorkerAgent(
         worker_call("load_skill", {"skill_id": "document_processing"}),
         worker_call("find_sources", {"query": "heading"}),

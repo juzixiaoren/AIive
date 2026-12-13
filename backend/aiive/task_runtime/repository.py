@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import event as sa_event, func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from aiive.core.message_time import as_utc
 from aiive.db.models import (
@@ -325,7 +325,8 @@ class TaskRepository:
             task.last_error = error[:8000]
         if report is not None:
             from aiive.task_runtime.read_repository import inherit_sources
-            parents = [("task_evidence", row.id) for row in self.db.query(TaskEvidence).filter_by(task_id=task.id).all()]
+            parents = [("task_evidence", row.id) for row in self.db.query(TaskEvidence.id).filter_by(task_id=task.id)]
+            parents.extend(("task_artifact", identity) for identity in report.get("artifact_refs") or [])
             inherit_sources(self.db, "agent_task", task.id, parents)
             task.report = report
         if status in TERMINAL_TASK_STATES:
@@ -462,7 +463,9 @@ class TaskRepository:
         # The task row lock serializes checkpoint writers. Receipts written after
         # this query stay unassigned until the next boundary (including legacy rows).
         from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
-        receipts = self.db.query(TaskEvidence).filter_by(task_id=task_id, checkpoint_version=None).all()
+        receipts = self.db.query(TaskEvidence).options(load_only(
+            TaskEvidence.id, TaskEvidence.task_id, TaskEvidence.checkpoint_version,
+        )).filter_by(task_id=task_id, checkpoint_version=None).all()
         visible = TaskReadRepository(self.db).filter_children("task_evidence", receipts)
         inherit_sources(self.db, "agent_task", task_id, [("task_evidence", e.id) for e in visible])
         for receipt in receipts:
@@ -593,7 +596,7 @@ class TaskRepository:
         run.status = status
         from aiive.task_runtime.read_repository import inherit_sources
         parents = [("agent_task", run.task_id), ("goal_plan", run.task_id)] + [("task_evidence", row.id)
-                    for row in self.db.query(TaskEvidence).filter_by(task_id=run.task_id).all()]
+                    for row in self.db.query(TaskEvidence.id).filter_by(task_id=run.task_id)]
         inherit_sources(self.db, "agent_run", run.id, parents)
         run.output_summary = summary
         run.error_message = error[:8000] if error else None
@@ -695,12 +698,6 @@ class TaskRepository:
             action.completed_at = utcnow()
         if error:
             action.error_message = error[:8000]
-        if status == ActionStatus.SUCCEEDED.value:
-            from aiive.task_runtime.action_failures import clear_failure_on_success
-
-            task = self.db.get(AgentTask, action.task_id)
-            if task is not None:
-                clear_failure_on_success(task, action)
         self.db.flush()
         self.append_event(
             action.task_id,

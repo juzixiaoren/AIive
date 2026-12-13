@@ -47,7 +47,7 @@ def test_invalid_watch_is_rejected_or_retired_without_stalling(db_session):
 def test_domain_event_arriving_after_user_input_still_reaches_worker(db_session):
     from aiive.db.models import AgentTaskEvent
     from aiive.task_runtime.goal_events import GoalEvent, KNOWLEDGE_MAINTENANCE_COMPLETED
-    from tests.support import isolate_object_store, ScriptedWorkerAgent, worker_call
+    from tests.support import ScriptedWorkerAgent, worker_call
 
     task = _task(db_session)
     proposal = worker_call('watch', {'watch': {"watch_type": "event",
@@ -190,38 +190,36 @@ def test_pending_report_resumes_without_running_actions(db_session, monkeypatch)
 
     agent = TaskAgentExecutor(db_session)
     monkeypatch.setattr(agent, "decide", Mock(side_effect=AssertionError("execution must stay stopped")))
-    reporter = Mock(side_effect=[KeyboardInterrupt(), ("已有证据及后续待办", {}, False)])
-    monkeypatch.setattr(agent, "generate_report", reporter)
     task = _task(db_session)
     task.task_state = {**task.task_state, "pending_report": {"status": "succeeded", "summary": "already verified"}}
-    with pytest.raises(KeyboardInterrupt):
-        PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert task.task_state["pending_report"]["status"] == "succeeded"
-
-    from aiive.task_runtime.repository import recover_stale_tasks
-
-    assert recover_stale_tasks(db_session, now=utcnow() + timedelta(minutes=4)) == 1
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["report"]["status"] == "succeeded"
     assert "pending_report" not in task.task_state
     assert task.usage["runs"] == 0
-    assert reporter.call_count == 2
+    assert task.report["summary"] == "already verified"
 
 
-def test_finish_recovers_when_process_stops_before_the_report_starts(db_session, monkeypatch):
+def test_uncommitted_finish_rolls_back_and_recovers(db_session, monkeypatch):
     from unittest.mock import Mock
 
     from aiive.task_runtime.repository import recover_stale_tasks
 
     task = _task(db_session)
     worker = PersistentTaskRuntime(db_session, agent_executor=ScriptedWorkerAgent(worker_call('finish', {'summary': "done"})))
+    apply = worker._apply_decision
+
+    def apply_in_savepoint(*args, **kwargs):
+        db_session.begin_nested()
+        return apply(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_apply_decision", apply_in_savepoint)
     monkeypatch.setattr(worker, "_finish_report", Mock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         worker.run(task.id)
-    db_session.rollback()
-    assert task.task_state["pending_report"]["summary"] == "done"
+    # Roll back the interrupted decision within the fixture's outer transaction.
+    db_session.get_nested_transaction().rollback()
+    assert "pending_report" not in task.task_state and not task.report
     assert recover_stale_tasks(db_session, now=utcnow() + timedelta(minutes=4)) == 1
-    restarted_agent = ScriptedWorkerAgent()
-    monkeypatch.setattr(restarted_agent, "decide", Mock(side_effect=AssertionError("finish must not be requested again")))
+    restarted_agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "recovered"}))
     assert PersistentTaskRuntime(db_session, agent_executor=restarted_agent).run(task.id)["status"] == "succeeded"
 
 
@@ -241,8 +239,7 @@ def test_document_pages_are_bound_to_source_version(tmp_path, monkeypatch):
         read(str(filename), offset=page["next_offset"], version=page["version"])
 
 
-@pytest.mark.parametrize("truncated", [False, True])
-def test_report_uses_model_output_and_finish_summary(db_session, monkeypatch, truncated):
+def test_report_is_worker_delivery_without_second_model_call(db_session, monkeypatch):
     from unittest.mock import Mock
 
     from langchain_core.messages import AIMessage
@@ -251,6 +248,10 @@ def test_report_uses_model_output_and_finish_summary(db_session, monkeypatch, tr
     from aiive.task_runtime.agent_executor import TaskAgentExecutor
 
     task = _task(db_session)
+    from aiive.config import settings
+    from aiive.runtime.context_budget import ContextBudget
+
+    monkeypatch.setattr(settings, "aiive_worker_max_output_tokens", 16384)
     reply_usage = {"input_tokens": 70, "output_tokens": 30, "total_tokens": 100}
     model = Mock()
     model.bind_tools.return_value.invoke.return_value = AIMessage(
@@ -258,46 +259,18 @@ def test_report_uses_model_output_and_finish_summary(db_session, monkeypatch, tr
                                  "args": {"summary": "Fallback from decision"}}],
         usage_metadata=reply_usage,
     )
-    model.invoke.return_value = AIMessage(content="Final model report", usage_metadata=reply_usage,
-                                          response_metadata={"finish_reason": "length"} if truncated else {})
     executor = TaskAgentExecutor(db_session, chat_model=model)
     monkeypatch.setattr(executor.counter, "count_messages", lambda *_: TokenCount(100, 50))
     result = PersistentTaskRuntime(db_session, agent_executor=executor).run(task.id)
     assert result["status"] == "succeeded"
-    assert task.usage["model_calls"] >= 2
+    assert task.usage["model_calls"] == 1
     assert task.usage["prompt_tokens"] >= 70 and task.usage["completion_tokens"] >= 30
     assert "cost_usd" not in task.usage
-    assert result["report"]["summary"] == (
-        "Final model report\n\nFallback from decision" if truncated else "Final model report"
-    )
-
-
-@pytest.mark.parametrize("error_name", ["ConnectError", "ReadTimeout", None])
-def test_report_request_accounting_with_transport_errors(db_session, monkeypatch, error_name):
-    from unittest.mock import Mock
-
-    import httpx
-    from langchain_core.messages import AIMessage
-
-    from aiive.runtime.token_models import TokenCount
-    from aiive.task_runtime.agent_executor import TaskAgentExecutor
-
-    task = _task(db_session)
-    model = Mock()
-    model.invoke.return_value = AIMessage(content="Actual text")
-    if error_name:
-        model.invoke.side_effect = getattr(httpx, error_name)("transport error")
-    agent = TaskAgentExecutor(db_session, chat_model=model)
-    monkeypatch.setattr(agent.counter, "count_messages",
-                        lambda _model, messages, _: TokenCount(12 if messages[0]["role"] == "assistant" else 100, 50))
-    report, usage, incomplete = agent.generate_report(task, {"status": "succeeded"}, renew=lambda: True)
-    assert incomplete == bool(error_name)
-    if error_name:
-        assert "cost_usd" not in task.usage
-    else:
-        assert report == "Actual text" and usage["estimated_token_calls"] == 1
-        assert task.usage["prompt_tokens"] == 100 and task.usage["completion_tokens"] == 12
-        assert "cost_usd" not in task.usage
+    assert result["report"]["summary"] == "Fallback from decision"
+    model.invoke.assert_not_called()
+    assert model.bind_tools.call_args.kwargs["max_tokens"] == 16384
+    assert ContextBudget.worker().hard_input_limit == settings.aiive_llm_context_window - 16384
+    assert ContextBudget.default().reserved_output_tokens == settings.aiive_llm_max_output_tokens
 
 
 def test_provider_quota_pause_does_not_schedule_utc_budget_reset(db_session, monkeypatch):

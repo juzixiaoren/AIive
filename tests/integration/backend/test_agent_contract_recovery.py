@@ -112,9 +112,6 @@ class Model:
 
     def invoke(self, messages, **kwargs):
         self.messages.append(messages)
-        if kwargs.get("config", {}).get("run_name") == "task_report":
-            return AIMessage(content="执行结果与待完成事项。",
-                             usage_metadata={"input_tokens": 18, "output_tokens": 7, "total_tokens": 25})
         output = next(self.outputs)
         if isinstance(output, Exception):
             raise output
@@ -132,8 +129,6 @@ class Model:
         else:
             name = {"finish": "task_finish", "ask_user": "task_ask_user", "watch": "task_watch",
                     "search_capabilities": "task_search_capabilities", "describe_capability": "task_describe_capability"}.get(kind, "task_unknown")
-            if kind == "finish":
-                decision.setdefault("summary", "")
         return AIMessage(content="", tool_calls=[{"id": "decision_call", "name": name, "args": decision}],
                          response_metadata={"model_name": "offline"},
                          usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
@@ -156,7 +151,7 @@ def test_structural_exhaustion_real_handler(durable_db, monkeypatch):
     assert task.status == "partial"
     assert run.status == "completed" and run.lease_expires_at is None
     assert task.report["stop_reason"] == "agent_validation_exhausted"
-    assert task.usage["model_calls"] == len(model.messages) >= 4
+    assert task.usage["model_calls"] == len(model.messages) == 3
     assert task.usage["prompt_tokens"] > 0 and run.token_usage["total_tokens"] > 0
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 0
     assert any("工具" in str(message.content) for message in model.messages[1])
@@ -172,7 +167,7 @@ def test_structure_then_arguments_corrected_before_action(durable_db, monkeypatc
     durable_db.expire_all()
     task = durable_db.get(AgentTask, task_id)
     assert task.status == "succeeded"
-    assert task.report["summary"] == "执行结果与待完成事项。"
+    assert task.report["summary"] == "done"
     actions = durable_db.query(AgentAction).filter_by(task_id=task_id).all()
     assert len(actions) == 1 and actions[0].status == "succeeded"
     assert any("max_steps" in str(message.content) for messages in model.messages for message in messages)
@@ -190,7 +185,7 @@ def test_infrastructure_recovery_real_handler(durable_db, monkeypatch, error):
     run = durable_db.get(AgentRun, task.current_run_id)
     assert run.status == "failed" and run.lease_expires_at is None
     assert durable_db.query(AgentTaskEvent).filter_by(task_id=task_id, event_type="run_failed").count() == 1
-    wire_model(monkeypatch, ['{"decision":"finish"}'])
+    wire_model(monkeypatch, ['{"decision":"finish","summary":"recovered"}'])
     assert handle_agent_task_run(claimed).outcome == HandlerOutcome.COMPLETED
     durable_db.expire_all()
     assert durable_db.get(AgentTask, task_id).status == "succeeded"
@@ -240,7 +235,7 @@ def test_exhaustion_after_progress_is_partial(durable_db, monkeypatch):
     assert task.status == "partial"
     assert durable_db.get(AgentRun, task.current_run_id).status == "completed"
     assert task.report["stop_reason"] == "agent_validation_exhausted"
-    assert task.usage["model_calls"] == 5
+    assert task.usage["model_calls"] == 4
 
 
 def test_unknown_effect_recovery_does_not_replay(durable_db, monkeypatch):
@@ -270,7 +265,7 @@ def test_correction_cannot_expand_scope(durable_db, monkeypatch):
     model = wire_model(monkeypatch, [
         '{"decision":"action","capability_id":"list_reminders","arguments":{"bad":1}}',
         '{"decision":"action","capability_id":"list_reminders"}',
-        '{"decision":"finish","report_status":"failed"}',
+        '{"decision":"finish","report_status":"failed","summary":"out of scope"}',
     ])
     assert handle_agent_task_run(claimed).outcome == HandlerOutcome.COMPLETED
     durable_db.expire_all()
@@ -341,8 +336,8 @@ def test_infrastructure_retry_does_not_reset_corrections(durable_db, monkeypatch
     durable_db.expire_all()
     task = durable_db.get(AgentTask, task_id)
     assert task.status == "partial" and task.report["stop_reason"] == "agent_validation_exhausted"
-    assert task.usage["model_calls"] >= 4
-    assert len(model.messages) >= 3
+    assert task.usage["model_calls"] == 4
+    assert len(model.messages) == 2
 
 
 @pytest.mark.parametrize("kind", ["text", "empty", "multi", "malformed", "unknown"])
@@ -365,7 +360,7 @@ def test_native_fc_protocol_errors_exhaust_without_actions(durable_db, monkeypat
     assert task.usage["prompt_tokens"] > 0
     assert durable_db.get(AgentRun, task.current_run_id).token_usage["total_tokens"] > 0
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 0
-    assert task.report["summary"].startswith("执行结果与待完成事项。")
+    assert task.report["summary"]
     assert "agent_validation_exhausted" in task.report["unresolved"]
     assert any(key in str(message.content) for message in model.messages[1]
                for key in ("工具", "unknown_tool", "control_must_be_alone"))

@@ -53,6 +53,12 @@ def _trajectory(db: Session, row: ExperienceEpisode) -> dict[str, Any]:
         goal = task.goal
         outcome = str((task.report or {}).get("summary") or "")[:240]
         actions = db.query(AgentAction).filter_by(task_id=task.id)
+        from aiive.experience.capture import add_signal
+
+        for action in actions.filter_by(capability_id="report_harness_issue", status="succeeded"):
+            if action.id in row.refs.get("action_ids", []):
+                add_signal(db, row, "harness_issue", action.id, {"source_type": "agent_action"},
+                           created_at=action.completed_at)
         newest = actions.order_by(AgentAction.sequence.desc()).limit(5).all()
         failed = actions.filter(AgentAction.status.in_(("failed", "unknown"))).order_by(
             AgentAction.sequence.desc()).limit(2).all()

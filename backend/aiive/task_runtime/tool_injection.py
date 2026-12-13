@@ -17,7 +17,7 @@ WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
     "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file",
     "apply_patch", "safe_delete", "read_text_file",
     "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
-    "read_experience_episode",
+    "read_experience_episode", "report_harness_issue",
 )
 FULL_INJECTION_MAX_CHARS = 36_000
 MAX_LOADED_DEFINITIONS = 16

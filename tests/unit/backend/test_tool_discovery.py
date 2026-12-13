@@ -53,7 +53,7 @@ def test_selfdev_is_discoverable_without_embeddings():
     if "apply_patch_to_inactive_slot" in found:
         assert found.index(base) < found.index("apply_patch_to_inactive_slot")
     assert ids(service.search(registry, "edit AIive code"))[0] != "apply_patch_to_inactive_slot"
-    assert ids(service.search(registry, "自主修复"))[0] == "run_selfdev_repair"
+    assert ids(service.search(registry, "定向测试"))[0] == "run_selfdev_tests"
 
 
 def search_until(service, registry, query, status="ready", **kwargs):

@@ -1,4 +1,4 @@
-"""Read evidence and artifacts belonging to this Worker task."""
+"""Save file artifacts and read visible Worker evidence and artifacts."""
 from __future__ import annotations
 
 import codecs
@@ -106,6 +106,41 @@ class ReadTaskEvidenceTool(DatabaseTool):
         if evidence and ctx and ctx.action_id:
             inherit_sources(db, "agent_action", ctx.action_id, [("task_evidence", evidence.id)])
         return read_text_task_file(evidence, EvidenceStore.read, db, offset, max_bytes)
+
+
+class SaveTaskArtifactTool(DatabaseTool):
+    """Freeze an existing server file, independent of later edits or removal."""
+
+    @override
+    def _run(self, db: Session, ctx: RunContext | None, path: str):
+        import mimetypes
+
+        from aiive.db.models import AgentAction, TaskArtifact
+        from aiive.forget.concurrency import acquire_forget_shared_lock
+        from aiive.storage.object_store import import_content_addressed
+        from aiive.tools.workspace_files import resolve_path
+
+        acquire_forget_shared_lock(db)
+        reader = TaskReadRepository(db)
+        task = _task(reader, ctx)
+        action = db.get(AgentAction, ctx.action_id) if ctx and ctx.action_id else None
+        if (action is None or action.task_id != task.id or action.capability_id != "save_task_artifact"
+                or not reader.visible_child("agent_action", action)):
+            raise ValueError("artifact_action_unavailable")
+        source = resolve_path(path)
+        if not source.is_file():
+            raise ValueError("artifact_requires_regular_file")
+        ref, digest, size = import_content_addressed("task-artifacts", source)
+        mime = "text/markdown" if source.suffix.lower() == ".md" else mimetypes.guess_type(source.name)[0]
+        artifact = TaskArtifact(
+            task_id=task.id, action_id=action.id, name=source.name[:255], artifact_type="file",
+            object_bucket=ref.bucket, object_key=ref.key, content_hash=digest, content_size=size,
+            mime_type=(mime or "application/octet-stream")[:255],
+        )
+        db.add(artifact)
+        db.flush()
+        inherit_sources(db, "task_artifact", artifact.id, [("agent_task", task.id), ("agent_action", action.id)])
+        return {"artifact_id": artifact.id, "name": artifact.name, "size": size, "sha256": digest}
 
 
 class ReadTaskArtifactTool(DatabaseTool):

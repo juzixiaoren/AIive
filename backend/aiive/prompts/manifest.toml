@@ -6,7 +6,7 @@ variables = []
 
 [prompts."agent.task_terminal_review"]
 file = "agent/task_terminal_review.md"
-version = "1.3.0"
+version = "1.4.0"
 role = "system"
 variables = []
 
@@ -66,18 +66,12 @@ variables = ["error_text"]
 
 [prompts."task_runtime.worker_system"]
 file = "task_runtime/worker_system.md"
-version = "4.5.0"
+version = "5.0.0"
 role = "system"
 variables = []
 
 [prompts."task_runtime.task_context"]
 file = "task_runtime/task_context.md"
 version = "3.1.0"
-role = "user"
-variables = ["task_context"]
-
-[prompts."task_runtime.task_report"]
-file = "task_runtime/task_report.md"
-version = "2.0.0"
 role = "user"
 variables = ["task_context"]

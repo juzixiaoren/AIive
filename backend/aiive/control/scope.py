@@ -17,7 +17,7 @@ PATH_ARGUMENTS = frozenset({"path", "source", "destination", "cwd", "file_path",
 URL_ARGUMENTS = frozenset({"url"})
 TASK_READ_CAPABILITIES = frozenset({
     "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
-    "read_experience_episode",
+    "read_experience_episode", "report_harness_issue",
 })
 # Worker 的本机文件与 Shell 基础能力始终可用，不受任务级 allowed_capabilities 限制。
 # IDs 对应 tools/builtin_tools.py 中实际注册的工具；不包含 MCP/Desktop/业务能力。
@@ -131,6 +131,6 @@ def action_resource_keys(
         })
     if any(marker in capability_id for marker in ("gui", "foreground", "screen", "keyboard", "mouse")):
         keys.add(prefix + "gui:foreground")
-    if capability_id.startswith("selfdev_") or "slot" in capability_id or capability_id == "run_selfdev_repair":
+    if capability_id.startswith("selfdev_") or "slot" in capability_id or capability_id == "run_selfdev_tests":
         keys.add("server:selfdev:lifecycle")
     return sorted(keys)

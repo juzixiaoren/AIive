@@ -124,11 +124,6 @@ class TaskApprovalService:
             approval.decided_at = now
             approval.completed_at = now
             self.repo.transition_action(action, ActionStatus.CANCELLED.value, error="user_denied")
-            from aiive.task_runtime.action_failures import record_failure
-
-            prepared = CapabilityBroker(self.db).prepare(task, action.capability_id, action.arguments)
-            record_failure(self.db, task, action, "approval_denied", "user_denied",
-                           prepared.workspace_arguments or action.arguments, None, None)
             self.repo.transition_task(task, TaskStatus.QUEUED.value)
             self.repo.enqueue_run(task, trigger="approval_denied")
             self.repo.append_event(task.id, "approval_denied",

@@ -42,6 +42,8 @@ def validate_task_attachments(
     db: Session, thread_id: str, initial: dict[str, Any]
 ) -> list[Attachment]:
     ids = explicit_ids(initial.get("attachment_ids", []))
+    if not set(explicit_ids(initial.get("full_read_attachment_ids", []))) <= set(ids):
+        raise ValueError("attachment_not_authorized")
     rows = [bound_user_attachment(db, aid, thread_id) for aid in ids]
     from aiive.forget.durable_sources import references_visible
 

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiive.db.models import AgentTask, OutboxJob, Thread
-from aiive.selfdev.repair_loop import persist_repair_run
+from aiive.selfdev.repair_records import persist_repair_run
 from aiive.task_runtime.goal_events import (
     DISPATCH_JOB_TYPE,
     KNOWLEDGE_MAINTENANCE_COMPLETED,

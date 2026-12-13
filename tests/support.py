@@ -93,12 +93,10 @@ class ScriptedWorkerAgent:
     ``contexts`` 记录每次调用时模型看到的完整消息，供断言对话内容。
     """
 
-    def __init__(self, *steps, report: str | None = None) -> None:
+    def __init__(self, *steps) -> None:
         self.steps = list(steps)
-        self.report_text = report
         self.contexts: list[list[object]] = []
         self.tools: list[list[dict]] = []
-        self.report_outcomes: list[dict] = []
 
     def decide(self, task, tools, *, execution=None, available=None):
         from langchain_core.messages import AIMessage
@@ -129,19 +127,6 @@ class ScriptedWorkerAgent:
             message=message, model="fake-task-model", token_usage=usage,
             prompt_refs=["task_runtime.worker_system@test"], input_snapshot={"task_id": task.id},
         )
-
-    def generate_report(self, task, outcome, *, renew) -> tuple[str, dict, bool]:
-        from aiive.task_runtime.usage import change_model_calls, record_tokens
-
-        self.report_outcomes.append(dict(outcome))
-        if not renew():
-            return self.report_text or str(outcome.get("summary") or ""), {}, True
-        change_model_calls(task, 1)
-        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
-        record_tokens(task, usage)
-        _object_session(task).commit()
-        return self.report_text or str(outcome.get("summary") or "任务报告正文。"), usage, False
-
 
 def _object_session(obj) -> object:
     from sqlalchemy import inspect as sa_inspect

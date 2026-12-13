@@ -41,10 +41,10 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "skill_id": "document_processing",
         "name": "文档处理",
         "description": "读取并提取文本、导入知识库、检索和重建文档索引。",
-        "version": "1.1.0",
+        "version": "2.0.0",
         "capabilities": (
             "read_document", "ingest_document", "search_knowledge", "read_knowledge_chunk", "reindex_document",
-            "list_thread_attachments", "read_attachment", "record_attachment_progress",
+            "list_thread_attachments", "read_attachment",
         ),
         "supported_formats": (
             "txt", "md", "markdown", "html", "htm", "json", "csv", "tsv", "docx", "pdf",
@@ -96,7 +96,7 @@ _DEFINITIONS: tuple[dict[str, Any], ...] = (
         "description": "在服务器真实源码目录修复 AIive 并运行定向测试；按需发布 GitHub PR；部署只针对已合并指定提交。",
         "version": "1.3.0",
         "capabilities": ("read_file", "write_file", "edit_file", "apply_patch", "run_shell",
-                         "run_selfdev_repair", "publish_task_pr", "get_task_pr_status", "promote_slot"),
+                         "run_selfdev_tests", "publish_task_pr", "get_task_pr_status", "promote_slot"),
     },
 )
 

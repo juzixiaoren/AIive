@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     aiive_llm_context_window: int = 256000
     # 模型单次生成的最大输出 token（从上下文窗口中预留）。
     aiive_llm_max_output_tokens: int = 4096
+    # Override only for Worker decisions, subject to the same context window.
+    aiive_worker_max_output_tokens: int | None = Field(default=None, gt=0)
     # Worker 初始对话中来源会话原文的上限：超出时保留最近的原文，更早的由 Worker
     # 通过 task_find_sources / task_read_handoff_message 按需读取。
     aiive_worker_handoff_chars: int = Field(default=24000, ge=1000)
@@ -274,6 +276,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_memory_features(self) -> "Settings":
         """显式启用时拒绝不完整的记忆派生能力配置。"""
+        if self.aiive_worker_max_output_tokens and self.aiive_worker_max_output_tokens >= self.aiive_llm_context_window:
+            raise ValueError("AIIVE_WORKER_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW")
         if self.aiive_llm_context_window <= 0:
             raise ValueError("AIIVE_LLM_CONTEXT_WINDOW 必须大于 0")
         if not 0 <= self.aiive_llm_max_output_tokens < self.aiive_llm_context_window:

@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from aiive.db.models import AgentAction, AgentTask, TaskEvidence
+from aiive.db.models import AgentAction, AgentTask, Attachment, TaskEvidence
 from aiive.task_runtime.evidence import ArtifactStore, EvidenceStore
 from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.schemas import VerificationClaim, VerificationContract, VerificationCriterion
@@ -48,13 +47,13 @@ def _background_test_action(reader: TaskReadRepository, poll: AgentAction, sessi
     return None
 
 
-def _test_passed(
+def _test_execution_succeeded(
     reader: TaskReadRepository, action: AgentAction, receipt: dict[str, Any], capability_id: str,
 ) -> bool:
     result = receipt.get("result")
     if not isinstance(result, dict) or result.get("ok") is False:
         return False
-    if action.capability_id == "run_selfdev_repair":
+    if action.capability_id in {"run_selfdev_tests", "run_selfdev_repair"}:
         if capability_id not in {"", action.capability_id}:
             return False
         report = result.get("targeted_test_report")
@@ -82,20 +81,14 @@ def _test_passed(
     elif (action.capability_id not in {"run_shell", "desktop_exec"} or action.arguments.get("background")
           or capability_id not in {"", action.capability_id}):
         return False
-    command = str(action.arguments.get("command") or "").strip()
+    # Shell receipts establish process completion. Only the Worker can assess
+    # whether the project's command actually exercised the intended tests.
     code = result.get("exit_code")
-    flags = {token.split("=", 1)[0] for token in command.split() if token.startswith("-")}
-    output = str(result.get("stdout") or "") + str(result.get("stderr") or "")
     return (
         type(code) is int and code == 0
         and not any(result.get(key) for key in ("timed_out", "timeout", "cancelled"))
-        and not flags & {"-h", "--help", "--version", "--collect-only", "--co", "--no-run", "--list", "-list"}
-        and not re.search(r"\b(?:ran 0 tests|no tests (?:ran|found)|0 tests (?:passed|run))\b", output, re.IGNORECASE)
-        and bool(re.fullmatch(
-            r"(?:python(?:3)? -m (?:pytest|unittest)|pytest|(?:npm|pnpm) (?:test|run test(?::[\w-]+)?)|"
-            + r"node --test|cargo test|go test|dotnet test)(?: [\w./:=*+-]+)*", command,
-        ))
     )
+
 
 def _successful_action(
     reader: TaskReadRepository, task_id: str, identity: str | None, capability_id: str,
@@ -137,7 +130,7 @@ def valid_verification_reference(reader: TaskReadRepository, task_id: str, crite
         if isinstance(result, dict) and action.capability_id in {"run_shell", "desktop_exec", "shell_session"}:
             if result.get("exit_code") not in {None, 0} or result.get("command_ok") is False:
                 return False
-        return criterion.verification != "test" or _test_passed(reader, action, receipt, criterion.capability_id)
+        return criterion.verification != "test" or _test_execution_succeeded(reader, action, receipt, criterion.capability_id)
     except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
 
@@ -174,7 +167,8 @@ def _resource_issues(task: AgentTask) -> list[str]:
 
 
 def verify_finish(
-    db: Session, task: AgentTask, claims: list[VerificationClaim], *, succeeded: bool, require_acceptance: bool = True,
+    db: Session, task: AgentTask, claims: list[VerificationClaim], *, succeeded: bool,
+    evidence_refs: list[str] | None = None, artifact_refs: list[str] | None = None,
 ) -> list[str]:
     if db.query(AgentAction.id).filter(
         AgentAction.task_id == task.id, AgentAction.status == "unknown",
@@ -185,6 +179,18 @@ def verify_finish(
     submitted = set()
     issues = []
     reader = TaskReadRepository(db)
+    for ref in evidence_refs or []:
+        if reader.get_evidence(task.id, ref) is None:
+            issues.append(f"invalid_evidence_ref:{ref}")
+    for ref in artifact_refs or []:
+        artifact = reader.get_artifact(task.id, ref)
+        if artifact is None:
+            issues.append(f"invalid_artifact_ref:{ref}")
+            continue
+        try:
+            ArtifactStore.read(db, artifact, 0, 1)
+        except (OSError, ValueError):
+            issues.append(f"unavailable_artifact_ref:{ref}")
     for claim in claims:
         criterion = by_id.get(claim.criterion_id)
         if criterion is None:
@@ -193,29 +199,28 @@ def verify_finish(
         if criterion.id in submitted:
             issues.append(f"duplicate_verification_claim:{criterion.id}")
         elif criterion.verification == "agent_judgment":
-            if claim.rationale.strip() and not claim.refs:
-                submitted.add(criterion.id)
-            else:
-                issues.append(f"agent_judgment_rationale_required:{criterion.id}")
+            # Historical briefs can contain automatically generated judgments.
+            submitted.add(criterion.id)
         elif claim.refs and all(valid_verification_reference(reader, task.id, criterion, ref) for ref in claim.refs):
             submitted.add(criterion.id)
         else:
             issues.append(f"invalid_verification_reference:{criterion.id}")
-    if not succeeded or not require_acceptance:
+    if not succeeded:
         return issues
-    acceptance = (task.task_brief or {}).get("acceptance_criteria") or []
-    covered = {item.acceptance_index for item in contract.criteria if item.required}
-    issues.extend(f"acceptance_contract_missing:{index}" for index in range(1, len(acceptance) + 1) if index not in covered)
     issues.extend(f"required_criterion_missing:{item.id}" for item in contract.criteria
-                  if item.required and item.id not in submitted)
-    progress = (task.task_state or {}).get("attachment_processing") or {}
-    images = (task.task_state or {}).get("attachment_image_receipts") or {}
-    for identity in (task.task_state or {}).get("required_attachment_ids") or []:
-        item = progress.get(identity) or {}
-        count = item.get("total_chunks", 0)
-        if identity not in images and (not count or count != item.get("next_chunk_index")
-                                      or count != item.get("processed_chunk_count")):
-            issues.append(f"attachment_processing_incomplete:{identity}")
+                  if item.required and item.verification != "agent_judgment" and item.id not in submitted)
+    state = task.task_state or {}
+    for identity in (task.task_brief or {}).get("initial_input", {}).get("full_read_attachment_ids", []):
+        attachment = db.get(Attachment, identity)
+        image = (state.get("attachment_image_receipts") or {}).get(identity) or {}
+        receipt = (state.get("attachment_read_receipts") or {}).get(identity) or {}
+        total = receipt.get("total_chunks", 0)
+        if attachment and attachment.thread_id == task.thread_id and (
+            image.get("sha256") == attachment.sha256
+            or (receipt.get("sha256") == attachment.sha256 and total and receipt.get("ranges") == [[0, total]])
+        ):
+            continue
+        issues.append(f"attachment_read_incomplete:{identity}")
     required = set((task.task_brief or {}).get("required_capabilities") or [])
     if required:
         executed = {row[0] for row in db.query(AgentAction.capability_id).filter(

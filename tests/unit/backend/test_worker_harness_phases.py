@@ -91,7 +91,6 @@ def test_direct_file_access_and_default_resident_tools(db_session, tmp_path):
 
 
 def test_long_line_pages_and_stale_edit_precondition(tmp_path):
-    from aiive.context.run_context import RunContext
     from aiive.tools.workspace_files import EditFileTool, read_page
     from tests.tool_helpers import invoke_test_tool
 
@@ -220,7 +219,7 @@ def test_parent_receives_child_question_then_answers_and_reads_full_report(db_se
     assert repo.get_task(child_id).status == "queued"
     assert watcher.deliver_event(event) == 0
     long_report = "Detailed findings. " * 1000 + "END"
-    resumed = ScriptedWorkerAgent(worker_call("finish", {"summary": "Reviewed"}), report=long_report)
+    resumed = ScriptedWorkerAgent(worker_call("finish", {"summary": long_report}))
     assert PersistentTaskRuntime(db_session, agent_executor=resumed).run(child_id)["status"] == "succeeded"
     assert any("【父任务答复】Use main." in str(m.content) for m in resumed.contexts[0])
     assert not any("【用户补充】Use main." in str(m.content) for m in resumed.contexts[0])
@@ -441,22 +440,14 @@ def test_context_updated_tracks_configuration_change_and_prefix_uses_latest(db_s
     assert '"os": "Windows"' in messages[1].content
 
 
-def test_worker_visible_schema_hides_legacy_max_rounds():
+def test_targeted_test_schema_contains_only_test_inputs():
     from aiive.core.function_calling import function_definition
     from aiive.tools.registry import get_tool_registry
 
-    registration = get_tool_registry().get("run_selfdev_repair")
-    assert "max_rounds" in function_definition(registration)["parameters"]["properties"]
-    visible = PersistentTaskRuntime._worker_function(registration)
-    assert "max_rounds" not in visible["parameters"]["properties"]
-
-
-def test_worker_prompt_allows_combining_non_terminal_controls():
-    from aiive.prompts import get_prompt_registry
-
-    content = get_prompt_registry().render("task_runtime.worker_system").content
-    assert "其余控制调用可以与互不依赖的工具调用同批" in content
-    assert "必须单独调用" in content
+    registration = get_tool_registry().get("run_selfdev_tests")
+    schema = function_definition(registration)["parameters"]
+    assert set(schema["properties"]) == {"files", "workspace"}
+    assert schema["required"] == ["files"]
 
 
 def test_context_capacity_failure_completes_task_without_model_report(db_session):
@@ -470,7 +461,7 @@ def test_context_capacity_failure_completes_task_without_model_report(db_session
     db_session.refresh(task)
     assert task.status in {"failed", "partial"}
     assert task.report["stop_reason"] == "context_capacity_unrecoverable"
-    assert not hasattr(agent, "generate_report") or not agent.generate_report.called
+    agent.decide.assert_called_once()
 
 
 def test_tool_call_ids_are_unique_across_runs_with_provider_metadata_preserved():

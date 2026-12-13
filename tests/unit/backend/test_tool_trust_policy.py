@@ -41,7 +41,7 @@ def registry():
 @pytest.mark.parametrize(("name", "arguments", "approval"), [
     *[(name, {}, True) for name in (
         "safe_delete", "apply_patch_to_inactive_slot", "publish_task_pr",
-        "run_selfdev_repair", "forget", "install_mcp_sandbox", "promote_slot", "rollback_slot",
+        "run_selfdev_tests", "forget", "install_mcp_sandbox", "promote_slot", "rollback_slot",
         "desktop_fs_write_text", "desktop_fs_write_binary", "desktop_fs_edit_text", "desktop_fs_mkdir",
         "desktop_fs_copy", "desktop_fs_move", "desktop_fs_delete",
         "mcp_server_filesystem_write_file", "mcp_server_filesystem_delete_file",

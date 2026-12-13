@@ -47,6 +47,7 @@ class DelegateTaskTool(BaseTool):
         env: dict[str, str | None] | None = None,
         target_node_id: str = "",
         attachment_ids: list[str] | None = None,
+        full_read_attachment_ids: list[str] | None = None,
         skill_ids: list[str] | None = None,
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
@@ -72,7 +73,8 @@ class DelegateTaskTool(BaseTool):
                 **({"publish_pr_requested": True} if publish_pr else {}),
                 **({"promote_requested": True} if promote else {}),
                 **({"rollback_requested": True} if rollback else {}),
-                "attachment_ids": attachment_ids or [],
+                "attachment_ids": attachment_ids or full_read_attachment_ids or [],
+                "full_read_attachment_ids": full_read_attachment_ids or [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
             },
         }
@@ -459,6 +461,10 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "list",
                 "maxItems": 64, "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
             },
+            "full_read_attachment_ids": {
+                "type": "list", "items": {"type": "string"}, "maxItems": 5,
+                "description": "仅在用户明确要求全文审阅时传入相应附件 ID。系统核对读取覆盖范围。",
+            },
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，提交经验证的草稿 PR 并检查 CI。"},
             "promote": {"type": "bool", "description": "用户明确要求晋升当次通过验证的候选时设为 true。"},
@@ -517,10 +523,12 @@ def build_main_agent_registry() -> ToolRegistry:
         },
         SendTaskInputTool,
     ))
+    from aiive.tools.harness_issue import register_harness_issue
     from aiive.tools.attachment_tools import register_attachment_tools
     from aiive.tools.operation_executor import GetToolOperationStatusTool
     from aiive.tools.registry import get_tool_registry
 
+    register_harness_issue(registry)
     register_attachment_tools(registry)
     registry.register(_registration(
         "get_tool_operation_status",

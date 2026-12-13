@@ -70,7 +70,7 @@ def test_read_directory_scope_integrity_forget(attachment, db_session, monkeypat
     assert result["chunks"][0]["heading_path"] == ("Contract",)
     assert result["next_chunk_index"] == 1
     query = invoke_test_tool(tools.ReadAttachmentTool, row.id, query="payment", max_chunks=50, ctx=ctx)
-    assert len(query["chunks"]) == 2
+    assert len(query["chunks"]) == 8
     with pytest.raises(HTTPException):
         invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=RunContext(thread_id="other", trace_id="x"))
     with pytest.raises(HTTPException):
@@ -93,8 +93,8 @@ def test_registration_boundaries():
     assert main.definition("read_attachment")
     assert main.definition("record_attachment_progress") is None
     worker = ToolRegistry()
-    tools.register_attachment_tools(worker, worker=True)
-    assert worker.definition("record_attachment_progress")
+    tools.register_attachment_tools(worker)
+    assert worker.definition("record_attachment_progress") is None
 
 
 def test_original_message_references_and_token_conversion(
@@ -131,7 +131,7 @@ def test_original_message_references_and_token_conversion(
     assert invoke_test_tool(tools.ListThreadAttachmentsTool, ctx=ctx)["total"] == 1
 
 
-def test_worker_progress_checkpoint_resume_and_forget(attachment, db_session):
+def test_worker_jump_reread_merge_ranges_and_forget(attachment, db_session):
     from aiive.task_runtime.repository import TaskRepository
     from aiive.task_runtime.context_engine import ContextEngine
     from aiive.task_runtime.read_repository import TaskReadRepository
@@ -146,32 +146,18 @@ def test_worker_progress_checkpoint_resume_and_forget(attachment, db_session):
     ctx.task_id = task.id
     first = invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=ctx)
     total = first["total_chunks"]
-    with pytest.raises(ValueError, match="invalid_attachment_progress"):
-        invoke_test_tool(tools.RecordAttachmentProgressTool, row.id, 2, total, "skip", ctx)
-    saved = invoke_test_tool(tools.RecordAttachmentProgressTool,
-        row.id, 1, total, "section Contract, lines 1 onwards", ctx
-    )
-    assert invoke_test_tool(tools.RecordAttachmentProgressTool, row.id, 1, total, "duplicate", ctx) == saved
-    assert (
-        repo.latest_checkpoint(task.id).state["task_state"]["attachment_processing"][
-            row.id
-        ]["next_chunk_index"]
-        == 1
-    )
-    # Recreate context/reader: the durable state is the only resume input.
+    page = invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=2, max_chunks=5, ctx=ctx)
+    assert page["next_chunk_index"] == 7
+    invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=3, ctx=ctx)
     db_session.expire_all()
     snapshot = ContextEngine(db_session).task_context(task)
-    assert snapshot["attachment_processing"][row.id]["next_chunk_index"] == 1
-    for i in range(1, total):
-        page = invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=i, ctx=ctx)
-        assert page["chunks"][0]["chunk_index"] == i
-        invoke_test_tool(tools.RecordAttachmentProgressTool,
-            row.id, i + 1, total, f"processed through {i}", ctx
-        )
-    assert (
-        task.task_state["attachment_processing"][row.id]["processed_chunk_count"]
-        == total
-    )
+    from aiive.task_runtime.verification import verify_finish
+
+    assert verify_finish(db_session, task, [], succeeded=True) == []  # Authorization alone permits partial reads.
+    assert snapshot["attachment_read_receipts"][row.id]["ranges"] == [[0, 1], [2, 7]]
+    for i in range(1, total, 8):
+        invoke_test_tool(tools.ReadAttachmentTool, row.id, chunk_index=i, max_chunks=8, ctx=ctx)
+    assert task.task_state["attachment_read_receipts"][row.id]["ranges"] == [[0, total]]
     execute_phase_a_shield(db_session, mode="everywhere", turn_ids=[row.turn_record_id])
     db_session.flush()
     assert not TaskReadRepository(db_session).task_visible(task)
@@ -215,7 +201,7 @@ def test_image_calls_vision_without_persisting_base64(
     task = TaskRepository(db_session).create_task(
         thread_id=ctx.thread_id, goal="process image", enqueue=False,
         task_brief={
-            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id]},
+            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id], "full_read_attachment_ids": [row.id]},
             "scope": {"capability_policy": "unified"},
         },
     )
@@ -265,14 +251,13 @@ def test_runtime_full_processing_and_partial_guard(
         goal="process attachment " + row.id,
         enqueue=False,
         task_brief={
-            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id]},
+            "skill_ids": ["document_processing"], "initial_input": {"attachment_ids": [row.id], "full_read_attachment_ids": [row.id]},
             "scope": {"capability_policy": "unified"},
         },
     )
     ctx.task_id = task.id
     page = invoke_test_tool(tools.ReadAttachmentTool, row.id, ctx=ctx)
     assert page["total_chunks"] == 2
-    invoke_test_tool(tools.RecordAttachmentProgressTool, row.id, 1, 2, "First: payment, lines 3", ctx)
     # Simulate a crashed worker and recover through the actual lease reconciler.
     _, run = repo.start_run(task.id, trigger="test")
     run.lease_expires_at = utcnow() - timedelta(minutes=5)
@@ -283,12 +268,6 @@ def test_runtime_full_processing_and_partial_guard(
         if finish_early
         else [
             worker_call("read_attachment", {"attachment_id": row.id, "chunk_index": 1}),
-            worker_call("record_attachment_progress", {
-                    "attachment_id": row.id,
-                    "next_chunk_index": 2,
-                    "total_chunks": 2,
-                    "rolling_summary": "First payment lines 3; Second liability lines 7",
-                }),
         ]
     )
     proposals.append(
@@ -299,7 +278,7 @@ def test_runtime_full_processing_and_partial_guard(
     ).run(task.id)
     assert result["status"] == ("partial" if finish_early else "succeeded")
     if not finish_early:
-        assert task.task_state["attachment_processing"][row.id]["next_chunk_index"] == 2
+        assert task.task_state["attachment_read_receipts"][row.id]["ranges"] == [[0, 2]]
 
 
 def test_packer_evicts_reference_with_turn_directory_survives(attachment, db_session):
@@ -392,22 +371,3 @@ def test_large_task_state_keeps_recovery_cursor(db_session):
     db_session.flush()
 
     assert ContextEngine(db_session).task_context(task)["attachment_processing"] == progress
-
-
-def test_worker_audit_snapshot_keeps_refs_without_page_body():
-    from aiive.task_runtime.agent_executor import attachment_reference_snapshot
-
-    snapshot = {
-        "actions": [
-            {
-                "id": "a",
-                "capability_id": "read_attachment",
-                "result_summary": {"summary": "private page text"},
-            }
-        ],
-        "evidence": [{"id": "e", "action_id": "a", "summary": "private page text"}],
-    }
-    audit = attachment_reference_snapshot(snapshot)
-    assert "private page text" not in str(audit)
-    assert audit["evidence"][0]["id"] == "e"
-    assert snapshot["evidence"][0]["summary"] == "private page text"

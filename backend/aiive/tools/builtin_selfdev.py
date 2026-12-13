@@ -103,36 +103,26 @@ class PromoteSlotTool(BaseTool):
         return _promote_slot(ctx.task_id if ctx else None)
 
 
-class RunSelfdevRepairTool(BaseTool):
+class RunSelfdevTestsTool(BaseTool):
     @override
-    def _run(self,
-        goal: str = "", max_rounds: int = 3, promote: bool = False,
-        files: list[str] | None = None, workspace: str = "", ctx: Any = None,
-    ):
-        """Worker 直接在真实源码目录运行定向测试；不再依赖候选工作区交付。"""
-        if ctx and ctx.task_id:
-            from aiive.project_paths import source_root
-            from aiive.selfdev.targeted_test_runner import TargetedTestRunner
-            from aiive.tools.workspace_files import resolve_path
-
-            root = resolve_path(workspace) if workspace else source_root()
-            report = TargetedTestRunner(repo_root=root).run_for_changed_files(list(files or []))
-            tests_ok = bool(report.get("ok") is True)
-            result = {
-                "ok": tests_ok,
-                "changed_files": list(files or []),
-                "targeted_test_report": report,
-                "status": "tests_passed" if tests_ok else (
-                    "tests_skipped" if report.get("status") == "tests_skipped" else "tests_failed"
-                ),
-            }
-            # 测试、PR 发布与部署彼此独立：真实源码测试不假设非活跃槽位已有候选。
-            return result
-        from aiive.selfdev.repair_loop import SelfDevRepairLoop
-        return SelfDevRepairLoop(max_rounds=max_rounds, reader=_reader(workspace)).run(
-            goal, promote=promote, files=files, trace_id=ctx.trace_id if ctx else None,
-            run_id=(ctx.action_id or None) if ctx else None,
-        )
+    def _run(self, files: list[str], workspace: str = "", ctx: Any = None):
+        """Run mapped checks against the selected source tree without changing deployment state."""
+        from aiive.project_paths import source_root
+        from aiive.selfdev.targeted_test_runner import TargetedTestRunner
+        from aiive.tools.workspace_files import resolve_path
+        root = resolve_path(workspace) if workspace else source_root()
+        report = TargetedTestRunner(repo_root=root).run_for_changed_files(list(files or []))
+        tests_ok = bool(report.get("ok") is True)
+        result = {
+            "ok": tests_ok,
+            "changed_files": list(files or []),
+            "targeted_test_report": report,
+            "status": "tests_passed" if tests_ok else (
+                "tests_skipped" if report.get("status") == "tests_skipped" else "tests_failed"
+            ),
+        }
+        # 测试、PR 发布与部署彼此独立：真实源码测试不假设非活跃槽位已有候选。
+        return result
 
 
 def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:

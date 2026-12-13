@@ -27,7 +27,7 @@ from aiive.tool_discovery import DEFAULT_LIMIT
 from aiive.runtime.agent_core import discover_capabilities
 
 logger = logging.getLogger(__name__)
-SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_repair",
+SELFDEV_LONG_ACTIONS = frozenset({"create_selfdev_plan", "apply_patch_to_inactive_slot", "run_selfdev_tests",
                                  "publish_task_pr", "get_task_pr_status"})
 SELFDEV_HEARTBEAT_SECONDS = 30
 
@@ -155,7 +155,7 @@ class CapabilityBroker:
             resolved = self.resolve_arguments(registration, arguments)
         except (ValueError, OSError, RuntimeError) as exc:
             return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)))
-        if lifecycle_block := self._lifecycle_block(task, capability_id, arguments):
+        if lifecycle_block := self._lifecycle_block(task, capability_id):
             return PreparedCapability(registration, ActionPolicyDecision("block", lifecycle_block), resolved)
         decision = self.policy.decide(registration, scope, capability_id, resolved, trust=trust)
         return PreparedCapability(registration, decision, resolved)
@@ -172,12 +172,10 @@ class CapabilityBroker:
         }
 
     @staticmethod
-    def _lifecycle_block(task: AgentTask, capability_id: str, arguments: dict[str, Any]) -> str | None:
+    def _lifecycle_block(task: AgentTask, capability_id: str) -> str | None:
         """仅保留显式的晋升/回滚用户请求校验，不再有 workspace/hash 门禁。"""
         initial = (task.task_brief or {}).get("initial_input") or {}
-        promotes = capability_id == "promote_slot" or (
-            capability_id == "run_selfdev_repair" and arguments.get("promote") is True
-        )
+        promotes = capability_id == "promote_slot"
         if promotes and not initial.get("promote_requested"):
             return "promotion_not_requested"
         if capability_id == "rollback_slot" and not initial.get("rollback_requested"):

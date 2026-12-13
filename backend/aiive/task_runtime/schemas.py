@@ -153,40 +153,9 @@ class VerificationContract(BaseModel):
             raise ValueError("verification_criterion_ids_must_be_unique")
         return self
 
-    def cover(self, acceptance: list[str]) -> "VerificationContract":
-        """Resolve explicit links and legacy exact matches, then make gaps visible as judgments."""
-        criteria = [item.model_copy() for item in self.criteria]
-        used = {item.id for item in criteria}
-        covered = set()
-        for item in criteria:
-            index = item.acceptance_index
-            if index is not None:
-                if index > len(acceptance):
-                    raise ValueError("invalid_verification_acceptance_index")
-                covered.add(index)
-        for item in criteria:
-            if item.acceptance_index is None:
-                match = next((index for index, requirement in enumerate(acceptance, 1)
-                              if index not in covered and requirement.strip() == item.description), None)
-                if match is not None:
-                    item.acceptance_index = match
-                    covered.add(match)
-            if item.acceptance_index is not None:
-                item.required = True
-        for index, requirement in enumerate(acceptance, 1):
-            if index in covered:
-                continue
-            identity = f"acceptance-{index}"
-            suffix = 1
-            while identity in used:
-                suffix += 1
-                identity = f"acceptance-{index}-{suffix}"
-            used.add(identity)
-            criteria.append(VerificationCriterion(
-                id=identity, description=requirement.strip()[:1000] or f"Acceptance requirement {index}",
-                verification="agent_judgment", acceptance_index=index,
-            ))
-        return VerificationContract(criteria=criteria)
+    def validate_links(self, acceptance: list[str]) -> None:
+        if any(item.acceptance_index and item.acceptance_index > len(acceptance) for item in self.criteria):
+            raise ValueError("invalid_verification_acceptance_index")
 
 
 class VerificationClaim(BaseModel):
@@ -243,7 +212,7 @@ class ControlDecision(BaseModel):
         "spawn_subagent", "get_subagent", "answer_subagent", "list_subagents", "read_input",
     ]
     capability_id: str = ""
-    summary: str = Field(default="", description="task_finish 的结果摘要。")
+    summary: str = Field(default="", description="task_finish 的完整交付正文。")
     plan: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=32)
     # search_capabilities 的检索关键词；发现类决策只读，不产生 Action。
     query: str = Field(default="", max_length=MAX_QUERY_CHARS)
@@ -255,6 +224,8 @@ class ControlDecision(BaseModel):
     stop_reason: WorkerStopReason | None = None
     risks: list[ReportNote] = Field(default_factory=list, max_length=16)
     unresolved: list[ReportNote] = Field(default_factory=list, max_length=16)
+    evidence_refs: list[ReferenceId] = Field(default_factory=list)
+    artifact_refs: list[ReferenceId] = Field(default_factory=list)
     verification_claims: list[VerificationClaim] = Field(default_factory=list, max_length=192)
     skill_id: str = Field(default="", max_length=128)
     source_kind: Literal["message", "task"] = "message"

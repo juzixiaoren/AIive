@@ -34,13 +34,14 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 
 - `task_watch` 支持指定时间、真实文件路径监听、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
 - 每个 Run 最多执行 8 个工作周期，包含 Action 执行、工具发现、计划更新等。切片结束后保存 Checkpoint，并自动排队进入下一次 Run。Run 次数只供统计。
-- `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。控制调用的校验拒绝和被拦截的重试也有回执，恢复时读取历史回执不会增加计数。
+- `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。校验拒绝也有回执，恢复时读取历史回执不会增加计数。
 - Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处先清理旧工具结果，再按完整调用批次增量摘要。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
-- `task_finish` 提交成功、部分完成或失败。Worker 确认当前路径无法推进时可以通过 `partial` 或 `failed` 提交 `stop_reason`，并把已尝试的方法、阻塞原因和待解决事项写入报告。Harness 核实验收声明、工具回执、附件游标和交付状态。验证缺项返回 Agent 继续处理。报告生成可从已提交的结果继续，失败或部分完成的任务可由用户按当前版本恢复。
-- 控制回执区分接口校验、操作结果和可观察进展。Runtime 在任务状态保留最近的确定性拒绝，按规范化参数和实际生效的 Scope 及环境判断是否应拦截同一调用。环境可以重新评估的故障返回恢复指导。重复拒绝发生时先结算同批独立操作，再决定是否以 `deterministic_rejection` 结束当前执行路径。
-- 同批外部写只在实际状态变化或获得新观察时算推进：工具优先用明确的 `changed` 回执表达文件写入、删除等实际操作；`run_shell` 的 `changed=false` 不覆盖执行结果，Runtime 以退出码、错误、stdout/stderr 和日志产物 `content_hash` 与同参历史 Action 比较，忽略易变的产物 ID、执行 ID 和耗时；PR、晋升等按窄业务回执与同参历史比较。通用 `succeeded` 或任意 `id` / `url` 不能单独作为进展依据，重复相同结果不再掩盖确定性拒绝。
+- Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，可用 `evidence_refs` 和 `artifact_refs` 选择证据和产物。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。
+- 自然语言验收条件留给 Worker 判断。显式客观条件通过 `verification_claims` 引用回执。命令退出码只能说明执行结果，不能单独证明测试内容或范围。发布、CI、晋升与回滚保留独立校验。
+- 参数错误、权限拒绝和执行失败按次返回。Worker 自行决定调整方法、重试或以 `partial`、`failed` 收尾，可附 `stop_reason`。同一批次去重，用户已拒绝的相同审批请求不会重复提交。
+- `AIIVE_WORKER_MAX_OUTPUT_TOKENS` 单独设置 Worker 输出上限，同时用于上下文预留和模型调用。未配置时沿用全局值。
 - Broker 校验 Scope、工具定义、审批和前置条件；本机文件与网络访问由服务器环境决定。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
 ## 能力获取、代码修改和经验
@@ -49,17 +50,23 @@ Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或真实源码交付流程实现。
 
-通用委派只需目标。由用户消息触发的任务保留原消息的来源绑定，并索引可见附件。Worker 可分页查找同会话消息及任务，用现有读取工具查阅附件、证据和产物。显式要求处理的附件继续逐项验收。工具读取会记录来源，遗忘后按现有可见性规则过滤。API 和定时任务沿用其输入和显式引用。
+通用委派只需目标。来源消息和可见附件按会话绑定。Worker 可分页查找消息、任务、证据和产物。`read_attachment` 支持按块号跳读、关键词检索和单次读取 1–8 块。仅当用户明确要求通读时，委派方才在 `full_read_attachment_ids` 指定附件。系统自动合并同一内容哈希下的读取范围，验收时核对完整覆盖或图片分析回执。遗忘后按来源可见性过滤。API 和定时任务沿用其输入和显式引用。
 
 Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对进程工作目录的路径，Shell 可在任意目录运行；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 
 全局 Tool Trust 在 Action 派发意图处读取。Worker 本机文件读写、删除与 Shell 不进入人工审批；其他独立业务能力保留原有审批规则。Full Trust 免除其余 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。
+
+Worker 可用 `run_selfdev_tests` 按改动文件运行关联测试。修改代码和发布分别走现有文件、Shell 和发布工具。旧版修复回执仍可读取。
+
+前台和 Worker 可用 `report_harness_issue` 提交工具或运行时问题。即使任务成功，经验系统也会保留该信号，生成带来源的未核实改进候选。用户接受后才创建任务。报告本身不授予权限，遗忘来源后候选及其衍生内容按来源规则屏蔽。
 
 发布工具只接收从真实源码冻结的 Git 补丁；本地验证仍在真实源码目录进行。用户请求 PR 时，已配置的 GitHub App / Publisher 复用现有服务器端认证；远端失败如实报告，不影响本地修改与测试。Supervisor 负责确认运行版本、观察健康和执行回滚。发布回执可以通过工具查询和 Watcher 等待。
 
 长期事实由 Memory 保存。Experience 用 Outbox 捕获真实任务结果、失败行动、能力搜索和用户反馈。客观验收通过时记录 `verified_success`，主观判断保留为 Agent 报告，明确反馈保留独立信号。Main 与 Worker 自动召回有界轨迹，使用现有全文 posting 与可选 pgvector，任务族与验收结果参与排名。原始经历的可见性与 Skill 审批独立。Forget 屏蔽来源后立即阻止召回，清理阶段删除轨迹和向量，并清理各索引代际。重复证据支持的程序性经验可以生成版本化 Skill。接受能力缺口建议会创建通用任务，Agent 可以选择使用现有能力、开发转换、接入 MCP 或在已有授权下修改源码。
 
 ## 历史数据迁移
+
+升级前应先处理仍在等待旧工具的任务。新版取消 `record_attachment_progress` 和 `run_selfdev_repair`，历史回执仍可查阅。若外部调用方或任务显式指定这些能力，需更新相应调用和验收条件。仅要求定向测试的调用可使用 `run_selfdev_tests(files=[...])`。旧任务中的 `agent_judgment` 项无需补交声明。
 
 升级前停止旧 Worker 并备份数据库。Alembic 修订 `b76f4315e210` 导入未完成 GoalPlan 的步骤、时间和证据引用保存在 `task_state.imported_goal`。可编辑的 `task_state.plan` 始终为字符串列表。历史任务的 `budgets` 数据库列已随迁移删除；终态记录的 `task_state` 可能残留 `budget_pause`、`quota_window` 等旧 JSON 字段，仅作为历史数据保留，运行时不读取。原先暂停、待确认、待审批或等待输入的事项保留为显式确认项。迁移前的步骤 Watch 停用。显式 GoalPlan 触发规则仅保留历史，工作中心标为待迁移。旧 Goal API 拒绝新增或更改显式触发规则。Agent 从迁入计划确定所需唤醒条件，使用 task_watch 登记新的 Watch。正在运行的 Action 继续遵守原租约和未知副作用恢复规则。
 

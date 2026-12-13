@@ -12,7 +12,6 @@ import pytest
 from aiive.eval.models import GateResult
 from aiive.selfdev import repair_guard as guard_module
 from aiive.selfdev.patch_executor import PatchExecutor
-from aiive.selfdev.project_reader import ProjectContext
 from aiive.selfdev.repair_guard import (
     CandidateSlotGuard,
     RepairJournal,
@@ -21,7 +20,6 @@ from aiive.selfdev.repair_guard import (
     finalize_candidate_patch,
     recover_interrupted,
 )
-from aiive.selfdev.repair_loop import SelfDevRepairLoop
 from aiive.supervisor.health_probe import HealthResult
 from aiive.supervisor.release_manager import ReleaseManager
 from aiive.supervisor.slot_manager import (
@@ -38,55 +36,6 @@ BASELINE_TEXT = "original\n"
 # ── 测试替身 ──────────────────────────────────────────────────────
 
 
-class ScriptedPlanner:
-    """按脚本返回补丁计划，并记录调用次数。"""
-
-    def __init__(self, plans):
-        self._plans = list(plans)
-        self.calls = 0
-
-    def plan(
-        self, goal, trace_id=None, *, context=None,
-        previous_plan=None, failure_feedback=None,
-    ):
-        self.calls += 1
-        if not self._plans:
-            return {"operations": []}
-        return self._plans.pop(0)
-
-
-class StaticReader:
-    """返回空上下文，避免读真实仓库。"""
-
-    def collect_context(self, goal, *, explicit_files=None):
-        return ProjectContext()
-
-
-class ReportQueue:
-    """按顺序产出测试报告；元素可以是报告字典或返回报告的工厂。"""
-
-    def __init__(self, reports):
-        self._reports = reports
-
-    def run_for_changed_files(self, changed_files):
-        if not self._reports:
-            return _passed()
-        item = self._reports.pop(0)
-        return item() if callable(item) else item
-
-
-class PromoteRecorder:
-    """记录晋升调用次数。"""
-
-    def __init__(self, result):
-        self.result = result
-        self.calls = 0
-
-    def __call__(self):
-        self.calls += 1
-        return self.result
-
-
 class HealthyProbe:
     """健康检查替身：始终健康。"""
 
@@ -101,42 +50,6 @@ class PassGate:
         return GateResult(ok=True, error="")
 
 
-def _plan(content="patched", target="existing.py"):
-    return {
-        "goal_summary": "fix existing.py",
-        "operations": [{
-            "operation": "modify_file",
-            "target_file": target,
-            "content": content,
-            "reason": "fix",
-            "not_allowed_yet": False,
-        }],
-        "test_plan": "pytest",
-        "requires_schema_change": False,
-    }
-
-
-def _passed():
-    return {
-        "ok": True,
-        "total": 1,
-        "passed": 1,
-        "failed": 0,
-        "results": [{"file": "tests/x.py", "result": "passed"}],
-    }
-
-
-def _failed(message="AssertionError: boom"):
-    return {
-        "ok": False,
-        "total": 1,
-        "passed": 0,
-        "failed": 1,
-        "results": [{"file": "tests/x.py", "result": "failed", "stdout": message}],
-    }
-
-
-# ── 夹具与装配 ────────────────────────────────────────────────────
 
 
 @pytest.fixture()
@@ -162,78 +75,10 @@ def _candidate_app(manager) -> Path:
 
 
 class Harness:
-    """把闭环与临时状态目录装配在一起。"""
-
-    def __init__(
-        self,
-        manager,
-        tmp_path,
-        *,
-        plans,
-        reports,
-        gate=None,
-        promote=None,
-        max_rounds=3,
-        lock=None,
-        journal=None,
-    ):
-        self.manager = manager
-        self.state_dir = tmp_path / "state"
-        self.planner = ScriptedPlanner(plans)
-        self.promote = promote or PromoteRecorder({"ok": True})
+    def __init__(self, manager, tmp_path):
         self.guard = CandidateSlotGuard(manager=manager)
-        self.journal = journal or RepairJournal(self.state_dir / "runs")
-        self.lock = lock or RepairLock(self.state_dir / "locks" / "repair.lock")
-        self.loop = SelfDevRepairLoop(
-            planner=self.planner,
-            reader=StaticReader(),
-            executor=PatchExecutor(manager=manager),
-            test_runner_factory=lambda _root: ReportQueue(reports),
-            gate_runner=gate or (lambda _root: {"ok": True}),
-            promote_runner=self.promote,
-            max_rounds=max_rounds,
-            guard=self.guard,
-            lock=self.lock,
-            journal=self.journal,
-        )
+        self.journal = RepairJournal(tmp_path / "state" / "runs")
 
-
-# ── 并发控制 ──────────────────────────────────────────────────────
-
-
-def test_second_repair_is_rejected_while_lock_is_held(slots, tmp_path):
-    lock = RepairLock(tmp_path / "state" / "locks" / "repair.lock")
-    holder = lock.acquire(run_id="other-run")
-    assert holder is not None
-    harness = Harness(
-        slots, tmp_path,
-        plans=[_plan()], reports=[_passed()],
-        lock=RepairLock(tmp_path / "state" / "locks" / "repair.lock"),
-    )
-
-    record = harness.loop.run("fix existing.py")
-
-    assert record["status"] == "repair_busy"
-    assert record["ok"] is False
-    assert record["failure_reason"] == "concurrent_repair_in_progress"
-    assert record["lock"]["acquired"] is False
-    assert record["lock"]["holder"]["run_id"] == "other-run"
-    # 重复请求不得触碰候选代码，也不得调用规划器。
-    assert harness.planner.calls == 0
-    assert list(_candidate_app(slots).iterdir()) == []
-    assert lock.release(holder) is True
-
-
-def test_duplicate_request_succeeds_after_previous_run_finished(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[_plan("v1")], reports=[_passed()])
-
-    first = harness.loop.run("fix existing.py")
-    second_harness = Harness(slots, tmp_path, plans=[_plan("v2")], reports=[_passed()])
-    second = second_harness.loop.run("fix existing.py")
-
-    assert first["status"] == "tests_passed"
-    assert second["status"] == "tests_passed"
-    assert second["lock"]["acquired"] is True
 
 
 def test_stale_lock_from_dead_process_is_taken_over(slots, tmp_path):
@@ -243,13 +88,11 @@ def test_stale_lock_from_dead_process_is_taken_over(slots, tmp_path):
         json.dumps({"run_id": "dead-run", "token": "dead", "pid": 999999, "ts": 0}),
         encoding="utf-8",
     )
-    harness = Harness(slots, tmp_path, plans=[_plan()], reports=[_passed()])
+    lock = RepairLock(path)
+    handle = lock.acquire(run_id="new-run")
+    assert handle is not None
+    assert lock.release(handle)
 
-    record = harness.loop.run("fix existing.py")
-
-    assert record["status"] == "tests_passed"
-    assert record["lock"]["acquired"] is True
-    assert record["lock"]["released"] is True
 
 
 def test_lock_release_does_not_delete_another_owners_lock(tmp_path):
@@ -268,149 +111,6 @@ def test_lock_release_does_not_delete_another_owners_lock(tmp_path):
     assert path.exists()
     assert json.loads(path.read_text(encoding="utf-8"))["run_id"] == "r2"
 
-
-def test_lock_is_released_after_run(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[_plan()], reports=[_passed()])
-
-    record = harness.loop.run("fix existing.py")
-
-    assert record["lock"]["released"] is True
-    assert not (tmp_path / "state" / "locks" / "repair.lock").exists()
-
-
-# ── 候选版本隔离 ──────────────────────────────────────────────────
-
-
-def test_apply_failure_restores_candidate_to_baseline(slots, tmp_path):
-    plan = _plan(target="missing.py")
-    harness = Harness(slots, tmp_path, plans=[plan], reports=[_passed()])
-
-    record = harness.loop.run("fix missing.py")
-
-    assert record["status"] == "apply_failed"
-    assert record["ok"] is False
-    assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == BASELINE_TEXT
-    assert record["candidate"]["recovery"]["result"]["ok"] is True
-    # 回到基线后不再保留"不可晋升"标记。
-    assert read_candidate_state(_slot_root(slots, "B")) == {}
-
-
-def test_tests_failure_restores_candidate_and_clears_marker(slots, tmp_path):
-    harness = Harness(
-        slots, tmp_path,
-        plans=[_plan("v1"), _plan("v2")],
-        reports=[_failed(), _failed("still broken")],
-        max_rounds=1,
-    )
-
-    record = harness.loop.run("fix existing.py")
-
-    assert record["status"] == "tests_failed"
-    assert record["ok"] is False
-    assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == BASELINE_TEXT
-    assert record["candidate"]["recovery"]["result"]["ok"] is True
-    assert read_candidate_state(_slot_root(slots, "B")) == {}
-
-
-def test_gate_failure_restores_candidate(slots, tmp_path):
-    harness = Harness(
-        slots, tmp_path,
-        plans=[_plan()], reports=[_passed()],
-        gate=lambda _root: {"ok": False, "error": "contract_failed"},
-    )
-
-    record = harness.loop.run("fix existing.py")
-
-    assert record["status"] == "gate_failed"
-    assert record["ok"] is False
-    assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == BASELINE_TEXT
-    assert harness.promote.calls == 0
-    assert read_candidate_state(_slot_root(slots, "B")) == {}
-
-
-def test_restore_failure_quarantines_candidate(slots, tmp_path):
-    active_file = tmp_path / "slots" / "A" / "app" / "existing.py"
-
-    def tamper_then_fail():
-        # 运行期间改动活跃槽位：基线漂移，回滚无法确定正确内容。
-        active_file.write_text("drifted\n", encoding="utf-8")
-        return _failed()
-
-    harness = Harness(
-        slots, tmp_path,
-        plans=[_plan()], reports=[tamper_then_fail], max_rounds=0,
-    )
-
-    record = harness.loop.run("fix existing.py")
-
-    assert record["status"] == "tests_failed"
-    assert record["candidate"]["recovery"]["result"]["ok"] is False
-    assert record["candidate"]["recovery"]["quarantined"] is True
-    state = read_candidate_state(_slot_root(slots, "B"))
-    assert state["promotable"] is False
-    assert state["reason"].startswith("restore_failed")
-
-
-def test_candidate_changed_after_gate_blocks_promotion(slots, tmp_path):
-    candidate_file = _candidate_app(slots) / "existing.py"
-
-    def gate_then_tamper(root):
-        # 模拟"验证之后代码又变了"：闸门期间候选代码被改写。
-        Path(root, "existing.py").write_text("tampered\n", encoding="utf-8")
-        return {"ok": True}
-
-    harness = Harness(
-        slots, tmp_path,
-        plans=[_plan()], reports=[_passed()],
-        gate=gate_then_tamper,
-    )
-
-    record = harness.loop.run("fix existing.py", promote=True)
-
-    assert record["status"] == "candidate_changed"
-    assert record["ok"] is False
-    assert harness.promote.calls == 0
-    assert record["candidate"]["verifications"][-1]["reason"] == (
-        "candidate_fingerprint_mismatch"
-    )
-    # 失败代码被回滚，不留在候选槽位。
-    assert candidate_file.read_text(encoding="utf-8") == BASELINE_TEXT
-
-
-def test_success_binds_baseline_patch_and_candidate_fingerprint(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[_plan("v1")], reports=[_passed()])
-
-    record = harness.loop.run("fix existing.py")
-
-    candidate_app = _candidate_app(slots)
-    assert record["status"] == "tests_passed"
-    assert record["candidate"]["baseline"]["slot"] == "A"
-    assert record["candidate"]["baseline"]["version"] == "0.1.0"
-    assert record["candidate"]["candidate_fingerprint"] == tree_fingerprint(candidate_app)
-    assert record["candidate"]["patch_fingerprint"] == record["final_patch_fingerprint"]
-    assert record["candidate"]["promotable"] is True
-    assert record["run_id"]
-
-    state = read_candidate_state(_slot_root(slots, "B"))
-    assert state["promotable"] is True
-    assert state["fingerprint"] == record["candidate"]["candidate_fingerprint"]
-    assert state["run_id"] == record["run_id"]
-
-
-def test_journal_records_phases_and_terminal_status(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[_plan()], reports=[_passed()])
-
-    record = harness.loop.run("fix existing.py")
-
-    entry = harness.journal.read(record["run_id"])
-    assert entry["status"] == "tests_passed"
-    assert entry["ok"] is True
-    for phase in ("locked", "applying", "applied", "finished"):
-        assert phase in entry["phases"]
-    assert entry["candidate_fingerprint"] == record["candidate"]["candidate_fingerprint"]
-
-
-# ── 中断恢复 ──────────────────────────────────────────────────────
 
 
 def _write_interrupted_journal(
@@ -444,16 +144,15 @@ def _write_interrupted_journal(
 
 
 def test_interrupted_run_is_restored_before_next_run(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     baseline = harness.guard.capture_baseline()
     _write_interrupted_journal(
         harness, slots, run_id="interrupted-run", pid=999999, baseline=baseline,
     )
 
-    record = harness.loop.run("next repair")
+    recovery = recover_interrupted(harness.journal, harness.guard)
 
-    assert record["status"] == "blocked"
-    assert record["recovery"][0]["action"] == "restored"
+    assert recovery[0]["action"] == "restored"
     assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == BASELINE_TEXT
     entry = harness.journal.read("interrupted-run")
     assert entry["status"] == "interrupted_recovered"
@@ -461,15 +160,15 @@ def test_interrupted_run_is_restored_before_next_run(slots, tmp_path):
 
 
 def test_interrupted_run_without_baseline_is_quarantined(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     _write_interrupted_journal(
         harness, slots, run_id="no-baseline", pid=999999, baseline=None,
     )
 
-    record = harness.loop.run("next repair")
+    recovery = recover_interrupted(harness.journal, harness.guard)
 
-    assert record["recovery"][0]["action"] == "quarantined"
-    assert record["recovery"][0]["quarantined"] is True
+    assert recovery[0]["action"] == "quarantined"
+    assert recovery[0]["quarantined"] is True
     state = read_candidate_state(_slot_root(slots, "B"))
     assert state["promotable"] is False
     assert state["reason"] == "interrupted_without_baseline"
@@ -478,22 +177,22 @@ def test_interrupted_run_without_baseline_is_quarantined(slots, tmp_path):
 
 def test_interrupted_run_with_live_owner_is_skipped(slots, tmp_path, monkeypatch):
     monkeypatch.setattr(guard_module, "pid_alive", lambda pid: True)
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     baseline = harness.guard.capture_baseline()
     _write_interrupted_journal(
         harness, slots, run_id="live-run", pid=424242, baseline=baseline,
     )
 
-    record = harness.loop.run("next repair")
+    recovery = recover_interrupted(harness.journal, harness.guard)
 
-    assert record["recovery"][0]["action"] == "skipped_live_owner"
+    assert recovery[0]["action"] == "skipped_live_owner"
     # 活着的运行实例的候选代码不得被动过。
     assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == "broken\n"
     assert harness.journal.read("live-run")["status"] == "started"
 
 
 def test_recovery_is_idempotent_for_already_restored_candidate(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     baseline = harness.guard.capture_baseline()
     _write_interrupted_journal(
         harness, slots, run_id="half-run", pid=999999, baseline=baseline,
@@ -501,14 +200,14 @@ def test_recovery_is_idempotent_for_already_restored_candidate(slots, tmp_path):
     # 手工把候选槽位恢复为基线（模拟恢复已发生但日志未收尾）。
     sync_app_tree(_slot_root(slots, "A") / "app", _candidate_app(slots))
 
-    record = harness.loop.run("next repair")
+    recovery = recover_interrupted(harness.journal, harness.guard)
 
-    assert record["recovery"][0]["action"] == "noop_already_baseline"
+    assert recovery[0]["action"] == "noop_already_baseline"
     assert harness.journal.read("half-run")["status"] == "interrupted_recovered"
 
 
 def test_interrupted_promotion_is_left_to_supervisor(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     baseline = harness.guard.capture_baseline()
     _write_interrupted_journal(
         harness, slots,
@@ -516,9 +215,9 @@ def test_interrupted_promotion_is_left_to_supervisor(slots, tmp_path):
         phase="promoting", content="verified\n",
     )
 
-    record = harness.loop.run("next repair")
+    recovery = recover_interrupted(harness.journal, harness.guard)
 
-    assert record["recovery"][0]["action"] == "promotion_pending"
+    assert recovery[0]["action"] == "promotion_pending"
     # 已通过闸门的候选代码必须原样保留：Supervisor 可能正在执行这次晋升。
     assert (_candidate_app(slots) / "existing.py").read_text(encoding="utf-8") == "verified\n"
     entry = harness.journal.read("promoting-run")
@@ -527,7 +226,7 @@ def test_interrupted_promotion_is_left_to_supervisor(slots, tmp_path):
 
 
 def test_recovery_skips_run_that_was_superseded_by_promotion(slots, tmp_path):
-    harness = Harness(slots, tmp_path, plans=[{"operations": []}], reports=[_passed()])
+    harness = Harness(slots, tmp_path)
     baseline = harness.guard.capture_baseline()
     _write_interrupted_journal(
         harness, slots, run_id="promoted-run", pid=999999, baseline=baseline,

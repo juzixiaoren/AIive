@@ -23,7 +23,7 @@ _FILE_MUTATIONS = frozenset({
 })
 # Worker 本机文件工具与 Shell 直接执行，不进入人工审批路径；主 Agent 审批规则不变。
 WORKER_LOCAL_EXECUTION = frozenset({"safe_delete", "edit_file", "write_file", "apply_patch", "run_shell"})
-_APPROVAL_TOOLS = frozenset({"run_selfdev_repair", "forget", "install_mcp_sandbox", "desktop_exec", "publish_task_pr"})
+_APPROVAL_TOOLS = frozenset({"run_selfdev_tests", "forget", "install_mcp_sandbox", "desktop_exec", "publish_task_pr"})
 LOCAL_SCOPED_WRITES = frozenset({"safe_delete", "edit_file", "write_file", "apply_patch"})
 
 
@@ -102,9 +102,7 @@ class ToolTrustPolicy(BaseModel):
         capability_id = safety.capability_id
         if worker_local and capability_id in WORKER_LOCAL_EXECUTION:
             return None
-        if capability_id in {"promote_slot", "rollback_slot"} or (
-            capability_id == "run_selfdev_repair" and arguments.get("promote") is True
-        ):
+        if capability_id in {"promote_slot", "rollback_slot"}:
             return "release_change_requires_approval"
         if capability_id in _FILE_MUTATIONS:
             if scoped and capability_id in LOCAL_SCOPED_WRITES:

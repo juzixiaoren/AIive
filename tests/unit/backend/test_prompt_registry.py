@@ -33,12 +33,10 @@ def _write_catalog(
 def test_packaged_catalog_loads_and_has_audit_identity() -> None:
     registry = get_prompt_registry()
 
-    assert len(registry.prompt_ids) == 14
     assert {
         "agent.task_terminal_review",
         "task_runtime.worker_system",
         "task_runtime.task_context",
-        "task_runtime.task_report",
     } <= set(registry.prompt_ids)
     assert "agent.stable_contract" in registry.prompt_ids
     assert "task_runtime.evidence_summary" not in registry.prompt_ids
@@ -51,34 +49,16 @@ def test_worker_prompt_and_skills_match_control_contract(db_session) -> None:
     from aiive.task_runtime.control_tools import ControlRegistry
 
     worker = get_prompt_registry().render("task_runtime.worker_system")
-    assert worker.audit_ref.startswith("task_runtime.worker_system@4.5.0#")
-    assert "task_answer_subagent" in worker.content and "question_sequence" in worker.content
-    assert "连续三次" in worker.content and "主动用 task_finish" in worker.content
-    finish = next(definition["function"] for definition in ControlRegistry().definitions()
-                  if definition["function"]["name"] == "task_finish")
-    assert "stop_reason" in finish["parameters"]["properties"]
+    assert worker.audit_ref in get_prompt_registry().audit_refs()
+    assert get_prompt_registry().render("task_runtime.task_context", task_context="{}").content.strip() == "{}"
+    controls = {item["function"]["name"]: item["function"] for item in ControlRegistry().definitions()}
+    assert "summary" in controls["task_finish"]["parameters"]["required"]
+    from aiive.tools.registry import get_tool_registry
 
-    skills = SkillService(db_session)
-    document = skills.get("document_processing")
-    protected = skills.get("protected_source_delivery")
-    assert document is not None and document.version == "1.1.0"
-    assert protected is not None and protected.version == "1.3.0"
-    for text in (worker.content, document.instructions):
-        assert all(tool in text for tool in (
-            "list_thread_attachments", "read_attachment", "record_attachment_progress",
-            "task_search_capabilities", "task_describe_capability", "criterion_id", "task_finish",
-        ))
-        assert all(retired not in text for retired in (
-            "delegate_task.attachment_ids", "task.state.attachment_processing", "预算不足",
-        ))
-    for text in (worker.content, protected.instructions):
-        assert all(marker in text for marker in (
-            "真实", "文件系统", "Shell", "Git",
-        ))
-        assert all(retired not in text for retired in (
-            "task_request_workspace", "status=ready", "isolation=git_worktree", "候选工作区",
-        ))
-    assert "publish_task_pr" in protected.instructions
+    registry = get_tool_registry()
+    document = SkillService(db_session).get("document_processing")
+    assert document and document.instructions
+    assert all(registry.get(tool) or tool in controls for tool in document.capabilities)
 
 
 def test_render_is_strict_and_preserves_json_braces_and_dollar_values(

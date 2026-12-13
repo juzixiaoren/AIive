@@ -111,7 +111,7 @@ changes. Do not change behavior, promote, deploy or publish a PR.
             "edit_file", "write_file", "apply_patch",
         }]
         checks["source_verified"] = (
-            "run_selfdev_repair" in successful
+            "run_selfdev_tests" in successful
             and any(marker_text in json.dumps(item["arguments"]) for item in source_edits)
         )
     print(json.dumps({"task_id": identity, "status": task["status"], "checks": checks,

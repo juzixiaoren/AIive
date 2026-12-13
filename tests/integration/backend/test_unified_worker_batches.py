@@ -1,21 +1,17 @@
 """Exercise the Worker protocol, Broker and recovery with persisted Action batches."""
 import json
-from datetime import timedelta
-from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
 
-from aiive.config import settings
 from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent, TaskArtifact, Thread
+from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent, Thread
 from aiive.task_runtime.agent_executor import TaskAgentExecutor
 from aiive.task_runtime.manual_reconciliation import resolve_unknown_action
-from aiive.task_runtime.repository import TaskRepository, utcnow
+from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from tests.unit.backend.test_coding_workspace import _result
 
 
 def make_task(db, roots=(), requests=(), **brief):
@@ -49,8 +45,6 @@ class ScriptedBatches:
         return self
 
     def invoke(self, messages, **kwargs):
-        if kwargs["config"]["run_name"] == "task_report":
-            return AIMessage(content="Batch delivered.")
         turn = next(self.turns)
         if callable(turn):
             turn = turn()

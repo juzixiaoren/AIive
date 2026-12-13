@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
 from aiive.task_runtime.schemas import (
-    ControlDecision, HandoffContext, HandoffReference, ReportNote, TaskInputKey, VerificationClaim, WorkerStopReason,
+    ControlDecision, HandoffContext, HandoffReference, ReferenceId, ReportNote, TaskInputKey, VerificationClaim, WorkerStopReason,
 )
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
@@ -21,7 +21,9 @@ class _Args(BaseModel):
 
 
 class FinishArgs(_Args):
-    summary: str = Field(default="", description="给用户看的结果摘要：做了什么、结论是什么。")
+    summary: str = Field(min_length=1, pattern=r"\S", description="直接交付给用户的完整正文，支持 Markdown。长篇成果也可以保存为产物并说明位置。")
+    evidence_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的证据 ID。省略时自动关联。")
+    artifact_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的交付产物 ID。省略时自动关联。")
     report_status: Literal["succeeded", "partial", "failed"] = Field(
         default="succeeded", description="succeeded 表示验收条件全部满足；否则用 partial 或 failed。",
     )
@@ -32,7 +34,7 @@ class FinishArgs(_Args):
     unresolved: list[ReportNote] = Field(default_factory=list, description="未解决或待用户决定的事项。")
     verification_claims: list[VerificationClaim] = Field(
         default_factory=list,
-        description="每项填写 verification_contract 对应的 criterion_id。客观项在 refs 填证据 ID 或产物 ID，agent_judgment 项写 rationale。",
+        description="仅显式客观验收项需要 criterion_id 和 refs（证据或产物 ID）。自然语言要求由正文直接回答。",
     )
 
 

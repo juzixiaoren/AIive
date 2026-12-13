@@ -139,8 +139,6 @@ def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp
             return self
 
         def invoke(self, messages, **kwargs):
-            if kwargs["config"]["run_name"] == "task_report":
-                return AIMessage(content="Checked and pushed.")
             context = json.loads(messages[1].content)
             assert context["task"]["goal"] == goal
             assert context["tool_trust_mode"] == "full_trust" and context["task"]["scope"]["allow_secrets"]

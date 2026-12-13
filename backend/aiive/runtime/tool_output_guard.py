@@ -80,7 +80,7 @@ def guard_tool_output(
         return GuardedOutput(content=content)
     # Keep bounded structured pages and runtime audit fields readable by the Worker.
     if tool_name in {
-        "read_attachment", "list_thread_attachments", "record_attachment_progress",
+        "read_attachment", "list_thread_attachments",
         "fetch_web_page", "get_runtime_identity",
     } and len(content) <= 32000:
         return GuardedOutput(content=content)

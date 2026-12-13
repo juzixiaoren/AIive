@@ -172,6 +172,12 @@ def turn_tool_trace(events: Sequence[Event]) -> ToolTrace:
     signals: list[tuple[Event, str, dict[str, Any]]] = []
     resolved = {source for a in attempts for source in a.get("resolved_failures", [])}
     for source, attempt in by_source.items():
+        if (attempt["tool"] == "report_harness_issue" and attempt["result"] in {"completed", "succeeded"}
+                and attempt.get("call_source")):
+            signals.append((results[source], "harness_issue", {
+                "source_type": "event", "call_source": attempt["call_source"],
+                "source_event_ids": [source, attempt["call_source"]],
+            }))
         if source not in selected:
             continue
         view = {key: value for key, value in attempt.items() if key != "resolved_failures"}

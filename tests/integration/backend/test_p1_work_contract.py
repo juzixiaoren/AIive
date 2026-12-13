@@ -222,7 +222,7 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
     assert "allow_network" not in scope.as_envelope() and "allowed_roots" not in scope.as_envelope()
     assert child.goal == request["instruction"] and parent.report["summary"] == original
     assert client.get(f"/api/agent-tasks/{child_id}/work-view").json()["continuation"]["source_task_id"] == parent.id
-    snapshot = ContextEngine(db).task_context(child, reporting=True)
+    snapshot = ContextEngine(db).task_context(child)
     assert snapshot["continuation"]["report"] == original[:8000]
     assert snapshot["continuation"]["source_status"] == "partial"
     assert snapshot["continuation"]["unresolved"] == ["Review appendix"]
@@ -263,12 +263,13 @@ def test_continue_work_reuses_only_selected_visible_sources(db, tmp_path, monkey
             "id": "finish", "name": "task_finish", "args": {"summary": "Updated risks", "report_status": "succeeded"},
         }]),
     ]
-    model.invoke.return_value = AIMessage(content="Revised risk section")
     runtime = PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=model))
     assert runtime.run(child_id)["status"] == "succeeded"
-    assert marker in model.invoke.call_args.args[0][0].content
+    model.invoke.assert_not_called()
+    messages = model.bind_tools.return_value.invoke.call_args.args[0]
+    assert any(marker in str(message.content) for message in messages)
     view = client.get(f"/api/agent-tasks/{child_id}/work-view").json()
-    assert view["task"]["report"]["summary"] == "Revised risk section"
+    assert view["task"]["report"]["summary"] == "Updated risks"
 
     execute_phase_a_shield(db, mode="history_only", event_ids=[source.id], requested_by="owner")
     db.commit()

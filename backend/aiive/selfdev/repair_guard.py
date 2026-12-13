@@ -717,9 +717,7 @@ def apply_candidate_patch(
 ) -> dict[str, Any]:
     """在并发锁保护下改写候选槽位，并返回绑定好基线与指纹的结果。
 
-    与 SelfDevRepairLoop 共用同一把锁与同一套候选状态标记：手动 apply
-    （REST /apply-inactive 与 apply_patch_to_inactive_slot 工具）与自主修复
-    不可能同时改写候选代码；改写期间槽位一律标记为不可晋升。
+    所有手动改写共享槽位锁。改写期间槽位标记为不可晋升。
     """
     guard = guard or CandidateSlotGuard(
         manager=getattr(executor, "_manager", None)

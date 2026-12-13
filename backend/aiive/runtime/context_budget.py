@@ -17,7 +17,14 @@ class ContextBudget:
         return self.model_context_window - self.reserved_output_tokens
 
     @classmethod
+    def worker(cls) -> "ContextBudget":
+        from aiive.config import settings
+
+        return cls(settings.aiive_llm_context_window,
+                   settings.aiive_worker_max_output_tokens or settings.aiive_llm_max_output_tokens)
+
+    @classmethod
     def default(cls) -> "ContextBudget":
-        """唯一的权威预算入口：全局模型窗口 + 预留输出。"""
+        """使用全局模型窗口和默认预留输出。"""
         from aiive.config import settings
         return cls(settings.aiive_llm_context_window, settings.aiive_llm_max_output_tokens)

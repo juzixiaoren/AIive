@@ -384,10 +384,6 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
             ])
 
     executor = TaskAgentExecutor(db, chat_model=FinishModel())
-    def report(*args, **kwargs):
-        return "PDF summary complete", {}, False
-
-    executor.generate_report = report
     assert PersistentTaskRuntime(db, agent_executor=executor).run(task.id)["status"] == "succeeded"
     assert _poll() == 1
     new_episode = db.get(ExperienceEpisode, stable_id("task", task.id))
@@ -1022,3 +1018,43 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
     assert {db.get(ExperienceInsight, identity).status for identity in ids} == {"redacted"}
     entry = db.query(RetrievalIndexEntry).filter_by(source_type="experience_episode", source_id=key).one()
     assert entry.search_text == "" and not entry.is_searchable
+
+
+
+def test_harness_reports_are_unverified_source_linked_candidates(experience_db, foreground_tool_experience, api):
+    from aiive.db.models import AgentTask, SelfDevRequest
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.task_runtime.read_repository import TaskReadRepository
+
+    db = experience_db
+    description = "The search receipt says complete but lacks the final page."
+    report = worker_call("report_harness_issue", {"description": description, "evidence_refs": ["receipt-1"]})
+    responses = iter([AIMessage(content="", tool_calls=[report]), AIMessage(content="Catalog run complete.")])
+    turn = foreground_tool_experience("Inspect the catalog", lambda messages: next(responses))
+    task = TaskRepository(db).create_task(thread_id=turn.thread_id, goal="Inspect the catalog", enqueue=False)
+    agent = ScriptedWorkerAgent(report, worker_call("finish", {"summary": "Success with a workaround"}))
+    assert PersistentTaskRuntime(db, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert _poll() == 1
+    db.expire_all()
+    worker = db.get(ExperienceEpisode, stable_id("task", task.id))
+    assert worker.outcome == "agent_reported_success"
+    for episode in (turn, worker):
+        reports = [s for s in visible_signals(db, episode.id) if s.kind == "harness_issue"]
+        assert len(reports) == 1 and description not in str(reports[0].details)
+
+    reflector = Reflector(None, session_factory=db.info["session_factory"])
+    assert len(reflector.run()["proposals"]) == 2
+    assert not reflector.run()["proposals"]
+    candidates = api.get("/api/experience").json()["candidates"]
+    assert len(candidates) == 2 and all(row["problem"] == description for row in candidates)
+    assert all(description not in str(row.plan) for row in db.query(SelfDevRequest))
+    candidate = next(row for row in candidates if row["experience_refs"][0]["episode_id"] == turn.id)
+    response = api.post(f"/api/experience/candidates/{candidate['candidate_id']}/accept", json={})
+    assert response.status_code == 200, response.text
+    follow_up = db.get(AgentTask, response.json()["progress"]["id"])
+    issue = follow_up.task_brief["initial_input"]["improvement_evidence"]["unverified_report"]
+    assert issue["description"] == description and issue["evidence_refs"] == ["receipt-1"]
+    execute_phase_a_shield(db, mode="everywhere", turn_ids=[turn.source_id])
+    db.commit()
+    assert TaskReadRepository(db).get_task(follow_up.id) is None
+    assert candidate["candidate_id"] not in {row["candidate_id"] for row in api.get("/api/experience").json()["candidates"]}

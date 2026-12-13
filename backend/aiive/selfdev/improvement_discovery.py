@@ -136,7 +136,7 @@ class CandidateDraft:
 
     @property
     def repair_goal(self) -> str:
-        """交给 SelfDevRepairLoop 的明确目标（只描述目标，不含补丁）。"""
+        """交给 Worker 的明确目标（只描述目标，不含补丁）。"""
         parts = [self.title, f"问题：{self.problem}"]
         if self.impact:
             parts.append(f"影响：{self.impact}")
@@ -659,7 +659,7 @@ class ImprovementDiscovery:
 
         size = max(1, min(limit, 200))
         rows = query.order_by(SelfDevRequest.created_at.desc()).limit(size * 3).all()
-        return [{**describe_candidate(row), "preference": preference_preview(db, candidate_payload(row))}
+        return [{**describe_candidate(row, db), "preference": preference_preview(db, candidate_payload(row))}
                 for row in rows if candidate_visible(db, candidate_payload(row))][:size]
 
     @staticmethod
@@ -669,7 +669,7 @@ class ImprovementDiscovery:
 
         if row is None or not is_candidate_row(row) or not candidate_visible(db, candidate_payload(row)):
             raise CandidateNotFound(candidate_id)
-        return {**describe_candidate(row), "preference": preference_preview(db, candidate_payload(row))}
+        return {**describe_candidate(row, db), "preference": preference_preview(db, candidate_payload(row))}
 
     def accept(
         self,
@@ -707,23 +707,51 @@ class ImprovementDiscovery:
             return {"candidate_id": candidate_id, "status": row.status, "route": route, **result}
         if route != "code":
             raise CandidateStateError("unsupported_candidate_route")
-        if repair_runner is None:
+        if payload.get("experience_refs"):
+            from aiive.experience.routing import harness_issue
+            from aiive.task_runtime.read_repository import inherit_sources
+            from aiive.task_runtime.repository import TaskRepository
+
+            ref = payload["experience_refs"][0]
+            issue = harness_issue(db, ref)
+            if issue is None:
+                raise CandidateStateError("issue_source_unavailable")
+            from aiive.db.models import ExperienceEpisode
+
+            episode = db.get(ExperienceEpisode, ref["episode_id"])
+            assert episode is not None
+            repo = TaskRepository(db)
+            task = repo.create_task(thread_id=episode.thread_id, goal=goal, enqueue=False,
+                                    task_brief={"initial_input": {"improvement_candidate_id": candidate_id}})
+            inherit_sources(db, "agent_task", task.id, [("experience_episode", episode.id)])
+            brief = dict(task.task_brief)
+            brief["initial_input"] = {**brief["initial_input"], "improvement_evidence": {"unverified_report": issue}}
+            task.task_brief = brief
+            repo.enqueue_run(task, trigger="accepted_experience")
+        elif repair_runner is None:
             from aiive.task_runtime.router import enqueue_selfdev_task
 
             task = enqueue_selfdev_task(
                 db, goal, acceptance_criteria=payload.get("acceptance_criteria"),
                 initial_input={"improvement_candidate_id": candidate_id, "improvement_evidence": payload},
             )
-            row.status = CANDIDATE_STATUS_ACCEPTED
-            row.plan = {**(row.plan or {}), "decision": {
-                "status": "accepted", "decided_at": now.isoformat(), "task_id": task.id, "promote": False,
-            }}
-            db.commit()
-            return {"candidate_id": candidate_id, "status": row.status, "goal": goal,
-                    "task_id": task.id, "repair": {"status": task.status, "task_id": task.id}}
+        else:
+            return self._accept_repair_record(db, row, candidate_id, goal, repair_runner, trace_id, now)
 
+        row.status = CANDIDATE_STATUS_ACCEPTED
+        row.plan = {**(row.plan or {}), "decision": {
+            "status": "accepted", "decided_at": now.isoformat(), "task_id": task.id, "promote": False,
+        }}
+        db.commit()
+        return {"candidate_id": candidate_id, "status": row.status, "goal": goal,
+                "task_id": task.id, "repair": {"status": task.status, "task_id": task.id}}
+
+    @staticmethod
+    def _accept_repair_record(db: Session, row: SelfDevRequest, candidate_id: str, goal: str,
+                              repair_runner: Callable[..., dict[str, Any]], trace_id: str | None,
+                              now: datetime) -> dict[str, Any]:
         record = repair_runner(goal, trace_id=trace_id or row.trace_id)
-        from aiive.selfdev.repair_loop import persist_repair_run
+        from aiive.selfdev.repair_records import persist_repair_run
 
         plan = dict(row.plan or {})
         plan["decision"] = {
@@ -812,15 +840,20 @@ class ImprovementDiscovery:
         }
 
 
-def describe_candidate(row: SelfDevRequest) -> dict[str, Any]:
+def describe_candidate(row: SelfDevRequest, db: Session | None = None) -> dict[str, Any]:
     """候选的对外表示（含证据组与决策，便于用户核对）。"""
     plan = dict(row.plan or {})
     payload = candidate_payload(row)
+    issue = None
+    if db is not None and payload.get("route") == "code" and payload.get("experience_refs"):
+        from aiive.experience.routing import harness_issue
+
+        issue = harness_issue(db, payload["experience_refs"][0])
     return {
         "candidate_id": row.id,
         "status": row.status,
         "title": payload.get("title", ""),
-        "problem": payload.get("problem", ""),
+        "problem": issue["description"] if issue else payload.get("problem", ""),
         "impact": payload.get("impact", ""),
         "target": payload.get("target", ""),
         "route": payload.get("route", "code"),

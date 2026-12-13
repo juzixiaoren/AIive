@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any, get_args
 
 from langchain_core.messages import BaseMessage, SystemMessage
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
-from aiive.db.models import AgentTask, AgentTaskEvent, TaskEvidence
+from aiive.db.models import AgentAction, AgentTask, AgentTaskEvent
 from aiive.project_paths import source_root
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
@@ -58,8 +58,7 @@ class ContextEngine:
         self.db: Session = db
 
     # ------------------------------------------------------------------ 稳定前缀
-    def task_context(self, task: AgentTask, *, reporting: bool = False) -> dict[str, Any]:
-        del reporting  # 报告与常规上下文结构一致；保留参数以兼容调用方。
+    def task_context(self, task: AgentTask) -> dict[str, Any]:
         reader = TaskReadRepository(self.db)
         if not reader.task_visible(task):
             raise TaskContentUnavailable("task_unavailable")
@@ -84,7 +83,6 @@ class ContextEngine:
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "project_guidance": project_guidance(task),
-            "skills": [skill.as_dict() for skill in SkillService(self.db).list()][:64],
             "runtime": worker_environment(),
             "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
@@ -92,7 +90,9 @@ class ContextEngine:
             "verification_contract": brief.get("verification_contract"),
             "plan": bounded_value(state.get("plan", []), 6000),
             "attachment_processing": state.get("attachment_processing"),
-            "required_attachment_ids": state.get("required_attachment_ids", []),
+            "attachment_ids": state.get("required_attachment_ids", []),
+            "full_read_attachment_ids": initial.get("full_read_attachment_ids", []),
+            "attachment_read_receipts": state.get("attachment_read_receipts", {}),
             "temporal": {
                 "current_time": timestamp(now, zone),
                 "timezone": zone,
@@ -129,25 +129,29 @@ class ContextEngine:
 
         get_discovery_service().warm(available)
         skill_ids = selected_skill_ids(task)
+        latest = self.db.query(AgentAction).options(load_only(
+            AgentAction.id, AgentAction.task_id, AgentAction.status, AgentAction.error_message, AgentAction.result_summary,
+        )).filter_by(task_id=task.id).order_by(AgentAction.sequence.desc()).first()
+        last_error = (latest.error_message if latest and latest.status == "failed"
+                      and TaskReadRepository(self.db).visible_child("agent_action", latest) else "")
         return recall_experience(
             self.db, task.goal, execution, exclude_task=task.id,
-            observations=str((task.task_state or {}).get("action_failures") or "")[-640:],
+            observations=(last_error or "")[:640],
             allow_network=True,
             skill_id=skill_ids[-1] if skill_ids else None,
         )
 
     def prefix(
-        self, task: AgentTask, *, experience: list[dict[str, Any]] | None = None, reporting: bool = False,
+        self, task: AgentTask, *, experience: list[dict[str, Any]] | None = None,
     ) -> tuple[list[BaseMessage], list[str], dict[str, Any]]:
         """稳定前缀：行为说明 + 任务上下文 + 已加载 Skill。"""
         prompts = get_prompt_registry()
         system = prompts.render("task_runtime.worker_system")
-        context = self.task_context(task, reporting=reporting)
-        if not reporting:
-            context["experience"] = experience or []
+        context = self.task_context(task)
+        context["experience"] = experience or []
         user = prompts.render("task_runtime.task_context", task_context=json.dumps(context, ensure_ascii=False, default=str))
         messages: list[BaseMessage] = [SystemMessage(content=system.content), SystemMessage(content=user.content)]
-        skills = self.skill_messages(task) if not reporting else []
+        skills = self.skill_messages(task)
         messages.extend(skills)
         return messages, [system.audit_ref, user.audit_ref], context
 
@@ -216,67 +220,3 @@ class ContextEngine:
                 task.id, "context_updated", {"fingerprint": fingerprint, "configuration": configuration},
                 visibility="internal", run_id=task.current_run_id,
             )
-
-    # ------------------------------------------------------------------ 报告
-    def report_context(self, task: AgentTask, outcome: dict[str, Any]) -> dict[str, Any]:
-        reader = TaskReadRepository(self.db)
-        if not reader.task_visible(task):
-            raise TaskContentUnavailable("task_unavailable")
-        brief = dict(task.task_brief or {})
-        actions = reader.actions(task.id)
-        capabilities = {item.id: item.capability_id for item in actions}
-        recent = reader.recent_evidence(task.id, 20)
-        artifacts = reader.artifacts(task.id)
-        from aiive.task_runtime.agent_executor import attachment_reference_snapshot
-
-        return attachment_reference_snapshot({
-            "task": {
-                "id": task.id, "goal": task.goal, "status": task.status,
-                "constraints": brief.get("constraints", []),
-                "acceptance_criteria": brief.get("acceptance_criteria", []),
-                "verification_contract": brief.get("verification_contract"),
-                **({"expected_result": (brief.get("initial_input") or {}).get("expected_result")}
-                   if task.parent_task_id else {}),
-                "usage": task.usage or {},
-            },
-            "outcome": outcome,
-            "user_updates": [bounded_value(row.payload.get("content"), 2000) for row in reversed(
-                reader.signals(task.id, ["user_input_received"], limit=10)
-            )],
-            **({"parent_answers": [bounded_value(row.payload.get("content"), 2000) for row in reversed(
-                reader.signals(task.id, ["parent_input_received"], limit=10)
-            )]} if task.parent_task_id else {}),
-            "actions": [
-                {
-                    "id": item.id, "sequence": item.sequence, "capability_id": item.capability_id,
-                    "status": item.status, "arguments": bounded_value(item.arguments, 3000),
-                    "result_summary": bounded_value(item.result_summary, 2000),
-                    "error": item.error_message[:2000] if item.error_message else None,
-                }
-                for item in reversed(actions)
-            ],
-            "evidence": [
-                self.evidence_entry(item, capabilities.get(item.action_id or "", ""), reporting=True, summary_limit=1000)
-                for item in reversed(recent)
-            ],
-            "artifacts": [
-                {"id": item.id, "name": item.name, "type": item.artifact_type, "summary": item.summary[:1600]}
-                for item in reversed(artifacts)
-            ],
-        })
-
-    def evidence_entry(self, item: TaskEvidence, capability: str, *, reporting: bool, summary_limit: int = 1600) -> dict[str, Any]:
-        from aiive.task_runtime.evidence import FULL_OBSERVATION_TOOLS, EvidenceStore
-
-        page_tools = {"read_continuation_report", "read_task_artifact", "read_task_evidence"} if reporting else FULL_OBSERVATION_TOOLS
-        summary = item.summary if capability in page_tools and len(item.summary) <= 32000 else item.summary[:summary_limit]
-        entry: dict[str, Any] = {"id": item.id, "action_id": item.action_id, "kind": item.kind, "summary": summary}
-        if reporting and capability in {"fetch_web_page", "web_search"}:
-            try:
-                data, more = EvidenceStore.read(self.db, item, 0, 12_000)
-            except OSError:
-                entry["source_excerpt_unavailable"] = True
-            else:
-                entry["source_excerpt"] = data.decode("utf-8", errors="ignore")
-                entry["source_excerpt_truncated"] = more
-        return entry

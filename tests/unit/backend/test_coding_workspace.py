@@ -6,7 +6,6 @@ import json
 import shutil
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -31,8 +30,6 @@ class ScriptedCodingModel:
         return self
 
     def invoke(self, messages, **kwargs):
-        if kwargs["config"].get("run_name") == "task_report":
-            return AIMessage(content="Coding checks complete.")
         tool, args = self.pending or next(self.steps)
         name = tool
         if name not in self.functions:
@@ -154,12 +151,8 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
 
     class CorrectingModel(ScriptedCodingModel):
         decisions = 0
-        reports = 0
 
         def invoke(self, messages, **kwargs):
-            if kwargs["config"].get("run_name") == "task_report":
-                self.reports += 1
-                return AIMessage(content="Reported outcome.")
             self.decisions += 1
             if self.decisions == 1:
                 return bad
@@ -179,7 +172,7 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     worker = TaskAgentExecutor(db_session, chat_model=model)
     result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
-    assert model.decisions == 3 and model.reports == 1
+    assert model.decisions == 3
     assert result["status"] == ("succeeded" if recovers else "partial"), result
     if recovers:
         assert [action.capability_id for action in actions] == ["read_file"]
@@ -213,8 +206,6 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
         decisions = 0
 
         def invoke(self, messages, **kwargs):
-            if kwargs["config"].get("run_name") == "task_report":
-                return AIMessage(content="Background shell observed.")
             self.decisions += 1
             actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
             if not actions:

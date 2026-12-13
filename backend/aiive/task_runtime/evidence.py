@@ -88,9 +88,9 @@ def _mcp_search_summary(value: Any) -> str | None:
 
 
 FULL_OBSERVATION_TOOLS = frozenset({
-    "read_file", "list_files", "search_files", "shell_session", "run_selfdev_repair",
+    "read_file", "list_files", "search_files", "shell_session", "run_selfdev_tests", "run_selfdev_repair",
     "desktop_fs_read_text", "desktop_fs_list", "desktop_fs_search",
-    "read_attachment", "list_thread_attachments", "record_attachment_progress",
+    "read_attachment", "list_thread_attachments",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence", "read_experience_episode",
     "read_document", "search_knowledge", "read_knowledge_chunk",
     "fetch_web_page", "get_runtime_identity", "get_task_pr_status",

@@ -10,7 +10,7 @@
 - 文件操作：safe_delete, read_text_file
 - 知识库：ingest_document, reindex_document, search_knowledge
 - MCP 集成：search_mcp, install_mcp_sandbox
-- 自进化：create_selfdev_plan, apply_patch_to_inactive_slot, promote_slot, rollback_slot, run_selfdev_repair
+- 自进化：create_selfdev_plan, apply_patch_to_inactive_slot, promote_slot, rollback_slot, run_selfdev_tests
 - 节奏/注意力：query_rhythm, query_attention
 """
 
@@ -124,7 +124,7 @@ from aiive.tools.builtin_selfdev import (
     PublishTaskPrTool, TaskPrStatusTool,
     PromotionStatusTool, RuntimeIdentityTool,
     RollbackSlotTool,
-    RunSelfdevRepairTool,
+    RunSelfdevTestsTool,
 )
 from aiive.tools.builtin_web import (
     FetchWebPageTool,
@@ -140,14 +140,16 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     参数:
         registry: 目标 ToolRegistry 实例
     """
+    from aiive.tools.harness_issue import register_harness_issue
     from aiive.tools.attachment_tools import register_attachment_tools
     from aiive.experience.episodes import ReadExperienceEpisodeTool
     from aiive.tool_discovery.builtins import builtin_discovery
     from aiive.tools.builtin_knowledge import ReadKnowledgeChunkTool
     from aiive.memory.recall_config import RecallConfig
-    from aiive.tools.task_file_tools import ListTaskFilesTool, ReadContinuationReportTool, ReadTaskArtifactTool, ReadTaskEvidenceTool
+    from aiive.tools.task_file_tools import ListTaskFilesTool, ReadContinuationReportTool, ReadTaskArtifactTool, ReadTaskEvidenceTool, SaveTaskArtifactTool
 
-    register_attachment_tools(registry, worker=True)
+    register_harness_issue(registry)
+    register_attachment_tools(registry)
     task_file_range = {
         "offset": {"type": "int", "minimum": 0, "description": "字节偏移，首段为 0，续读用 next_offset。"},
         "max_bytes": {"type": "int", "minimum": 16, "maximum": 4096, "description": "片段大小，默认 4096 字节。"},
@@ -164,6 +166,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"episode_id": {"type": "str", "required": True, "maxLength": 36}}, "low", False, False),
         ("read_task_evidence", ReadTaskEvidenceTool, "按 ID 分段读取当前任务的持久证据。",
          {"evidence_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
+        ("save_task_artifact", SaveTaskArtifactTool, "将服务器上的交付文件保存为本任务的独立产物，返回可用于 task_finish 的 artifact_id。",
+         {"path": {"type": "str", "required": True, "minLength": 1}}, "low", False, False),
         ("read_task_artifact", ReadTaskArtifactTool, "按 ID 分段读取当前任务的文本产物、Shell 日志或用户选中的续作产物。",
          {"artifact_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
         ("register_json_transform", RegisterJsonTransformTool,
@@ -464,13 +468,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          "high", True, False),
         ("get_task_pr_status", TaskPrStatusTool, "读取本任务 GitHub PR、提交 SHA、CI 检查及失败注释。", {}, "low", False, False),
         ("rollback_slot", RollbackSlotTool, "回滚到上一个活跃槽位", {}, "high", True, False),
-        ("run_selfdev_repair", RunSelfdevRepairTool,
+        ("run_selfdev_tests", RunSelfdevTestsTool,
          "在真实源码目录运行定向测试；只验证，不发布 PR、不晋升。部署须由用户明确要求，经 Supervisor 晋升已合并 Commit 的候选。",
          {
-             "goal": {"type": "str", "minLength": 1, "required": True},
              "workspace": {"type": "str", "description": "可选源码目录；省略时使用真实源码根目录"},
-             "max_rounds": {"type": "int", "minimum": 0, "maximum": 5, "description": "旧管理端规划器参数；Worker 不使用"},
-             "files": {"type": "list", "items": {"type": "string"}, "description": "已知相关文件的项目相对路径"},
+             "files": {"type": "list", "items": {"type": "string", "minLength": 1}, "required": True,
+                       "minItems": 1, "description": "已知相关文件的项目相对路径"},
          }, "medium", True, False),
         # 节奏 / 注意力
         ("query_rhythm", QueryRhythmTool, "获取每日节奏摘要", {}, "low", False, False),
@@ -507,7 +510,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "apply_patch_to_inactive_slot": "non_repeatable_external",
         "promote_slot": "non_repeatable_external",
         "rollback_slot": "non_repeatable_external",
-        "run_selfdev_repair": "non_repeatable_external",
+        "run_selfdev_tests": "non_repeatable_external",
         "publish_task_pr": "externally_reconcilable",
     }
     network_capabilities = {"web_search", "fetch_web_page", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
@@ -516,6 +519,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                          "read_text_file", "safe_delete"), ("path",)),
         **dict.fromkeys(("read_document", "ingest_document"), ("file_path",)),
         "run_shell": ("cwd",),
+        "save_task_artifact": ("path",),
+        "run_selfdev_tests": ("workspace",),
     }
     for cap_id, tool_type, desc, params, risk, writes_ext, can_del in tools:
         safety = _build_safety(

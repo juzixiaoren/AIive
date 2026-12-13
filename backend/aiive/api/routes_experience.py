@@ -55,7 +55,7 @@ def _progress(db: Session, candidate: dict[str, Any]) -> dict[str, Any]:
             if candidate.get("route") in {"capability", "mcp"}:
                 return {"kind": "capability_task", "id": task_id, "status": task.status}
             latest = next((action for action in reader.actions(task_id)
-                           if action.capability_id == "run_selfdev_repair"), None)
+                           if action.capability_id in {"run_selfdev_tests", "run_selfdev_repair"}), None)
             repair_status = None
             if latest is not None:
                 repair_status = "tests_passed" if latest.status == "succeeded" else latest.status

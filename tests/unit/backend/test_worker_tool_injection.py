@@ -191,7 +191,7 @@ def test_duplicate_discovery_does_not_spend_search_or_end_task(db_session):
         worker_call("finish", {"summary": "No matches.", "report_status": "partial"}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "partial"
-    assert task.usage["discovery_queries"] == 1 and task.usage["model_calls"] == 5
+    assert task.usage["discovery_queries"] == 1 and task.usage["model_calls"] == 4
 
 
 def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session):
@@ -204,7 +204,7 @@ def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session
     assert runtime.run(task.id)["continued"]
     result = runtime.run(task.id)
     assert result["status"] == "partial" and not result["report"].get("stop_reason")
-    assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 12
+    assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 11
 
 
 def test_control_arguments_are_strict() -> None:

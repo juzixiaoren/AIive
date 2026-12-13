@@ -19,7 +19,7 @@ from aiive.runtime.turn_events import INTERNAL_CONTEXT_HEADER, claim_pending_eve
 from aiive.runtime.turn_execution import TurnExecutionService
 from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
 from aiive.task_runtime.repository import TaskRepository
-from aiive.task_runtime.schemas import TaskStatus, VerificationClaim
+from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.tools import GetTaskStatusTool
 from aiive.worker.handler_registry import HandlerRegistry
 from aiive.worker.job_types import MAIN_AGENT_TASK_TERMINAL
@@ -99,9 +99,7 @@ def finish_worker_task(db, monkeypatch):
         change_model_calls(task, 1)
         _executor.db.commit()
         status = task.task_brief["initial_input"]["result"]
-        claims = [VerificationClaim(criterion_id="acceptance-1", rationale="报告说明了本次交付结果。")
-                  .model_dump(mode="json")] if status == "succeeded" else []
-        args = {"summary": "已运行", "report_status": status, "verification_claims": claims,
+        args = {"summary": f"真实报告 {task.title}", "report_status": status,
                 "unresolved": ["证据缺失"] if status != "succeeded" else []}
         message = AIMessage(content="", tool_calls=[{
             "id": "finish", "name": "task_finish", "args": args,
@@ -111,8 +109,6 @@ def finish_worker_task(db, monkeypatch):
                              prompt_refs=[], input_snapshot={})
 
     monkeypatch.setattr(TaskAgentExecutor, "decide", decide)
-    monkeypatch.setattr(TaskAgentExecutor, "generate_report", lambda _self, task, _outcome, **_:
-                        (f"真实报告 {task.title}", {"total_tokens": 50}, False))
 
     def finish(thread_id, status="succeeded", name="测试任务"):
         task = TaskRepository(db).create_task(
@@ -154,7 +150,7 @@ def test_idle_turn_reads_actual_worker_report_once(db, reviewer, finish_worker_t
     inbox = db.query(TurnEventInbox).one()
     assert inbox.status == "handled" and inbox.task_status_read_at is not None
     assert inbox.turn_record_id == turn.id
-    assert reviewer.reports[0][0]["report"]["report_usage"]["total_tokens"] == 50
+    assert "report_usage" not in reviewer.reports[0][0]["report"]
     reply = db.query(Event).filter_by(event_type="llm_response").one()
     assert f"{status} | 真实报告" in reply.payload["content"]
     assert ("证据缺失" in reply.payload["content"]) == (status != "succeeded")
