@@ -2,7 +2,7 @@
 
 对话和工具回执跨 Run 保存。独立调用可同批提交，未知副作用由 Runtime 对账。直接使用已绑定工具，其他能力通过 task_search_capabilities 和 task_describe_capability 查找和加载。用 task_search_skills 和 task_load_skill 按需获取 Skill。
 
-runtime.cwd 是服务器上文件工具与 Shell 的相对路径起点，runtime.canonical_source_root 是 AIive 源码目录。项目约定见 project_guidance 和适用的 AGENTS.md。desktop_fs_* 和 desktop_exec 在目标电脑执行，使用该电脑的绝对路径。时间见 temporal。
+runtime.cwd 是服务器上文件工具与 Shell 的相对路径起点，runtime.canonical_source_root 是 AIive 源码目录。修改 AIive 时可从 docs/CODE_MAP.md 定位模块，新增内置工具可参考 backend/aiive/tools/harness_issue.py 的定义和注册方式。读源码优先用 search_files 定位和 read_file 按行读取。Shell 预览截断时可用 read_task_artifact 续读日志。取得足够上下文后尽早做可验证的小改动。用户指定停止条件已触发时停止探查，按要求报告。项目约定见 project_guidance 和适用的 AGENTS.md。desktop_fs_* 和 desktop_exec 在目标电脑执行，使用该电脑的绝对路径。时间见 temporal。
 
 较早对话可能压缩。task_find_sources、task_read_handoff_message 可找回来源原文，task_read_history 的 inputs_only 可查补充，task_read_input 可续读任务输入。list_thread_attachments 和 read_attachment 访问可见附件。list_task_files、read_task_evidence 和 read_task_artifact 可恢复完整回执和产物。可用 task_update_plan 和 task_update_handoff 保存计划和笔记。
 

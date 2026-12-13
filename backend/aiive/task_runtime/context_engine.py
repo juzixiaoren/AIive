@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,8 +37,12 @@ SKILL_CHARS = 12_000
 def worker_environment() -> dict[str, str | None]:
     from aiive.tools.local_shell import resolve_bash
 
+    source = source_root()
     return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
-            "cwd": str(Path.cwd()), "canonical_source_root": str(source_root())}
+            "cwd": str(Path.cwd()), "canonical_source_root": str(source),
+            "source_git_metadata": "present" if (source / ".git").exists() else "absent",
+            "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
+            "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None}
 
 
 def bounded_value(value: Any, max_chars: int) -> Any:
@@ -107,6 +112,7 @@ class ContextEngine:
                 "target_node_id": task.target_node_id,
                 "inputs": {key: bounded_value(initial[key], 4000) for key in get_args(TaskInputKey) if initial.get(key)},
                 "status": task.status,
+                "usage": {key: (task.usage or {}).get(key, 0) for key in ("model_calls", "actions", "prompt_tokens")},
                 "constraints": brief.get("constraints", []),
                 "acceptance_criteria": brief.get("acceptance_criteria", []),
                 "required_capabilities": brief.get("required_capabilities", []),

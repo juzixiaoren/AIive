@@ -158,11 +158,18 @@ class SlotManager:
                 with tempfile.TemporaryDirectory(prefix="bootstrap-", dir=self.base_dir) as directory:
                     staged = Path(directory) / "app"
                     staged.mkdir()
+                    from aiive.project_paths import checkout_identity
+                    checkout = checkout_identity(canonical)
                     copy_files(canonical, staged, source_files(canonical, git=(canonical / ".git").exists()))
                     if not (staged / "backend" / "aiive" / "main.py").is_file():
                         raise ValueError("canonical_snapshot_incomplete")
                     manifest = self.read_manifest(root)
-                    write_json_atomic(root / "version_manifest.json", {**manifest, "bootstrap_snapshot": True})
+                    manifest["bootstrap_snapshot"] = True
+                    manifest["snapshot_fingerprint"] = tree_fingerprint(staged)
+                    manifest.pop("source_commit", None)
+                    if checkout.get("state") == "clean" and checkout == checkout_identity(canonical):
+                        manifest["source_commit"] = checkout["head"]
+                    write_json_atomic(root / "version_manifest.json", manifest)
                     (root / "app").rmdir()
                     staged.replace(root / "app")
             if not self._active_file.exists():

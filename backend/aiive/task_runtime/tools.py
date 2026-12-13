@@ -9,6 +9,7 @@ from typing import override, Any
 from fastapi.encoders import jsonable_encoder
 
 from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
+from aiive.control.scope import TaskScope
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
 from aiive.tools.base import BaseTool
@@ -42,6 +43,7 @@ class DelegateTaskTool(BaseTool):
         acceptance_criteria: list[str] | None = None,
         constraints: list[str] | None = None,
         allowed_capabilities: list[str] | None = None,
+        only_tools: list[str] | None = None,
         required_capabilities: list[str] | None = None,
         allow_secrets: bool | None = None,
         env: dict[str, str | None] | None = None,
@@ -65,7 +67,9 @@ class DelegateTaskTool(BaseTool):
             "verification_contract": verification_contract or {},
             "scope": {
                 **({"allowed_capabilities": allowed_capabilities} if allowed_capabilities is not None else {}),
-                "allow_secrets": allow_secrets,
+                **({"capability_policy": "explicit", "allowed_capabilities": only_tools}
+                   if only_tools is not None else {}),
+                "allow_secrets": False if only_tools is not None else allow_secrets,
                 "env": env or {},
                 "read_only": read_only,
             },
@@ -89,7 +93,7 @@ class DelegateTaskTool(BaseTool):
                 parent, repair_id, evidence, existing = prepare_gap_repair(db, run_ctx.thread_id, capability_gap_task_id)
                 if existing is not None:
                     return {"task_id": existing.id, "status": existing.status, "title": existing.title,
-                            "already_delegated": True}
+                            "already_delegated": True, "execution_scope": TaskScope.from_brief(existing.task_brief).receipt()}
                 raw_brief["initial_input"]["capability_gap"] = evidence
             task = TaskRepository(db).create_task(
                 task_id=repair_id,
@@ -107,6 +111,7 @@ class DelegateTaskTool(BaseTool):
                 "task_id": task.id,
                 "status": task.status,
                 "title": task.title,
+                "execution_scope": TaskScope.from_brief(task.task_brief).receipt(),
                 "skill_ids": raw_brief["skill_ids"],
                 "summary": "任务已进入持久执行队列；结束后对话会跟进，状态、审批和产物也可在任务中心查看。",
             }
@@ -219,6 +224,7 @@ class GetTaskStatusTool(BaseTool):
                 "created_at": task.created_at.isoformat(),
                 "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 "usage": task.usage or {},
+                "execution_scope": TaskScope.from_brief(task.task_brief).receipt(),
                 "artifact_count": len(artifacts),
                 "artifacts": artifacts[:5],
             }
@@ -443,7 +449,7 @@ def build_main_agent_registry() -> ToolRegistry:
         },
         SearchWorkerCapabilitiesTool,
     ))
-    # delegate_task 对主 Agent 可见的参数只有用户意图类。目录、能力、网络、凭据、环境、
+    # delegate_task 对主 Agent 可见的参数只有用户意图和显式工具限制。目录、网络、凭据、环境、
     # 交接上下文、验证契约、Skill 和附件由 Runtime / Worker 侧处理，保留在 DelegateTaskTool
     # 的内部接口中；title 由 Runtime 生成。
     registry.register(_registration(
@@ -460,6 +466,10 @@ def build_main_agent_registry() -> ToolRegistry:
             "acceptance_criteria": {
                 "type": "list",
                 "maxItems": 64, "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
+            },
+            "only_tools": {
+                "type": "list", "items": {"type": "string", "minLength": 1}, "maxItems": 128,
+                "description": "仅当用户明确限定可用工具时传入精确能力 ID。仅允许这些业务工具，禁子委派。空列表禁止全部业务工具。控制调用仍可用。",
             },
             "full_read_attachment_ids": {
                 "type": "list", "items": {"type": "string"}, "maxItems": 5,

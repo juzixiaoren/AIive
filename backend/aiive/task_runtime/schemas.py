@@ -78,7 +78,7 @@ class TaskScopeModel(BaseModel):
     allow_secrets: bool | None = None
     read_only: bool = False
     env: dict[str, str | None] = Field(default_factory=dict)
-    capability_policy: Literal["unified", "restricted"] = "unified"
+    capability_policy: Literal["unified", "restricted", "explicit"] = "unified"
 
 
 # Legacy schema retained only for the Desktop Node workspace/delivery helpers in

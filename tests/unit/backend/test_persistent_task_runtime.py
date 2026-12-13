@@ -238,7 +238,7 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     parameters = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]
     assert set(parameters) == {
         "goal", "constraints", "acceptance_criteria", "read_only", "publish_pr", "promote", "rollback",
-        "target_node_id", "capability_gap_task_id", "full_read_attachment_ids",
+        "target_node_id", "capability_gap_task_id", "full_read_attachment_ids", "only_tools",
     }
 
 
@@ -256,6 +256,20 @@ def test_delegate_task_accepts_read_only_as_task_intent(db_session) -> None:
     task = db_session.get(AgentTask, delegated["task_id"])
     assert task.task_brief["scope"]["read_only"] is True
 
+    assert delegated["execution_scope"]["tool_allowlist"] is None
+    for tools in ([], ["get_runtime_identity", "report_harness_issue"]):
+        limited = json.loads(delegate.invoke({"goal": "限定工具", "only_tools": tools}))
+        selected = db_session.get(AgentTask, limited["task_id"])
+        registry = CapabilityBroker(db_session).registry_for(selected)
+        assert limited["execution_scope"]["tool_allowlist"] == tools
+        assert not limited["execution_scope"]["subdelegation"]
+        assert {row["capability_id"] for row in registry.list_all()} == set(tools)
+        from aiive.control.scope import TaskScope
+        from aiive.task_runtime.subagents import spawn_subagent
+        assert not TaskScope.from_brief(selected.task_brief, full_trust=True).allows_capability("run_shell")
+        with pytest.raises(ValueError, match="subdelegation_not_allowed"):
+            spawn_subagent(TaskRepository(db_session), selected, delegation_id="probe", goal="child",
+                           expected_result="check", context_refs=[], read_only=False)
     plain = json.loads(delegate.invoke({"goal": "普通任务"}))
     assert db_session.get(AgentTask, plain["task_id"]).task_brief["scope"]["read_only"] is False
 

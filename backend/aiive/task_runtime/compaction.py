@@ -33,13 +33,15 @@ SUMMARY_SYSTEM = """把旧的 Worker 对话增量整理为可继续执行的工�
 保留引用与状态。无需逐字复制输出，不添加新事实。"""
 
 
-def clear_tool_results(messages: list[BaseMessage]) -> list[BaseMessage]:
+def clear_tool_results(messages: list[BaseMessage], *, shell_only: bool = False) -> list[BaseMessage]:
     """只在请求投影中以可续读引用替换早期成功结果。"""
     tool_indices = [i for i, message in enumerate(messages) if isinstance(message, ToolMessage)]
     result = list(messages)
-    for index in tool_indices[:-RECENT_TOOL_RESULTS]:
+    for index in tool_indices[:-(8 if shell_only else RECENT_TOOL_RESULTS)]:
         message = messages[index]
         if not isinstance(message, ToolMessage) or message.status != "success" or not isinstance(message.content, str):
+            continue
+        if shell_only and message.name != "run_shell":
             continue
         try:
             receipt = json.loads(message.content)
@@ -49,8 +51,20 @@ def clear_tool_results(messages: list[BaseMessage]) -> list[BaseMessage]:
             continue
         reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts", "artifacts", "exit_code")
                      if key in receipt}
+        if shell_only:
+            if receipt.get("exit_code") != 0 or not receipt.get("output_artifacts"):
+                continue
+            try:
+                shell = json.loads(receipt["summary"])["result"]
+                reference["preview"] = str(shell.get("stdout", ""))[:220]
+                if shell.get("stderr"):
+                    reference["stderr"] = str(shell["stderr"])[:180]
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue
         reference.update(ok=True, cleared=True, instruction="需要完整结果时续读 read_task_evidence 或输出产物。")
-        result[index] = message.model_copy(update={"content": json.dumps(reference, ensure_ascii=False)})
+        compact = json.dumps(reference, ensure_ascii=False)
+        if len(compact) < len(message.content):
+            result[index] = message.model_copy(update={"content": compact})
     return result
 
 
@@ -97,7 +111,7 @@ def fit_conversation(
 ) -> tuple[list[BaseMessage], TokenCount, list[AgentTaskEvent]]:
     """清理旧工具结果、分块压缩；只有有效摘要才提交。"""
     initial_run = store.task.current_run_id
-    original = [*prefix, *store.load(events)]
+    original = [*prefix, *clear_tool_results(store.load(events), shell_only=True)]
     measured = count(original, True)
     trigger = budget.hard_input_limit * 85 // 100
     if not force and measured.safe_tokens <= trigger:

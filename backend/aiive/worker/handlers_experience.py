@@ -17,6 +17,12 @@ def handle_experience_capture(claimed: ClaimedJob) -> HandlerResult:
     db = SessionLocal()
     try:
         episode = build_episode(db, fresh.payload)
+        if episode is not None:
+            from aiive.experience.capture import signals_by_episode
+            from aiive.experience.routing import propose_harness_issues
+
+            db.flush()
+            propose_harness_issues(db, signals_by_episode(db, [episode.id]))
         db.commit()
         return HandlerResult(HandlerOutcome.COMPLETED, episode.id if episode else "source_unavailable")
     except ValueError:

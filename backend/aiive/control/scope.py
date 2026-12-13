@@ -19,7 +19,7 @@ TASK_READ_CAPABILITIES = frozenset({
     "read_continuation_report", "list_task_files", "read_task_evidence", "read_task_artifact", "get_promotion_status",
     "read_experience_episode", "report_harness_issue",
 })
-# Worker 的本机文件与 Shell 基础能力始终可用，不受任务级 allowed_capabilities 限制。
+# 兼容旧 restricted 任务，本机文件与 Shell 基础能力默认可用，不受任务级 allowed_capabilities 限制。
 # IDs 对应 tools/builtin_tools.py 中实际注册的工具；不包含 MCP/Desktop/业务能力。
 WORKER_LOCAL_CAPABILITIES = frozenset({
     "read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
@@ -86,13 +86,25 @@ class TaskScope:
             allowed_capabilities=frozenset(str(v) for v in raw.get("allowed_capabilities", []) if v),
             allow_secrets=bool(allow_secrets),
             env=dict(raw.get("env") or {}),
-            capability_policy=policy if policy in {"unified", "restricted"} else "restricted",
+            capability_policy=policy if policy in {"unified", "restricted", "explicit"} else "explicit",
         )
 
+    @property
+    def execution_ids(self) -> frozenset[str]:
+        if self.capability_policy == "restricted":
+            return self.allowed_capabilities | ALWAYS_ALLOWED_CAPABILITIES
+        return self.allowed_capabilities
+
     def allows_capability(self, capability_id: str) -> bool:
-        if self.capability_policy == "unified" or capability_id in ALWAYS_ALLOWED_CAPABILITIES:
-            return True
-        return capability_id in self.allowed_capabilities
+        return self.capability_policy == "unified" or capability_id in self.execution_ids
+
+    def receipt(self) -> dict[str, Any]:
+        return {
+            "policy": self.capability_policy,
+            "tool_allowlist": None if self.capability_policy == "unified" else sorted(self.execution_ids),
+            "subdelegation": self.capability_policy != "explicit",
+            "boundary": "仅限制业务工具调用。任务控制调用仍可用，未建立操作系统或网络沙盒。文字约束和只读意图不等于权限封禁。",
+        }
 
     def validate_arguments(
         self, capability_id: str, arguments: dict[str, Any], *, path_parameters: tuple[str, ...] = (),

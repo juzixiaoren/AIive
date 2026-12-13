@@ -23,6 +23,8 @@ def spawn_subagent(
     repo: TaskRepository, parent: AgentTask, *, delegation_id: str, goal: str,
     expected_result: str, context_refs: list[HandoffReference], read_only: bool,
 ) -> dict[str, Any]:
+    if (parent.task_brief or {}).get("scope", {}).get("capability_policy") == "explicit":
+        raise ValueError("subdelegation_not_allowed")
     if not goal.strip() or not expected_result.strip():
         raise ValueError("subagent_goal_and_expected_result_required")
     reader = TaskReadRepository(repo.db)

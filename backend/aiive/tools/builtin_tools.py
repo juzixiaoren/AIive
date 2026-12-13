@@ -194,6 +194,10 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "output_artifacts 中的 artifact_id 与 read_task_artifact 续读。"
          + "capture_truncated 按 stdout/stderr 分别标记日志是否达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
          {
+             "strict": {
+                 "type": "bool", "default": True,
+                 "description": "默认启用 set -eo pipefail，未处理的失败会中止脚本。允许无匹配时请显式处理，确需原生 Bash 退出语义可传 false。",
+             },
              "command": {
                  "type": "str",
                  "description": "交给 bash -c 执行的命令文本；不要包含交互式提示",

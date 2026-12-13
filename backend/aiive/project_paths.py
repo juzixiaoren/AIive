@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -41,6 +42,23 @@ def worker_subprocess_env() -> dict[str, str]:
             if key.upper() not in PUBLISHER_ENV_KEYS}
 
 
+def checkout_identity(root: Path) -> dict[str, Any]:
+    """Report checkout provenance separately from the running build. Never expose remote URLs."""
+    from aiive.task_runtime.worktree import run_git
+
+    if not (root / ".git").exists():
+        return {"state": "not_repository"}
+    try:
+        head = run_git(["rev-parse", "--verify", "HEAD"], root, check=True).stdout.strip()
+        status = run_git(["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
+                         root, check=True)
+        branch = run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], root, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"state": "unavailable"}
+    return {"state": "dirty" if status.stdout else "clean", "head": head,
+            "branch": branch.stdout.strip() or None}
+
+
 def runtime_identity() -> dict[str, Any]:
     from aiive.runtime.system_contract import stable_contract_audit
     from aiive.supervisor.slot_manager import SlotManager
@@ -75,6 +93,7 @@ def runtime_identity() -> dict[str, Any]:
         package_version = None
     return {
         "canonical_source_root": str(source),
+        "source_checkout": checkout_identity(source),
         "mode": "supervisor" if managed else "standalone",
         "loaded_slot": actual_slot,
         "runtime_app_root": str(app_root) if app_root else None,
@@ -110,7 +129,7 @@ def slot_environment(app: Path, slot: str, *, slots: Path, runtime: Path) -> dic
         "AIIVE_DATA_DIR": str(data_root()),
         "AIIVE_SLOT": slot,
         "AIIVE_LOADED_SLOT_VERSION": str(manifest.get("version") or ""),
-        "AIIVE_LOADED_SLOT_REVISION": str(manifest.get("workspace_hash") or ""),
+        "AIIVE_LOADED_SLOT_REVISION": str(manifest.get("workspace_hash") or manifest.get("snapshot_fingerprint") or ""),
         "AIIVE_LOADED_SOURCE_COMMIT": str(manifest.get("source_commit") or ""),
         "PYTHONPATH": str((app / "backend").resolve()),
     }

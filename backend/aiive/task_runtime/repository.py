@@ -772,6 +772,9 @@ class TaskRepository:
             if self.get_task(child_id) is not None:
                 self.cancel_task(child_id, reason="parent_task_cancelled")
         self.checkpoint(task.id, reason="cancelled")
+        from aiive.experience.capture import enqueue_capture
+
+        enqueue_capture(self.db, task=task, trace_id=task.id)
         return task
 
     def _settle_cancelled_run(self, task: AgentTask, *, reason: str) -> None:

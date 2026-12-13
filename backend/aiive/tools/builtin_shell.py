@@ -14,11 +14,14 @@ class RunShellTool(BaseTool):
     @override
     def _run(
         self, command: str, cwd: str = "", timeout_seconds: int = 0,
-        env: dict[str, str | None] | None = None, background: bool = False,
+        env: dict[str, str | None] | None = None, background: bool = False, strict: bool = True,
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         # Worker 可指定任意 cwd；留空时使用进程当前工作目录。
         workdir = cwd or os.getcwd()
+        if strict:
+            # Apply equally to foreground and persisted background scripts.
+            command = "set -eo pipefail\n" + command
         # Shell 继承服务器进程完整环境；任务环境与调用参数依次覆盖。
         environment: dict[str, str | None] = dict(os.environ)
         for layer in (ctx.task_env if ctx else None, env):

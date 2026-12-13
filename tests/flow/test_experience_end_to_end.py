@@ -1043,9 +1043,8 @@ def test_harness_reports_are_unverified_source_linked_candidates(experience_db, 
         assert len(reports) == 1 and description not in str(reports[0].details)
 
     reflector = Reflector(None, session_factory=db.info["session_factory"])
-    assert len(reflector.run()["proposals"]) == 2
-    assert not reflector.run()["proposals"]
     candidates = api.get("/api/experience").json()["candidates"]
+    assert not reflector.run()["proposals"]
     assert len(candidates) == 2 and all(row["problem"] == description for row in candidates)
     assert all(description not in str(row.plan) for row in db.query(SelfDevRequest))
     candidate = next(row for row in candidates if row["experience_refs"][0]["episode_id"] == turn.id)
@@ -1058,3 +1057,17 @@ def test_harness_reports_are_unverified_source_linked_candidates(experience_db, 
     db.commit()
     assert TaskReadRepository(db).get_task(follow_up.id) is None
     assert candidate["candidate_id"] not in {row["candidate_id"] for row in api.get("/api/experience").json()["candidates"]}
+
+
+def test_cancelled_task_captures_neutral_outcome(experience_db):
+    db = experience_db
+    repo = TaskRepository(db)
+    task = repo.create_task(thread_id=_thread(db).id, goal="Cancelled probe", enqueue=False)
+    repo.cancel_task(task.id)
+    repo.cancel_task(task.id)
+    db.commit()
+    assert _poll() == 1
+    episode = db.get(ExperienceEpisode, stable_id("task", task.id))
+    assert episode.outcome == "cancelled"
+    assert episode.refs["completion_event_id"]
+    assert not any(s.kind in {"verified_success", "failed"} for s in visible_signals(db, episode.id))

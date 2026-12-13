@@ -80,6 +80,7 @@ const labels: Record<string, string> = {
   code: "代码修复", mcp: "MCP 能力", memory: "用户偏好",
   general: "通用", chat: "对话", coding: "编程", document: "文档", knowledge: "知识库",
   web_research: "联网研究", selfdev: "代码修复",
+  cancelled: "已取消", harness_issue: "运行问题（待核实）",
   unknown: "结果未知", verified_success: "已验证成功", agent_reported_success: "Agent 报告成功",
   explicit_positive: "明确有帮助", explicit_negative: "需要改进", corrected: "已纠正", rework: "返工",
   partial: "部分完成", failed: "失败", succeeded: "成功", queued: "排队中", running: "执行中",

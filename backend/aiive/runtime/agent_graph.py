@@ -75,6 +75,7 @@ from aiive.runtime.tool_normalizer import PAGED_TOOL_RESULTS, ToolResultNormaliz
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.working_state import WorkingStateService
 from aiive.runtime.message_normalizer import normalize_tool_call, normalize_tool_result
+from aiive.core.message_time import AssistantPrefix
 from aiive.runtime.turn_events import (
     INTERNAL_CONTEXT_HEADER,
     DecisionMarkerStreamFilter as _DecisionMarkerStreamFilter,
@@ -1296,7 +1297,7 @@ class AgentGraph:
             r for r in self._tool_records_from_state(records_raw) if r.protocol_only
             and (r.batch_index, r.tool_call_id) not in state_calls
         ]
-        reply = self._merge_blocked_records(records_raw, tool_records, reply)
+        reply = self._merge_blocked_records(records_raw, tool_records, AssistantPrefix().feed(reply, final=True))
 
         if pending_approvals:
             for pa in pending_approvals:
@@ -1482,6 +1483,7 @@ class AgentGraph:
         stream_params_by_id: dict[str, dict[str, Any]] = {}
         stream_batches_by_id: dict[str, dict[str, Any]] = {}
         completed_stream_records: list[ToolRecord] = []
+        prefixes: dict[str, AssistantPrefix] = {}
         decision_filters: dict[str, _DecisionMarkerStreamFilter] = {}
         input_state: dict[str, Any] = {"messages": initial_messages, "tool_records": []}
 
@@ -1561,8 +1563,12 @@ class AgentGraph:
                     ):
                         decision_filters[run_id] = _DecisionMarkerStreamFilter()
 
-                if kind == "on_chat_model_end" and run_id in decision_filters:
-                    tail = decision_filters.pop(run_id).flush()
+                if kind == "on_chat_model_end":
+                    prefix = prefixes.pop(run_id, None)
+                    tail = prefix.feed("", final=True) if prefix else ""
+                    if run_id in decision_filters:
+                        marker = decision_filters.pop(run_id)
+                        tail = marker.feed(tail) + marker.flush()
                     if tail:
                         accumulated.append(tail)
                         yield {"type": "token", "text": tail}
@@ -1570,7 +1576,7 @@ class AgentGraph:
                 if kind == "on_chat_model_stream":
                     chunk = event["data"].get("chunk")
                     if chunk is not None and chunk.content:
-                        text = str(chunk.content)
+                        text = prefixes.setdefault(run_id, AssistantPrefix()).feed(str(chunk.content))
                         marker_filter = decision_filters.get(run_id)
                         if marker_filter is not None:
                             text = marker_filter.feed(text)

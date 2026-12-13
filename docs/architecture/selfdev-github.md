@@ -4,6 +4,12 @@ Worker 可以在真实仓库中直接执行 Git 命令。只需要提交或推�
 
 ## 在 Docker 中使用真实仓库
 
+为后端准备独立、可持久化的 Git checkout，避免将含有生产配置或凭证的部署目录直接挂到 Worker。设置 AIIVE_SELFDEV_CHECKOUT 为该 checkout 的绝对路径，使用 docker-compose.yml 与 docker-compose.selfdev.yml 两个文件启动。后续重建也需保留两个文件，可在部署目录的 .env 设置 COMPOSE_FILE=docker-compose.yml:docker-compose.selfdev.yml（Linux）。
+
+通过 get_runtime_identity 核对 source_checkout 的 state、branch、head 和 canonical_source_root。loaded_source_commit 与 loaded_slot_revision 来自启动时的槽位清单。首次从干净 Git 仓库引导会记录提交号与快照指纹，脏目录不归属到某个提交。旧槽位不能根据当前 checkout 推断部署版本。更新 checkout 后仍需通过发布流程更新运行代码。
+
+
+
 基础镜像只含构建时的源码副本。需要让 Worker 直接改动宿主机仓库时，从包含 `.git` 的 AIive 仓库根运行以下命令。
 
 ```sh

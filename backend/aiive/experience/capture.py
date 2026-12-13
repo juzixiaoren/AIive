@@ -278,18 +278,18 @@ def _build_task(
     db: Session, task: AgentTask, identity: str,
 ) -> tuple[ExperienceEpisode | None, list[tuple[AgentTaskEvent, str | None]]]:
     reader = TaskReadRepository(db)
-    outcomes = {"succeeded": "agent_reported_success", "partial": "partial", "failed": "failed"}
+    outcomes = {"succeeded": "agent_reported_success", "partial": "partial", "failed": "failed", "cancelled": "cancelled"}
     outcome = outcomes.get(task.status)
     if outcome is None or task.completed_at is None or not reader.task_visible(task):
         return None, []
     actions = reader.actions(task.id, limit=100_000)
     events = reader.signals(task.id, ["tool_search", "tool_describe", "task_outcome_verified",
-                                      "experience_used", "task_completed", "task_resumed"], limit=100_000)
+                                      "experience_used", "task_completed", "task_cancelled", "task_resumed"], limit=100_000)
     discoveries = [event for event in events if event.event_type in {"tool_search", "tool_describe"}]
     searches = [event for event in discoveries if event.event_type == "tool_search" and "matched" in event.payload
                 and event.payload.get("experience_classification") != "discovery_temporary_failure"]
     resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
-    completion = next((event for event in events if event.event_type == "task_completed" and event.sequence > resume), None)
+    completion = next((event for event in events if event.event_type in {"task_completed", "task_cancelled"} and event.sequence > resume), None)
     proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"
