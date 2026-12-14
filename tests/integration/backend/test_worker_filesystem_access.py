@@ -94,11 +94,13 @@ def test_read_aiive_source_root(db_session):
     source = source_root() / "backend" / "aiive" / "tools" / "builtin_files.py"
     assert source.is_file()
     result, task = _run(db_session, (
-        worker_call("read_file", {"path": str(source)}),
+        worker_call("read_file", {"path": str(source), "start_line": 1, "limit": 8000}),
         worker_call("finish", {"summary": "done"}),
     ))
     assert result["status"] == "succeeded"
-    assert _succeeded_actions(db_session, task, "read_file")
+    action, = _succeeded_actions(db_session, task, "read_file")
+    page = json.loads(action.result_summary["summary"])["result"]
+    assert page["content"] == source.read_bytes().decode("utf-8")[:8000]
 
 
 def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp_path, monkeypatch):

@@ -9,12 +9,12 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import httpx
-from openai import DefaultHttpxClient
 
 from aiive.config import settings
 from aiive.core.redaction import redact_credentials
@@ -22,7 +22,7 @@ from aiive.core.redaction import redact_credentials
 logger = logging.getLogger(__name__)
 _PRIVATE = re.compile(
     r"(?i)(?:authorization|proxy-authorization|cookies?|set-cookie|password|passphrase|"
-    r"(?:access[_-]?|refresh[_-]?|auth[_-]?|api[_-]?)?token|(?:api|private)[_-]?key|secret|client_secret)"
+    + r"(?:access[_-]?|refresh[_-]?|auth[_-]?|api[_-]?)?token|(?:api|private)[_-]?key|secret|client_secret)"
 )
 _ASSIGNMENT = re.compile(
     r"""(?i)(\b(?:authorization|cookie|password|[\w-]*(?:token|secret|api[_-]?key))['"]?\s*[:=]\s*['"]?)([^'"\n,;]+)"""
@@ -111,14 +111,19 @@ class WorkerContextTrace:
         self._key: str = api_key
 
     @contextmanager
-    def capture(self) -> Iterator[None]:
+    def capture(self) -> Generator[None, None, None]:
         target = settings.aiive_worker_context_trace_task_id
         if not settings.aiive_worker_context_trace_dir or (target and target != self.metadata["task_id"]):
             yield
             return
-        with DefaultHttpxClient(event_hooks={"request": [self._write]}) as client:
+        # OpenAI SDK defaults differ across versions. Keep the hook and the
+        # transport on the same httpx types used by build_chat_model.
+        with httpx.Client(follow_redirects=True, event_hooks={"request": [self._write]}) as client:
             self.client = client
-            yield
+            try:
+                yield
+            finally:
+                self.client = None
 
     def _write(self, request: httpx.Request) -> None:
         try:

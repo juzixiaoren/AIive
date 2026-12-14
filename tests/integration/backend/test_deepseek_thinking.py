@@ -1,6 +1,7 @@
 """Offline DeepSeek wire, graph, persistence and privacy regression tests."""
 
 import asyncio
+import gzip
 import json
 from collections import deque
 from datetime import datetime, timezone
@@ -97,6 +98,36 @@ def wire(monkeypatch):
         ))
         yield transport_client, responses, requests
     asyncio.run(async_http.aclose())
+
+
+def test_worker_trace_uses_supplied_transport_and_releases_it(tmp_path, monkeypatch):
+    from aiive.config import settings
+    from aiive.task_runtime.context_trace import WorkerContextTrace
+
+    root = tmp_path / "private"
+    monkeypatch.setattr(settings, "aiive_worker_context_trace_dir", str(root))
+    monkeypatch.setattr(settings, "aiive_worker_context_trace_task_id", "")
+    llm = LLMClient("https://api.deepseek.com/v1", "mock-key", "deepseek-v4-flash")
+    trace = WorkerContextTrace("task", "run", llm.api_key)
+
+    def respond(self, request):
+        return httpx.Response(200, json={
+            "id": "mock", "created": 1, "model": llm.default_model,
+            "object": "chat.completion", "usage": USAGE,
+            "choices": [{"index": 0, "message": reply(text="done"), "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    with trace.capture():
+        client = trace.client
+        assert client is not None
+        model = function_calling.build_chat_model(llm, http_client=client)
+        assert model.http_client is client
+        assert model.invoke([HumanMessage(content="hello")]).content == "done"
+    assert trace.client is None and client.is_closed
+    snapshot, = root.glob("worker-*.json.gz")
+    body = json.loads(gzip.decompress(snapshot.read_bytes()))["request"]
+    assert body["messages"][-1]["content"] == "hello"
 
 
 def assistants(wire_body):

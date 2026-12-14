@@ -52,17 +52,19 @@ def function_name_hint(names: list[str]) -> str:
 def build_chat_model(
     client: LLMClient, *, streaming: bool = False, http_client: httpx.Client | None = None,
 ) -> ChatOpenAI | AIiveChatDeepSeek:
+    # Leave transport selection to the provider unless tracing supplied a client.
+    transport: dict[str, Any] = {} if http_client is None else {"http_client": http_client}
     if client.provider == "deepseek":
         return AIiveChatDeepSeek(
             model=client.default_model, api_key=SecretStr(client.api_key), api_base=client.base_url,
             temperature=0, timeout=client.timeout_seconds, streaming=streaming,
             stream_usage=settings.aiive_llm_stream_usage, max_retries=0, use_responses_api=False, output_version="v0",
-            thinking_mode=client.deepseek_thinking, http_client=http_client,
+            thinking_mode=client.deepseek_thinking, **transport,
         )
     return ChatOpenAI(model=client.default_model, api_key=SecretStr(client.api_key),
                       base_url=client.base_url, temperature=0, timeout=client.timeout_seconds,
                       streaming=streaming, stream_usage=settings.aiive_llm_stream_usage,
-                      max_retries=0, http_client=http_client)  # Infrastructure retries belong to the host/Outbox.
+                      max_retries=0, **transport)  # Infrastructure retries belong to the host/Outbox.
 
 
 def function_definition(registration: BaseTool | FunctionSpec) -> dict[str, Any]:
