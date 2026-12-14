@@ -226,7 +226,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                            "description": f"默认 {DEFAULT_WAIT_SECONDS} 秒；有新输出、结束或取消立即返回"},
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
-        ("read_file", ReadFileTool, "读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；文件不存在或不是普通文件时执行失败。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
+        ("read_file", ReadFileTool, "读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；整文件超过 8000 字符返回路径和总字符数，请指定 start_line=1, limit=8000 分页。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
          {"path": {"type": "str", "required": True, "description": "绝对路径，或相对后端进程 cwd 的路径"},
           "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
           "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
@@ -255,8 +255,11 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("write_file", WriteFileTool, "在真实文件系统路径创建或完整覆盖写入文件，不映射到任务候选；expected_sha256 可防止覆盖并发改动。",
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
-        ("apply_patch", ApplyPatchTool, "在指定目录应用标准 Unified Diff，支持创建、编辑、重命名和删除；strip 省略时按补丁头推断。",
-         {"patch": {"type": "str", "required": True}, "strip": {"type": "int", "minimum": 0},
+        ("apply_patch", ApplyPatchTool, "在指定目录应用 Unified Diff（strip 默认自动推断）或 *** Begin Patch 格式（相对路径，省略 strip）。",
+         {"patch": {"type": "str", "required": True,
+                    "description": "标准 Unified Diff 或 *** Begin Patch\n*** Add File: example.py\n+value = 1\n*** End Patch。"
+                                   + "也支持 Delete File 和 Update File（@@ 后用空格、-、+ 标记上下文、删除、新增行）。"},
+          "strip": {"type": "int", "minimum": 0},
           "path": {"type": "str", "description": "应用补丁的目录，默认进程 cwd"}},
          "medium", True, False),
         # 提醒 / 任务
@@ -390,7 +393,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("read_text_file", ReadTextFileTool,
          "分页读取服务器真实路径的 UTF-8 文本文件，文件不存在时返回 not_found。"
          + "单页受字符预算约束，返回 total_lines/total_chars/next_offset/next_char_offset；"
-         + "大文件或大日志必须用 offset/limit 分页读取，不要一次读全文。",
+         + "整文件超过 8000 字符时返回路径和总字符数，请用 offset/limit 分页读取，不要一次读全文。",
          {
              "path": {"type": "str", "description": "真实文件路径，绝对路径或相对进程 cwd", "minLength": 1, "required": True},
              "offset": {"type": "int", "description": "起始行号，从 0 开始；默认 0", "minimum": 0},

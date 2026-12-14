@@ -1,14 +1,11 @@
 """Regression cases from the four production QA1213 tasks."""
-import json
 import subprocess
 
 import pytest
-from langchain_core.messages import ToolMessage
 
 from aiive.core.message_time import AssistantPrefix
 from aiive.project_paths import checkout_identity, slot_environment
 from aiive.supervisor.slot_manager import SlotManager, tree_fingerprint
-from aiive.task_runtime.compaction import clear_tool_results
 from aiive.tools.builtin_shell import RunShellTool
 from aiive.tools.local_shell import resolve_bash
 from aiive.tools.registry import get_tool_registry
@@ -36,21 +33,6 @@ def test_shell_does_not_mask_earlier_failure(tmp_path):
         assert not result["ok"] and result["exit_code"] == 128 and "success" not in result["stdout"]
         assert shell._run(command, cwd=str(tmp_path), strict=False)["ok"]
     assert shell._run("false || echo expected", cwd=str(tmp_path))["ok"]
-
-
-def test_early_shell_projection_is_reversible_and_bounded():
-    messages = [
-        ToolMessage(name="run_shell", tool_call_id=str(i), content=json.dumps({
-            "evidence_id": str(i), "exit_code": 0, "output_artifacts": {"stdout": {"artifact_id": str(i)}},
-            "summary": json.dumps({"result": {"stdout": "x" * 2000}}),
-        })) for i in range(64)
-    ]
-    messages[0].status = "error"
-    projected = clear_tool_results(messages, shell_only=True)
-    assert projected[0] is messages[0] and projected[-8:] == messages[-8:]
-    assert len(str(projected)) < len(str(messages)) / 2
-    assert json.loads(projected[1].content)["output_artifacts"]["stdout"]["artifact_id"] == "1"
-    assert "cleared" not in messages[1].content
 
 
 def test_bootstrap_pins_actual_checkout_and_running_snapshot(tmp_path, monkeypatch):

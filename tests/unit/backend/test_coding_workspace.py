@@ -98,7 +98,10 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
         _call("edit_file", path=str(source / "test_probe.py"), old_text="assert 1 == 2", new_text="assert 2 == 2"),
         _call("edit_file", path=str(source / "second.txt"), old_text="before", new_text="after",
               expected_sha256=hashlib.sha256(b"before\r\n").hexdigest()),
-        _call("apply_patch", patch="--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n", path=str(source)),
+        _call("apply_patch", path=str(source), patch=(
+            "*** Begin Patch\n*** Add File: third.txt\n+created\n*** End Patch" if git
+            else "--- /dev/null\n+++ third.txt\n@@ -0,0 +1 @@\n+created\n"
+        )),
         _call("run_shell", command="python -m pytest -q test_probe.py" + (" && git diff" if git else ""), cwd=str(source)),
         ("task_finish", {"summary": "Tests passed."}),
     ]
@@ -274,3 +277,96 @@ def test_workspace_reaper_keeps_blocked_task_without_deadline_and_reaps_terminal
     workspace.reap_workspaces(db_session)
     assert blocked.status == "blocked_user" and (tmp_path / blocked.id).is_dir()
     assert not (tmp_path / terminal.id).exists()
+
+
+@pytest.mark.parametrize("tool", ["read_file", "read_text_file"])
+def test_worker_whole_file_rejection_and_explicit_pages(db_session, tmp_path, monkeypatch, tool):
+    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
+    target = tmp_path / "unicode.txt"
+    target.write_bytes(("汉" * 8000 + "尾").encode())
+    thread = Thread(title="Worker pagination")
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(
+        thread_id=thread.id, goal="Read the file",
+        task_brief={"scope": {"capability_policy": "unified"}}, enqueue=False,
+    )
+    page = {"limit": 8000} if tool == "read_file" else {"offset": 0, "max_chars": 8000}
+    steps = [
+        _call(tool, path=str(target)),
+        _call(tool, path=str(target), **page),
+        _call(tool, path=str(target), char_offset=8000),
+        ("task_finish", {"summary": "Read two pages."}),
+    ]
+    worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=worker)
+    for _ in range(8):
+        if not runtime.run(task.id).get("continued"):
+            break
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [row.status for row in actions] == ["failed", "succeeded", "succeeded"]
+    error = actions[0].result_summary
+    assert error["error_type"] == "file_pagination_required" and error["retryable"]
+    assert tool in error["instruction"]
+    details = json.loads(error["summary"])["details"]
+    assert details["total_chars"] == 8001 and details["path"] == str(target)
+    assert "content" not in details
+    pages = [json.loads(action.result_summary["summary"])["result"] for action in actions[1:]]
+    assert pages[0]["next_char_offset"] == 8000
+    assert pages[0]["content"] + pages[1]["content"] == "汉" * 8000 + "尾"
+
+
+def test_exact_boundary_and_escaped_page_are_not_shortened(tmp_path):
+    from aiive.task_runtime.evidence import _summary
+    from aiive.tools.workspace_files import read_page
+
+    target = tmp_path / "boundary.txt"
+    target.write_bytes(b"x" * 7998 + b"\r\n")
+    page = read_page(target)
+    assert page["total_chars"] == 8000 and page["content"].endswith("\r\n")
+    target.write_bytes(b"\x01" * 16000)
+    page = read_page(target, start_line=1, limit=16000)
+    assert json.loads(_summary("read_file", {"result": page}))["result"] == page
+
+
+def test_structured_patch_multi_file_and_exact_updates(tmp_path):
+    from aiive.tools.workspace_files import ApplyPatchTool
+    from tests.tool_helpers import invoke_test_tool
+
+    (tmp_path / "edit.txt").write_bytes(b"one\r\ntwo\r\nthree")
+    (tmp_path / "old.txt").write_bytes(b"old\n")
+    patch = """*** Begin Patch
+*** Add File: nested/new file.py
++value = 1
++
+*** Update File: edit.txt
+@@
+-one
++first
+@@
+-three
++last
+*** Delete File: old.txt
+*** End Patch"""
+    result = invoke_test_tool(ApplyPatchTool, patch, path=str(tmp_path))
+    assert result["ok"] and len(result["paths"]) == 3, result
+    assert (tmp_path / "nested/new file.py").read_text(encoding="utf-8") == "value = 1\n\n"
+    assert (tmp_path / "edit.txt").read_bytes() == b"first\r\ntwo\r\nlast"
+    assert not (tmp_path / "old.txt").exists()
+
+
+@pytest.mark.parametrize("operation", [
+    "*** Add File: ../escape.txt\n+bad", "*** Add File: old.txt\n+overwrite",
+    "*** Update File: old.txt\n@@\n-duplicate\n+bad", "*** Update File: old.txt\n@@\n-missing\n+bad",
+])
+def test_structured_patch_rejects_unsafe_or_stale_input_before_writes(tmp_path, operation):
+    from aiive.tools.workspace_files import ApplyPatchTool
+    from tests.tool_helpers import invoke_test_tool
+
+    path = tmp_path / "old.txt"
+    path.write_bytes(b"duplicate\nduplicate\n")
+    patch = f"*** Begin Patch\n*** Add File: new.txt\n+sample\n{operation}\n*** End Patch"
+    with pytest.raises(ValueError):
+        invoke_test_tool(ApplyPatchTool, patch, path=str(tmp_path))
+    assert path.read_bytes() == b"duplicate\nduplicate\n"
+    assert not (tmp_path / "new.txt").exists()

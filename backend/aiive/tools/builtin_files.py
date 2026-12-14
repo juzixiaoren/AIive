@@ -93,7 +93,7 @@ def _iter_lines(handle: TextIO) -> Iterator[str]:
             index = buffer.find("\n")
             if index < 0:
                 break
-            yield buffer[:index]
+            yield buffer[:index + 1]
             buffer = buffer[index + 1:]
         if len(buffer) > FILE_MAX_LINE_CHARS:
             yield buffer[:FILE_MAX_LINE_CHARS]
@@ -104,10 +104,10 @@ class ReadTextFileTool(BaseTool):
     @override
     def _run(self,
         path: str,
-        offset: int = 0,
-        limit: int = 50,
-        max_chars: int = FILE_PAGE_CHAR_BUDGET,
-        char_offset: int = 0,
+        offset: int | None = None,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        char_offset: int | None = None,
         _execution: ToolExecutionContext | None = None,
     ):
         """分页读取文本文件，单页回填受字符预算约束。
@@ -132,10 +132,15 @@ class ReadTextFileTool(BaseTool):
         if not os.path.isfile(real_path):
             return {"ok": False, "error": "File not found", "error_type": "not_found", "path": path}
 
-        start = max(0, int(offset))
-        line_limit = max(1, min(int(limit), 1000))
-        budget = max(1, min(int(max_chars), FILE_PAGE_CHAR_LIMIT))
-        char_start = max(0, int(char_offset))
+        paged = any(arg is not None for arg in (offset, limit, max_chars, char_offset))
+        start = max(0, int(offset or 0))
+        if paged:
+            line_limit = max(1, min(int(limit or 50), 1000))
+            budget = max(1, min(int(max_chars or FILE_PAGE_CHAR_BUDGET), FILE_PAGE_CHAR_LIMIT))
+        else:
+            # At most one line per character in a whole-file response.
+            line_limit = budget = FILE_PAGE_CHAR_LIMIT
+        char_start = max(0, int(char_offset or 0))
 
         taken: list[str] = []
         used = 0
@@ -149,9 +154,9 @@ class ReadTextFileTool(BaseTool):
         try:
             with open(real_path, "r", encoding="utf-8", errors="replace", newline="") as handle:
                 for index, raw_line in enumerate(_iter_lines(handle)):
-                    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                    line = raw_line.removesuffix("\n").removesuffix("\r")
                     total_lines = index + 1
-                    total_chars += len(line)
+                    total_chars += len(raw_line)
                     if index < start or page_full:
                         continue
                     if index >= start + line_limit:
@@ -173,10 +178,19 @@ class ReadTextFileTool(BaseTool):
                         page_full = True
                         continue
                     taken.append(piece)
-                    used += len(piece) + 1
+                    used += len(piece) + int(len(taken) > 1)
         except OSError as error:
             logger.warning("读取文本文件失败: path=%s, error=%s", real_path, error)
             return {"ok": False, "error": str(error), "error_type": "read_failed", "path": path}
+
+        if not paged and total_chars > FILE_PAGE_CHAR_LIMIT:
+            return {
+                "ok": False, "error_type": "file_pagination_required", "retry_hint": "correct_arguments",
+                "error": f"{real_path} 共 {total_chars} 个字符，超过整文件读取上限 {FILE_PAGE_CHAR_LIMIT}，请分页读取。",
+                "path": real_path, "total_chars": total_chars, "total_lines": total_lines,
+                "instruction": "用 read_text_file 读取同一路径，指定 offset=0, limit=50，之后按 next_offset 和 next_char_offset 续读。",
+                "next_offset": 0, "next_char_offset": 0,
+            }
 
         if next_offset is None and start + len(taken) < total_lines:
             next_offset, next_char_offset = start + len(taken), 0

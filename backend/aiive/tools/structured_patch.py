@@ -1,0 +1,114 @@
+"""Translate explicit file operations to a single checked git apply input."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+
+def _update(original: list[str], body: list[str]) -> list[str]:
+    result: list[str] = []
+    cursor = 0
+    pos = 0
+    while pos < len(body):
+        anchor = ""
+        if body[pos] == "@@" or body[pos].startswith("@@ "):
+            anchor = body[pos][2:].strip()
+            pos += 1
+        before: list[str] = []
+        after: list[str] = []
+        while pos < len(body) and not body[pos].startswith(("@@", "***")):
+            line = body[pos]
+            pos += 1
+            if not line or line[0] not in " +-":
+                raise ValueError("Prefix each Update File line with space, + or -")
+            if line[0] != "+":
+                before.append(line[1:])
+            if line[0] != "-":
+                after.append(line[1:])
+        at_end = pos < len(body) and body[pos] == "*** End of File"
+        if at_end:
+            pos += 1
+        if not before:
+            raise ValueError("Update File requires existing context or removed lines")
+        start = cursor
+        if anchor:
+            start = next((i for i in range(cursor, len(original)) if original[i].strip() == anchor), -1)
+            if start < 0:
+                raise ValueError(f"Missing @@ anchor: {anchor}")
+        last = len(original) - len(before)
+        matches = [i for i in range(start, last + 1)
+                   if (not at_end or i == last) and original[i:i + len(before)] == before]
+        if len(matches) != 1:
+            raise ValueError("Update File requires one exact match. Supply more context or refresh the file.")
+        result.extend(original[cursor:matches[0]])
+        result.extend(after)
+        cursor = matches[0] + len(before)
+    result.extend(original[cursor:])
+    return result
+
+
+def _diff_lines(lines: list[str], sign: str, newline: str, terminated: bool) -> str:
+    if not lines:
+        return ""
+    data = newline.join(sign + line for line in lines)
+    return data + (newline if terminated else "\n\\ No newline at end of file\n")
+
+
+def to_unified_diff(cwd: Path, patch: str) -> str:
+    """Resolve exact anchors before any writes. Git checks the original again on apply."""
+    lines = patch.replace("\r\n", "\n").strip("\n").split("\n")
+    if lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch" or len(lines) < 3:
+        raise ValueError("Expected *** Begin Patch, file operations and *** End Patch")
+    diffs = []
+    seen = set()
+    pos = 1
+    while pos < len(lines) - 1:
+        header = re.fullmatch(r"\*\*\* (Add|Delete|Update) File: (.+)", lines[pos])
+        if not header:
+            raise ValueError("Expected *** Add File:, *** Delete File: or *** Update File:")
+        operation, name = header.groups()
+        target = cwd / name
+        if (name != name.strip() or any(c in name for c in '\t\r\0\\"')
+                or Path(name).anchor or ".." in Path(name).parts or ".git" in Path(name).parts
+                or target.resolve() != target or target in seen):
+            raise ValueError("Expected a unique relative file path without symlinks")
+        seen.add(target)
+        pos += 1
+        start = pos
+        while pos < len(lines) - 1 and (not lines[pos].startswith("***") or lines[pos] == "*** End of File"):
+            pos += 1
+        body = lines[start:pos]
+        old: list[str] = []
+        new: list[str] = []
+        left, right = f"a/{name}", f"b/{name}"
+        mode = ""
+        newline = "\n"
+        terminated = True
+        if operation == "Add":
+            if target.exists() or any(not line.startswith("+") for line in body):
+                raise ValueError("Add File needs a new path and + prefixed lines")
+            new = [line[1:] for line in body]
+            mode, left = "new file mode 100644\n", "/dev/null"
+        else:
+            if not target.is_file():
+                raise ValueError(f"Regular file required: {name}")
+            text = target.read_bytes().decode("utf-8")
+            if "\0" in text or ("\r\n" in text and "\n" in text.replace("\r\n", "")):
+                raise ValueError("Use Unified Diff for binary or mixed line endings")
+            newline = "\r\n" if "\r\n" in text else "\n"
+            terminated = text.endswith("\n")
+            old = text.removesuffix(newline).split(newline) if text else []
+            if operation == "Delete":
+                if body:
+                    raise ValueError("Delete File takes no body")
+                mode, right = "deleted file mode 100644\n", "/dev/null"
+            else:
+                new = _update(old, body)
+                if new == old:
+                    raise ValueError("Update File contains no changes")
+        diff = f"diff --git a/{name} b/{name}\n{mode}"
+        if old or new:
+            diff += f"--- {left}\n+++ {right}\n@@ -{int(bool(old))},{len(old)} +{int(bool(new))},{len(new)} @@\n"
+            diff += _diff_lines(old, "-", newline, terminated) + _diff_lines(new, "+", newline, terminated)
+        diffs.append(diff)
+    return "".join(diffs)

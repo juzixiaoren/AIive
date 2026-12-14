@@ -40,12 +40,16 @@ def _summary(
         if summary := _mcp_search_summary(value):
             return summary
     limit = 32_000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
-    # Foreground shell already paged both streams. Keep that bounded page
-    # intact instead of summarizing the enclosing JSON as generic log data.
-    if tool_name == "run_shell" and isinstance(value, dict):
-        page = value.get("result")
-        if isinstance(page, dict) and "preview_chars" in page:
-            limit = 32_000
+    # Already bounded by the file reader or shell capture. JSON escaping must
+    # not turn a valid page into a second, shorter preview with a stale cursor.
+    if isinstance(value, dict):
+        page = value.get("result", value.get("details", value))
+        if isinstance(page, dict) and (
+            (tool_name == "read_file" and "sha256" in page and "complete" in page)
+            or (tool_name == "read_text_file" and page.get("paged") is True)
+            or (tool_name == "run_shell" and "preview_chars" in page)
+        ):
+            return text
     return guard_tool_output(
         tool_name,
         text,
@@ -94,7 +98,7 @@ def _mcp_search_summary(value: Any) -> str | None:
 
 
 FULL_OBSERVATION_TOOLS = frozenset({
-    "read_file", "list_files", "search_files", "shell_session", "run_selfdev_tests", "run_selfdev_repair",
+    "read_file", "read_text_file", "list_files", "search_files", "shell_session", "run_selfdev_tests", "run_selfdev_repair",
     "desktop_fs_read_text", "desktop_fs_list", "desktop_fs_search",
     "read_attachment", "list_thread_attachments",
     "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence", "read_experience_episode",

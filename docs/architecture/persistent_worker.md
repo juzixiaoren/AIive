@@ -35,7 +35,7 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - `task_watch` 支持指定时间、真实文件路径监听、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
 - 每个 Run 最多执行 8 个工作周期，包含 Action 执行、工具发现、计划更新等。切片结束后保存 Checkpoint，并自动排队进入下一次 Run。Run 次数只供统计。
 - `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。校验拒绝也有回执，恢复时读取历史回执不会增加计数。
-- Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处先清理旧工具结果，再按完整调用批次增量摘要。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
+- Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处直接按完整调用批次增量摘要，未被已提交摘要覆盖的工具消息保持原文。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
 - Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，可用 `evidence_refs` 和 `artifact_refs` 选择证据和产物。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。
@@ -51,7 +51,7 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 每次实际发送模型请求前，后端将 SDK 最终组装的 JSON 请求体保存为独立的 `worker-*.json.gz` 文件。按文件名排序可查看时间顺序。用 `gzip -dc 文件名 | jq '.request.tools[].function.name'` 查看绑定工具，用 `gzip -dc 文件名 | jq '.request.messages'` 查看各角色消息和工具回执。归档仅包含开启后的新请求，不能还原历史请求，也不能证明供应商成功接收了请求。
 
 - `task_id` 和 `run_id` 对应任务与运行片段。`phase` 区分决策和压缩，决策的 `call` 为任务累计模型调用序号，`attempt` 区分首次请求与超限重试。
-- `input_budget_used` 是计入余量的估算值。`compression_trigger` 是开始清理旧回执的阈值。检查工具回执中的 `cleared`、`truncated`、`continuation` 可区分历史缩减和源文件分页。服务商实际用量以响应事件为准。
+- `input_budget_used` 是计入余量的估算值。`compression_trigger` 是触发增量摘要的阈值。用 `phase=compaction` 定位摘要请求，用 `context_compacted` 的 `through_sequence` 确认成功替换的范围。`truncated`、`continuation` 只描述本次工具返回的范围。服务商实际用量以响应事件为准。
 - 不保存 HTTP 请求头。归档会遮蔽私有推理正文和常见凭据，但仍可能包含用户原文、私有代码和未匹配的敏感数据。只在可信环境短时启用，勿提交或公开。每次写入时清理超过 24 小时和总计超过 256 MiB 的旧归档。遗忘任务时清理当前目录下该任务的归档。关闭诊断前清理剩余文件，停写后不会定时清理。
 
 委派时应传入可分享的参数或来源引用。查询更早的会话资料时使用 `task_find_sources`，关键词按空白或逗号分隔，先在本会话内匹配，再按命中词数及时间分页。按 `next_offset` 续查，按消息 ID 用 `task_read_handoff_message` 读取原文。查询旧任务可用 `source_kind=task` 和任务 ID。
@@ -60,7 +60,7 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 
 普通委派的 read_only 表达意图。用户明确指定只允许哪些业务工具时，用 only_tools 列出能力 ID。空列表禁用全部业务工具。此时 Broker 和执行视图使用同一集合，禁止子委派。任务控制、工具搜索和状态查询仍可用。主 Agent 按 execution_scope 回执说明边界。工具限制无法约束已获授权 Shell 里的网络行为。旧 restricted 任务继续沿用原本的本机工具例外。
 
-run_shell 前后台默认开启 Bash 的 set -eo pipefail。探测命令应显式处理预期的非零退出。需要保持普通 Bash 行为时可指定 strict=false。复合命令的退出码不能证明业务目标已经达成。较早的大型 Shell 成功回执在模型请求中仅保留预览和续读引用，原始事件不变。任务上下文展示累计用量，不据此自动停止任务。
+run_shell 前后台默认开启 Bash 的 set -eo pipefail。探测命令应显式处理预期的非零退出。需要保持普通 Bash 行为时可指定 strict=false。复合命令的退出码不能证明业务目标已经达成。Shell 首次返回受输出预算限制，完整日志可通过产物续读。已进入历史的回执不会再缩成短预览。任务上下文展示累计用量，不据此自动停止任务。
 
 已取消的 Worker 任务保留独立的 cancelled 结果和可见操作轨迹。主动上报的运行问题在经验采集时就生成待审候选，定时反思会补查，按信号 ID 去重。候选需要用户审阅，遗忘仍按来源生效。
 
@@ -71,6 +71,10 @@ Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或真实源码交付流程实现。
 
 通用委派只需目标。来源消息和可见附件按会话绑定。Worker 可分页查找消息、任务、证据和产物。`read_attachment` 支持按块号跳读、关键词检索和单次读取 1–8 块。仅当用户明确要求通读时，委派方才在 `full_read_attachment_ids` 指定附件。系统自动合并同一内容哈希下的读取范围，验收时核对完整覆盖或图片分析回执。遗忘后按来源可见性过滤。API 和定时任务沿用其输入和显式引用。
+
+`read_file` 和 `read_text_file` 未指定范围时请求整文件。超过 8000 个解码字符时返回 `file_pagination_required`、路径、总字符数和首页参数，不返回正文。`read_file` 从 `start_line=1, limit=8000` 开始，`read_text_file` 从 `offset=0, limit=50` 开始。显式请求页面后按返回的游标续读，行内偏移也要传回。`read_file` 的二进制读取仍按字节分页。
+
+`apply_patch` 接受标准 Unified Diff，也可提交以 `*** Begin Patch` 和 `*** End Patch` 包裹的 Add File、Update File、Delete File。后者使用相对路径和唯一匹配的上下文，先转换整批补丁，再交给 Git 应用。重命名请使用 Unified Diff。
 
 Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对进程工作目录的路径，Shell 可在任意目录运行；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 

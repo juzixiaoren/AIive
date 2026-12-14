@@ -44,10 +44,13 @@ def _decode(data: bytes, encoding: str | None) -> tuple[str, str, bytes]:
     return data[len(bom):].decode(codec), codec, bom
 
 
+DEFAULT_PAGE_CHARS = 8000
+
+
 def read_page(
-    path: Path, *, start_line: int = 1, end_line: int | None = None,
-    char_offset: int = 0, byte_offset: int | None = None, byte_length: int = 8000,
-    limit: int = 8000, encoding: str | None = None,
+    path: Path, *, start_line: int | None = None, end_line: int | None = None,
+    char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = 8000,
+    limit: int | None = None, encoding: str | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"regular_file_required:{path} (use list_files on the parent directory to locate the file)")
@@ -69,7 +72,20 @@ def read_page(
         stream.seek(len(bom))
         try:
             with io.TextIOWrapper(stream, encoding=codec, newline="") as content:
-                return {**result, **_text_page(content, start_line, end_line, char_offset, limit), "encoding": codec}
+                paged = any(value is not None for value in (start_line, end_line, char_offset, limit))
+                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or DEFAULT_PAGE_CHARS)
+                if not paged and not page["complete"]:
+                    total = page["total_chars"]
+                    return {
+                        **result, "ok": False, "error_type": "file_pagination_required",
+                        "error": f"{path} 共 {total} 个字符，超过整文件读取上限 {DEFAULT_PAGE_CHARS}，请分页读取。",
+                        "total_chars": total, "line_count": page["line_count"], "encoding": codec,
+                        "retry_hint": "correct_arguments", "complete": False,
+                        "next_start_line": 1, "next_char_offset": 0,
+                        "instruction": f"用 read_file 读取同一路径，指定 start_line=1, limit={DEFAULT_PAGE_CHARS}，"
+                                       + "之后按 next_start_line 和 next_char_offset 续读。",
+                    }
+                return {**result, **page, "encoding": codec}
         except (LookupError, UnicodeDecodeError):
             return {**result, "ok": False, "error": "Use byte_offset or specify the file encoding"}
 
@@ -79,6 +95,7 @@ def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: i
         raise ValueError("end_line_before_start_line")
     line, column, next_line, next_column = 1, 0, start, offset
     parts: list[str] = []
+    total_chars = 0
     remaining = limit
     complete = True
     while chunk := content.readline(65536):
@@ -88,6 +105,7 @@ def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: i
                 chunk += "\n"
             else:
                 content.seek(position)
+        total_chars += len(chunk)
         ends_line = chunk.endswith(("\n", "\r"))
         in_range = line >= start and (end is None or line <= end)
         if in_range:
@@ -106,7 +124,7 @@ def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: i
         else:
             column += len(chunk)
     line_count = line - int(column == 0)
-    return {"content": "".join(parts), "start_line": start, "line_count": line_count,
+    return {"content": "".join(parts), "start_line": start, "line_count": line_count, "total_chars": total_chars,
             "complete": complete, "eof": complete and (end is None or end >= line_count),
             "next_start_line": next_line, "next_char_offset": next_column}
 
@@ -276,6 +294,13 @@ class ApplyPatchTool(FileMutationTool):
     @override
     def _run(self, patch: str, strip: int | None = None, path: str = ".") -> dict[str, Any]:
         cwd = resolve_path(path)
+        if patch.lstrip("\r\n").startswith("*** Begin Patch"):
+            from aiive.tools.structured_patch import to_unified_diff
+
+            if strip is not None:
+                raise ValueError("Omit strip for *** Begin Patch")
+            patch = to_unified_diff(cwd, patch)
+            strip = 1
         if strip is None:
             strip = int(bool(re.search(r"^(?:diff --git a/|--- a/|\+\+\+ b/)", patch, re.M)))
         argv = ["git", "apply", f"-p{strip}", "--recount", "--whitespace=nowarn"]

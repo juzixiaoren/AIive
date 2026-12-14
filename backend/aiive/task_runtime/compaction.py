@@ -21,7 +21,6 @@ from aiive.task_runtime.usage import change_model_calls, record_tokens
 
 logger = logging.getLogger(__name__)
 RECENT_MESSAGES = 6
-RECENT_TOOL_RESULTS = 4
 COMPACTION_CHUNK = 24
 SETTLED_STATES = frozenset({ActionStatus.SUCCEEDED.value, ActionStatus.FAILED.value,
                             ActionStatus.CANCELLED.value, ActionStatus.INVALIDATED.value})
@@ -30,43 +29,7 @@ SUMMARY_SYSTEM = """把旧的 Worker 对话增量整理为可继续执行的工�
 按实际内容保留：1 原始目标，2 用户约束与变更，3 验收与交付，4 运行环境，5 计划与进度，
 6 已尝试操作，7 已验证观察，8 未验证推测，9 失败及修复，10 未解决问题，11 关键文件与代码位置，
 12 工具回执和证据引用，13 产物和版本，14 后续步骤。区分用户要求、系统事实、工具输出和模型推断。
-保留引用与状态。无需逐字复制输出，不添加新事实。"""
-
-
-def clear_tool_results(messages: list[BaseMessage], *, shell_only: bool = False) -> list[BaseMessage]:
-    """只在请求投影中以可续读引用替换早期成功结果。"""
-    tool_indices = [i for i, message in enumerate(messages) if isinstance(message, ToolMessage)]
-    result = list(messages)
-    for index in tool_indices[:-(8 if shell_only else RECENT_TOOL_RESULTS)]:
-        message = messages[index]
-        if not isinstance(message, ToolMessage) or message.status != "success" or not isinstance(message.content, str):
-            continue
-        if shell_only and message.name != "run_shell":
-            continue
-        try:
-            receipt = json.loads(message.content)
-        except ValueError:
-            continue
-        if not isinstance(receipt, dict) or not receipt.get("evidence_id") or len(message.content) < 600:
-            continue
-        reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts",
-                                                  "artifacts", "exit_code", "continuation")
-                     if key in receipt}
-        if shell_only:
-            if receipt.get("exit_code") != 0 or not receipt.get("output_artifacts"):
-                continue
-            try:
-                shell = json.loads(receipt["summary"])["result"]
-                reference["preview"] = str(shell.get("stdout", ""))[:220]
-                if shell.get("stderr"):
-                    reference["stderr"] = str(shell["stderr"])[:180]
-            except (KeyError, ValueError, TypeError, AttributeError):
-                continue
-        reference.update(ok=True, cleared=True, instruction="需要完整结果时续读 read_task_evidence 或输出产物。")
-        compact = json.dumps(reference, ensure_ascii=False)
-        if len(compact) < len(message.content):
-            result[index] = message.model_copy(update={"content": compact})
-    return result
+保留引用与状态。对已读源码记录路径、关键符号、签名、约束、必要代码片段和待修改位置，标明已读范围与未读部分。无需逐字复制输出，不添加新事实。"""
 
 
 def eligible_boundaries(store: ConversationStore, tail: list[AgentTaskEvent]) -> list[int]:
@@ -110,24 +73,12 @@ def fit_conversation(
     summarize: Callable[[list[BaseMessage], int, int], tuple[AIMessage, dict[str, int]]],
     model_id: str, force: bool = False,
 ) -> tuple[list[BaseMessage], TokenCount, list[AgentTaskEvent]]:
-    """清理旧工具结果、分块压缩；只有有效摘要才提交。"""
+    """只用已持久化的增量摘要替换完整前缀，其余消息保持原样。"""
     initial_run = store.task.current_run_id
-    # Preserve the model's observations and stable history while they fit.
-    history = store.load(events)
-    original = [*prefix, *history]
-    measured = count(original, True)
     trigger = budget.hard_input_limit * 85 // 100
-    if not force and measured.safe_tokens <= trigger:
-        return original, measured, events
-    if not force:
-        projected = [*prefix, *clear_tool_results(history, shell_only=True)]
-        if projected != original:
-            measured = count(projected, True)
-            if measured.safe_tokens <= trigger:
-                return projected, measured, events
     max_chunk = COMPACTION_CHUNK
     while True:
-        projected = [*prefix, *clear_tool_results(store.load(events))]
+        projected = [*prefix, *store.load(events)]
         measured = count(projected, True)
         if not force and measured.safe_tokens <= trigger:
             return projected, measured, events

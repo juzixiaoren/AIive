@@ -10,7 +10,7 @@ from aiive.core.llm_client import LLMClientError
 from aiive.db.models import AgentTask, AgentTaskEvent, OutboxJob, Thread
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_models import TokenCount
-from aiive.task_runtime.compaction import eligible_boundaries, fit_conversation, clear_tool_results
+from aiive.task_runtime.compaction import eligible_boundaries, fit_conversation
 from aiive.task_runtime.conversation import ConversationStore, unique_call_ids
 from aiive.task_runtime.errors import ContextCapacityError
 from aiive.task_runtime.read_repository import TaskReadRepository
@@ -57,7 +57,7 @@ def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session
     assert summary.payload["through_sequence"] == events[6].sequence
 
 
-def test_compaction_boundary_and_tool_result_clearing_preserve_pairing(db_session):
+def test_compaction_boundary_preserves_pairing(db_session):
     repo, task = task_for(db_session)
     store = ConversationStore(repo, task)
     store.note("Keep this goal")
@@ -66,45 +66,48 @@ def test_compaction_boundary_and_tool_result_clearing_preserve_pairing(db_sessio
         store.note(f"Note {index}")
     assert eligible_boundaries(store, store.events()) == [1]
 
-    messages = [ToolMessage(content=json.dumps({"ok": True, "evidence_id": str(index), "summary": "x" * 1000}),
-                            tool_call_id=f"call-{index}", name="read_file") for index in range(6)]
-    cleared = clear_tool_results(messages)
-    assert [message.tool_call_id for message in cleared] == [message.tool_call_id for message in messages]
-    assert json.loads(cleared[0].content)["cleared"]
-    assert cleared[-4:] == messages[-4:]
-    assert "summary" in json.loads(messages[0].content)
 
-
-def test_shell_source_stays_in_history_until_budget_pressure(db_session):
+@pytest.mark.parametrize("tool", ["run_shell", "read_file", "search_files"])
+def test_only_committed_summary_replaces_tool_history(db_session, tool):
+    from aiive.forget.concurrency import forget_revision
     from aiive.task_runtime.evidence import _summary
 
     repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
     store = ConversationStore(repo, task)
     source = "file line\n" * 550 + "def register_target(): pass"
-    summary = _summary("run_shell", {"ok": True, "result": {"stdout": source, "preview_chars": 8000}})
+    summary = _summary(tool, {"ok": True, "result": {"stdout": source, "preview_chars": 8000}})
     assert json.loads(summary)["result"]["stdout"] == source
     for i in range(12):
-        store.append(AIMessage(content="", tool_calls=[{"id": str(i), "name": "run_shell",
-                                                        "args": {"command": "cat example.py"}}]))
-        store.append(ToolMessage(name="run_shell", tool_call_id=str(i), content=json.dumps({
+        store.append(AIMessage(content="", tool_calls=[{"id": str(i), "name": tool, "args": {}}]))
+        store.append(ToolMessage(name=tool, tool_call_id=str(i), content=json.dumps({
             "summary": summary, "exit_code": 0, "evidence_id": str(i),
             "output_artifacts": {"stdout": {"artifact_id": str(i)}},
         })))
     events = store.events()
     raw = store.load(events)
 
-    def fit(window):
+    def fit(window, summarize):
         return fit_conversation(
-            store, [], events, budget=ContextBudget(window, 500), revision=0,
+            store, [], events, budget=ContextBudget(window, 500), revision=forget_revision(db_session),
             count=lambda msgs, _: TokenCount(sum(len(str(m.content)) for m in msgs) // 4, 0),
-            summarize=lambda *_: pytest.fail("unnecessary compaction"), model_id="test",
+            summarize=summarize, model_id="test",
         )[0]
 
-    assert fit(256000) == raw
-    small = fit(18000)
-    assert json.loads(small[1].content)["cleared"]
-    assert "register_target" in small[-1].content
-    assert store.load() == raw
+    assert fit(256000, lambda *_: pytest.fail("unnecessary compaction")) == raw
+    size = sum(len(str(m.content)) for m in raw) // 4
+    assert fit(size + 900, lambda *_: (AIMessage(content=""), {})) == raw
+    assert not any(row.event_type == "context_compacted" for row in store.events())
+
+    def summarize(prompt, *_):
+        assert "register_target" in prompt[-1].content
+        return AIMessage(content="Source defines register_target"), {}
+
+    fitted = fit(size + 900, summarize)
+    assert "Source defines register_target" in fitted[0].content
+    assert fitted[1:] == raw[-6:]
+    assert store.load() == fitted
+    assert store.load(events) == raw
 
 
 def test_direct_file_access_and_default_resident_tools(db_session, tmp_path):
