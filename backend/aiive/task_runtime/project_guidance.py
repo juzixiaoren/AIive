@@ -1,12 +1,19 @@
 """Project instructions discovered from the real paths a Worker touches."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from aiive.db.models import AgentTask
 
 MAX_GUIDANCE_FILES = 24
 MAX_GUIDANCE_CHARS = 12_000
+
+
+def enters_source_root(command: str, root: str) -> bool:
+    """Recognize literal navigation to the known checkout for project guidance only."""
+    path = re.escape(root.rstrip("/")) + "/?"
+    return bool(re.match(rf"""^\s*cd\s+(?:--\s+)?(?:'{path}'|"{path}"|{path})\s*&&""", command))
 
 
 def remember_project_paths(task: AgentTask, paths: list[str]) -> None:

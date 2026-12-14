@@ -149,11 +149,21 @@ class ContextEngine:
 
     def prefix(
         self, task: AgentTask, *, experience: list[dict[str, Any]] | None = None,
+        execution: ToolRegistry | None = None,
     ) -> tuple[list[BaseMessage], list[str], dict[str, Any]]:
         """稳定前缀：行为说明 + 任务上下文 + 已加载 Skill。"""
         prompts = get_prompt_registry()
         system = prompts.render("task_runtime.worker_system")
         context = self.task_context(task)
+        if execution is not None:
+            context["runtime"]["development_tools"] = [
+                name for name in ("get_runtime_identity", "create_selfdev_plan", "apply_patch_to_inactive_slot",
+                                  "run_selfdev_tests", "publish_task_pr", "get_task_pr_status")
+                if execution.get(name) is not None
+            ]
+            context["runtime"]["publisher_configured"] = bool(
+                os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
+            )
         context["experience"] = experience or []
         user = prompts.render("task_runtime.task_context", task_context=json.dumps(context, ensure_ascii=False, default=str))
         messages: list[BaseMessage] = [SystemMessage(content=system.content), SystemMessage(content=user.content)]
@@ -191,7 +201,7 @@ class ContextEngine:
         from aiive.task_runtime.repository import TaskRepository
 
         experience = self.experience(task, execution, available)
-        prefix, prompt_refs, context = self.prefix(task, experience=experience)
+        prefix, prompt_refs, context = self.prefix(task, experience=experience, execution=execution)
         if tools is not None:
             self.record_configuration(task, tools, context=context)
         store = ConversationStore(TaskRepository(self.db), task)

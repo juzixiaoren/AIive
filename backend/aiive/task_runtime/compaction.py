@@ -111,11 +111,19 @@ def fit_conversation(
 ) -> tuple[list[BaseMessage], TokenCount, list[AgentTaskEvent]]:
     """清理旧工具结果、分块压缩；只有有效摘要才提交。"""
     initial_run = store.task.current_run_id
-    original = [*prefix, *clear_tool_results(store.load(events), shell_only=True)]
+    # Preserve the model's observations and stable history while they fit.
+    history = store.load(events)
+    original = [*prefix, *history]
     measured = count(original, True)
     trigger = budget.hard_input_limit * 85 // 100
     if not force and measured.safe_tokens <= trigger:
         return original, measured, events
+    if not force:
+        projected = [*prefix, *clear_tool_results(history, shell_only=True)]
+        if projected != original:
+            measured = count(projected, True)
+            if measured.safe_tokens <= trigger:
+                return projected, measured, events
     max_chunk = COMPACTION_CHUNK
     while True:
         projected = [*prefix, *clear_tool_results(store.load(events))]

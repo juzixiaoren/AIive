@@ -21,7 +21,9 @@ def _missing_reasoning(message: AIMessage) -> bool:
     return (
         provider in (None, "deepseek")
         and metadata.get("thinking_mode") not in ("disabled", LEGACY_FALLBACK)
-        and not (isinstance(reasoning, str) and reasoning)
+        # An enabled step can legitimately return "" (zero reasoning tokens).
+        # Only a missing or invalid field indicates incomplete history.
+        and not isinstance(reasoning, str)
     )
 
 
@@ -57,7 +59,7 @@ class AIiveChatDeepSeek(ChatDeepSeek):
                 if source.response_metadata.get("provider") not in (None, "deepseek"):
                     continue
                 reasoning = source.additional_kwargs.get(REASONING_CONTENT)
-                if isinstance(reasoning, str) and reasoning:
+                if isinstance(reasoning, str):
                     wire[REASONING_CONTENT] = reasoning
         return payload
 

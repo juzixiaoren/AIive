@@ -165,6 +165,25 @@ def test_wire_message_times_match_persisted_events_and_snapshot(db, wire, monkey
     ]
 
 
+def test_zero_reasoning_step_survives_task_and_main_history(wire):
+    from aiive.core.assistant_protocol import assistant_message_kwargs, assistant_metadata
+    from langchain_core.messages import message_to_dict, messages_from_dict
+
+    client, responses, requests = wire
+    model = function_calling.build_chat_model(client).bind_tools([TOOL])
+    user = HumanMessage(content="Start")
+    responses.extend([reply("", calls=[call("empty")]), reply("ok", text="Done"), reply("", text="Done")])
+    first = model.invoke([user])
+    task_message = messages_from_dict([message_to_dict(first)])[0]
+    main_message = AIMessage(content="", tool_calls=first.tool_calls,
+                             **assistant_message_kwargs(assistant_metadata(first)))
+    for restored in (task_message, main_message):
+        result = model.invoke([user, restored, ToolMessage(content="OK", tool_call_id="empty")])
+        assert requests[-1]["thinking"] == {"type": "enabled"}
+        assert assistants(requests[-1])[0]["reasoning_content"] == ""
+        assert result.response_metadata["thinking_mode"] == "enabled"
+
+
 def test_sync_protocol_and_legacy_fallback(wire):
     client, responses, requests = wire
     model = function_calling.build_chat_model(client)
