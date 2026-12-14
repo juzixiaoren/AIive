@@ -24,7 +24,7 @@ Git 提交需要有效的作者名和邮箱，推送还需要容器内能访问 
 ## 一次性设置
 
 1. 创建 GitHub App，只安装到目标仓库。仓库权限选择 Contents 读写、Pull requests 读写和 Checks 只读。保存 App ID、installation ID 和 PEM 私钥。给目标分支开启 PR 和必需的 CI 检查，App 不加入绕过名单。
-2. 在独立系统用户或容器下安装可信的 AIive 发布端，执行 `python -m pip install ".[publisher]"`。环境需要 Git。给发布端只读挂载 AIive 的槽位目录，将私钥放在 Worker 用户无法读取的位置。发布端的程序目录也应由独立用户维护。
+2. 在独立系统用户或容器下安装可信的 AIive 发布端，执行 `python -m pip install ".[publisher]"`。环境需要 Git。发布端接收后端提交的 Git 补丁，不需要挂载 AIive 的槽位目录。GitHub App 私钥只挂载到独立发布端，Worker 无需持有个人 GitHub Token。发布端的程序目录也应由独立用户维护。
 3. 按下表设置**进程环境变量**，然后启动发布端。默认可用 `python -m uvicorn aiive.selfdev.github_publisher:app --host 127.0.0.1 --port 8417`。跨主机部署使用受访问控制的 HTTPS 地址。Worker 侧的发布端地址和共享密钥由运维设置。
 
 | 环境变量 | 设置位置 | 值 |
@@ -53,6 +53,8 @@ security_opt:
 配置 Publisher 密钥后，第三方 stdio MCP 必须从安装目录进入 Bubblewrap。它能访问自身的软件包和系统工具，使用独立的进程视图和临时目录。启用 Publisher 前应在相同容器策略下验证候选 Shell，并试用已安装的 MCP。
 
 ## 提交和跟进 PR
+
+采用人工合并时，Worker 负责更新草稿 PR 并跟踪当前提交的 CI。检查尚未完成时，用 task_watch 等待后再查询。CI 通过后交给维护者审阅，Worker 不合并、不部署。
 
 在聊天中要求“修改 AIive、提交草稿 PR，并跟进 CI”。支持管理 API 的部署也可向 `POST /api/selfdev/repair` 提交：
 
