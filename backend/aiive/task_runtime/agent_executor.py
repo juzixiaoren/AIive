@@ -57,6 +57,7 @@ class TaskAgentExecutor:
         from aiive.forget.concurrency import forget_revision
         from aiive.forget.durable_sources import persist_sources
         from aiive.task_runtime.compaction import fit_conversation
+        from aiive.task_runtime.inspection import inspection_review
         from aiive.task_runtime.conversation import ConversationStore
         from aiive.task_runtime.read_repository import TaskContentUnavailable, TaskReadRepository, inherit_sources
         from aiive.task_runtime.repository import TaskRepository
@@ -71,6 +72,9 @@ class TaskAgentExecutor:
         store = ConversationStore(TaskRepository(self.db), task)
         history = store.load(events)
         prefix = messages[:-len(history)] if history else messages
+        review = inspection_review(
+            history, tools, read_only=bool(((task.task_brief or {}).get("scope") or {}).get("read_only")),
+        )
         model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
 
         def count(current: list[BaseMessage], with_tools: bool):
@@ -87,7 +91,7 @@ class TaskAgentExecutor:
 
         messages, input_count, events = fit_conversation(
             store, prefix, events, budget=budget, revision=revision, count=count,
-            summarize=summarize, model_id=self.llm.default_model,
+            summarize=summarize, model_id=self.llm.default_model, review=review,
         )
         # 后续的模型决策与状态都由这次确切的输入推导而来。
         inherit_sources(
@@ -135,7 +139,7 @@ class TaskAgentExecutor:
                     raise normalized from error
                 messages, input_count, events = fit_conversation(
                     store, prefix, events, budget=budget, revision=revision, count=count,
-                    summarize=summarize, model_id=self.llm.default_model, force=True,
+                    summarize=summarize, model_id=self.llm.default_model, force=True, review=review,
                 )
         if response is None:
             raise RuntimeError("task_decision_response_missing")
@@ -163,6 +167,7 @@ class TaskAgentExecutor:
                     {"id": str(call["id"]), "name": str(call["name"])} for call in response.tool_calls
                 ],
                 "experience_uses": uses,
+                **({"inspection_review": review} if review else {}),
                 "context_input_tokens": input_count.safe_tokens,
                 "context_output_tokens_reserved": budget.reserved_output_tokens,
             },
