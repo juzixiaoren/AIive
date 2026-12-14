@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     # 通过 task_find_sources / task_read_handoff_message 按需读取。
     aiive_worker_handoff_chars: int = Field(default=24000, ge=1000)
     aiive_worker_handoff_messages: int = Field(default=8, ge=1, le=50)
+    aiive_worker_context_trace_dir: str = ""
+    aiive_worker_context_trace_task_id: str = ""
     aiive_task_denied_paths: list[str] | None = None
     aiive_shell_session_max_seconds: int = Field(default=3600, ge=300, le=86400)
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)

@@ -19,6 +19,7 @@ from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile
 from aiive.task_runtime.context_engine import ContextEngine
+from aiive.task_runtime.context_trace import WorkerContextTrace
 from aiive.task_runtime.conversation import provider_wire_messages
 from aiive.task_runtime.usage import change_model_calls, record_tokens
 from aiive.tools.registry import ToolRegistry
@@ -52,6 +53,14 @@ class TaskAgentExecutor:
         self, task: AgentTask, tools: list[dict[str, Any]], *,
         execution: ToolRegistry | None = None, available: ToolRegistry | None = None,
     ) -> AgentDecision:
+        trace = WorkerContextTrace(task.id, task.current_run_id, getattr(self.llm, "api_key", ""))
+        with trace.capture():
+            return self._decide(task, tools, execution, available, trace)
+
+    def _decide(
+        self, task: AgentTask, tools: list[dict[str, Any]], execution: ToolRegistry | None,
+        available: ToolRegistry | None, trace: WorkerContextTrace,
+    ) -> AgentDecision:
         from aiive.experience.insights import source_payload
         from aiive.experience.retrieval import context_uses
         from aiive.forget.concurrency import forget_revision
@@ -71,7 +80,13 @@ class TaskAgentExecutor:
         store = ConversationStore(TaskRepository(self.db), task)
         history = store.load(events)
         prefix = messages[:-len(history)] if history else messages
-        model = self.chat_model if self.chat_model is not None else build_chat_model(self.llm)
+        model: Any = self.chat_model
+        if model is None:
+            model = build_chat_model(self.llm, http_client=trace.client) if trace.client else build_chat_model(self.llm)
+        trace.metadata.update(
+            prompt_refs=prompt_refs, window=budget.model_context_window, hard_input_limit=budget.hard_input_limit,
+            compression_trigger=budget.hard_input_limit * 85 // 100, history_messages=len(history),
+        )
 
         def count(current: list[BaseMessage], with_tools: bool):
             return self.counter.count_messages(
@@ -79,6 +94,8 @@ class TaskAgentExecutor:
             )
 
         def summarize(current: list[BaseMessage], output_limit: int, estimated_input: int):
+            trace.metadata.update(phase="compaction", input_budget_used=estimated_input,
+                                  projected_messages=len(current), attempt=None, call=None, through_sequence=None)
             response = model.invoke(
                 current, max_tokens=output_limit,
                 config={"metadata": {"task_id": task_id}, "run_name": "task_context_compaction"},
@@ -119,6 +136,12 @@ class TaskAgentExecutor:
         response: AIMessage | None = None
         for attempt in range(2):
             change_model_calls(task, 1)
+            if trace.client is not None:
+                trace.metadata.update(
+                    phase="decision", attempt=attempt + 1, call=(task.usage or {}).get("model_calls"),
+                    input_budget_used=input_count.safe_tokens, projected_messages=len(messages),
+                    through_sequence=events[-1].sequence if events else 0,
+                )
             self.db.commit()
             try:
                 response = model_decision(

@@ -6,6 +6,7 @@
 .env
 .env.*
 !.env.example
+worker-*.json.gz
 *.local
 
 # Signing material must never enter version control.

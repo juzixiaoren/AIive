@@ -44,6 +44,18 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - `AIIVE_WORKER_MAX_OUTPUT_TOKENS` 单独设置 Worker 输出上限，同时用于上下文预留和模型调用。未配置时沿用全局值。
 - Broker 校验 Scope、工具定义、审批和前置条件；本机文件与网络访问由服务器环境决定。Action 批次保留冻结顺序，互不冲突的本地文件读取可并发。未知副作用由资源锁、桌面日志或人工确认对账。重启恢复根据持久状态和租约继续处理。
 
+## 排查 Worker 实际收到的上下文
+
+默认关闭请求归档。需要诊断时，在后端环境中设置 `AIIVE_WORKER_CONTEXT_TRACE_DIR` 为专用绝对路径，例如 Docker 的 `/app/.data/worker-context-traces`，重建后端使环境变量生效。可用 `AIIVE_WORKER_CONTEXT_TRACE_TASK_ID` 限定一个任务。未指定任务时，开启期间会记录所有 Worker 的请求。Linux 目录由后端账号持有，权限为 0700。
+
+每次实际发送模型请求前，后端将 SDK 最终组装的 JSON 请求体保存为独立的 `worker-*.json.gz` 文件。按文件名排序可查看时间顺序。用 `gzip -dc 文件名 | jq '.request.tools[].function.name'` 查看绑定工具，用 `gzip -dc 文件名 | jq '.request.messages'` 查看各角色消息和工具回执。归档仅包含开启后的新请求，不能还原历史请求，也不能证明供应商成功接收了请求。
+
+- `task_id` 和 `run_id` 对应任务与运行片段。`phase` 区分决策和压缩，决策的 `call` 为任务累计模型调用序号，`attempt` 区分首次请求与超限重试。
+- `input_budget_used` 是计入余量的估算值。`compression_trigger` 是开始清理旧回执的阈值。检查工具回执中的 `cleared`、`truncated`、`continuation` 可区分历史缩减和源文件分页。服务商实际用量以响应事件为准。
+- 不保存 HTTP 请求头。归档会遮蔽私有推理正文和常见凭据，但仍可能包含用户原文、私有代码和未匹配的敏感数据。只在可信环境短时启用，勿提交或公开。每次写入时清理超过 24 小时和总计超过 256 MiB 的旧归档。遗忘任务时清理当前目录下该任务的归档。关闭诊断前清理剩余文件，停写后不会定时清理。
+
+委派时应传入可分享的参数或来源引用。查询更早的会话资料时使用 `task_find_sources`，关键词按空白或逗号分隔，先在本会话内匹配，再按命中词数及时间分页。按 `next_offset` 续查，按消息 ID 用 `task_read_handoff_message` 读取原文。查询旧任务可用 `source_kind=task` 和任务 ID。
+
 ## 工具限制和长任务
 
 普通委派的 read_only 表达意图。用户明确指定只允许哪些业务工具时，用 only_tools 列出能力 ID。空列表禁用全部业务工具。此时 Broker 和执行视图使用同一集合，禁止子委派。任务控制、工具搜索和状态查询仍可用。主 Agent 按 execution_scope 回执说明边界。工具限制无法约束已获授权 Shell 里的网络行为。旧 restricted 任务继续沿用原本的本机工具例外。

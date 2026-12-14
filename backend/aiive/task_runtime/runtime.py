@@ -830,7 +830,9 @@ class PersistentTaskRuntime:
                 "truncated": summary.get("truncated", False),
             }
             if payload["truncated"]:
-                payload["instruction"] = "使用 evidence_id 分段续读，已有输出产物时通过其引用读取。"
+                payload["instruction"] = summary.get("instruction") or "使用 evidence_id 分段续读，已有输出产物时通过其引用读取。"
+                if "continuation" in summary:
+                    payload["continuation"] = summary["continuation"]
         else:
             payload = {
                 "ok": False, "status": action.status, "error": action.error_message or action.status,

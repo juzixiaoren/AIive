@@ -1,10 +1,12 @@
 """Bind bounded handoff notes to visible, same-thread source material."""
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, or_
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_
 
+from aiive.core.redaction import redact_credentials
 from aiive.db.models import AgentTask, Attachment, Event, TaskArtifact, TaskEvidence, TurnRecord
 from aiive.forget.durable_sources import persist_sources, references_visible
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
@@ -159,33 +161,68 @@ def source_history(
     return selected
 
 
+def _source_terms(query: str) -> list[str]:
+    # Preserve identifiers and URLs. Do not require an entire natural-language
+    # tool query to occur verbatim in a single historical message.
+    return list(dict.fromkeys(re.findall(r"[^\s,，、;；|]+", query[:512].lower())))[:12]
+
+
+def _source_excerpt(content: str, terms: list[str]) -> str:
+    safe = redact_credentials(content) or ""
+    text = safe.lower()
+    hits = [text.find(word) for word in terms if word in text]
+    start = max(0, min(hits) - 80) if hits else 0
+    return ("…" if start else "") + safe[start:start + 400]
+
+
+def _source_match(text: ColumnElement[str], terms: list[str]) -> tuple[ColumnElement[bool], ColumnElement[int]]:
+    matches = [text.contains(word, autoescape=True) for word in terms]
+    rank: ColumnElement[int] = literal(0)
+    for hit in matches:
+        rank = rank + case((hit, 1), else_=0)
+    return or_(*matches), rank.desc()
+
+
 def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset: int) -> dict[str, object]:
     from aiive.forget.concurrency import acquire_forget_shared_lock
 
     acquire_forget_shared_lock(db)
     if conversation_origin(task) is None or not TaskReadRepository(db).task_visible(task):
         return {"items": [], "next_offset": None}
-    query = query.strip().casefold()
-    # Traverse the conversation in bounded windows. A window may yield zero visible matches.
+    terms = _source_terms(query)
+    # Filter before pagination. An empty query still browses in reverse chronological
+    # order. Keep visibility checks and provenance binding on returned rows.
     size = 30
     if kind == "task":
-        rows = db.query(AgentTask).filter(
+        tasks = db.query(AgentTask).filter(
             AgentTask.thread_id == task.thread_id, AgentTask.id != task.id, AgentTask.parent_task_id.is_(None),
-        ).order_by(
+        )
+        if terms:
+            match, order = _source_match(func.lower(AgentTask.id + " " + AgentTask.title + " " + AgentTask.goal), terms)
+            tasks = tasks.filter(match).order_by(order)
+        rows = tasks.order_by(
             AgentTask.created_at.desc(), AgentTask.id.desc(),
         ).offset(offset).limit(size + 1).all()
         visible = TaskReadRepository(db).task_visible_many(rows[:size])
-        items = [{"id": row.id, "title": row.title, "status": row.status} for row in rows[:size]
-                 if row.id in visible and (not query or query in (row.title + " " + row.goal).casefold())]
+        items = [{"id": row.id, "title": redact_credentials(row.title) or "", "status": row.status} for row in rows[:size]
+                 if row.id in visible]
         inherit_sources(db, "agent_task", task.id, [("agent_task", str(item["id"])) for item in items])
+        more = len(rows) > size
     else:
-        rows = db.query(Event).filter(Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response"))).order_by(
+        messages = db.query(Event).filter(
+            Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response")),
+        )
+        if terms:
+            match, order = _source_match(func.lower(Event.payload["content"].as_string()), terms)
+            messages = messages.filter(match).order_by(order)
+        events = messages.order_by(
             Event.created_at.desc(), Event.id.desc(),
         ).offset(offset).limit(size + 1).all()
         items = []
-        for row in rows[:size]:
-            content = str((row.payload or {}).get("content") or "")
-            if (not query or query in content.casefold()) and references_visible(db, {"event": [row.id]}):
-                items.append({"id": row.id, "role": row.event_type, "summary": content[:400]})
+        for event in events[:size]:
+            if references_visible(db, {"event": [event.id]}):
+                content = str((event.payload or {}).get("content") or "")
+                items.append({"id": event.id, "role": event.event_type, "summary": _source_excerpt(content, terms)})
         persist_sources(db, "agent_task", task.id, {"event_ids": [item["id"] for item in items]})
-    return {"items": items, "next_offset": offset + size if len(rows) > size else None}
+        more = len(events) > size
+    return {"items": items, "next_offset": offset + size if more else None}

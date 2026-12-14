@@ -983,6 +983,10 @@ def scrub_task_runtime(
     refs: set[tuple[str, str]] = set()
     task_ids = scope.agent_task_ids
     partial_ids = scope.partial_agent_task_ids
+    # One traced request can contain observations from several earlier runs.
+    from aiive.task_runtime.context_trace import discard_task_traces
+
+    discard_task_traces(set(task_ids) | set(partial_ids))
     run_ids = scope.agent_run_ids
     action_ids = scope.agent_action_ids
     event_ids = scope.agent_task_event_ids

@@ -49,7 +49,8 @@ def clear_tool_results(messages: list[BaseMessage], *, shell_only: bool = False)
             continue
         if not isinstance(receipt, dict) or not receipt.get("evidence_id") or len(message.content) < 600:
             continue
-        reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts", "artifacts", "exit_code")
+        reference = {key: receipt[key] for key in ("action_id", "evidence_id", "content_size", "output_artifacts",
+                                                  "artifacts", "exit_code", "continuation")
                      if key in receipt}
         if shell_only:
             if receipt.get("exit_code") != 0 or not receipt.get("output_artifacts"):

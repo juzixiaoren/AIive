@@ -84,8 +84,8 @@ class UpdateHandoffArgs(_Args):
 
 class FindSourcesArgs(_Args):
     source_kind: Literal["message", "task"] = Field(default="message", description="查会话消息还是先前的任务。")
-    query: str = Field(default="", description="关键词；省略时按偏移浏览。")
-    offset: int = Field(default=0, ge=0, le=100_000)
+    query: str = Field(default="", description="空格分隔的关键词，匹配任一词，优先返回命中词更多的来源。省略则按时间倒序浏览。")
+    offset: int = Field(default=0, ge=0, le=100_000, description="下一页用 next_offset，只有 null 表示没有后续页。")
 
 
 class ReadHistoryArgs(_Args):

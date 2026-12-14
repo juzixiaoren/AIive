@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolCall, ToolMessage, message_to_dict
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
@@ -48,18 +49,20 @@ def function_name_hint(names: list[str]) -> str:
     return hint
 
 
-def build_chat_model(client: LLMClient, *, streaming: bool = False) -> ChatOpenAI | AIiveChatDeepSeek:
+def build_chat_model(
+    client: LLMClient, *, streaming: bool = False, http_client: httpx.Client | None = None,
+) -> ChatOpenAI | AIiveChatDeepSeek:
     if client.provider == "deepseek":
         return AIiveChatDeepSeek(
             model=client.default_model, api_key=SecretStr(client.api_key), api_base=client.base_url,
             temperature=0, timeout=client.timeout_seconds, streaming=streaming,
             stream_usage=settings.aiive_llm_stream_usage, max_retries=0, use_responses_api=False, output_version="v0",
-            thinking_mode=client.deepseek_thinking,
+            thinking_mode=client.deepseek_thinking, http_client=http_client,
         )
     return ChatOpenAI(model=client.default_model, api_key=SecretStr(client.api_key),
                       base_url=client.base_url, temperature=0, timeout=client.timeout_seconds,
                       streaming=streaming, stream_usage=settings.aiive_llm_stream_usage,
-                      max_retries=0)  # Infrastructure retries belong to the host/Outbox.
+                      max_retries=0, http_client=http_client)  # Infrastructure retries belong to the host/Outbox.
 
 
 def function_definition(registration: BaseTool | FunctionSpec) -> dict[str, Any]:

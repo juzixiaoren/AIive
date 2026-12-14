@@ -189,6 +189,18 @@ class EvidenceStore:
             "truncated": evidence.summary != json.dumps(result, ensure_ascii=False, default=str),
         }
         shell_result = result.get("result", result.get("details", result))
+        if action.capability_id == "read_file" and isinstance(shell_result, dict) and shell_result.get("complete") is False:
+            # A complete JSON envelope may itself be just one page of the file.
+            if "next_start_line" in shell_result:
+                cursor = {"start_line": shell_result["next_start_line"],
+                          "char_offset": shell_result.get("next_char_offset", 0)}
+            elif "next_byte_offset" in shell_result:
+                cursor = {"byte_offset": shell_result["next_byte_offset"]}
+            else:
+                cursor = {}
+            if cursor:
+                summary.update(truncated=True, continuation=cursor,
+                               instruction="文件尚未读完。需要更多内容时，对同一路径使用 read_file 和 continuation 中的位置续读。")
         if not summary["ok"]:
             summary.update({key: result[key] for key in (
                 "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
