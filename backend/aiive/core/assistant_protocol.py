@@ -17,14 +17,15 @@ def assistant_metadata(message: AIMessage) -> dict[str, str]:
     fields = {"provider": provider, "thinking_mode": metadata.get("thinking_mode")}
     if provider == "deepseek":
         fields[REASONING_CONTENT] = message.additional_kwargs.get(REASONING_CONTENT)
-    return {key: value for key, value in fields.items() if isinstance(value, str) and value}
+    return {key: value for key, value in fields.items()
+            if isinstance(value, str) and (value or key == REASONING_CONTENT)}
 
 
 def assistant_message_kwargs(metadata: dict[str, Any]) -> dict[str, Any]:
     reasoning = metadata.get(REASONING_CONTENT)
     return {
         "response_metadata": {key: metadata[key] for key in ("provider", "thinking_mode") if key in metadata},
-        "additional_kwargs": {REASONING_CONTENT: reasoning} if isinstance(reasoning, str) and reasoning else {},
+        "additional_kwargs": {REASONING_CONTENT: reasoning} if isinstance(reasoning, str) else {},
     }
 
 

@@ -40,6 +40,12 @@ def _summary(
         if summary := _mcp_search_summary(value):
             return summary
     limit = 32_000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
+    # Foreground shell already paged both streams. Keep that bounded page
+    # intact instead of summarizing the enclosing JSON as generic log data.
+    if tool_name == "run_shell" and isinstance(value, dict):
+        page = value.get("result")
+        if isinstance(page, dict) and "preview_chars" in page:
+            limit = 32_000
     return guard_tool_output(
         tool_name,
         text,

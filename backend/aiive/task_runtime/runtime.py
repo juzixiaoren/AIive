@@ -817,8 +817,7 @@ class PersistentTaskRuntime:
         succeeded = action.status == ActionStatus.SUCCEEDED.value
         if succeeded and action.capability_id == "run_shell" and action.target_node_id is None:
             from aiive.project_paths import source_root
-            from aiive.task_runtime.inspection import enters_source_root
-            from aiive.task_runtime.project_guidance import remember_project_paths
+            from aiive.task_runtime.project_guidance import enters_source_root, remember_project_paths
 
             root = str(source_root())
             if enters_source_root(str(action.arguments.get("command") or ""), root):

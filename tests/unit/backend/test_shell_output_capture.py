@@ -53,8 +53,10 @@ def test_large_output_streams_complete_content_to_log(output_dir, tmp_path) -> N
 
 
 # 2. 预览位置可用现有分页工具续读，且不重复读取已看过的内容
-def test_preview_position_continues_with_read_text_file(output_dir, tmp_path) -> None:
+@pytest.mark.parametrize("preview_chars", [2000, 8000])
+def test_preview_position_continues_with_read_text_file(output_dir, tmp_path, monkeypatch, preview_chars) -> None:
     _require_bash()
+    monkeypatch.setattr(settings, "shell_output_preview_chars", preview_chars)
     result = run_bash("seq 1 4000", cwd=str(tmp_path), timeout_seconds=60)
     log_path = result["stdout_log"]
     page = invoke_test_tool(handle_read_text_file,
@@ -68,9 +70,7 @@ def test_preview_position_continues_with_read_text_file(output_dir, tmp_path) ->
     assert page["content"]
     # 续读页从预览结束的位置接着读：预览尾段 + 本页内容 = 日志中的连续片段
     preview = result["stdout"]
-    tail = preview[len(preview) - result["stdout_next_char_offset"]:]
-    assert page["content"].startswith(tail)
-    assert tail + page["content"] in _log_text(log_path)
+    assert _log_text(log_path).startswith(preview + page["content"])
     assert page["line_range"][0] == result["stdout_next_offset"]
 
 

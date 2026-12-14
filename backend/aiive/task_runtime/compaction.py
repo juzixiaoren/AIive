@@ -108,29 +108,25 @@ def fit_conversation(
     budget: ContextBudget, revision: int, count: Callable[[list[BaseMessage], bool], TokenCount],
     summarize: Callable[[list[BaseMessage], int, int], tuple[AIMessage, dict[str, int]]],
     model_id: str, force: bool = False,
-    review: dict[str, int] | None = None,
 ) -> tuple[list[BaseMessage], TokenCount, list[AgentTaskEvent]]:
     """清理旧工具结果、分块压缩；只有有效摘要才提交。"""
     initial_run = store.task.current_run_id
-    # Only the current model request gets the reminder. Keep the conversation,
-    # summary inputs and evidence immutable, including on provider retries.
-    reminder: list[BaseMessage] = []
-    if review:
-        reminder.append(SystemMessage(content=(
-            f"【运行时进度检查】最近连续 {review['reads']} 次读取或搜索，"
-            f"其中 {review['errors']} 次失败、{review['truncated']} 次回执截断。"
-            "回到原始交付目标。若已获授权修改且接口已清楚，下一步先完成最小实现或测试，"
-            "按实际验证错误补读。若还缺关键事实，先用 task_update_plan 记录已知结论和具体缺口，"
-            "再做定向查询。只读或调查任务按原约束汇总结论。该提醒不授予新权限。"
-        )))
-    original = [*prefix, *reminder, *clear_tool_results(store.load(events), shell_only=True)]
+    # Preserve the model's observations and stable history while they fit.
+    history = store.load(events)
+    original = [*prefix, *history]
     measured = count(original, True)
     trigger = budget.hard_input_limit * 85 // 100
     if not force and measured.safe_tokens <= trigger:
         return original, measured, events
+    if not force:
+        projected = [*prefix, *clear_tool_results(history, shell_only=True)]
+        if projected != original:
+            measured = count(projected, True)
+            if measured.safe_tokens <= trigger:
+                return projected, measured, events
     max_chunk = COMPACTION_CHUNK
     while True:
-        projected = [*prefix, *reminder, *clear_tool_results(store.load(events))]
+        projected = [*prefix, *clear_tool_results(store.load(events))]
         measured = count(projected, True)
         if not force and measured.safe_tokens <= trigger:
             return projected, measured, events
