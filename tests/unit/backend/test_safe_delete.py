@@ -27,8 +27,10 @@ class TestRepoRoot:
         """危险路径集合必须覆盖真实仓库根与 backend，而非仓库外一级。"""
         assert str(REPO_ROOT) in DANGEROUS_PATHS
         assert str(REPO_ROOT / "backend") in DANGEROUS_PATHS
-        # 仓库外一级目录绝不应被列为危险路径
-        assert str(REPO_ROOT.parent) not in DANGEROUS_PATHS
+        # /source 的父目录是 /，也可能直接克隆在用户主目录下。
+        assert "/" in DANGEROUS_PATHS and str(Path.home()) in DANGEROUS_PATHS
+        protected_parent = REPO_ROOT.parent in {Path("/"), Path.home()}
+        assert (str(REPO_ROOT.parent) in DANGEROUS_PATHS) == protected_parent
 
 
 class TestSafeDelete:

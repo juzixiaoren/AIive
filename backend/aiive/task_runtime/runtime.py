@@ -31,6 +31,9 @@ from aiive.db.models import (
 from aiive.runtime.agent_core import compile_agent
 from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
 from aiive.task_runtime.context_engine import bounded_value
+from aiive.tools.page_limits import (
+    HANDOFF_MESSAGE_PAGE_CHARS, HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS, WORKER_EVENT_CHARS,
+)
 from aiive.task_runtime.conversation import (
     ConversationStore,
     pending_calls,
@@ -138,6 +141,7 @@ class PersistentTaskRuntime:
                           if candidate is not None else None)
         task, run = self.repo.start_run(task_id, trigger="report" if pending_report else trigger)
         self.active_run_id = run.id
+        first_run = run.run_index == 1
         self.db.commit()
         unknown = self.db.query(AgentAction.id).filter_by(task_id=task.id, status=ActionStatus.UNKNOWN.value).first()
         if unknown:
@@ -169,6 +173,10 @@ class PersistentTaskRuntime:
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
             raise TaskNotRunnableError("run_owner_changed")
         self.db.commit()
+
+        if first_run:
+            from aiive.selfdev.development import refresh_main
+            refresh_main()
 
         correction_failures = int((task.task_state or {}).get("validation_failures", 0))
         cycles = 0
@@ -461,17 +469,17 @@ class PersistentTaskRuntime:
             elif row.event_type == "parent_input_received":
                 text = f"【父任务答复】{payload.get('content', '')}"
             elif row.event_type == "watch_triggered":
-                text = "【监听已触发】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+                text = "【监听已触发】" + json.dumps(bounded_value(payload, WORKER_EVENT_CHARS), ensure_ascii=False, default=str)
             elif row.event_type == "watch_failed":
                 text = f"【监听失败】{payload.get('reason', '')}"
             elif row.event_type == "approval_denied":
                 text = ("【用户拒绝了操作】该动作不会执行，没有产生任何效果。"
-                        + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+                        + json.dumps(bounded_value(payload, WORKER_EVENT_CHARS), ensure_ascii=False, default=str)
                         + " 请不要再尝试同样的操作，除非用户明确同意。")
             elif row.event_type == "task_recovered":
                 text = f"【运行中断后已恢复】{payload.get('reason', '')}。此前的工具结果以对话中的实际记录为准。"
             else:
-                text = f"【{row.event_type}】" + json.dumps(bounded_value(payload, 2000), ensure_ascii=False, default=str)
+                text = f"【{row.event_type}】" + json.dumps(bounded_value(payload, WORKER_EVENT_CHARS), ensure_ascii=False, default=str)
             # 任务事件与会话 Event 的 ID 属于不同的表。沿用信号本身的来源，
             # 把任务事件 ID 当作 source_event_id 会让整条消息在装载时被隐藏。
             note = store.note(text, kind="signal", dedupe_key=f"signal:{row.id}",
@@ -915,7 +923,7 @@ class PersistentTaskRuntime:
                 ids = list(dict.fromkeys([*ids, skill.skill_id]))
                 if len(ids) > 6:
                     raise ValueError("loaded_skill_limit")
-                end = proposal.offset + 4000
+                end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
                 payload = {"ok": True, "skill": {**skill.as_dict(), "instructions": skill.instructions[proposal.offset:end]},
                            "offset": proposal.offset, "next_offset": end if end < len(skill.instructions) else None}
             else:
@@ -927,7 +935,7 @@ class PersistentTaskRuntime:
             if proposal.input_key not in initial:
                 return control_error("missing_task_input", "missing_task_input", "使用 task.inputs 中列出的字段名。")
             raw = json.dumps(initial[proposal.input_key], ensure_ascii=False, sort_keys=True, default=str)
-            end = proposal.offset + 4000
+            end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
             payload = {"ok": True, "input_key": proposal.input_key, "content": raw[proposal.offset:end],
                        "next_offset": end if end < len(raw) else None}
         elif proposal.decision == "read_history":
@@ -946,12 +954,12 @@ class PersistentTaskRuntime:
                                          "省略 sequence 和 offset 查找当前可见的事件序号。")
                 row = page[0]
                 raw = json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)
-                end = proposal.offset + 4000
+                end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
                 return {"ok": True, "sequence": row.sequence, "event_type": row.event_type, "offset": proposal.offset,
                         "content": raw[proposal.offset:end], "next_offset": end if end < len(raw) else None}
             payload = {"ok": True, "events": [
                 {"sequence": row.sequence, "event_type": row.event_type,
-                 "preview": json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)[:500]}
+                 "preview": json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)[:HISTORY_PREVIEW_CHARS]}
                 for row in page
             ], "next_sequence": page[-1].sequence if len(rows) > len(page) else None}
         elif proposal.decision == "find_sources":
@@ -968,7 +976,7 @@ class PersistentTaskRuntime:
                 raise ValueError("handoff_message_unavailable")
             persist_sources(self.db, "agent_task", task.id, {"event_ids": [event.id]})
             content = str(event.payload.get("content") or "")
-            end = proposal.offset + 2000
+            end = proposal.offset + HANDOFF_MESSAGE_PAGE_CHARS
             payload = {"ok": True, "reference_id": reference.id, "content": content[proposal.offset:end],
                        "next_offset": end if end < len(content) else None}
         elif proposal.decision == "update_handoff" and proposal.handoff_update:

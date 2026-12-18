@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, override
 
 from aiive.tools.base import BaseTool, ToolError, ToolExecutionContext
+from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, WHOLE_FILE_CHARS
 
 
 def resolve_path(path: str = ".") -> Path:
@@ -44,12 +45,9 @@ def _decode(data: bytes, encoding: str | None) -> tuple[str, str, bytes]:
     return data[len(bom):].decode(codec), codec, bom
 
 
-DEFAULT_PAGE_CHARS = 8000
-
-
 def read_page(
     path: Path, *, start_line: int | None = None, end_line: int | None = None,
-    char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = 8000,
+    char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = DEFAULT_BINARY_PAGE_BYTES,
     limit: int | None = None, encoding: str | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
@@ -73,16 +71,16 @@ def read_page(
         try:
             with io.TextIOWrapper(stream, encoding=codec, newline="") as content:
                 paged = any(value is not None for value in (start_line, end_line, char_offset, limit))
-                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or DEFAULT_PAGE_CHARS)
+                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or WHOLE_FILE_CHARS)
                 if not paged and not page["complete"]:
                     total = page["total_chars"]
                     return {
                         **result, "ok": False, "error_type": "file_pagination_required",
-                        "error": f"{path} 共 {total} 个字符，超过整文件读取上限 {DEFAULT_PAGE_CHARS}，请分页读取。",
+                        "error": f"{path} 共 {total} 个字符，超过整文件读取上限 {WHOLE_FILE_CHARS}，请分页读取。",
                         "total_chars": total, "line_count": page["line_count"], "encoding": codec,
                         "retry_hint": "correct_arguments", "complete": False,
                         "next_start_line": 1, "next_char_offset": 0,
-                        "instruction": f"用 read_file 读取同一路径，指定 start_line=1, limit={DEFAULT_PAGE_CHARS}，"
+                        "instruction": f"用 read_file 读取同一路径，指定 start_line=1, limit={WHOLE_FILE_CHARS}，"
                                        + "之后按 next_start_line 和 next_char_offset 续读。",
                     }
                 return {**result, **page, "encoding": codec}

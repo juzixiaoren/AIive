@@ -3,6 +3,10 @@ services:
   backend:
     environment:
       AIIVE_SOURCE_ROOT: /source
+      # Only this dedicated branch may be advanced automatically.
+      AIIVE_MANAGED_SOURCE_BRANCH: ${AIIVE_MANAGED_SOURCE_BRANCH-aiive/local-development}
+      AIIVE_DEPLOY_COMMIT: ${AIIVE_DEPLOY_COMMIT:-}
+      AIIVE_IMAGE_ROOT: /app
       AIIVE_SLOTS_ROOT: /app/.data/slots
       AIIVE_RUNTIME_DIR: /app/.data/runtime
       # 容器用户和宿主机 checkout 的 UID 可能不同。

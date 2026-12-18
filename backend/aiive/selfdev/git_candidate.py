@@ -79,6 +79,17 @@ class MergeConflict(Exception):
         super().__init__(", ".join(paths))
 
 
+def merge_tree(root: Path, remote: str, snapshot: str) -> str:
+    """Three-way merge without touching the branch, working files or index."""
+    result = run_git(["merge-tree", "--write-tree", "--name-only", "-z", remote, snapshot], root, check=False)
+    fields = result.stdout.split("\0")
+    if result.returncode == 1:
+        paths = fields[1:]
+        raise MergeConflict(paths[:paths.index("")] if "" in paths else paths)
+    result.check_returncode()
+    return fields[0].strip()
+
+
 def build_merged_patch(root: Path, ancestor: str, remote: str, changed: list[str]) -> tuple[bytes, str]:
     """Merge the selected local paths onto the remote tip without checking out either side."""
     patch, local_tree = build_patch(root, root, ancestor, changed)
@@ -88,13 +99,7 @@ def build_merged_patch(root: Path, ancestor: str, remote: str, changed: list[str
         "-c", "user.name=AIive", "-c", "user.email=aiive@localhost", "commit-tree",
         local_tree, "-p", ancestor, "-m", "Local publication snapshot",
     ], root, check=True).stdout.strip()
-    result = run_git(["merge-tree", "--write-tree", "--name-only", "-z", remote, snapshot], root, check=False)
-    fields = result.stdout.split("\0")
-    if result.returncode == 1:
-        paths = fields[1:]
-        raise MergeConflict(paths[:paths.index("")] if "" in paths else paths)
-    result.check_returncode()
-    tree = fields[0].strip()
+    tree = merge_tree(root, remote, snapshot)
     diff = subprocess.run([
         "git", "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
         "--src-prefix=a/", "--dst-prefix=b/", remote, tree,

@@ -14,15 +14,19 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError
 
+from aiive.config import settings
 from aiive.db.base import SessionLocal
 from aiive.db.models import Artifact
-from aiive.runtime.message_normalizer import tool_result_content
 from aiive.runtime.token_models import TokenCount
 
 logger = logging.getLogger(__name__)
 
-SINGLE_TOOL_RESULT_INLINE_LIMIT = 2000  # token 上限
-PAGED_TOOL_RESULTS = frozenset({"get_task_status", "read_tool_result"})
+SINGLE_TOOL_RESULT_INLINE_LIMIT = settings.aiive_tool_result_inline_tokens
+PAGED_TOOL_RESULTS = frozenset({
+    "get_task_status", "read_tool_result", "read_file", "read_text_file",
+    "read_task_artifact", "read_task_evidence", "read_document", "read_knowledge_chunk",
+    "read_continuation_report", "fetch_web_page", "shell_session",
+})
 
 
 @dataclass
@@ -139,56 +143,10 @@ class ToolResultNormalizer:
         preview = self._build_deterministic_preview(result_text, artifact_ref_str)
         return ToolResultView(is_reference=True, reference=preview)
 
-    def normalize_turn(
-        self, turn_dicts: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """规范化历史 Turn 中的 tool_results。
-
-        用于有界历史读取：超限工具结果引用化。
-        不持久化 Artifact（原 Turn 已存在）。
-        """
-        result = []
-        for d in turn_dicts:
-            if d.get("type") == "tool_result" and not d.get("web_search_compacted"):
-                tool_name = str(d.get("tool_name") or d.get("name") or "")
-                if tool_name in PAGED_TOOL_RESULTS:
-                    result.append(d)
-                    continue
-                raw = d.get("tool_result", {})
-                result_text = tool_result_content(raw, tool_name)
-                tc = self._token_counter.count_messages(
-                    self._model, [{"role": "user", "content": result_text}],
-                )
-                if tc.estimated_tokens > self.SINGLE_RESULT_INLINE_LIMIT:
-                    existing_ref = d.get("artifact_ref", "")
-                    preview = self._build_deterministic_preview(
-                        result_text, existing_ref or "artifact://historical",
-                    )
-                    d = dict(d)
-                    d["type"] = "tool_result_ref"
-                    d["tool_result"] = preview
-            result.append(d)
-        return result
-
-    def normalize_turn_sparse(
-        self, turn_dicts: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """激进引用化：所有 tool_results 全部替换为引用（无在线内检查）。"""
-        result = []
-        for d in turn_dicts:
-            if d.get("type") == "tool_result" and not d.get("web_search_compacted"):
-                result_text = tool_result_content(
-                    d.get("tool_result", {}), str(d.get("tool_name") or d.get("name") or ""),
-                )
-                existing_ref = d.get("artifact_ref", "")
-                preview = self._build_deterministic_preview(
-                    result_text, existing_ref or "artifact://sparse",
-                )
-                d = dict(d)
-                d["type"] = "tool_result_ref"
-                d["tool_result"] = preview
-            result.append(d)
-        return result
+    @staticmethod
+    def normalize_turn(turn_dicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Replay the receipt already selected at tool execution, including its real artifact reference."""
+        return turn_dicts
 
     @staticmethod
     def _build_deterministic_preview(result_text: str, artifact_ref: str) -> dict[str, Any]:
@@ -198,8 +156,7 @@ class ToolResultNormalizer:
             "content_hash": hashlib.sha256(result_text.encode()).hexdigest(),
             "byte_count": len(result_text.encode("utf-8")),
         }
-        if artifact_ref not in {"artifact://historical", "artifact://sparse"}:
-            preview["instruction"] = "用 read_tool_result 传入 artifact_ref 读取正文，再按 next_offset 续读。"
+        preview["instruction"] = "用 read_tool_result 传入 artifact_ref 读取正文，再按 next_offset 续读。"
 
         # 短文本直接放
         if len(result_text) <= 500:

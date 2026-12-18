@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from aiive.tools.page_limits import SHELL_PAGE_CHARS
+
 import codecs
 import io
 import json
@@ -131,7 +133,7 @@ def _read_stream(path: str, offset: int, limit: int, *, live: bool) -> str:
 
 def read_session(
     task_id: str, session_id: str, stdout_offset: int = 0, stderr_offset: int = 0,
-    limit: int = 4000, cancel: bool = False, *, wait_seconds: int = 0,
+    limit: int = SHELL_PAGE_CHARS, cancel: bool = False, *, wait_seconds: int = 0,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     directory = _directory(task_id, session_id)

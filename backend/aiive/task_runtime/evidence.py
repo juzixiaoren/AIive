@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, TaskArtifact, TaskEvidence
+from aiive.tools.page_limits import OBSERVATION_CHARS
 from aiive.runtime.tool_output_guard import UNTRUSTED_NOTE, guard_tool_output
 from aiive.storage.object_store import ObjectRef, get_range, import_content_addressed, put_content_addressed
 
@@ -39,7 +40,7 @@ def _summary(
     if tool_name == "search_mcp" and len(text) > SUMMARY_LIMIT:
         if summary := _mcp_search_summary(value):
             return summary
-    limit = 32_000 if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
+    limit = OBSERVATION_CHARS if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
     # Already bounded by the file reader or shell capture. JSON escaping must
     # not turn a valid page into a second, shorter preview with a stale cursor.
     if isinstance(value, dict):
@@ -47,6 +48,8 @@ def _summary(
         if isinstance(page, dict) and (
             (tool_name == "read_file" and "sha256" in page and "complete" in page)
             or (tool_name == "read_text_file" and page.get("paged") is True)
+            or (tool_name in {"read_document", "read_knowledge_chunk", "fetch_web_page"}
+                and "text" in page and "next_offset" in page)
             or (tool_name == "run_shell" and "preview_chars" in page)
         ):
             return text

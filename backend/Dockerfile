@@ -36,7 +36,7 @@ COPY scripts ./scripts
 COPY deploy ./deploy
 COPY shared ./shared
 COPY .github ./.github
-COPY .gitignore .gitattributes .dockerignore .env.example docker-compose.yml docker-compose.selfdev.yml LICENSE README.md ./
+COPY .gitignore .gitattributes .dockerignore .env.example docker-compose.yml docker-compose.selfdev.yml LICENSE README.md AGENTS.md ./
 
 # 安装依赖（默认腾讯云 PyPI 镜像加速，适配国内服务器）
 RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" ".[dev]"

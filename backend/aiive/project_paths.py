@@ -39,7 +39,9 @@ def runtime_root() -> Path:
 def worker_subprocess_env() -> dict[str, str]:
     """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
     return {key: value for key, value in os.environ.items()
-            if key.upper() not in PUBLISHER_ENV_KEYS}
+            if key.upper() not in PUBLISHER_ENV_KEYS and key.upper() not in {
+                "AIIVE_MANAGED_SOURCE_BRANCH", "AIIVE_IMAGE_ROOT", "AIIVE_DEPLOY_COMMIT",
+            }}
 
 
 def checkout_identity(root: Path) -> dict[str, Any]:
@@ -61,6 +63,7 @@ def checkout_identity(root: Path) -> dict[str, Any]:
 
 def runtime_identity() -> dict[str, Any]:
     from aiive.runtime.system_contract import stable_contract_audit
+    from aiive.selfdev.development import development_status
     from aiive.supervisor.slot_manager import SlotManager
 
     package = find_spec("aiive")
@@ -94,6 +97,7 @@ def runtime_identity() -> dict[str, Any]:
     return {
         "canonical_source_root": str(source),
         "source_checkout": checkout_identity(source),
+        "development": development_status(),
         "mode": "supervisor" if managed else "standalone",
         "loaded_slot": actual_slot,
         "runtime_app_root": str(app_root) if app_root else None,

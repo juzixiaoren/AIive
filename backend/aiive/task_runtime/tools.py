@@ -12,6 +12,7 @@ from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.control.scope import TaskScope
 from aiive.db.base import SessionLocal
 from aiive.task_runtime.repository import TaskRepository
+from aiive.tools.page_limits import ARTIFACT_PAGE_BYTES
 from aiive.tools.base import BaseTool
 from aiive.tools.quick_web_search import QUICK_WEB_SEARCH_TIMEOUT_SECONDS, QuickWebSearchTool
 from aiive.tools.registry import CapabilitySafetySchema, ToolDefinition, ToolRegistry
@@ -180,7 +181,7 @@ class GetTaskStatusTool(BaseTool):
         evidence_offset: int = 0,
         artifact_id: str = "",
         artifact_offset: int = 0,
-        artifact_max_bytes: int = 4096,
+        artifact_max_bytes: int = ARTIFACT_PAGE_BYTES,
         ctx: RunContext | None = None,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
@@ -516,7 +517,7 @@ def build_main_agent_registry() -> ToolRegistry:
             "evidence_offset": {"type": "int", "minimum": 0},
             "artifact_id": {"type": "str", "minLength": 1, "maxLength": 64},
             "artifact_offset": {"type": "int", "minimum": 0},
-            "artifact_max_bytes": {"type": "int", "minimum": 16, "maximum": 4096},
+            "artifact_max_bytes": {"type": "int", "minimum": 16, "maximum": ARTIFACT_PAGE_BYTES},
         },
         GetTaskStatusTool,
     ))

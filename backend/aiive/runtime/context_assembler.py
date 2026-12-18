@@ -182,7 +182,7 @@ class ContextAssembler:
     ):
         self._token_counter: TokenCounter = token_counter
         self._budget: ContextBudget = budget if budget is not None else ContextBudget.default()
-        self._profile: ModelProfile = profile or ModelProfile.from_config("deepseek", "deepseek-v4-flash")
+        self._profile: ModelProfile = profile or ModelProfile.configured()
         self._normalizer: ToolResultNormalizer | None = normalizer
 
     def assemble(

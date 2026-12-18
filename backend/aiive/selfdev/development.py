@@ -1,0 +1,256 @@
+"""Reconcile a dedicated development checkout with the version actually launched.
+
+Only startup may move a managed branch. A task observes live Git state and the
+last fetched mainline, never checks out a revision over another task's work.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from filelock import FileLock, Timeout
+
+from aiive.project_paths import checkout_identity, runtime_root, source_root, worker_subprocess_env
+from aiive.selfdev.git_candidate import MergeConflict, build_patch, merge_tree
+from aiive.source_snapshot import excluded_source_path
+from aiive.supervisor.control import write_json_atomic
+from aiive.task_runtime.worktree import GIT_TIMEOUT_SECONDS, run_git
+
+logger = logging.getLogger(__name__)
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def managed_branch() -> str:
+    return os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH", "")
+
+
+def _read(name: str) -> dict[str, Any]:
+    try:
+        data = json.loads((runtime_root() / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _git(root: Path, *args: str) -> str:
+    return run_git(["-c", "core.hooksPath=/dev/null", *args], root, check=True).stdout.rstrip("\n")
+
+
+def _resolve(root: Path, ref: str) -> str | None:
+    result = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], root, check=False)
+    sha = result.stdout.strip()
+    return sha if not result.returncode and _SHA.fullmatch(sha) else None
+
+
+def _fetch_main(root: Path) -> dict[str, Any]:
+    branch = os.getenv("AIIVE_GITHUB_BASE_BRANCH", "main")
+    _git(root, "check-ref-format", f"refs/heads/{branch}")
+    ref = f"refs/remotes/origin/{branch}"
+    try:
+        result = run_git(["-c", "credential.interactive=false", "-c", "core.hooksPath=/dev/null",
+                          "fetch", "--no-tags", "--no-recurse-submodules", "origin",
+                          f"+refs/heads/{branch}:{ref}"], root, check=False)
+        fresh = result.returncode == 0
+    except subprocess.TimeoutExpired:
+        fresh = False
+    return {"branch": branch, "head": _resolve(root, ref), "fetch_ok": fresh,
+            "checked_at": datetime.now(timezone.utc).isoformat()}
+
+
+def refresh_main() -> None:
+    """Observe a new main tip without changing any tracked file."""
+    if not managed_branch():
+        return
+    try:
+        with FileLock(str(runtime_root() / "development.lock"), timeout=0):
+            write_json_atomic(runtime_root() / "main-tip.json", _fetch_main(source_root()))
+    except (OSError, subprocess.SubprocessError, Timeout) as error:
+        logger.warning("Main reference refresh unavailable: %s", type(error).__name__)
+
+
+def _deployed_files(app: Path) -> dict[str, str]:
+    from aiive.task_runtime.workspace import source_files
+
+    files: dict[str, str] = {}
+    for name in source_files(app):
+        path = app / name
+        data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+        files[name] = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
+    return files
+
+
+def _matches(root: Path, commit: str, deployed: dict[str, str]) -> bool:
+    files = {}
+    for entry in _git(root, "ls-tree", "-rz", commit).split("\0"):
+        if entry:
+            meta, name = entry.split("\t", 1)
+            if not excluded_source_path(PurePosixPath(name)):
+                files[name] = meta.split()[-1]
+    # Older Dockerfiles omitted this non-executable project guidance.
+    if "AGENTS.md" not in deployed:
+        files.pop("AGENTS.md", None)
+    return bool(deployed) and files == deployed
+
+
+def _snapshot(root: Path, head: str) -> str:
+    tracked = _git(root, "diff", "--no-renames", "--name-only", "-z", head)
+    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    paths = [p for p in (tracked + others).split("\0") if p]
+    if not paths:
+        return head
+    if any(excluded_source_path(PurePosixPath(p)) for p in paths):
+        raise ValueError("excluded_local_changes")
+    _, tree = build_patch(root, root, head, paths)
+    snapshot = _git(root, "-c", "user.name=AIive", "-c", "user.email=aiive@localhost",
+                    "commit-tree", tree, "-p", head, "-m", "Development before deployment update")
+    return snapshot
+
+
+def _install(root: Path, branch: str, head: str, target: str, snapshot: str, merged: str) -> None:
+    # Two-tree checkout with a disposable index refuses overwrites of unrelated
+    # or concurrently modified files. Never stash, clean, or hard-reset /source.
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**worker_subprocess_env(), "GIT_INDEX_FILE": str(Path(directory) / "index")}
+
+        def index(*args: str) -> None:
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=root, env=env,
+                           capture_output=True, check=True, timeout=GIT_TIMEOUT_SECONDS)
+
+        index("read-tree", snapshot)
+        index("update-index", "--refresh")
+        if _git(root, "symbolic-ref", "HEAD") != f"refs/heads/{branch}" or _resolve(root, "HEAD") != head:
+            raise ValueError("checkout_changed")
+        _git(root, "diff", "--cached", "--quiet", head)
+        index("read-tree", "-m", "-u", snapshot, merged)
+        try:
+            _git(root, "read-tree", target)
+            _git(root, "update-ref", f"refs/heads/{branch}", target, head)
+        except (OSError, subprocess.SubprocessError):
+            _git(root, "read-tree", head)
+            index("read-tree", "-m", "-u", merged, snapshot)
+            raise
+
+
+def _ancestor(root: Path, older: str, newer: str) -> bool:
+    return run_git(["merge-base", "--is-ancestor", older, newer], root, check=False).returncode == 0
+
+
+def _advance(root: Path, branch: str, target: str, state: dict[str, Any], previous: str | None) -> None:
+    checkout = checkout_identity(root)
+    if checkout.get("branch") != branch or Path(_git(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        state["status"] = "unmanaged_branch"
+        return
+    head = checkout["head"]
+    if head == target or (previous == target and _ancestor(root, target, head)):
+        state["status"] = "aligned"
+        return
+    # Local commits are part of development too. Only carry them forward
+    # from a previously verified baseline, never from an unrelated branch.
+    fast_forward = _ancestor(root, head, target)
+    if not fast_forward and not (previous and _ancestor(root, previous, head)
+                                 and _ancestor(root, previous, target)):
+        state["status"] = "non_fast_forward"
+        return
+    if run_git(["diff", "--cached", "--quiet", head], root, check=False).returncode:
+        state["status"] = "index_in_use"
+        return
+    git_dir = Path(_git(root, "rev-parse", "--absolute-git-dir"))
+    if any((git_dir / p).exists() for p in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-apply", "rebase-merge", "index.lock")):
+        state["status"] = "git_operation_in_progress"
+        return
+    snapshot = _snapshot(root, head)
+    merged = target
+    if snapshot != head or not fast_forward:
+        state["backup"] = f"refs/aiive/backups/{snapshot}"
+        _git(root, "update-ref", state["backup"], snapshot)
+        merged = merge_tree(root, target, snapshot)
+    _install(root, branch, head, target, snapshot, merged)
+    state["status"] = "aligned"
+
+
+def reconcile_launch(app: Path, declared: str) -> str:
+    """Use slot bytes, not the newest origin commit, to identify the live build."""
+    if not managed_branch():
+        return declared
+    state: dict[str, Any] = {"status": "unverified_release", "deployed": None}
+    root = source_root()
+    try:
+        with FileLock(str(runtime_root() / "development.lock"), timeout=GIT_TIMEOUT_SECONDS):
+            try:
+                old = _read("development.json")
+                previous = old.get("deployed") if old.get("status") == "aligned" else old.get("baseline")
+                state["baseline"] = previous
+                cached = _read("main-tip.json").get("head")
+                tip = _fetch_main(root)
+                write_json_atomic(runtime_root() / "main-tip.json", tip)
+                pin = declared or os.environ.get("AIIVE_DEPLOY_COMMIT", "")
+                candidates = [pin] if pin else [tip["head"], cached, old.get("deployed"), _resolve(root, "HEAD")]
+                files = _deployed_files(app)
+                for sha in dict.fromkeys(candidates):
+                    if not sha or not _SHA.fullmatch(sha):
+                        continue
+                    if not _resolve(root, sha) and pin:
+                        _git(root, "-c", "credential.interactive=false", "fetch", "--no-tags", "origin", sha)
+                    if _resolve(root, sha) and _matches(root, sha, files):
+                        state["deployed"] = sha
+                        _advance(root, managed_branch(), sha, state, previous)
+                        if state["status"] == "aligned":
+                            state["baseline"] = sha
+                        break
+            except MergeConflict as conflict:
+                state.update(status="conflict", conflicts=conflict.paths)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                state.update(status="sync_failed", failure=type(error).__name__)
+            write_json_atomic(runtime_root() / "development.json", state)
+    except (OSError, Timeout):
+        logger.warning("Development state unavailable")
+    if state["status"] != "aligned":
+        logger.warning("Development checkout preserved: %s", state["status"])
+    return state.get("deployed") or ""
+
+
+def remember_pr(result: dict[str, Any]) -> None:
+    if not managed_branch() or not result.get("ok"):
+        return
+    try:
+        write_json_atomic(runtime_root() / "development-pr.json", {
+            k: result[k] for k in ("head", "number", "state", "ci", "merge_commit") if k in result
+        })
+    except OSError:
+        logger.warning("Unable to record development PR metadata")
+
+
+def development_status() -> dict[str, Any]:
+    if not managed_branch():
+        return {}
+    root = source_root()
+    state = _read("development.json")
+    checkout = checkout_identity(root)
+    tip = _read("main-tip.json")
+    deployed = os.getenv("AIIVE_LOADED_SOURCE_COMMIT")
+    if not deployed or state.get("deployed") != deployed:
+        state["status"] = "unverified_release"
+    else:
+        head = checkout.get("head")
+        try:
+            if state.get("status") == "aligned":
+                if not head or checkout.get("branch") != managed_branch() or not _ancestor(root, deployed, head):
+                    state["status"] = "checkout_changed"
+                elif head != deployed:
+                    state["local_commits"] = int(_git(root, "rev-list", "--count", f"{deployed}..{head}"))
+            if tip.get("head") and tip["head"] != deployed:
+                counts = _git(root, "rev-list", "--left-right", "--count", f"{deployed}...{tip['head']}")
+                state["deployment_only"], state["main_only"] = map(int, counts.split())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            state["status"] = "comparison_unavailable"
+    state.update(checkout=checkout, main=tip, last_pr=_read("development-pr.json"),
+                 main_matches_deployed=(tip["head"] == deployed if deployed and tip.get("head") else None))
+    return state

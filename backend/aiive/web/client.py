@@ -15,6 +15,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 
 from aiive.config import settings
+from aiive.tools.page_limits import MAX_WEB_PAGE_CHARS, WEB_PAGE_CHARS
 
 _YUANBAO_SEARCH_URL = "https://api.wsa.cloud.tencent.com/SearchPro"
 
@@ -214,7 +215,7 @@ def fetch_web_page(
     url: str,
     *,
     offset: int = 0,
-    max_chars: int = 12_000,
+    max_chars: int = WEB_PAGE_CHARS,
     expected_content_hash: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -237,7 +238,7 @@ def fetch_web_page(
         title, text = "", decoded.strip()
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     changed = expected_content_hash is not None and expected_content_hash != content_hash
-    limit = max(1, min(max_chars, 20_000))
+    limit = max(1, min(max_chars, MAX_WEB_PAGE_CHARS))
     end = offset + limit
     page: dict[str, Any] = {
         "ok": not changed, "url": final_url, "title": title[:300], "content_type": content_type,

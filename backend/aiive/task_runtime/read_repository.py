@@ -234,6 +234,10 @@ class ReadVisibilityContext:
                 children[kind, row.id] = row
 
 
+MIN_QUERY_BATCH = 32
+MAX_QUERY_BATCH = 128
+
+
 class TaskReadRepository:
     def __init__(self, db: Session, visibility: ReadVisibilityContext | None = None) -> None:
         self.db: Session = db
@@ -285,7 +289,7 @@ class TaskReadRepository:
     ) -> list[Child]:
         if limit <= 0:
             return []
-        size = min(max(32, limit), 128)
+        size = min(max(MIN_QUERY_BATCH, limit), MAX_QUERY_BATCH)
         result: list[Child] = []
         with closing(self.db.scalars(statement.execution_options(yield_per=size))) as rows:
             for batch in rows.partitions(size):
@@ -375,17 +379,15 @@ class TaskReadRepository:
             return self.filter_children("agent_task_event", events.filter_by(sequence=sequence).all())
         result: list[AgentTaskEvent] = []
         cursor = after_sequence
-        scanned = 0
-        while len(result) < limit and scanned < 4096:
+        while len(result) < limit:
             batch = (
                 events.filter(AgentTaskEvent.sequence > cursor)
                 .order_by(AgentTaskEvent.sequence)
-                .limit(128)
+                .limit(MAX_QUERY_BATCH)
                 .all()
             )
             if not batch:
                 break
-            scanned += len(batch)
             cursor = batch[-1].sequence
             result.extend(self.filter_children("agent_task_event", batch))
         return result[:limit]
@@ -403,7 +405,7 @@ class TaskReadRepository:
                                  | AgentTask.goal.icontains(query_text, autoescape=True))
         ordered = query.order_by(AgentTask.updated_at.desc(), AgentTask.id)
         result: list[AgentTask] = []
-        size = min(max(32, limit), 128)
+        size = min(max(MIN_QUERY_BATCH, limit), MAX_QUERY_BATCH)
         with closing(self.db.scalars(ordered.statement.execution_options(yield_per=size))) as rows:
             for batch in rows.partitions(size):
                 visible = self.task_visible_many(batch)
@@ -413,7 +415,7 @@ class TaskReadRepository:
         return result[:limit]
 
 
-    def task_candidates(self, thread_id: str, before: tuple[datetime, str] | None = None, limit: int = 128) -> list[AgentTask]:
+    def task_candidates(self, thread_id: str, before: tuple[datetime, str] | None = None, limit: int = MAX_QUERY_BATCH) -> list[AgentTask]:
         from sqlalchemy import and_, or_
         query = self.db.query(AgentTask).options(load_only(
             *TASK_VISIBILITY_COLUMNS, AgentTask.title,
@@ -423,4 +425,4 @@ class TaskReadRepository:
             stamp, task_id = before
             query = query.filter(or_(AgentTask.updated_at < stamp,
                 and_(AgentTask.updated_at == stamp, AgentTask.id < task_id)))
-        return query.order_by(AgentTask.updated_at.desc(), AgentTask.id.desc()).limit(min(limit, 128)).all()
+        return query.order_by(AgentTask.updated_at.desc(), AgentTask.id.desc()).limit(min(limit, MAX_QUERY_BATCH)).all()

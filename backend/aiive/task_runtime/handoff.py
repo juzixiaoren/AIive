@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ColumnElement, and_, case, func, literal, or_
 
+from aiive.tools.page_limits import HANDOFF_MESSAGE_PAGE_CHARS
 from aiive.core.redaction import redact_credentials
 from aiive.db.models import AgentTask, Attachment, Event, TaskArtifact, TaskEvidence, TurnRecord
 from aiive.forget.durable_sources import persist_sources, references_visible
@@ -98,8 +99,8 @@ def origin_context(db: Session, task: AgentTask) -> dict[str, object] | None:
     content = str((event.payload or {}).get("content") or "")
     return {
         "thread_id": task.thread_id, "turn_record_id": task.source_turn_record_id,
-        "message_id": event.id, "user_message": content[:2000],
-        "more_message": len(content) > 2000,
+        "message_id": event.id, "user_message": content[:HANDOFF_MESSAGE_PAGE_CHARS],
+        "more_message": len(content) > HANDOFF_MESSAGE_PAGE_CHARS,
         "attachments": source_attachments(db, task, [event.id]),
     }
 

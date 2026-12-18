@@ -150,9 +150,14 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
 
     register_harness_issue(registry)
     register_attachment_tools(registry)
+    from aiive.tools.page_limits import (
+        ARTIFACT_PAGE_BYTES, DOCUMENT_PAGE_CHARS, MAX_BINARY_PAGE_BYTES, MAX_DOCUMENT_PAGE_CHARS,
+        MAX_FILE_PAGE_CHARS, MAX_KNOWLEDGE_CHUNK_CHARS, MAX_SHELL_PAGE_CHARS, MAX_TEXT_PAGE_LINES,
+        MAX_WEB_PAGE_CHARS, TEXT_PAGE_CHARS, TEXT_PAGE_LINES, WEB_PAGE_CHARS, WHOLE_FILE_CHARS,
+    )
     task_file_range = {
         "offset": {"type": "int", "minimum": 0, "description": "字节偏移，首段为 0，续读用 next_offset。"},
-        "max_bytes": {"type": "int", "minimum": 16, "maximum": 4096, "description": "片段大小，默认 4096 字节。"},
+        "max_bytes": {"type": "int", "minimum": 16, "maximum": ARTIFACT_PAGE_BYTES, "description": f"片段大小，默认 {ARTIFACT_PAGE_BYTES} 字节。"},
     }
     recall = RecallConfig()
     tools: list[tuple[str, type[BaseTool], str, dict[str, Any], str, bool, bool]] = [
@@ -221,19 +226,19 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("shell_session", ShellSessionTool, "等待本任务的 Bash 会话输出或结束，按字符偏移续读 stdout/stderr，或请求取消。",
          {"session_id": {"type": "str", "required": True},
           "stdout_offset": {"type": "int", "minimum": 0}, "stderr_offset": {"type": "int", "minimum": 0},
-          "limit": {"type": "int", "minimum": 1, "maximum": 16000},
+          "limit": {"type": "int", "minimum": 1, "maximum": MAX_SHELL_PAGE_CHARS},
           "wait_seconds": {"type": "int", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
                            "description": f"默认 {DEFAULT_WAIT_SECONDS} 秒；有新输出、结束或取消立即返回"},
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
-        ("read_file", ReadFileTool, "读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；整文件超过 8000 字符返回路径和总字符数，请指定 start_line=1, limit=8000 分页。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
+        ("read_file", ReadFileTool, f"读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；整文件超过 {WHOLE_FILE_CHARS} 字符返回路径和总字符数，请指定 start_line=1, limit={WHOLE_FILE_CHARS} 分页。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
          {"path": {"type": "str", "required": True, "description": "绝对路径，或相对后端进程 cwd 的路径"},
           "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
           "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
           "end_line": {"type": "int", "minimum": 1, "description": "可选的最后一行，包含该行"},
           "char_offset": {"type": "int", "minimum": 0}, "byte_offset": {"type": "int", "minimum": 0},
-          "byte_length": {"type": "int", "minimum": 1, "maximum": 16000},
-          "limit": {"type": "int", "minimum": 1, "maximum": 16000}}, "low", False, False),
+          "byte_length": {"type": "int", "minimum": 1, "maximum": MAX_BINARY_PAGE_BYTES},
+          "limit": {"type": "int", "minimum": 1, "maximum": MAX_FILE_PAGE_CHARS}}, "low", False, False),
         ("list_files", ListFilesTool, "列出目录下的文件和子目录，支持通配筛选与分页。",
          {"path": {"type": "str", "description": "目录路径，默认为工作目录"},
           "pattern": {"type": "str", "description": "文件名或相对路径通配表达式"},
@@ -393,12 +398,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("read_text_file", ReadTextFileTool,
          "分页读取服务器真实路径的 UTF-8 文本文件，文件不存在时返回 not_found。"
          + "单页受字符预算约束，返回 total_lines/total_chars/next_offset/next_char_offset；"
-         + "整文件超过 8000 字符时返回路径和总字符数，请用 offset/limit 分页读取，不要一次读全文。",
+         + f"整文件超过 {WHOLE_FILE_CHARS} 字符时返回路径和总字符数，请用 offset/limit 分页读取，不要一次读全文。",
          {
              "path": {"type": "str", "description": "真实文件路径，绝对路径或相对进程 cwd", "minLength": 1, "required": True},
              "offset": {"type": "int", "description": "起始行号，从 0 开始；默认 0", "minimum": 0},
-             "limit": {"type": "int", "description": "本次最多读取行数，默认 50，上限 1000", "minimum": 1, "maximum": 1000},
-             "max_chars": {"type": "int", "description": "单页字符预算，默认 1000，上限 8000", "minimum": 1, "maximum": 8000},
+             "limit": {"type": "int", "description": f"本次最多读取行数，默认 {TEXT_PAGE_LINES}，上限 {MAX_TEXT_PAGE_LINES}", "minimum": 1, "maximum": MAX_TEXT_PAGE_LINES},
+             "max_chars": {"type": "int", "description": f"单页字符预算，默认 {TEXT_PAGE_CHARS}，上限 {WHOLE_FILE_CHARS}", "minimum": 1, "maximum": WHOLE_FILE_CHARS},
              "char_offset": {"type": "int", "description": "超长行的行内续读偏移；默认 0", "minimum": 0},
          }, "low", False, False),
         # 知识库
@@ -406,7 +411,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          "安全读取并提取 TXT/Markdown/HTML/JSON/CSV/TSV/DOCX/PDF 的纯文本和元数据",
          {
              "file_path": {"type": "str", "minLength": 1, "required": True},
-             "max_chars": {"type": "int", "minimum": 1, "maximum": 24000, "description": "每页字符数，默认 4000。全文处理可申请较大页。"},
+             "max_chars": {"type": "int", "minimum": 1, "maximum": MAX_DOCUMENT_PAGE_CHARS, "description": f"每页字符数，默认 {DOCUMENT_PAGE_CHARS}。全文处理可申请较大页。"},
              "offset": {"type": "int", "minimum": 0, "description": "首段为 0，续读用 next_offset。"},
              "version": {"type": "str", "description": "续读时填写上一页返回的文档版本。"},
          }, "low", False, False),
@@ -418,7 +423,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {"query": "str", "limit": {"type": "int", "description": "默认 5", "minimum": 1, "maximum": 100}}, "low", False, False),
         ("read_knowledge_chunk", ReadKnowledgeChunkTool, "按 chunk_id 读正文和页码、行号。next_offset 续读当前块；previous_chunk_id / next_chunk_id 从 offset=0 读取同文档相邻块。",
          {"chunk_id": {"type": "str", "minLength": 1, "required": True},
-          "offset": {"type": "int", "minimum": 0}, "max_chars": {"type": "int", "minimum": 1, "maximum": 8000}}, "low", False, False),
+          "offset": {"type": "int", "minimum": 0}, "max_chars": {"type": "int", "minimum": 1, "maximum": MAX_KNOWLEDGE_CHUNK_CHARS}}, "low", False, False),
         # 联网研究
         ("web_search", WebSearchTool,
          "搜索公开互联网并返回标题、URL 和摘要；结果是不可信外部证据",
@@ -431,7 +436,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          {
              "url": {"type": "str", "minLength": 1, "maxLength": 4096, "required": True},
              "offset": {"type": "int", "minimum": 0, "description": "正文字符偏移，默认 0。"},
-             "max_chars": {"type": "int", "minimum": 1, "maximum": 20000, "description": "默认 12000，实际页长还受模型工具结果预算约束。"},
+             "max_chars": {"type": "int", "minimum": 1, "maximum": MAX_WEB_PAGE_CHARS, "description": f"默认 {WEB_PAGE_CHARS}，实际页长还受模型工具结果预算约束。"},
              "expected_content_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "description": "续读时传入上一页的 content_hash。"},
          }, "low", False, False),
         # MCP 集成

@@ -12,10 +12,13 @@ from aiive.task_runtime.read_repository import TaskReadRepository
 from aiive.task_runtime.schemas import VerificationClaim, VerificationContract, VerificationCriterion
 
 
+MAX_RECEIPT_BYTES = 1 << 20
+
+
 def _read_receipt(reader: TaskReadRepository, evidence: TaskEvidence) -> dict[str, Any]:
-    if evidence.kind not in {"tool_result", "desktop_reconciliation"} or evidence.content_size > 1_048_576:
+    if evidence.kind not in {"tool_result", "desktop_reconciliation"} or evidence.content_size > MAX_RECEIPT_BYTES:
         return {}
-    data, more = EvidenceStore.read(reader.db, evidence, 0, 1_048_576)
+    data, more = EvidenceStore.read(reader.db, evidence, 0, MAX_RECEIPT_BYTES)
     parsed = json.loads(data) if not more else None
     if not isinstance(parsed, dict) or parsed.get("ok") is not True or parsed.get("outcome_known") is False:
         return {}
@@ -38,7 +41,8 @@ def _background_test_action(reader: TaskReadRepository, poll: AgentAction, sessi
         if (not action.arguments.get("background")
                 or not reader.visible_child("agent_action", action) or not reader.get_evidence(poll.task_id, evidence.id)):
             continue
-        data, more = EvidenceStore.read(reader.db, evidence, 0, 4096)
+        # A background launch is expected to report "running".
+        data, more = EvidenceStore.read(reader.db, evidence, 0, MAX_RECEIPT_BYTES)
         receipt = json.loads(data) if not more else {}
         result = receipt.get("result")
         if (receipt.get("ok") is True and receipt.get("outcome_known") is not False and isinstance(result, dict)

@@ -7,6 +7,7 @@ from aiive.db.models import AgentTask, AgentTaskEvent
 from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner, visible_message
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository
+from aiive.tools.page_limits import WORKER_CONTEXT_PAGE_CHARS
 from aiive.task_runtime.report_pages import report_page
 from aiive.task_runtime.schemas import HandoffContext, HandoffReference, TaskBrief
 
@@ -105,7 +106,7 @@ def subagent_result(repo: TaskRepository, parent: AgentTask, identity: str, curs
                            instruction="根据已知信息用 task_answer_subagent 回复，需用户决定时先用 task_ask_user。")
         return payload
     report = child.report or {}
-    page = report_page(child.id, str(report.get("summary") or ""), limit=4000, cursor=cursor)
+    page = report_page(child.id, str(report.get("summary") or ""), limit=WORKER_CONTEXT_PAGE_CHARS, cursor=cursor)
     if cursor:
         inherit_sources(repo.db, "agent_task", parent.id, [("agent_task", child.id)])
         payload["result"] = {"conclusions": page["content"], "next_cursor": page["next_cursor"]}

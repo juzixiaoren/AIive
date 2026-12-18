@@ -175,6 +175,51 @@ class SlotManager:
             if not self._active_file.exists():
                 self.set_active_slot(active if not populated or active in populated else populated[0])
 
+    def refresh_image_bootstrap(self, image: Path) -> None:
+        """Standalone Docker only. A promoted release always wins over the image."""
+        from filelock import FileLock
+        from aiive.supervisor.control import write_json_atomic
+        from aiive.task_runtime.workspace import copy_files, source_files
+
+        with FileLock(str(self.runtime_dir / "slot-bootstrap.lock"), timeout=120):
+            slot = self.get_active_slot()
+            root = self.base_dir / slot
+            manifest = self.read_manifest(root)
+            if (not manifest.get("bootstrap_snapshot") or manifest.get("source_snapshot")
+                    or not self.has_local_slot_paths(slot)):
+                return
+            app = root / "app"
+            current = tree_fingerprint(app)
+            if manifest.get("snapshot_fingerprint") not in (None, current):
+                logger.warning("Preserving locally modified bootstrap slot %s", slot)
+                return
+            with tempfile.TemporaryDirectory(prefix="image-", dir=self.base_dir) as tmp:
+                staged = Path(tmp) / "app"
+                staged.mkdir()
+                copy_files(image, staged, source_files(image))
+                if not (staged / "backend/aiive/main.py").is_file():
+                    raise ValueError("image_snapshot_incomplete")
+                fingerprint = tree_fingerprint(staged)
+                if not fingerprint or fingerprint == current:
+                    return
+                # Keep a permanent backup for legacy, unverifiable slots only.
+                # A verified pristine bootstrap needs rollback space just during the swap.
+                backup = (Path(tmp) / "previous" if manifest.get("snapshot_fingerprint")
+                          else self.base_dir / f"{slot}-before-image-{uuid4().hex}")
+                backup.mkdir()
+                write_json_atomic(backup / "version_manifest.json", manifest)
+                manifest.pop("source_commit", None)
+                manifest["snapshot_fingerprint"] = fingerprint
+                app.rename(backup / "app")
+                try:
+                    staged.rename(app)
+                    write_json_atomic(root / "version_manifest.json", manifest)
+                except OSError:
+                    if app.exists():
+                        app.rename(staged)
+                    (backup / "app").rename(app)
+                    raise
+
     def init_slots(self) -> None:
         """
         初始化 A/B 槽位结构。

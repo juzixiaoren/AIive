@@ -235,10 +235,16 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
 class PublishTaskPrTool(BaseTool):
     @override
     def _run(self, expected_head: str | None = None, ctx: Any = None):
+        from aiive.selfdev.development import development_status, remember_pr
+
+        state = development_status()
+        if state and state.get("status") != "aligned":
+            return {"ok": False, "error": "development_baseline_unverified", "development": state}
         payload = _build_publish_payload(expected_head)
         if not payload.get("source_commit"):
             return payload
         result = _github_task_request(ctx, payload)
+        remember_pr(result)
         if result.get("ok"):
             digest = payload["patch_sha256"]
             result = {**result, "artifacts": [{
@@ -254,7 +260,11 @@ class PublishTaskPrTool(BaseTool):
 class TaskPrStatusTool(BaseTool):
     @override
     def _run(self, ctx: Any = None):
-        return _github_task_request(ctx)
+        from aiive.selfdev.development import remember_pr
+
+        result = _github_task_request(ctx)
+        remember_pr(result)
+        return result
 
 
 class RollbackSlotTool(BaseTool):

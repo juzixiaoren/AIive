@@ -16,6 +16,18 @@ class ContextBudget:
     def hard_input_limit(self) -> int:
         return self.model_context_window - self.reserved_output_tokens
 
+    @property
+    def worker_compaction_trigger(self) -> int:
+        from aiive.config import settings
+
+        return int(self.hard_input_limit * settings.aiive_worker_compaction_ratio)
+
+    @property
+    def segment_seal_threshold(self) -> int:
+        from aiive.config import settings
+
+        return min(self.hard_input_limit, settings.aiive_segment_seal_token_threshold)
+
     @classmethod
     def worker(cls) -> "ContextBudget":
         from aiive.config import settings

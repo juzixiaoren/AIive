@@ -316,6 +316,17 @@ def create_app() -> FastAPI:
         except Exception:
             logger.exception("调度守护进程启动失败")
 
+        # Reconcile once, before this active process can dispatch any Worker.
+        # The candidate health-check path above must never touch development.
+        if loaded_slot and os.getenv("AIIVE_MANAGED_SOURCE_BRANCH"):
+            from pathlib import Path
+            from aiive.selfdev.development import reconcile_launch
+
+            deployed = await asyncio.to_thread(
+                reconcile_launch, Path(__file__).resolve().parents[2], os.getenv("AIIVE_LOADED_SOURCE_COMMIT", ""),
+            )
+            os.environ["AIIVE_LOADED_SOURCE_COMMIT"] = deployed
+
         # ── Phase 0.5B: Outbox Worker + Heartbeat ──
         worker_id = f"outbox-{os.getpid()}-{_uuid.uuid4().hex[:8]}"
         handler_registry = HandlerRegistry()

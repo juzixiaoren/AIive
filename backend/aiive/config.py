@@ -49,8 +49,11 @@ class Settings(BaseSettings):
     aiive_llm_context_window: int = 256000
     # 模型单次生成的最大输出 token（从上下文窗口中预留）。
     aiive_llm_max_output_tokens: int = 4096
-    # Override only for Worker decisions, subject to the same context window.
+    # Override for Worker decisions and compaction, subject to the same context window.
     aiive_worker_max_output_tokens: int | None = Field(default=None, gt=0)
+    aiive_worker_compaction_ratio: float = Field(default=0.85, gt=0, le=1)
+    aiive_tool_result_inline_tokens: int = Field(default=2000, gt=0)
+    aiive_worker_recent_messages: int = Field(default=6, ge=1)
     # Worker 初始对话中来源会话原文的上限：超出时保留最近的原文，更早的由 Worker
     # 通过 task_find_sources / task_read_handoff_message 按需读取。
     aiive_worker_handoff_chars: int = Field(default=24000, ge=1000)
@@ -60,8 +63,8 @@ class Settings(BaseSettings):
     aiive_task_denied_paths: list[str] | None = None
     aiive_shell_session_max_seconds: int = Field(default=3600, ge=300, le=86400)
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)
-    # 当前 Segment 历史量的密封阈值，实际取与全局输入上限一半的较小值。
-    aiive_segment_seal_token_threshold: int = 64000
+    # 主对话按配置密封，不能超过实际输入容量。
+    aiive_segment_seal_token_threshold: int = Field(default=64000, gt=0)
     # 内部分类/提取调用的 JSON mode。auto 遇到明确的不支持错误时回退为
     # prompt-only JSON；主 Agent 自然语言/工具调用路径不使用该选项。
     aiive_llm_json_mode: Literal["auto", "on", "off"] = "auto"
@@ -282,8 +285,8 @@ class Settings(BaseSettings):
             raise ValueError("AIIVE_WORKER_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW")
         if self.aiive_llm_context_window <= 0:
             raise ValueError("AIIVE_LLM_CONTEXT_WINDOW 必须大于 0")
-        if not 0 <= self.aiive_llm_max_output_tokens < self.aiive_llm_context_window:
-            raise ValueError("AIIVE_LLM_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW 且不小于 0")
+        if not 0 < self.aiive_llm_max_output_tokens < self.aiive_llm_context_window:
+            raise ValueError("AIIVE_LLM_MAX_OUTPUT_TOKENS 必须小于 AIIVE_LLM_CONTEXT_WINDOW 且大于 0")
         if self.aiive_memory_file_projection_enabled:
             projection_dir = self.aiive_memory_file_projection_dir.strip()
             if not projection_dir:

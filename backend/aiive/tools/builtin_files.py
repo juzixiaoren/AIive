@@ -3,6 +3,7 @@
 from typing import override
 
 from aiive.tools.base import BaseTool, ToolExecutionContext
+from aiive.tools.page_limits import MAX_TEXT_PAGE_LINES, TEXT_PAGE_CHARS, TEXT_PAGE_LINES, WHOLE_FILE_CHARS
 
 import logging
 
@@ -72,8 +73,8 @@ class SafeDeleteTool(BaseTool):
 
 
 # 单页回填的默认字符预算与硬上限；分页必须同时受二者约束。
-FILE_PAGE_CHAR_BUDGET = 1000
-FILE_PAGE_CHAR_LIMIT = 8000
+FILE_PAGE_CHAR_BUDGET = TEXT_PAGE_CHARS
+FILE_PAGE_CHAR_LIMIT = WHOLE_FILE_CHARS
 # 流式读取的块大小与单行硬上限：超长行按上限切成续行，内存有界且内容不丢。
 FILE_CHUNK_CHARS = 64 * 1024
 FILE_MAX_LINE_CHARS = 1_000_000
@@ -135,7 +136,7 @@ class ReadTextFileTool(BaseTool):
         paged = any(arg is not None for arg in (offset, limit, max_chars, char_offset))
         start = max(0, int(offset or 0))
         if paged:
-            line_limit = max(1, min(int(limit or 50), 1000))
+            line_limit = max(1, min(int(limit or TEXT_PAGE_LINES), MAX_TEXT_PAGE_LINES))
             budget = max(1, min(int(max_chars or FILE_PAGE_CHAR_BUDGET), FILE_PAGE_CHAR_LIMIT))
         else:
             # At most one line per character in a whole-file response.

@@ -5,6 +5,10 @@ import hashlib
 from typing import TypedDict
 
 
+REPORT_PAGE_CHARS = 8_000
+REPORT_PREVIEW_CHARS = 2_000
+
+
 class ReportPage(TypedDict):
     content: str
     next_cursor: str | None

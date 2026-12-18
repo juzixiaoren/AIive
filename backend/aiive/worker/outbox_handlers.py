@@ -99,6 +99,7 @@ def _lease_active(lease_expires_at: datetime | None, now: datetime) -> bool:
 
 def _get_llm_client() -> LLMClient:
     return LLMClient(
+        provider=settings.aiive_llm_provider,
         base_url=settings.aiive_llm_base_url,
         api_key=settings.aiive_llm_api_key,
         default_model=settings.aiive_llm_model,
@@ -1824,7 +1825,9 @@ def handle_segment_sealing(claimed: ClaimedJob) -> HandlerResult:
         finally:
             db_b.close()
 
+        from aiive.runtime.context_budget import ContextBudget
         llm = _get_llm_client()
+        llm.summary_output_tokens = ContextBudget.default().reserved_output_tokens
         messages = _build_summary_prompt(
             source_turns, item_ref_map["tool_items"], item_ref_map["failure_items"],
         )
@@ -1840,8 +1843,16 @@ def handle_segment_sealing(claimed: ClaimedJob) -> HandlerResult:
                 )
                 raw = getattr(resp, "content", None) or getattr(resp, "text", "") or str(resp)
                 try:
-                    if getattr(resp, "finish_reason", "") == "length":
-                        raise ValueError("JSON 输出被截断")
+                    if getattr(resp, "finish_reason", "") in {"length", "max_tokens"}:
+                        # Never replay truncated JSON into another already full request.
+                        if attempt:
+                            logger.warning("Segment summary exceeded output budget: segment=%s", segment_id)
+                            llm_output = _build_extract_fallback_summary(source_turns)
+                            summary_model_id = "deterministic-extractive-fallback"
+                            break
+                        messages = [*messages, {"role": "user", "content":
+                            "上次输出超出预算。只返回必需的 JSON 字段，简写结论、未完成事项和引用，避免复述原文。"}]
+                        continue
                     llm_output = _extract_json(raw)
                     warnings = validate_llm_semantic_output(llm_output, valid_refs)
                     break

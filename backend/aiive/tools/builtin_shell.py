@@ -1,6 +1,8 @@
 """Local Bash execution and task process sessions."""
 from __future__ import annotations
 
+from aiive.tools.page_limits import SHELL_PAGE_CHARS
+
 import os
 from typing import Any, override
 
@@ -49,7 +51,7 @@ class ShellSessionTool(BaseTool):
     @override
     def _run(
         self, session_id: str, stdout_offset: int = 0, stderr_offset: int = 0,
-        limit: int = 4000, cancel: bool = False, wait_seconds: int = DEFAULT_WAIT_SECONDS,
+        limit: int = SHELL_PAGE_CHARS, cancel: bool = False, wait_seconds: int = DEFAULT_WAIT_SECONDS,
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         if not ctx or not ctx.task_id:

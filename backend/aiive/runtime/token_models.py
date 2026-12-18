@@ -35,6 +35,17 @@ class TokenSafetyConfig:
     litellm_min_margin_tokens: int = 500
     fallback_margin_ratio: float = 0.30
     fallback_min_margin_tokens: int = 1000
+    fallback_bytes_per_token: float = 1.6
+
+
+def _context_window() -> int:
+    from aiive.config import settings
+    return settings.aiive_llm_context_window
+
+
+def _output_tokens() -> int:
+    from aiive.config import settings
+    return settings.aiive_llm_max_output_tokens
 
 
 @dataclass(frozen=True)
@@ -46,9 +57,8 @@ class ModelProfile:
     provider: str
     model_id: str
     full_name: str
-    context_window: int = 128000
-    max_output_tokens: int = 4096
-    min_output_tokens: int = 256
+    context_window: int = field(default_factory=_context_window)
+    max_output_tokens: int = field(default_factory=_output_tokens)
 
     @classmethod
     def from_config(cls, provider: str, model_id: str) -> "ModelProfile":
@@ -57,16 +67,16 @@ class ModelProfile:
         context_window 与 max_output_tokens 从应用配置读取，与 ContextBudget
         使用同一基准，保证 token 安全校验与分区预算一致。
         """
-        from aiive.config import settings
+        prefix = "openai" if provider == "openai_compatible" else provider
+        full_name = model_id if model_id.startswith(f"{prefix}/") else f"{prefix}/{model_id}"
+        return cls(provider, model_id, full_name)
 
-        full = f"{provider}/{model_id}"
-        return cls(
-            provider=provider,
-            model_id=model_id,
-            full_name=full,
-            context_window=settings.aiive_llm_context_window,
-            max_output_tokens=settings.aiive_llm_max_output_tokens,
-        )
+    @classmethod
+    def configured(cls, model_id: str | None = None) -> "ModelProfile":
+        from aiive.core.llm_client import default_llm_client
+
+        client = default_llm_client()
+        return cls.from_config(client.provider, model_id or client.default_model)
 
 
 @dataclass

@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import CompactionInput, Event, TurnRecord, WorkingState
+from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile, TokenSafetyConfig
 
@@ -414,11 +415,9 @@ def _find_ref_by_tc(item_ref_map: dict[str, Any], tool_call_id: str) -> str | No
 
 def count_summary_tokens(model: str, summary_text: str) -> int:
     """使用 Phase 1 TokenCounter 计算摘要 token 数（不依赖 LLM 自报）。"""
-    counter = LiteLLMTokenCounter(
-        safety=TokenSafetyConfig(),
-        profile=ModelProfile.from_config("deepseek", model),
-    )
-    tc = counter.count_messages(model, [{"role": "assistant", "content": summary_text}])
+    profile = ModelProfile.configured(model)
+    counter = LiteLLMTokenCounter(safety=TokenSafetyConfig(), profile=profile)
+    tc = counter.count_messages(profile.full_name, [{"role": "assistant", "content": summary_text}])
     return tc.estimated_tokens
 
 
@@ -483,12 +482,12 @@ class CompactionPromptExceededError(ValueError):
 
 def validate_compaction_prompt(messages: list[dict[str, Any]]) -> None:
     """Count the actual initial or retry prompt with the production safety margin."""
-    from aiive.config import settings
-    profile = ModelProfile.from_config("deepseek", settings.aiive_llm_model)
+    profile = ModelProfile.configured()
+    budget = ContextBudget.default()
     counter = LiteLLMTokenCounter(safety=TokenSafetyConfig(), profile=profile)
     count = counter.count_messages(profile.full_name, messages)
-    if count.safe_tokens + settings.aiive_llm_max_output_tokens > settings.aiive_llm_context_window:
+    if count.safe_tokens > budget.hard_input_limit:
         raise CompactionPromptExceededError(
             f"compaction_prompt_overflow: safe={count.safe_tokens}, "
-            + f"output={settings.aiive_llm_max_output_tokens}, window={settings.aiive_llm_context_window}"
+            + f"output={budget.reserved_output_tokens}, window={budget.model_context_window}"
         )

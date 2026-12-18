@@ -9,6 +9,7 @@ from aiive.db.models import AgentTask
 from aiive.task_runtime.evidence import ArtifactStore, EvidenceStore, is_text_task_file
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.schemas import WorkContinuation
+from aiive.tools.page_limits import ARTIFACT_PAGE_BYTES, WORKER_CONTEXT_PAGE_CHARS
 from aiive.tools.base import DatabaseTool
 from sqlalchemy.orm import Session
 
@@ -57,7 +58,7 @@ class ReadContinuationReportTool(DatabaseTool):
             return {"ok": False, "error_type": "continuation_source_unavailable"}
         if ctx and ctx.action_id:
             inherit_sources(db, "agent_action", ctx.action_id, [("agent_task", parent.id)])
-        return {"ok": True, **report_page(parent.id, summary, limit=4000, cursor=cursor)}
+        return {"ok": True, **report_page(parent.id, summary, limit=WORKER_CONTEXT_PAGE_CHARS, cursor=cursor)}
 
 
 class ListTaskFilesTool(DatabaseTool):
@@ -99,7 +100,7 @@ def read_text_task_file(item: Any, read: Any, db: Session, offset: int, max_byte
 
 class ReadTaskEvidenceTool(DatabaseTool):
     @override
-    def _run(self, db: Session, ctx: RunContext | None, evidence_id: str, offset: int = 0, max_bytes: int = 4096):
+    def _run(self, db: Session, ctx: RunContext | None, evidence_id: str, offset: int = 0, max_bytes: int = ARTIFACT_PAGE_BYTES):
         reader = TaskReadRepository(db)
         task = _task(reader, ctx)
         evidence = reader.get_evidence(_file_owner(reader, task, evidence_id, "evidence"), evidence_id)
@@ -145,7 +146,7 @@ class SaveTaskArtifactTool(DatabaseTool):
 
 class ReadTaskArtifactTool(DatabaseTool):
     @override
-    def _run(self, db: Session, ctx: RunContext | None, artifact_id: str, offset: int = 0, max_bytes: int = 4096):
+    def _run(self, db: Session, ctx: RunContext | None, artifact_id: str, offset: int = 0, max_bytes: int = ARTIFACT_PAGE_BYTES):
         reader = TaskReadRepository(db)
         task = _task(reader, ctx)
         artifact = reader.get_artifact(_file_owner(reader, task, artifact_id, "artifact"), artifact_id)

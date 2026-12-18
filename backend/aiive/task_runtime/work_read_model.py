@@ -43,7 +43,7 @@ from aiive.task_runtime.read_repository import (
     TaskContentUnavailable,
     TaskReadRepository,
 )
-from aiive.task_runtime.report_pages import ReportPage, report_page
+from aiive.task_runtime.report_pages import REPORT_PAGE_CHARS, REPORT_PREVIEW_CHARS, ReportPage, report_page
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, canonical_json
 
 @dataclass(frozen=True)
@@ -920,17 +920,15 @@ class WorkReadModel:
         if not thread:
             return {"items": [], "next_cursor": None, "has_more": False}
         items = []
-        scanned = 0
         last = None
         more = False
-        while scanned < 2048:
+        while True:
             batch = self.reader.task_candidates(thread, before)
             if not batch:
                 break
             visible = self.reader.task_visible_many(batch)
             projections = self._inbox_summaries([t for t in batch if t.id in visible])
             for task in batch:
-                scanned += 1
                 p = projections.get(task.id)
                 if p and p["bucket"] == bucket:
                     if len(items) == limit:
@@ -941,12 +939,6 @@ class WorkReadModel:
             if more:
                 break
             before = batch[-1].updated_at, batch[-1].id
-            if len(batch) < 128:
-                break
-            if scanned >= 2048:
-                more = bool(self.reader.task_candidates(thread, before, 1))
-                if len(items) < limit:
-                    last = batch[-1]
         token = None
         if more and last:
             token = base64.urlsafe_b64encode(
@@ -969,7 +961,7 @@ class WorkReadModel:
             summary = (task.report or {}).get("summary")
             if not isinstance(summary, str):
                 raise TaskContentUnavailable("report_unavailable")
-            return report_page(task.id, summary, cursor=cursor, limit=8000)
+            return report_page(task.id, summary, cursor=cursor, limit=REPORT_PAGE_CHARS)
         return self._stable_read(read)
 
     def work_view(self, task: str | AgentTask) -> dict[str, Any]:
@@ -1050,13 +1042,13 @@ class WorkReadModel:
 
         continuation = WorkContinuation.from_state(task.task_state)
         source = visible_continuation_parent(TaskReadRepository(self.db), task, continuation) if continuation else None
-        preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=2000)
+        preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=REPORT_PREVIEW_CHARS)
         from aiive.task_runtime.subagents import list_subagents
 
         subagents = list_subagents(self.reader, task)
         task_info.update(
             {
-                "goal": task.goal[:2000],
+                "goal": task.goal[:REPORT_PREVIEW_CHARS],
                 "usage": {
                     key: int((task.usage or {}).get(key, 0))
                     for key in ("actions", "control_calls", "control_rejections")

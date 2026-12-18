@@ -1390,12 +1390,15 @@ def _try_generate_summary(
 
     # 调用 P3 LLM
     try:
+        from aiive.runtime.context_budget import ContextBudget
         llm = LLMClient(
+            provider=settings.aiive_llm_provider,
             base_url=settings.aiive_llm_base_url,
             api_key=settings.aiive_llm_api_key,
             default_model=settings.aiive_llm_model,
             timeout_seconds=settings.aiive_llm_timeout_seconds,
         )
+        llm.summary_output_tokens = ContextBudget.default().reserved_output_tokens
         messages = _build_summary_prompt(source_turns, [], [])
         validate_compaction_prompt(messages)
         resp = llm.chat(
@@ -1404,6 +1407,8 @@ def _try_generate_summary(
             temperature=0,
             json_mode=True,
         )
+        if getattr(resp, "finish_reason", "") in {"length", "max_tokens"}:
+            return None
         raw = getattr(resp, "content", None) or getattr(resp, "text", "") or str(resp)
         llm_output = _extract_json(raw)
 

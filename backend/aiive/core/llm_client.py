@@ -203,6 +203,7 @@ class LLMClient:
             default_model: 默认模型名称
             timeout_seconds: 默认超时时间（秒）
         """
+        self.summary_output_tokens: int | None = None
         self._base_url: str = base_url.rstrip("/")
         self._api_key: str = api_key
         self._default_model: str = default_model
@@ -260,6 +261,10 @@ class LLMClient:
             "model": model,
             "messages": list(messages),
         }
+        if self.summary_output_tokens is not None:
+            payload["max_tokens"] = self.summary_output_tokens
+            if self.provider == "deepseek":
+                payload["thinking"] = {"type": "disabled"}
         if temperature is not None:
             payload["temperature"] = temperature
         use_json_mode = json_mode and self._json_mode_policy != "off"

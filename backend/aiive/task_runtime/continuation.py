@@ -11,7 +11,7 @@ from aiive.forget.concurrency import acquire_forget_shared_lock
 from aiive.forget.durable_sources import persist_sources
 from aiive.task_runtime.evidence import is_text_task_file
 from aiive.task_runtime.read_repository import TaskContentUnavailable, TaskReadRepository
-from aiive.task_runtime.report_pages import report_page
+from aiive.task_runtime.report_pages import REPORT_PAGE_CHARS, report_page
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.schemas import TaskStatus, WorkContinuation
 
@@ -101,7 +101,7 @@ def continuation_context(reader: TaskReadRepository, task: AgentTask) -> dict[st
     if parent is None:
         raise TaskContentUnavailable("continuation_source_unavailable")
     artifacts, evidence = _selected_files(reader, link)
-    preview = report_page(parent.id, _report(parent), limit=8000)
+    preview = report_page(parent.id, _report(parent), limit=REPORT_PAGE_CHARS)
     report = parent.report or {}
     return {
         "source_task_id": parent.id,

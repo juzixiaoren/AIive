@@ -238,7 +238,7 @@ _SHARED_SAFETY: TokenSafetyConfig = TokenSafetyConfig()
 
 @lru_cache(maxsize=8)
 def _shared_profile(model: str) -> ModelProfile:
-    return ModelProfile.from_config("deepseek", model)
+    return ModelProfile.configured(model)
 
 
 @lru_cache(maxsize=8)
@@ -1150,7 +1150,7 @@ class TurnExecutionService:
             token_counter=self._token_counter, model=self._profile.full_name,
             normalizer=self._normalizer, segment_id=turn.segment_id,
         )
-        threshold = min(settings.aiive_segment_seal_token_threshold, self._budget.hard_input_limit * 0.5)
+        threshold = self._budget.segment_seal_threshold
         if count >= cfg.max_segment_turn_records or stats.estimated_tokens >= threshold:
             db.query(Segment).filter(
                 Segment.id == turn.segment_id, Segment.status == "open",

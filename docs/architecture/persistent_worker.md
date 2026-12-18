@@ -35,7 +35,8 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - `task_watch` 支持指定时间、真实文件路径监听、桌面节点和真实运行事件。事件可以按同线程任务 ID 和终态筛选。Watcher 保存触发结果并提交通用 Run。周期工作可由 Agent 在每次唤醒后安排下次等待。
 - 每个 Run 最多执行 8 个工作周期，包含 Action 执行、工具发现、计划更新等。切片结束后保存 Checkpoint，并自动排队进入下一次 Run。Run 次数只供统计。
 - `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。校验拒绝也有回执，恢复时读取历史回执不会增加计数。
-- Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，在硬输入上限的 85% 处直接按完整调用批次增量摘要，未被已提交摘要覆盖的工具消息保持原文。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
+- Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，按 AIIVE_WORKER_COMPACTION_RATIO（默认 0.85）乘以扣除输出预留后的输入容量触发摘要，切点保留完整调用批次，未被已提交摘要覆盖的工具消息保持原文。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
+- Worker 决策和摘要使用同一输出预留，优先使用 AIIVE_WORKER_MAX_OUTPUT_TOKENS，未设置时继承 AIIVE_LLM_MAX_OUTPUT_TOKENS。压缩按实际序列化后的输入选择前缀，通常保留最近 AIIVE_WORKER_RECENT_MESSAGES 条消息（默认 6），硬上限下优先保留最近的完整交互。仅 DeepSeek 摘要请求关闭思考。输出截断时缩小待摘要前缀，空白、截断或未节省输入的摘要不会覆盖历史。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
 - Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，可用 `evidence_refs` 和 `artifact_refs` 选择证据和产物。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。

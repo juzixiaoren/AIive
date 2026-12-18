@@ -11,6 +11,7 @@ from langchain_core.runnables import Runnable
 from sqlalchemy.orm import Session
 
 from aiive.core.assistant_protocol import PROVIDER_METADATA, assistant_metadata
+from aiive.core.deepseek_chat import AIiveChatDeepSeek
 from aiive.core.function_calling import build_chat_model, response_usage
 from aiive.core.llm_client import LLMClient, default_llm_client, normalize_llm_error
 from aiive.db.models import AgentTask
@@ -46,7 +47,9 @@ class TaskAgentExecutor:
         self.db: Session = db
         self.llm: LLMClient = llm_client or default_llm_client()
         self.chat_model: Any = chat_model
-        self.profile: ModelProfile = ModelProfile.from_config(str(getattr(self.llm, "provider", "deepseek")), self.llm.default_model)
+        provider = getattr(self.llm, "provider", None)
+        self.profile: ModelProfile = (ModelProfile.from_config(provider, self.llm.default_model)
+                                      if provider else ModelProfile.configured(self.llm.default_model))
         self.counter: LiteLLMTokenCounter = LiteLLMTokenCounter(profile=self.profile)
 
     def decide(
@@ -85,7 +88,7 @@ class TaskAgentExecutor:
             model = build_chat_model(self.llm, http_client=trace.client) if trace.client else build_chat_model(self.llm)
         trace.metadata.update(
             prompt_refs=prompt_refs, window=budget.model_context_window, hard_input_limit=budget.hard_input_limit,
-            compression_trigger=budget.hard_input_limit * 85 // 100, history_messages=len(history),
+            compression_trigger=budget.worker_compaction_trigger, history_messages=len(history),
         )
 
         def count(current: list[BaseMessage], with_tools: bool):
@@ -96,7 +99,10 @@ class TaskAgentExecutor:
         def summarize(current: list[BaseMessage], output_limit: int, estimated_input: int):
             trace.metadata.update(phase="compaction", input_budget_used=estimated_input,
                                   projected_messages=len(current), attempt=None, call=None, through_sequence=None)
-            response = model.invoke(
+            # A private model copy keeps thinking enabled for normal decisions.
+            summarizer = (model.model_copy(update={"thinking_mode": "disabled"})
+                          if isinstance(model, AIiveChatDeepSeek) else model)
+            response = summarizer.invoke(
                 current, max_tokens=output_limit,
                 config={"metadata": {"task_id": task_id}, "run_name": "task_context_compaction"},
             )

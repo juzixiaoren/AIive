@@ -55,7 +55,7 @@ class LiteLLMTokenCounter:
 
     def __init__(self, safety: TokenSafetyConfig | None = None, profile: ModelProfile | None = None):
         self._safety: TokenSafetyConfig = safety or TokenSafetyConfig()
-        self._profile: ModelProfile = profile or ModelProfile.from_config("deepseek", "deepseek-v4-flash")
+        self._profile: ModelProfile = profile or ModelProfile.configured()
         self._fallback: _ConservativeFallbackEstimator = _ConservativeFallbackEstimator(self._safety, self._profile)
         # 内容 hash → TokenCount 的有界缓存。counter 通常以单例跨请求共享，
         # 故缓存需线程安全（并发 turn 可能同时调用）。
@@ -126,7 +126,7 @@ class LiteLLMTokenCounter:
     # ── 单段文本 token 计数（Phase 5 统一检索 token budget 打包）──
 
     @staticmethod
-    def count_text(text: str, model: str = "deepseek/deepseek-v4-flash", *, padded: bool = True) -> int:
+    def count_text(text: str, model: str | None = None, *, padded: bool = True) -> int:
         """对单段文本做真实 token 计数（返回 safe_tokens）。
 
         内部走 LiteLLM 真实计数 + fallback 保守估算；
@@ -137,6 +137,7 @@ class LiteLLMTokenCounter:
         """
         if not text:
             return 0
+        model = ModelProfile.configured(model).full_name if not model or "/" not in model else model
         tc = _shared_text_counter(model)
         result = tc.count_messages(
             model=model,
@@ -149,7 +150,7 @@ class LiteLLMTokenCounter:
 #   每个候选都新建 LiteLLMTokenCounter，并使其内部计数缓存跨调用生效。
 @lru_cache(maxsize=8)
 def _shared_text_counter(model: str) -> "LiteLLMTokenCounter":
-    return LiteLLMTokenCounter(profile=ModelProfile.from_config("deepseek", model))
+    return LiteLLMTokenCounter(profile=ModelProfile.configured(model))
 
 
 # ============================================================================
@@ -182,7 +183,7 @@ class _ConservativeFallbackEstimator:
 
         # UTF-8 字节数 → token 估算（保守：约 1.6 字节/token）
         byte_count = len(canonical.encode("utf-8"))
-        estimated = max(1, math.ceil(byte_count / 1.6))
+        estimated = max(1, math.ceil(byte_count / self._safety.fallback_bytes_per_token))
 
         margin = max(
             math.ceil(estimated * self._safety.fallback_margin_ratio),

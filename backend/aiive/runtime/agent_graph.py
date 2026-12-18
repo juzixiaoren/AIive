@@ -201,17 +201,16 @@ class GraphExecutionInterrupted(Exception):
 
 
 def _bound_stream_tool_content(content: str, normalizer: Any | None) -> str:
-    """按 ToolResultNormalizer 内联上限（token）折算的字符上限截断流式工具输出。
-
-    用于 SSE tool_result 事件与中断工具事实持久化两个消费点，
-    防止原始大结果无界推送/落库。按 ~4 字符/token 保守折算。
-    """
+    """Bound only unpaged stream previews, using the same model as normal tool results."""
     from aiive.runtime.tool_normalizer import SINGLE_TOOL_RESULT_INLINE_LIMIT
-    limit_tokens = getattr(normalizer, "SINGLE_RESULT_INLINE_LIMIT", None) or SINGLE_TOOL_RESULT_INLINE_LIMIT
-    max_chars = int(limit_tokens) * 4
-    if len(content) <= max_chars:
+
+    limit = getattr(normalizer, "SINGLE_RESULT_INLINE_LIMIT", None) or SINGLE_TOOL_RESULT_INLINE_LIMIT
+    preview = content
+    while preview and LiteLLMTokenCounter.count_text(preview, padded=False) > limit:
+        preview = preview[:len(preview) // 2]
+    if preview == content:
         return content
-    return content[:max_chars] + "\n…[工具结果过大已截断，完整内容见 Artifact 引用]"
+    return preview + "\n…[流式预览已截断]"
 
 
 def flatten_tool_result(result: object) -> str:
@@ -1634,7 +1633,8 @@ class AgentGraph:
                     # on_tool_end 携带的是规范化前的原始工具输出，可能达数百 KB：
                     # SSE 推送与中断事实持久化均须按内联上限截断（引用化版本
                     # 由 _tools_node 的 normalizer 负责写入正式事实源）。
-                    content = _bound_stream_tool_content(content, normalizer)
+                    if evt_name not in PAGED_TOOL_RESULTS:
+                        content = _bound_stream_tool_content(content, normalizer)
                     tool_call_id = ""
                     if first is not None and hasattr(first, "tool_call_id"):
                         tool_call_id = str(getattr(first, "tool_call_id", "") or "")

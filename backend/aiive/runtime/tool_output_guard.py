@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from aiive.runtime.tool_output_store import save_tool_output
+from aiive.tools.page_limits import OBSERVATION_CHARS
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ def guard_tool_output(
     if tool_name in {
         "read_attachment", "list_thread_attachments",
         "fetch_web_page", "get_runtime_identity",
-    } and len(content) <= 32000:
+    } and len(content) <= OBSERVATION_CHARS:
         return GuardedOutput(content=content)
     header = _log_header(tool_name, thread_id, trace_id, tool_call_id)
     limit = max_chars if max_chars and max_chars > 0 else INLINE_CHAR_LIMIT

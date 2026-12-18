@@ -6,14 +6,20 @@ Worker 可以在真实仓库中直接执行 Git 命令。只需要提交或推�
 
 为后端准备独立、可持久化的 Git checkout，避免将含有生产配置或凭证的部署目录直接挂到 Worker。设置 AIIVE_SELFDEV_CHECKOUT 为该 checkout 的绝对路径，使用 docker-compose.yml 与 docker-compose.selfdev.yml 两个文件启动。后续重建也需保留两个文件，可在部署目录的 .env 设置 COMPOSE_FILE=docker-compose.yml:docker-compose.selfdev.yml（Linux）。
 
-通过 get_runtime_identity 核对 source_checkout 的 state、branch、head 和 canonical_source_root。loaded_source_commit 与 loaded_slot_revision 来自启动时的槽位清单。首次从干净 Git 仓库引导会记录提交号与快照指纹，脏目录不归属到某个提交。旧槽位不能根据当前 checkout 推断部署版本。更新 checkout 后仍需通过发布流程更新运行代码。
+### 运行版本、开发目录和待审 PR
 
+独立克隆首次使用时，在该克隆中从干净的部署提交创建专用分支 `git switch -c aiive/local-development`。已有开发分支和未交付改动时保留现场，将 `AIIVE_MANAGED_SOURCE_BRANCH` 设为该分支名。Docker 自开发配置默认管理 `aiive/local-development`。显式设为空字符串可关闭自动管理，其他分支不会被自动改写。
 
+- Standalone 首次启动从镜像 `/app` 初始化槽位。更新镜像会刷新仍处于初始状态且指纹未变的槽位。无指纹的旧引导槽位在首次替换时保留备份。已晋升的版本继续由发布流程切换。
+- 正式进程启动时，先根据加载的槽位内容逐文件核对 Git 提交。槽位清单中的提交优先。镜像构建与启动之间主分支可能更新，推荐从干净的部署仓库运行下方带 `AIIVE_DEPLOY_COMMIT` 的命令。未提供提交时会核对目标分支、缓存版本和开发 HEAD，无法匹配则保留现场。
+- 部署推进时，系统先将开发改动保存在本地 `refs/aiive/backups/`，再用 Git 三方合并。未合并的改动继续留在工作树，已随部署落地的相同改动会自然消失。已有本地提交的分支需要可验证的旧基线，迁移后原提交历史可从备份引用找回。遇到冲突、暂存区占用或无法确认基线时保留原目录，聚合发布工具会报告原因。处理后重启后端重新核对。
+- 后续任务复用持久化的 `/source`，首次运行只刷新远端跟踪引用。任务 2 可直接接着任务 1 的改动工作。发布前用 `get_task_pr_status` 核对聚合 PR 和最新 head，确认待审改动仍在本地。多个写同一目录的任务应串行执行。不要在待审期间替换这份克隆。
+- Worker 每轮的 `runtime.development` 和 `get_runtime_identity` 中，`deployed` 为运行提交，`checkout` 为开发分支、提交及工作树状态，`main` 为远端观测，`last_pr` 为最近一次查询或发布结果。`fetch_ok=false` 时只使用缓存信息。`main_only`、`deployment_only` 表示各自独有的提交数，浅克隆受可见历史限制。`aligned` 表示开发基线已核对，仍需检查本地提交和未提交的差异。PR 合并后还需部署才会更新运行版本。
 
 基础镜像只含构建时的源码副本。需要让 Worker 直接改动宿主机仓库时，从包含 `.git` 的 AIive 仓库根运行以下命令。
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.selfdev.yml up -d --build
+AIIVE_DEPLOY_COMMIT="$(git rev-parse HEAD)" docker compose -f docker-compose.yml -f docker-compose.selfdev.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.selfdev.yml exec backend git -C /source status --short --branch
 ```
 

@@ -10,6 +10,8 @@ AIive 的 `AIiveChatDeepSeek` 继承 LangChain 官方 ChatDeepSeek。SDK 将非�
 
 Main Agent 将每个模型工具批次的元数据写入首条 `tool_call` Event，同批调用全部写在结果之前。最终模型答复将元数据写入 `llm_response` Event。等待审批、策略拦截和已修正的校验失败保留模型协议记录。后续审批结果按原调用 ID 回填历史；审批执行和前端展示继续使用原有事实。中断时保存已确认的工具结果与对应批次元数据，重建时保留中断提示。Worker 的有界参数纠错在既有 `task_state.validation_messages` 保存修复消息和协议字段。
 
+主对话按 AIIVE_SEGMENT_SEAL_TOKEN_THRESHOLD 和实际可用输入容量中较小的值触发分段封存，并保留轮数触发条件。摘要输出使用 AIIVE_LLM_MAX_OUTPUT_TOKENS。DeepSeek 的摘要请求关闭思考。输出被截断时请求更精简的结构化摘要，再次截断则使用抽取式回退。历史回放沿用原有工具回执和真实产物引用，无法容纳时按完整轮次取舍。
+
 热历史先通过 Forget 可见性过滤，再按 Turn 和批次恢复 Assistant 及其工具结果，兼容升级前调用和结果交错的事件顺序。预算估算计入推理文本。推理字段仅用于 Assistant 协议回放，聊天历史、诊断接口、SSE、WebSocket、记忆抽取和压缩摘要使用公开正文或工具事实。
 
 DeepSeek 在带工具的请求中遇到缺失推理字段的 Thinking 历史、或来源无法确认的旧 Assistant 历史时，当前 Turn 使用 `thinking.type=disabled`，响应元数据记为 `disabled_legacy_fallback`。已有 LLMCall 可确认来自其他供应商的历史，以及明确标记为关闭 Thinking 的历史可以直接回放。需要兼容的旧消息退出上下文后，新的 Turn 恢复配置的 Thinking 模式。
@@ -66,6 +68,6 @@ Worker 执行链：Function Calling → 共享参数校验 → 控制调用生�
 
 Worker 的工具搜索接受 `query`、可选 `namespace_ids` 和 `limit`（默认 5，最大 8）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名，并返回轻量摘要。授权范围内的候选按顺序加载最多五个定义；自动加载与常驻定义共用 24,000 字符预算，显式 describe 可单独加载较大的定义。
 
-Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 在输入接近 85% 硬上限时直接按完整调用批次增量摘要，未被已提交摘要覆盖的工具消息保持原文；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
+Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 按 AIIVE_WORKER_COMPACTION_RATIO（默认 85%）触发完整调用批次的增量摘要，未被已提交摘要覆盖的工具消息保持原文；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 
 执行视图是完整 Schema 的唯一来源。TaskContext 与 Function Calling 使用同一份选择快照。System/User Prompt 传递摘要、状态和指纹，参数 Schema 通过 Function Calling 传递。`task_state.tool_discovery` 保存查询、Namespace ID、能力 ID 和执行契约指纹。恢复时以当前执行视图重建定义，范围变化、卸载和指纹变化使旧引用失效。Worker 在绑定记录中保存已加载定义的指纹。若定义在模型调用期间发生变化，Runtime 以 `descriptor_changed` 拒绝旧调用，Broker 在分派时继续复核执行指纹。

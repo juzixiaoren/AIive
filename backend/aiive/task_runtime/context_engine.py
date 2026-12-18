@@ -29,17 +29,20 @@ from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
 from aiive.task_runtime.schemas import TaskInputKey
+from aiive.tools.page_limits import WORKER_CONTEXT_PAGE_CHARS
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
 
 
-def worker_environment() -> dict[str, str | None]:
+def worker_environment() -> dict[str, Any]:
+    from aiive.selfdev.development import development_status
     from aiive.tools.local_shell import resolve_bash
 
     source = source_root()
     return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
             "cwd": str(Path.cwd()), "canonical_source_root": str(source),
+            "development": development_status(),
             "source_git_metadata": "present" if (source / ".git").exists() else "absent",
             "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
             "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None}
@@ -110,7 +113,7 @@ class ContextEngine:
                 "id": task.id,
                 "goal": task.goal,
                 "target_node_id": task.target_node_id,
-                "inputs": {key: bounded_value(initial[key], 4000) for key in get_args(TaskInputKey) if initial.get(key)},
+                "inputs": {key: bounded_value(initial[key], WORKER_CONTEXT_PAGE_CHARS) for key in get_args(TaskInputKey) if initial.get(key)},
                 "status": task.status,
                 "usage": {key: (task.usage or {}).get(key, 0) for key in ("model_calls", "actions", "prompt_tokens")},
                 "constraints": brief.get("constraints", []),

@@ -5,6 +5,9 @@ import json
 from typing import override
 
 from aiive.tools.base import BaseTool, DatabaseTool
+from aiive.tools.page_limits import (
+    DOCUMENT_PAGE_CHARS, MAX_DOCUMENT_PAGE_CHARS, MAX_KNOWLEDGE_CHUNK_CHARS, OBSERVATION_CHARS,
+)
 from aiive.context.run_context import RunContext
 from aiive.knowledge.document_reader import ExtractedDocument
 from aiive.runtime.attachment_cache import DocumentParseCache
@@ -16,7 +19,7 @@ _LOCAL_DOCUMENTS = DocumentParseCache[ExtractedDocument](max_entry_bytes=10 * 10
 
 class ReadDocumentTool(BaseTool):
     @override
-    def _run(self, file_path: str, max_chars: int = 4_000, offset: int = 0, version: str = ""):
+    def _run(self, file_path: str, max_chars: int = DOCUMENT_PAGE_CHARS, offset: int = 0, version: str = ""):
         """从允许根目录提取结构化文档纯文本，不执行宏或嵌入内容。"""
         from aiive.knowledge.access import resolve_knowledge_path
         from aiive.knowledge.document_reader import MAX_DOCUMENT_BYTES, extract_document
@@ -36,14 +39,10 @@ class ReadDocumentTool(BaseTool):
         extracted = _LOCAL_DOCUMENTS.get((str(resolved), current), lambda: extract_document(resolved))
         if fingerprint() != current:
             raise ValueError("document_version_changed_restart_at_zero")
-        limit = max(1, min(max_chars, 24_000))
+        limit = max(1, min(max_chars, MAX_DOCUMENT_PAGE_CHARS))
         end = min(len(extracted.text), offset + limit)
         text = extracted.text[offset:end]
-        # Count serialized content so heavily escaped pages also fit the Worker observation.
-        while len(json.dumps(text, ensure_ascii=False)) > 29_000:
-            text = text[:len(text) // 2]
-        end = offset + len(text)
-        return {
+        page = {
             "ok": True,
             "path": str(resolved),
             "doc_type": extracted.doc_type,
@@ -55,6 +54,14 @@ class ReadDocumentTool(BaseTool):
             "truncated": end < len(extracted.text),
             "metadata": extracted.metadata,
         }
+        # Include metadata and the actual cursor rather than reserving a fixed
+        # number of characters for a variable-size receipt.
+        while text and len(json.dumps(page, ensure_ascii=False, default=str)) > OBSERVATION_CHARS:
+            if len(text) == 1:
+                raise ValueError("document_metadata_exceeds_tool_budget")
+            text = text[:len(text) // 2]
+            page.update(text=text, next_offset=offset + len(text), truncated=True)
+        return page
 
 
 class IngestDocumentTool(DatabaseTool):
@@ -104,7 +111,7 @@ class SearchKnowledgeTool(DatabaseTool):
 
 class ReadKnowledgeChunkTool(DatabaseTool):
     @override
-    def _run(self, db: Session, chunk_id: str, offset: int = 0, max_chars: int = 4000):
+    def _run(self, db: Session, chunk_id: str, offset: int = 0, max_chars: int = DOCUMENT_PAGE_CHARS):
         from aiive.db.models import Chunk, Document
         from aiive.forget.durable_sources import references_visible
         from aiive.knowledge.access import document_sources, sources_payload
@@ -130,7 +137,7 @@ class ReadKnowledgeChunkTool(DatabaseTool):
         sources = document_sources(db, document.id)
         if not references_visible(db, sources):
             raise ValueError("knowledge_chunk_unavailable")
-        end = min(len(chunk.content), offset + max_chars)
+        end = min(len(chunk.content), offset + max(1, min(max_chars, MAX_KNOWLEDGE_CHUNK_CHARS)))
         return {"ok": True, "chunk_id": chunk.id, "document_id": document.id,
                 "chunk_index": chunk.chunk_index, "heading_path": chunk.heading_path,
                 "source_path": document.source_path, "document_title": document.title,

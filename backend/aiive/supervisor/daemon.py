@@ -178,7 +178,8 @@ class Supervisor:
         from aiive.project_paths import source_root
 
         self.paths.ensure()
-        self.slots.ensure_initialized(source_root())
+        image = os.getenv("AIIVE_IMAGE_ROOT") if os.getenv("AIIVE_MANAGED_SOURCE_BRANCH") else None
+        self.slots.ensure_initialized(Path(image) if image else source_root())
         # 上一实例若在切换中途崩溃，switch.lock 会残留；此时我们是唯一实例，可安全清理。
         self.paths.switch_lock.unlink(missing_ok=True)
         state = self.state()

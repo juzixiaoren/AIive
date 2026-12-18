@@ -100,12 +100,8 @@ class ThreadState:
             turn_msgs = self._dicts_to_token_count_messages(turn_dicts)
             tc = token_counter.count_messages(model, turn_msgs)
             if token_budget is not None and current_tokens + tc.safe_tokens > token_budget:
-                if normalizer is not None:
-                    turn_dicts = normalizer.normalize_turn_sparse(turn_dicts)
-                    turn_msgs = self._dicts_to_token_count_messages(turn_dicts)
-                    tc = token_counter.count_messages(model, turn_msgs)
-                if current_tokens + tc.safe_tokens > token_budget:
-                    return False
+                # Keep whole turns. Never invent a reference to a missing artifact.
+                return False
             current_tokens += tc.safe_tokens
             all_turns.append(turn_dicts)
             return True

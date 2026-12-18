@@ -344,15 +344,15 @@ class TargetedTestRunner:
         """
         tests_dir = self._repo_root.parent if self._isolated_network is not None else None
         with tempfile.TemporaryDirectory(prefix="aiive-candidate-tests-", dir=tests_dir) as state:
-            env = {**worker_subprocess_env(), "PYTHONPATH": str((self._repo_root / "backend").resolve()),
+            env = {**worker_subprocess_env(), "HOST": "127.0.0.1", "PYTHONPATH": str((self._repo_root / "backend").resolve()),
                    "PYTHONIOENCODING": "utf-8", "AIIVE_SOURCE_ROOT": str(self._repo_root.resolve()),
                    "AIIVE_DATA_DIR": str(Path(state) / "data"), "AIIVE_SLOTS_ROOT": str(Path(state) / "slots"),
                    "AIIVE_RUNTIME_DIR": str(Path(state) / "runtime"), "AIIVE_SLOT": "",
                    "AIIVE_TEST_CLEANUP_REPORT_ROOT": str(Path(state) / "cleanup"),
                    "AIIVE_RUNTIME_APP_ROOT": "", "AIIVE_ENV_FILE": str(self._repo_root / ".env")}
-            if self._isolated_network is not None:
-                env.update(DATABASE_URL=f"sqlite:///{(Path(state) / 'tests.db').as_posix()}",
-                           AIIVE_MEMORY_VECTOR_ENABLED="false", AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED="false")
+            env.update(DATABASE_URL=f"sqlite:///{(Path(state) / 'tests.db').as_posix()}",
+                       AIIVE_WORKER_CONTEXT_TRACE_DIR="", AIIVE_MEMORY_VECTOR_ENABLED="false",
+                       AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED="false")
             return self._run_test_processes(test_files, artifact_dir, env=env)
 
     def _run_test_processes(self, test_files: list[str], artifact_dir: Path | None, *, env: dict[str, str]) -> dict[str, Any]:
