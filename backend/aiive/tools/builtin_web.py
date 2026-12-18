@@ -37,3 +37,45 @@ class FetchWebPageTool(BaseTool):
             body = body[:max(1, len(body) // 2)]
             page.update(text=body, next_offset=offset + len(body), truncated=True)
         return page
+
+
+class HttpRequestTool(BaseTool):
+    @override
+    def _run(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        json_body: dict[str, object] | None = None,
+        timeout_seconds: int = 15,
+    ):
+        from aiive.web.client import WebAccessError, http_request
+
+        try:
+            return http_request(
+                method,
+                url,
+                headers=headers,
+                json_body=json_body,
+                timeout_seconds=timeout_seconds,
+            )
+        except WebAccessError as error:
+            code = str(error)
+            preflight_blocked = (
+                code.startswith("forbidden_request_header:")
+                or code in {
+                    "unsupported_http_method", "invalid_headers", "invalid_json_body",
+                    "invalid_timeout", "invalid_url", "only_public_http_https_urls_allowed",
+                    "non_standard_port_blocked", "private_host_blocked", "host_resolution_failed",
+                    "private_or_reserved_address_blocked",
+                }
+            )
+            if not preflight_blocked:
+                raise
+            return {
+                "ok": False,
+                "error_type": "http_request_blocked",
+                "error": code,
+                "outcome_known": True,
+                "side_effect_started": False,
+            }

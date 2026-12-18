@@ -21,7 +21,7 @@ _GROUPS = (
     ("knowledge", "文档与知识库", "读取文件正文，导入和检索持久化知识库",
      ("read_document", "ingest_document", "reindex_document", "search_knowledge", "read_knowledge_chunk")),
     ("web", "公开网页研究", "搜索公开网页并提取正文",
-     ("web_search", "fetch_web_page")),
+     ("web_search", "fetch_web_page", "http_request")),
     ("integrations", "MCP 集成管理", "搜索官方 Registry 与内置目录，规划、安装、验证和启用 MCP",
      ("search_mcp", "install_mcp_sandbox", "plan_capability", "manage_mcp_capability")),
     ("selfdev", "AIive 维护", "维护 AIive 源码、定向验证、统一 PR 与部署后核验",
@@ -50,6 +50,12 @@ _DETAILS = {
         "aliases": ("读取网页正文", "open web page"),
         "output_concepts": ("网页正文", "next_offset", "content_hash"),
         "tags": ("web research", "pagination"),
+    },
+    "http_request": {
+        "aliases": ("HTTP 请求", "调用 API", "JSON-RPC", "api request"),
+        "use_cases": ("向公开 HTTP 接口发送自定义方法和请求头", "POST JSON-RPC"),
+        "input_concepts": ("HTTP 方法", "URL", "请求头", "JSON body"),
+        "output_concepts": ("状态码", "响应头", "响应体"),
     },
     "create_selfdev_plan": {
         "aliases": ("源码调查", "plan a code change", "self improvement"),
