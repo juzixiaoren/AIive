@@ -42,12 +42,10 @@ def test_keyset_equal_timestamps_and_read_only(db_session):
     db_session.get(ConversationState, "default").current_thread_id = "thread"
 
 
-def test_scan_cap_resumes(db_session):
+def test_inbox_scans_all_candidates_without_fixed_cap(db_session):
     model = seed(db_session, 2050)
-    first = model.inbox("ended", 1)
-    assert first["items"] == [] and first["has_more"]
-    second = model.inbox("ended", 1, first["next_cursor"])
-    assert second == {"items": [], "has_more": False, "next_cursor": None}
+    result = model.inbox("ended", 1)
+    assert result == {"items": [], "has_more": False, "next_cursor": None}
 
 
 def test_empty_inbox_does_not_create_thread(db_session):

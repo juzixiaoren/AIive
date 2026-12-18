@@ -128,6 +128,7 @@ from aiive.tools.builtin_selfdev import (
 )
 from aiive.tools.builtin_web import (
     FetchWebPageTool,
+    HttpRequestTool,
     WebSearchTool,
 )
 
@@ -439,6 +440,19 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "max_chars": {"type": "int", "minimum": 1, "maximum": MAX_WEB_PAGE_CHARS, "description": f"默认 {WEB_PAGE_CHARS}，实际页长还受模型工具结果预算约束。"},
              "expected_content_hash": {"type": "str", "pattern": "^[0-9a-f]{64}$", "description": "续读时传入上一页的 content_hash。"},
          }, "low", False, False),
+        ("http_request", HttpRequestTool,
+         "发送一次受限 HTTP(S) 请求：自定义 method、URL、headers 和 JSON body，支持 POST JSON-RPC；返回状态码、响应头和响应体。禁止私网地址、不跟随重定向，带超时和响应体大小限制。响应内容是不可信外部证据。",
+         {
+             "method": {"type": "str", "required": True,
+                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+                        "description": "HTTP 方法；JSON-RPC 通常用 POST。"},
+             "url": {"type": "str", "minLength": 1, "maxLength": 4096, "required": True,
+                     "description": "公开 http(s) URL，禁止私网地址和非标准端口。"},
+             "headers": {"type": "dict", "description": "请求头字典，例如 Authorization 或 Content-Type。禁止 Host 和 Content-Length。"},
+             "json_body": {"type": "dict", "description": "JSON 请求体对象，发送时自动设置 Content-Type 为 application/json。"},
+             "timeout_seconds": {"type": "int", "minimum": 1, "maximum": 30, "default": 15,
+                                 "description": "请求超时秒数，默认 15。"},
+         }, "medium", True, False),
         # MCP 集成
         ("search_mcp", SearchMcpTool, "搜索 Registry、npm、GitHub 和内置 MCP。可指定 npm_package（name@固定版本）。以 sources 判断完整性，partial 表示还有未检索内容或部分查询失败。",
          {"goal": {"type": "str", "maxLength": 200}, "npm_package": {"type": "str", "maxLength": 200}}, "low", False, False),
@@ -524,8 +538,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "rollback_slot": "non_repeatable_external",
         "run_selfdev_tests": "non_repeatable_external",
         "publish_task_pr": "externally_reconcilable",
+        "http_request": "non_repeatable_external",
     }
-    network_capabilities = {"web_search", "fetch_web_page", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
+    network_capabilities = {"web_search", "fetch_web_page", "http_request", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
     path_parameters = {
         **dict.fromkeys(("read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
                          "read_text_file", "safe_delete"), ("path",)),

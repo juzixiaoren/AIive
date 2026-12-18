@@ -54,7 +54,9 @@ def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session
     assert "Observations 0 through 6" in fitted[0].content and "Observation 12" in fitted[-1].content
     assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="user_message").count() == 13
     summary = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_compacted").one()
-    assert summary.payload["through_sequence"] == events[6].sequence
+    # Under capacity pressure the recency window shrinks to one message, so
+    # the largest fitting prefix includes the first eight notes.
+    assert summary.payload["through_sequence"] == events[7].sequence
 
 
 def test_compaction_boundary_preserves_pairing(db_session):

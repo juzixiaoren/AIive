@@ -48,7 +48,8 @@ def test_history_only_segment_sealing(db, monkeypatch, kind):
         add_event(db, thread.id, other_turn.turn_id, "user_message", {"content": "x" * 10000})
     svc._mark_segment_pending_seal(db, turn, datetime.now(timezone.utc))
     db.expire_all()
-    assert (db.get(Segment, seg.id).pending_seal_at is not None) == (kind in ("token", "turn32", "half_window"))
+    # 主对话密封阈值只按配置值封顶到输入上限，不再使用窗口一半的隐式阈值。
+    assert (db.get(Segment, seg.id).pending_seal_at is not None) == (kind in ("token", "turn32"))
     if kind == "token":
         _, stats = ThreadState(db).load_recent_messages_bounded(db, thread.id, None, counter, "test", segment_id=seg.id)
         assert 200 <= stats.estimated_tokens < svc._budget.hard_input_limit * 0.8

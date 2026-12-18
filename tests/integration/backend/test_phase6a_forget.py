@@ -1885,6 +1885,9 @@ def _fg_install_fake_llm(monkeypatch):
         )
 
     class _FakeLLM:
+        provider = "deepseek"
+        default_model = "fake-model"
+
         def __init__(self, *args, **kwargs):
             pass
 
