@@ -4,3 +4,5 @@ deploy/pg/*.sh text eol=lf
 
 scripts/backup/*.sh text eol=lf
 deploy/systemd/* text eol=lf
+scripts/start.sh text eol=lf
+scripts/deploy/*.sh text eol=lf

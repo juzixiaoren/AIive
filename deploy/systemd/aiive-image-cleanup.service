@@ -1,0 +1,10 @@
+[Unit]
+Description=Rotate AIive deployment images and reclaim old build cache
+After=docker.service
+Requisite=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/aiive/deploy-cleanup.py --apply --cache
+TimeoutStartSec=5min
+UMask=0077

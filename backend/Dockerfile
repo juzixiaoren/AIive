@@ -22,8 +22,12 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
     build-essential gcc curl bash git openssh-client ripgrep bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 
-# 先复制依赖声明与迁移文件，最大化利用 Docker 层缓存
+# Keep the dependency layer shared across releases that only change source.
 COPY pyproject.toml ./
+RUN python -c 'import tomllib; p = tomllib.load(open("pyproject.toml", "rb"))["project"]; print(*p["dependencies"], *p["optional-dependencies"]["dev"], sep="\n")' > /tmp/aiive-requirements.txt \
+    && pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /tmp/aiive-requirements.txt \
+    && rm /tmp/aiive-requirements.txt
+
 COPY backend ./backend
 COPY alembic.ini ./
 COPY frontend ./frontend
@@ -39,7 +43,7 @@ COPY .github ./.github
 COPY .gitignore .gitattributes .dockerignore .env.example docker-compose.yml docker-compose.selfdev.yml LICENSE README.md AGENTS.md ./
 
 # 安装依赖（默认腾讯云 PyPI 镜像加速，适配国内服务器）
-RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" ".[dev]"
+RUN pip install --no-cache-dir --no-deps -i "$PIP_INDEX_URL" .
 
 # pydantic-settings 默认会读取 .env；放一个空文件消除告警。
 # 真实密钥由 compose 的 env_file 以环境变量形式注入，不会写进镜像层。

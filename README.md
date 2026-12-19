@@ -16,7 +16,7 @@ cp .env.example .env
 ./scripts/start.sh
 ~~~
 
-不使用本地 Embedding 时也可运行 `docker compose up -d --build`。Windows PowerShell 可用 `Copy-Item .env.example .env` 创建配置，再运行 Compose。Web 地址为 [http://127.0.0.1:8080](http://127.0.0.1:8080)，首次访问按页面提示设置所有者。升级、数据卷和备份见 [部署与运维](docs/operations/deployment.md)。
+不使用本地 Embedding 时也可运行 `docker compose up -d --build`。Windows PowerShell 可用 `Copy-Item .env.example .env` 创建配置，再运行 Compose。Web 地址为 [http://127.0.0.1:8080](http://127.0.0.1:8080)，首次访问按页面提示设置所有者。部署时自动回收旧镜像、升级、数据卷和备份见 [部署与运维](docs/operations/deployment.md)。
 
 ## 主要能力
 

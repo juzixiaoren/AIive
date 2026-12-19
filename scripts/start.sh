@@ -82,7 +82,7 @@ if [ "$local_vector" = "true" ]; then
     wait_seconds=${wait_seconds:-600}
 
     echo "启动 PostgreSQL..."
-    docker compose up -d postgres
+    sh "$SCRIPT_DIR/deploy/compose.sh" up -d postgres
 
     # 检测本地模型缓存：缺失时自动下载（约 92MB），已有缓存直接复用；
     # 随后幂等启动 embedding 容器（下载由该容器完成）。
@@ -107,9 +107,9 @@ if [ "$local_vector" = "true" ]; then
     else
         echo "本地 Embedding 服务未就绪，启动 AIive 并以关键词提供工具检索。" >&2
     fi
-    docker compose --profile local-embedding up -d backend frontend
+    sh "$SCRIPT_DIR/deploy/compose.sh" --profile local-embedding up -d backend frontend
 else
     # 若此前启用过本地模型，关闭可选容器以释放内存；其模型缓存仍保留。
     docker compose --profile local-embedding stop embedding >/dev/null 2>&1 || true
-    docker compose up -d
+    sh "$SCRIPT_DIR/deploy/compose.sh" up -d
 fi

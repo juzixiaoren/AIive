@@ -1,0 +1,10 @@
+[Unit]
+Description=Catch direct Compose deployments and expired AIive images
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+Unit=aiive-image-cleanup.service
+
+[Install]
+WantedBy=timers.target
