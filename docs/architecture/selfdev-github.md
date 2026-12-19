@@ -60,6 +60,10 @@ security_opt:
 
 ## 提交和跟进 PR
 
+托管开发模式下，前台与后台 Shell 默认从开发仓库根启动，PYTHONPATH 指向该仓库的 backend。运行进程和后台会话管理进程继续加载运行槽位。任务和单次命令仍可显式覆盖环境。普通文件工具的相对路径以 runtime.cwd 为准，开发时建议使用 canonical_source_root 下的绝对路径。
+
+服务器只执行与改动相关的定向验证。全仓 basedpyright、完整 pytest 和全量构建由 GitHub Actions 执行。这项分工由提示词约定，Shell 不拦截命令。根据当前 head 的检查结论、失败注释和链接定位，再在服务器定向复现。CI 未执行时不要把定向验证表述为全量通过。
+
 采用人工合并时，Worker 负责更新草稿 PR 并跟踪当前提交的 CI。检查尚未完成时，用 task_watch 等待后再查询。CI 通过后交给维护者审阅，Worker 不合并、不部署。
 
 在聊天中要求“修改 AIive、提交草稿 PR，并跟进 CI”。支持管理 API 的部署也可向 `POST /api/selfdev/repair` 提交：

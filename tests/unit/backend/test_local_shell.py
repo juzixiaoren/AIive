@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from aiive.config import settings
+from aiive.context.run_context import RunContext
 from aiive.control.scope import TaskScope
 from aiive.control.task_policy import TaskPolicyEngine
 from aiive.control.tool_trust import ToolTrustPolicy
@@ -16,6 +17,7 @@ from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.schemas import TaskStatus
 from aiive.task_runtime.tool_injection import WORKER_RESIDENT_CAPABILITIES
 from aiive.tools import local_shell
+from aiive.tools.builtin_shell import RunShellTool
 from aiive.tools.local_shell import bash_version, resolve_bash, run_bash
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.shell_policy import SHELL_CAPABILITY_ID, classify_shell_command
@@ -67,6 +69,46 @@ def test_run_shell_reports_nonzero_exit(tmp_path) -> None:
     assert "bad" in result["stderr"]
     # 普通非零退出是确定性结果，不能凭空标记"已经产生副作用"。
     assert result.get("side_effect_started") is None or result["side_effect_started"] is False
+
+
+def test_managed_shell_imports_checkout_instead_of_slot(tmp_path, monkeypatch):
+    _require_bash()
+    slot = tmp_path / "slot" / "backend"
+    source = tmp_path / "source"
+    for directory, label in ((slot, "deployed"), (source / "backend", "development")):
+        directory.mkdir(parents=True)
+        (directory / "probe.py").write_text(f"version = {label!r}", encoding="utf-8")
+    monkeypatch.chdir(slot)
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("AIIVE_MANAGED_SOURCE_BRANCH", "aiive/local-development")
+    monkeypatch.setenv("PYTHONPATH", str(slot))
+    shell = get_tool_registry().get("run_shell")
+    assert isinstance(shell, RunShellTool)
+    command = """python -c 'import probe; print(probe.version)'"""
+    result = shell._run(command)
+    assert Path(result["cwd"]) == source
+    assert result["stdout"].strip() == "development"
+    assert shell._run(command, cwd=str(tmp_path))["stdout"].strip() == "development"
+    assert shell._run(command, env={"PYTHONPATH": str(slot)})["stdout"].strip() == "deployed"
+    monkeypatch.delenv("AIIVE_MANAGED_SOURCE_BRANCH")
+    assert shell._run(command)["stdout"].strip() == "deployed"
+
+
+def test_managed_background_shell_passes_checkout_and_explicit_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("AIIVE_MANAGED_SOURCE_BRANCH", "aiive/local-development")
+    monkeypatch.setattr("aiive.tools.shell_sessions.start_session",
+                        lambda task, command, cwd, timeout, env: {"cwd": cwd, "env": env})
+    shell = get_tool_registry().get("run_shell")
+    assert isinstance(shell, RunShellTool)
+    ctx = RunContext(thread_id="thread", trace_id="trace", task_id="task")
+    spec = shell._run("true", background=True, ctx=ctx)
+    assert Path(spec["cwd"]) == tmp_path
+    assert Path(spec["env"]["PYTHONPATH"]) == tmp_path / "backend"
+    ctx.task_env["PYTHONPATH"] = "custom"
+    assert shell._run("true", background=True, ctx=ctx)["env"]["PYTHONPATH"] == "custom"
+    spec = shell._run("true", background=True, ctx=ctx, env={"PYTHONPATH": None})
+    assert "PYTHONPATH" not in local_shell.shell_env(spec["env"])
 
 
 def test_run_shell_respects_cwd(tmp_path) -> None:

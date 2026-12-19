@@ -65,7 +65,9 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --unshare-user --disable-userns --unshare-pid --unshare-net --ro-bind / / -- /bin/true
-      - run: pytest tests/unit tests/flow tests/integration --ignore=tests/integration/pg --durations=15
+      - run: |
+          echo "::add-matcher::.github/python-checks.json"
+          pytest tests/unit tests/flow tests/integration --ignore=tests/integration/pg --durations=15 --color=no
 
   single-file:
     name: 逐文件隔离诊断
@@ -94,7 +96,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e . basedpyright==1.40.2 ruff==0.17.1
-      - run: ruff check backend/aiive --select F,E9
+      - run: echo "::add-matcher::.github/python-checks.json"
+      - run: ruff check backend/aiive --select F,E9 --output-format=concise
       - run: basedpyright
 
   frontend:

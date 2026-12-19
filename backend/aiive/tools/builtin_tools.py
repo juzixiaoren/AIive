@@ -212,7 +212,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              },
              "cwd": {
                  "type": "str",
-                 "description": "后端 Bash 开始执行的目录。省略时使用进程默认 cwd；相对路径按进程 cwd 解析。",
+                 "description": "后端 Bash 开始执行的目录。省略时使用 runtime.shell_cwd；显式相对路径按 runtime.cwd 解析。",
                  "minLength": 1,
              },
              "timeout_seconds": {

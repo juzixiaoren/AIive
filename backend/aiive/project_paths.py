@@ -36,6 +36,14 @@ def runtime_root() -> Path:
     return Path(os.environ.get("AIIVE_RUNTIME_DIR") or slots_root().parent / "runtime").expanduser().resolve()
 
 
+def worker_shell_defaults() -> tuple[Path, str | None]:
+    """Keep the slot on the host interpreter only. Python searches cwd before PYTHONPATH."""
+    if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH"):
+        checkout = source_root()
+        return checkout, str(checkout / "backend")
+    return Path.cwd(), os.environ.get("PYTHONPATH")
+
+
 def worker_subprocess_env() -> dict[str, str]:
     """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
     return {key: value for key, value in os.environ.items()

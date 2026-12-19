@@ -68,6 +68,7 @@ where = ["backend"]
 "aiive.skills" = ["builtin/**/SKILL.md"]
 
 [tool.basedpyright]
+extraPaths = ["backend"]
 include = ["backend"]
 exclude = ["backend/alembic/versions", "backend/alembic/_archive_migrations_20260717"]
 reportImportCycles = "none"

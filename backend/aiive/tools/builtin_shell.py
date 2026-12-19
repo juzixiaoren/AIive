@@ -1,14 +1,13 @@
 """Local Bash execution and task process sessions."""
 from __future__ import annotations
 
-from aiive.tools.page_limits import SHELL_PAGE_CHARS
-
-import os
 from typing import Any, override
 
 from aiive.context.run_context import RunContext
+from aiive.project_paths import worker_shell_defaults
 from aiive.tools.base import BaseTool, ToolExecutionContext
 from aiive.tools.local_shell import run_bash, shell_timeout
+from aiive.tools.page_limits import SHELL_PAGE_CHARS
 from aiive.tools.shell_sessions import DEFAULT_WAIT_SECONDS, read_session
 
 
@@ -19,19 +18,14 @@ class RunShellTool(BaseTool):
         env: dict[str, str | None] | None = None, background: bool = False, strict: bool = True,
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
-        # Worker 可指定任意 cwd；留空时使用进程当前工作目录。
-        workdir = cwd or os.getcwd()
+        default_cwd, pythonpath = worker_shell_defaults()
+        workdir = cwd or str(default_cwd)
         if strict:
             # Apply equally to foreground and persisted background scripts.
             command = "set -eo pipefail\n" + command
-        # Shell 继承服务器进程完整环境；任务环境与调用参数依次覆盖。
-        environment: dict[str, str | None] = dict(os.environ)
-        for layer in (ctx.task_env if ctx else None, env):
-            for name, value in (layer or {}).items():
-                if value is None:
-                    environment.pop(name, None)
-                else:
-                    environment[name] = value
+        # shell_env applies this overlay once, in the foreground or session process.
+        # Preserve None so explicit removal also works after the session bootstrap.
+        environment = {"PYTHONPATH": pythonpath, **(ctx.task_env if ctx else {}), **(env or {})}
         if background:
             if not ctx or not ctx.task_id:
                 raise ValueError("task_id_required")
