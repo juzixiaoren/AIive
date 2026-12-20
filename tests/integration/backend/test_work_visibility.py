@@ -385,7 +385,8 @@ def test_inherit_sources_batches_typed_parents_and_preserves_existing(db_session
         inherit_sources(db, "agent_task", "target", parents)
     finally:
         event.remove(conn, "before_cursor_execute", capture)
-    assert len(selects) == 2
+    # SQL EXCEPT filters existing edges without reading them into Python.
+    assert len(selects) == 1
     inherit_sources(db, "agent_task", "target", parents)
     refs = db.query(ContentProvenanceRef).filter_by(owner_type="agent_task", owner_id="target")
     assert sorted(ref.source_id for ref in refs) == ["action-source", "original", "shared"]

@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import bindparam, cast, null, text as sa_text
+from sqlalchemy import bindparam, cast, null, text as sa_text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
@@ -471,11 +471,14 @@ def _write_tombstones_and_forget_memories(
 
     # Memory Tombstones
     if memory_ids and len(memory_ids) <= MAX_INLINE_SHIELD_TARGETS:
+        records = {r.id: r for r in session.query(
+            MemoryRecord.id, MemoryRecord.canonical_key, MemoryRecord.content,
+        ).filter(MemoryRecord.id.in_(memory_ids))}
         for mid in memory_ids:
             # 计算内容指纹（HMAC-SHA256）：用于 reingestion 时按 canonical_key+value_fingerprint 拦截
             value_fingerprint = None
             fingerprint_key_version = None
-            rec = session.query(MemoryRecord).filter(MemoryRecord.id == mid).first()
+            rec = records.get(mid)
             if rec is not None:
                 try:
                     value_fingerprint, fingerprint_key_version = compute_value_fingerprint(
@@ -502,11 +505,10 @@ def _write_tombstones_and_forget_memories(
             target_count += 1
 
         # 置 MemoryRecord.lifecycle_state = forgotten
-        session.query(MemoryRecord).filter(
-            MemoryRecord.id.in_(memory_ids)
-        ).update(
-            {"lifecycle_state": "forgotten", "updated_at": now},
-            synchronize_session="fetch",
+        session.execute(
+            update(MemoryRecord).where(MemoryRecord.id.in_(memory_ids))
+            .values(lifecycle_state="forgotten", updated_at=now)
+            .execution_options(synchronize_session="fetch")
         )
         session.query(MemoryVectorProjection).filter(
             MemoryVectorProjection.memory_id.in_(memory_ids)
@@ -696,10 +698,12 @@ def _tombstone_retrieval_entries(
 def clear_memory_content(db: Session, memory_ids: list[str], now: datetime) -> None:
     """清除记忆本体及其直接向量、图谱投影。"""
     ids_bind = bindparam("ids", expanding=True)
-    db.query(MemoryRecord).filter(MemoryRecord.id.in_(memory_ids)).update({
-        "content": "[forgotten]", "structured_value": null(), "graph_facts": null(),
-        "lifecycle_state": "forgotten", "updated_at": now,
-    }, synchronize_session="fetch")
+    db.execute(
+        update(MemoryRecord).where(MemoryRecord.id.in_(memory_ids))
+        .values(content="[forgotten]", structured_value=null(), graph_facts=null(),
+                lifecycle_state="forgotten", updated_at=now)
+        .execution_options(synchronize_session="fetch")
+    )
     db.query(MemoryVectorProjection).filter(
         MemoryVectorProjection.memory_id.in_(memory_ids)
     ).delete(synchronize_session=False)
