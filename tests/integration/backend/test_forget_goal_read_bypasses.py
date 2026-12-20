@@ -124,9 +124,8 @@ def test_inbox_claim_render_and_cascade_follow_independent_event_source(db_sessi
     assert db.get(TurnEventInbox, safe.id).payload["reason"] == "VISIBLE_INBOX"
 
 
-def test_memory_only_scrubs_derived_inbox_but_retains_original_chat(db_session):
+def test_memory_only_preserves_goal_inbox_and_original_chat(db_session):
     from aiive.forget.content_scope import load_scope
-    from aiive.forget.content_scrub import scrub_raw_history
     from tests.integration.backend.test_forget_v6261 import memory
 
     db = db_session
@@ -139,10 +138,7 @@ def test_memory_only_scrubs_derived_inbox_but_retains_original_chat(db_session):
     assert "PRIVATE_MEMORY" in build_internal_context(db, [inbox])
     result = execute_phase_a_shield(db, mode="memory_only", memory_ids=[record.id], requested_by=uid())
     db.commit()
-    assert build_internal_context(db, [inbox]) == ""
-    scope = load_scope(db, result["operation_id"], "memory_only")
-    assert inbox.id in scope.turn_event_inbox_ids
-    scrub_raw_history(db, scope)
-    db.expire_all()
-    assert db.get(TurnEventInbox, inbox.id).payload == {}
+    assert "PRIVATE_MEMORY" in build_internal_context(db, [inbox])
+    assert load_scope(db, result["operation_id"], "memory_only") is None
+    assert db.get(TurnEventInbox, inbox.id).payload["task_id"] == task.id
     assert db.get(Event, original.id).payload

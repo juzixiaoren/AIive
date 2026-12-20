@@ -37,8 +37,12 @@ def persist_sources(db: Session, owner_type: str, owner_id: str, *payloads: obje
             collect_sources(payload, refs)
     except ValueError:
         refs = {("unresolved", "invalid_source_reference")}
-    existing = {(r.source_type, r.source_id) for r in db.query(ContentProvenanceRef).filter_by(
-        owner_type=owner_type, owner_id=owner_id).all()}
+    if not refs:
+        return
+    ref = ContentProvenanceRef
+    existing = set(db.query(ref.source_type, ref.source_id).filter_by(
+        owner_type=owner_type, owner_id=owner_id,
+    ).filter(ref.source_id.in_({token for _, token in refs})))
     for kind, token in refs - existing:
         db.add(ContentProvenanceRef(owner_type=owner_type, owner_id=owner_id, source_type=kind, source_id=token))
 

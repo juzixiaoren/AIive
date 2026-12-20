@@ -19,6 +19,7 @@ class SourceReferences:
     events: dict[str, datetime | None] = field(default_factory=dict)
     turns: dict[str, datetime | None] = field(default_factory=dict)
     memories: dict[str, datetime | None] = field(default_factory=dict)
+    historical_memories: bool = False
     summaries: dict[str, datetime | None] = field(default_factory=dict)
     checkpoints: dict[str, datetime | None] = field(default_factory=dict)
     segments: dict[str, datetime | None] = field(default_factory=dict)
@@ -94,7 +95,11 @@ def blocked_durable_references(
         blocked_events = blocked_reference_ids(db, "event", events)
         blocked_turns = blocked_reference_ids(db, "turn_record", dict.fromkeys(turns))
         blocked_turns.update(token for token, rows in derived_events.items() if blocked_events.intersection(rows))
-        blocked_memories = blocked_reference_ids(db, "memory_record", dict.fromkeys(grouped.get("memory_record", ())))
+        # 已经写成的任务、摘要和经验只继承历史删除，不继承偏好变更。
+        blocked_memories = ForgetVisibilityService.blocked_target_ids(
+            db, "memory_record", [(mid, None) for mid in grouped.get("memory_record", ())],
+            require_resolved=True, _ignore_memory_only=True,
+        )
         by_type = {"event": blocked_events, "turn_record": blocked_turns, "memory_record": blocked_memories}
         return {
             (kind, identity) for kind, ids in grouped.items() for identity in ids
@@ -134,7 +139,10 @@ def blocked_sources_reason(
         ("epoch_checkpoint", sources.checkpoints),
     )
     for target_type, ids in groups:
-        if blocked_reference_ids(db, target_type, ids):
+        if ids and ForgetVisibilityService.blocked_target_ids(
+            db, target_type, list(ids.items()), require_resolved=True,
+            _ignore_memory_only=sources.historical_memories,
+        ):
             return f"blocked:{target_type}"
     for stamp in sources.source_times:
         if ForgetVisibilityService.is_shielded(db, target_time=stamp):

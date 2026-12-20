@@ -172,7 +172,7 @@ class TestMemoryWriteService:
         assert store.get_by_id(result1.memory_id) is None
         record = store.get_raw_by_id(result1.memory_id)
         assert record.lifecycle_state == LifecycleState.FORGOTTEN.value
-        assert record.content == "Temp memory"
+        assert record.content == "[forgotten]"
 
     def test_event_and_outbox_written(self, db_session):
         """记忆写入应记录事件，并且只创建有生产消费者的 Outbox 任务。"""

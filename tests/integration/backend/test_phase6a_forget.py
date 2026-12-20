@@ -74,7 +74,7 @@ def test_phase_a_shield_creates_operation(db_session: Session):
 
     result = execute_phase_a_shield(
         session=db_session,
-        mode="memory_only",
+        mode="everywhere",
         memory_ids=[_new_id(), _new_id()],
         reason="test",
     )
@@ -88,7 +88,7 @@ def test_phase_a_shield_creates_operation(db_session: Session):
 
     op = db_session.query(ForgetOperation).filter_by(id=result["operation_id"]).first()
     assert op is not None
-    assert op.mode == "memory_only"
+    assert op.mode == "everywhere"
     assert op.status == "shielded"
 
     # Manifest
@@ -153,36 +153,24 @@ def test_phase_a_shield_all_user_data(db_session: Session):
     assert targets == 0
 
 
-def test_tombstone_allow_audit_read_memory_only(db_session: Session):
-    """memory_only tombstone 设置 allow_audit_read=true。"""
-    from aiive.forget.fingerprint import configure_hmac_secret
+def test_memory_only_finishes_without_history_saga(db_session: Session):
     from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.db.models import MemoryRecord, OutboxJob
+    from aiive.db.forget_models import ForgetSelectorManifest
 
-    configure_hmac_secret("test-secret", 1)
-    mid = _new_id()
-
-    execute_phase_a_shield(
-        session=db_session,
-        mode="memory_only",
-        memory_ids=[mid],
-        reason="test",
-    )
+    mid = _fg_memory(db_session)
+    result = execute_phase_a_shield(db_session, mode="memory_only", memory_ids=[mid, mid, _new_id()])
     db_session.commit()
-
-    tomb = (
-        db_session.query(ForgetTombstone)
-        .filter_by(target_type="memory_record", target_id=mid)
-        .first()
-    )
-    assert tomb is not None
-    assert tomb.allow_audit_read is True
-    assert tomb.block_visibility is True
-    assert tomb.content_purged is False
-
-
-# ═══════════════════════════════════════════════════════════════════
-# VisibilityService 测试
-# ═══════════════════════════════════════════════════════════════════
+    assert result["status"] == "verified" and result["target_count"] == 1
+    assert db_session.get(MemoryRecord, mid).content == "[forgotten]"
+    op = result["operation_id"]
+    tomb = db_session.query(ForgetTombstone).filter_by(forget_operation_id=op).one()
+    assert tomb.target_type == "memory_record" and tomb.target_id == mid
+    assert tomb.content_purged and tomb.block_visibility and tomb.block_reingestion
+    for model in (ForgetSelectorManifest, ForgetShield, ForgetStageRun):
+        assert not db_session.query(model).filter_by(forget_operation_id=op).count()
+    assert not db_session.query(OutboxJob).filter_by(job_type="forget_cascade").count()
+    assert execute_phase_a_shield(db_session, mode="memory_only", memory_ids=[mid])["target_count"] == 0
 
 
 def test_visibility_service_shield_check(db_session: Session):
@@ -549,7 +537,7 @@ def test_core_memory_block_removed_on_forget(db_session: Session):
     from aiive.db.models import CoreMemoryBlock
 
     configure_hmac_secret("test-secret", 1)
-    mid = _new_id()
+    mid = _fg_memory(db_session)
     other_mid = _new_id()
     db_session.add(CoreMemoryBlock(
         id=_new_id(), block_name="user_profile", content="x",
@@ -1652,8 +1640,8 @@ def test_memory_event_provenance_migration_backfill_and_idempotent():
     engine.dispose()
 
 
-def test_memory_only_source_event_hidden_from_normal_history(db_session: Session):
-    """memory_only 后来源 Event 不进入普通历史；无关 Event 仍可见。"""
+def test_memory_only_source_event_remains_in_normal_history(db_session: Session):
+    """memory_only 后来源 Event 保留在普通历史；无关 Event 仍可见。"""
     from aiive.forget.fingerprint import configure_hmac_secret
     from aiive.forget.phase_a_shield import execute_phase_a_shield
     from aiive.forget.visibility_service import ForgetVisibilityService
@@ -1674,12 +1662,12 @@ def test_memory_only_source_event_hidden_from_normal_history(db_session: Session
     blocked = ForgetVisibilityService.blocked_target_ids(
         db_session, "event", [(src_eid, None), (other_eid, None)],
     )
-    assert src_eid in blocked
+    assert src_eid not in blocked
     assert other_eid not in blocked
     kept = ForgetVisibilityService.filter_events(
         db_session, [{"id": src_eid}, {"id": other_eid}],
     )
-    assert [e["id"] for e in kept] == [other_eid]
+    assert [e["id"] for e in kept] == [src_eid, other_eid]
 
 
 def test_memory_only_scrub_batch_preserves_source_event_payload(db_session: Session):
@@ -1982,8 +1970,8 @@ def test_summary_rebuild_current_op_excludes_forgotten_events(db_session, monkey
     assert "DROP_" not in (result["goal"] or "") + (result["outcome"] or "")
 
 
-def test_summary_rebuild_later_op_keeps_earlier_memory_only_content_hidden(db_session, monkeypatch):
-    """后续另一个 Forget Operation 重建也不重新引入更早 memory_only 遗忘的来源 Event。"""
+def test_summary_rebuild_later_op_keeps_earlier_memory_only_history(db_session, monkeypatch):
+    """后续另一个 Forget Operation 重建保留更早 memory_only 遗忘的来源 Event。"""
     from aiive.worker.handlers_forget import _try_generate_summary
 
     captured = _fg_install_fake_llm(monkeypatch)
@@ -2001,23 +1989,23 @@ def test_summary_rebuild_later_op_keeps_earlier_memory_only_content_hidden(db_se
                   target_id=mid, content_purged=False, allow_audit_read=True)
     db_session.commit()
 
-    # 第一次（Operation A）重建：来源 Memory 已被遗忘 → 其来源 Event 被屏蔽
+    # 第一次（Operation A）重建：来源 Memory 已被遗忘 → 历史来源仍可见
     r_a = _try_generate_summary(db_session, segment_id, op_a)
     assert r_a is not None
-    assert set(r_a["source_event_ids"]) == {h["keep"][0]}
-    assert "DROP_MEMORY_TOKEN" not in str(captured["messages"])
+    assert set(r_a["source_event_ids"]) == {h["keep"][0], h["mem_drop"][0]}
+    assert "DROP_MEMORY_TOKEN" in str(captured["messages"])
     assert "KEEP_LATER_TOKEN" in str(captured["messages"])
 
     # 后续另一个 Forget Operation 重建：过滤不依赖当前 operation_id，
-    # 统一读取全部有效 Tombstone / Provenance，早期遗忘内容仍被屏蔽。
+    # 统一读取全部有效 Tombstone / Provenance，普通遗忘不影响历史。
     op_b = _new_id()
     _fg_operation(db_session, op_b, mode="memory_only")
     db_session.commit()
     captured["messages"] = None
     r_b = _try_generate_summary(db_session, segment_id, op_b)
     assert r_b is not None
-    assert set(r_b["source_event_ids"]) == {h["keep"][0]}
-    assert "DROP_MEMORY_TOKEN" not in str(captured["messages"])
+    assert set(r_b["source_event_ids"]) == {h["keep"][0], h["mem_drop"][0]}
+    assert "DROP_MEMORY_TOKEN" in str(captured["messages"])
     assert "KEEP_LATER_TOKEN" in str(captured["messages"])
 
 
@@ -2189,7 +2177,7 @@ def test_verify_rejects_unshielded_memory_source_event(db_session):
 
     op_id, mid, src_eid = _new_id(), _new_id(), _new_id()
     # memory Tombstone 存在但不具备 block_visibility（模拟屏蔽缺口）
-    _fg_verify_op(db_session, op_id=op_id, mid=mid, mode="memory_only",
+    _fg_verify_op(db_session, op_id=op_id, mid=mid, mode="everywhere",
                   memory_block_visibility=False)
     db_session.add(Event(
         id=src_eid, trace_id=_new_id(), thread_id=_new_id(),
@@ -2214,11 +2202,11 @@ def test_verify_rejects_rebuilt_summary_referencing_blocked_event(db_session):
 
     op_id, mid, src_eid = _new_id(), _new_id(), _new_id()
     leaked_eid, segment_id, old_sid = _new_id(), _new_id(), _new_id()
-    _fg_verify_op(db_session, op_id=op_id, mid=mid, mode="memory_only")
-    # 来源 Event：已屏蔽 + 原文保留（前两项检查应通过）
+    _fg_verify_op(db_session, op_id=op_id, mid=mid, mode="everywhere")
+    # 来源 Event：已屏蔽 + 已清理（前两项检查应通过）
     db_session.add(Event(
         id=src_eid, trace_id=_new_id(), thread_id=_new_id(),
-        event_type="user_message", payload={"content": "OK"},
+        event_type="user_message", payload={},
         created_at=_utcnow(),
     ))
     _fg_provenance(db_session, mid, src_eid)
@@ -2648,7 +2636,7 @@ def test_verify_rejects_shield_only_without_persistent_tombstone(db_session: Ses
 
     op_id, mid, src_eid = _new_id(), _new_id(), _new_id()
     _fg_verify_op(
-        db_session, op_id=op_id, mid=mid, mode="memory_only",
+        db_session, op_id=op_id, mid=mid, mode="everywhere",
         memory_block_visibility=False, memory_block_reingestion=False,
     )
     db_session.add(Event(
@@ -2673,8 +2661,8 @@ def test_verify_rejects_shield_only_without_persistent_tombstone(db_session: Ses
     assert "persistent tombstone protection" in (op.error_message or "")
 
 
-def test_shield_retired_keeps_visibility_and_reingestion_blocked(db_session: Session):
-    """Shield 退休后，持久化 Tombstone 仍同时阻断可见性与重抽。"""
+def test_legacy_memory_only_event_only_blocks_reingestion(db_session: Session):
+    """旧版普通遗忘的事件标记只阻止重抽。"""
     from aiive.db.models import Event
     from aiive.forget.visibility_service import ForgetVisibilityService
 
@@ -2700,10 +2688,11 @@ def test_shield_retired_keeps_visibility_and_reingestion_blocked(db_session: Ses
 
     assert ForgetVisibilityService.blocked_target_ids(
         db_session, "event", [(eid, None)],
-    ) == {eid}
+    ) == set()
     assert ForgetVisibilityService.is_tombstone_blocked_reingestion(
         db_session, source_event_id=eid,
     ) is True
-    assert ForgetVisibilityService.filter_events(
+    kept = ForgetVisibilityService.filter_events(
         db_session, [{"id": eid, "created_at": _utcnow()}],
-    ) == []
+    )
+    assert [row["id"] for row in kept] == [eid]

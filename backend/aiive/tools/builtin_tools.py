@@ -329,11 +329,11 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          }, "low", True, False),
         # Phase 6A: 统一 forget 工具
         ("forget", ForgetTool,
-         "mode: everywhere(默认/忘记一切) / memory_only(仅删记忆保留聊天) / history_only(仅删聊天及派生)",
+         "默认 memory_only，仅遗忘长期记忆，保留历史、摘要和任务。用户明确要求删除历史时用 history_only，明确要求彻底清除时用 everywhere。",
          {
              "mode": {
                  "type": "str",
-                 "description": "memory_only / history_only / everywhere (默认 everywhere)",
+                 "description": "memory_only / history_only / everywhere (默认 memory_only)",
                  "enum": ["memory_only", "history_only", "everywhere"],
              },
              "memory_ids": {"type": "list", "description": "memory_only/everywhere: 精确记忆 ID"},

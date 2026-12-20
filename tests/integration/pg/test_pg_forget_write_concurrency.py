@@ -209,18 +209,13 @@ def test_writer_shared_lock_blocks_forget_until_commit(
     memory_id = getattr(write_res, "memory_id")
     assert memory_id
 
-    # cutoff 在获得排他锁之后计算：等待期间提交的写入一定 <= cutoff。
+    # 同步遗忘应包含等待期间已经提交的写入，不再依赖后台冻结清单。
     pg_session.expire_all()
     memory = pg_session.get(MemoryRecord, memory_id)
-    assert memory is not None
-    manifest = pg_session.execute(text(
-        "SELECT cutoff_created_at FROM forget_selector_manifests "
-        "ORDER BY frozen_at DESC LIMIT 1"
-    )).scalar()
-    assert manifest is not None
-    assert manifest >= memory.created_at, (
-        "cutoff 早于等待期间提交的写入，遗忘会遗漏该记忆"
-    )
+    assert memory is not None and memory.lifecycle_state == "forgotten"
+    assert memory.content == "[forgotten]"
+    operation = pg_session.query(ForgetOperation).one()
+    assert operation.status == "verified" and operation.target_count == 1
 
     # 该写入被本次 Forget 的 canonical_key 选择器覆盖（读取侧 fail-closed）。
     blocked = ForgetVisibilityService.blocked_target_ids(
@@ -566,7 +561,8 @@ def test_handle_forget_waits_for_inflight_write_and_covers_it(
     )
     assert memory_id in blocked, "handle_forget 提交的 Shield 未覆盖等待期间写入的记忆"
     assert pg_session.query(ForgetOperation).count() == 1
-    assert pg_session.query(ForgetShield).count() >= 1
+    assert pg_session.query(ForgetShield).count() == 0
+    assert forget_res["status"] == "verified"
 
 
 def test_handle_forget_exclusive_lock_blocks_writer_until_shield_commit(

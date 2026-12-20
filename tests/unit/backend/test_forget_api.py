@@ -97,3 +97,13 @@ def test_forget_accepts_time_range(monkeypatch):
     assert response.status_code == 200
     assert captured["time_from"] is not None
     assert captured["time_to"] is not None
+
+
+def test_forget_defaults_to_memory_only():
+    from aiive.api.routes_forget import ForgetRequest
+    from aiive.tools.forget_tool import ForgetTool
+    import inspect
+
+    assert ForgetRequest(memory_ids=["m"]).mode == "memory_only"
+    assert inspect.signature(ForgetTool._run).parameters["mode"].default == "memory_only"
+    assert TestClient(create_app()).post("/api/forget", json={"all_user_data": True}).status_code == 422

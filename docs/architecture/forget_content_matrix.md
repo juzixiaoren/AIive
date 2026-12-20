@@ -3,6 +3,12 @@
 本文件是 Forget 宽范围 Scrub / Purge / Verify 的审计基线。所有清理与验证实现必须
 与本矩阵一致；新增内容字段时同步更新本文件与 `forget/content_scope.py`。
 
+## 普通遗忘
+
+默认的 `memory_only` 在一个事务中清除命中的长期记忆正文、直接证据、向量、图谱、检索项和核心记忆缓存。开启文件投影时另行刷新。状态直接返回 `verified`，数量仅计算实际变更的记忆，重复提交返回零。保留最小的记忆删除标记及其来源 ID，阻止从同一旧事件重抽，后续新事件可以形成新记忆。
+
+历史原文、摘要、任务、经验及其可见性保持不变。升级前普通遗忘产生的事件标记不再屏蔽历史，已经被旧流程清空的正文不会自动恢复。下文的级联、屏蔽和清理仅适用于明确指定的 `history_only` 或 `everywhere`。调用方以前若依赖省略 mode 删除历史，需改为显式传入对应模式。
+
 ## 0. 边界与命名
 
 - **tasks** 是提醒任务（`tasks` 表）；**agent_tasks** 是 Task Runtime 持久化任务，
@@ -124,12 +130,12 @@ Verify 失败；物理删除行（Evidence/CoreBlock/Token/Chunk/Vector）单独
 
 | Selector | memory_only | history_only | everywhere |
 |---|---|---|---|
-| memory_ids | 清目标 memory/派生；保留 Event/Turn 正文 | 清目标 memory/派生 + 来源历史 | 清目标 memory/派生 + 来源历史 |
-| turn_ids / event_ids | 清派生 memory/摘要；保留 Event/Turn | 清历史与派生 | 清历史与派生 |
-| thread | 保留 Event/Turn；清派生运行态/摘要/Task Runtime | 清 Thread 全部内容（含 Task Runtime） | 同 history_only + Knowledge 不命中（无来源关系） |
-| time_range | 保留 Event/Turn；清范围内派生 | 清范围内 Event/Turn/派生 | 同 history_only + 范围内 Document |
-| all_user_data | 保留 Event/Turn；清全部派生 + Task Runtime | 清全部内容 | 清全部内容 + Knowledge/对象 |
-| canonical_key / scope | 仅目标 memory 及可证明派生 | 同左 + 独占来源历史 | 同左 |
+| memory_ids | 仅长期记忆及直接投影 | 不支持 | 清目标 memory、派生及其来源历史 |
+| turn_ids / event_ids | 不支持 | 清历史与派生 | 清历史与派生 |
+| thread | 不支持 | 清 Thread 全部内容（含 Task Runtime） | 同 history_only |
+| time_range | 不支持 | 清范围内 Event、Turn 及派生 | 同 history_only 加范围内 Document |
+| all_user_data | 不支持 | 不支持 | 清全部内容、Knowledge 及对象 |
+| canonical_key / scope | 仅长期记忆及直接投影 | 不支持 | 清目标记忆、派生及独占来源历史 |
 
 **Cutoff 列（适用于所有行）**：直接记录只命中 `created_at/updated_at <= cutoff` 的行；
 派生记录（Summary/Checkpoint/Proposal/Retrieval/派生 Memory）按 Provenance 命中，

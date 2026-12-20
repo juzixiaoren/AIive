@@ -721,7 +721,7 @@ class MemoryWriteService:
         run_context: RunContext | None = None,
         *,
         # Phase 6A 扩展参数
-        mode: str = "everywhere",
+        mode: str = "memory_only",
         memory_ids: list[str] | None = None,
         turn_ids: list[str] | None = None,
         event_ids: list[str] | None = None,
@@ -732,19 +732,10 @@ class MemoryWriteService:
         all_user_data: bool = False,
         operation_key: str = "",
     ) -> WriteResult:
-        """执行 Phase 6A Forget Saga — Phase A 立即屏蔽。
-
-        单事务内完成：Operation → SelectorManifest → Shield → Tombstone →
-        MemoryRecord.forgotten → CoreMemoryBlock 删除 → Retrieval tombstone →
-        Cascade OutboxJob + ForgetStageRun。
-
-        向后兼容旧 API（仅传 memory_id → 自动转 memory_only + memory_ids=[memory_id]）。
-        """
+        """默认仅清除长期记忆。显式删除历史或彻底清除走异步级联。"""
         # 向后兼容旧 API
         if memory_id and not memory_ids:
             memory_ids = [memory_id]
-            if mode == "everywhere":
-                mode = "memory_only"
 
         if not memory_ids and not turn_ids and not event_ids and not thread_id \
                 and not canonical_key and not all_user_data \
@@ -794,7 +785,7 @@ class MemoryWriteService:
                 outcome=WriteOutcome.WRITTEN,
                 operation="forget",
                 memory_id=memory_ids[0] if memory_ids else "",
-                reason=f"Phase A 已完成屏蔽: {result['operation_key']}",
+                reason=f"遗忘操作 {result['status']}: {result['operation_key']}",
             )
         except Exception as exc:
             logger.exception("Phase A 屏蔽失败")

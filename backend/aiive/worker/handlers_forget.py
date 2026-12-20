@@ -1645,33 +1645,9 @@ def _scrub_batch(db: Session, memory_ids: list[str], mode: str = "everywhere") -
         }
         exclusive_event_ids = [eid for eid in event_ids if eid not in surviving]
 
-    # --- memory layer ---
-    db.execute(sa_text(
-        "UPDATE memory_records SET content = '[forgotten]', structured_value = NULL, "
-        + "graph_facts = NULL, updated_at = :now WHERE id IN :ids"
-    ).bindparams(ids_bind), {"now": now, "ids": memory_ids})
-    db.execute(sa_text(
-        "DELETE FROM memory_vector_projections WHERE memory_id IN :ids"
-    ).bindparams(ids_bind), {"ids": memory_ids})
-    # --- 时序知识图谱：关系行必须物理删除（隐私承诺），实体锚点随后清理 ---
-    graph_entity_ids = [
-        row[0] for row in db.execute(sa_text(
-            "SELECT DISTINCT subject_entity_id FROM graph_relations "
-            + "WHERE source_memory_id IN :ids "
-            + "UNION SELECT DISTINCT object_entity_id FROM graph_relations "
-            + "WHERE source_memory_id IN :ids"
-        ).bindparams(ids_bind), {"ids": memory_ids}).all()
-    ]
-    db.execute(sa_text(
-        "DELETE FROM graph_relations WHERE source_memory_id IN :ids"
-    ).bindparams(ids_bind), {"ids": memory_ids})
-    for entity_id in graph_entity_ids:
-        still_used = db.execute(sa_text(
-            "SELECT 1 FROM graph_relations WHERE subject_entity_id = :eid "
-            + "OR object_entity_id = :eid LIMIT 1"
-        ), {"eid": entity_id}).first()
-        if still_used is None:
-            db.execute(sa_text("DELETE FROM graph_entities WHERE id = :eid"), {"eid": entity_id})
+    from aiive.forget.phase_a_shield import clear_memory_content
+    clear_memory_content(db, memory_ids, now)
+
     # --- 提案：不能只依赖 final_memory_id；按来源 Event / Turn 反查 ---
     from aiive.forget.content_scope import (
         normalize_turn_tokens,
@@ -1907,7 +1883,7 @@ def _verify_source_event_integrity(
         blocked = ForgetVisibilityService.blocked_target_ids(
             db, "event", [(eid, None) for eid in src_ids],
         )
-        missed = [eid for eid in src_ids if eid not in blocked]
+        missed = [eid for eid in src_ids if eid not in blocked and op.mode != "memory_only"]
         if missed:
             failures.append(f"{len(missed)} memory source events not shielded")
 

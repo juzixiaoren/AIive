@@ -487,7 +487,7 @@ class TestReplyDecisions:
         assert "工作场合" in record.content
         assert db.get(MemoryRecord, old.id).validity_state == ValidityState.VALID.value
 
-    def test_forget_old_uses_forget_saga_and_hides_graph_fact(self, db):
+    def test_forget_old_clears_graph_fact_synchronously(self, db):
         thread_id = _new_thread(db)
         old = _seed_record(db, _proposal(
             "user.lives_in", "用户住在北京",
@@ -506,10 +506,8 @@ class TestReplyDecisions:
         db.expire_all()
         old_after = db.get(MemoryRecord, old.id)
         assert old_after.lifecycle_state == LifecycleState.FORGOTTEN.value
-        # Forget Saga 继续由既有 Outbox 流程推进（图谱清理/孤儿实体在 cascade 阶段）
-        assert (
-            db.query(OutboxJob).filter(OutboxJob.job_type == "forget_cascade").count() >= 1
-        )
+        assert db.query(OutboxJob).filter_by(job_type="forget_cascade").count() == 0
+        assert old_after.content == "[forgotten]"
         # 已遗忘事实不能经图谱扩展重新出现
         expansion = GraphExpansionService(db).expand(
             seed_memory_ids=[old.id], query="北京",

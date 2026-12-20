@@ -18,6 +18,8 @@ pytestmark = pytest.mark.pg
 @pytest.mark.parametrize("case", [
     "test_memory_closure_and_missing_manual_proof",
     "test_memory_only_does_not_reflect_to_sibling",
+    "test_memory_only_keeps_sealing_and_task_sources_until_history_deletion",
+    "test_memory_only_scope_rolls_back_atomically",
     "test_projection_handlers_zero_calls_from_event_only_shield",
     "test_maintenance_sources_and_frozen_action",
     "test_old_task_time_and_turn_sources",

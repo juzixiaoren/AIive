@@ -41,11 +41,11 @@ def _new_api_id() -> str:
 MODE_EXPLANATIONS = {
     "memory_only": (
         "长期记忆已删除（CoreMemory / 检索索引已清理）。"
-        "原始聊天记录仍可通过显式历史审计模式查看，但不会进入自动上下文。"
+        "保留聊天历史、摘要和任务。旧记录仍可作为历史上下文。"
     ),
     "history_only": (
-        "指定历史 Turn/Event 及其派生记忆已删除。"
-        "受影响 Summary/Checkpoint 将由 Cascade 阶段重建。"
+        "指定历史记录已屏蔽，正在清理相关派生记忆。"
+        "受影响的摘要和检查点将在后台处理。"
     ),
     "everywhere": (
         "长期记忆 + 原始聊天 + 派生 Summary/Checkpoint/索引已全部进入 Forget Saga。"
@@ -60,7 +60,7 @@ MODE_EXPLANATIONS = {
 class ForgetTool(BaseTool):
     @override
     def _run(self,
-        mode: str = "everywhere",
+        mode: str = "memory_only",
         memory_ids: list[str] | None = None,
         turn_ids: list[str] | None = None,
         event_ids: list[str] | None = None,
@@ -75,7 +75,7 @@ class ForgetTool(BaseTool):
         requested_by: str = "",
         ctx: RunContext | None = None,
     ) -> dict[str, Any]:
-        """执行 Phase 6A Forget Saga — Phase A 立即屏蔽。
+        """普通遗忘同步完成，历史删除异步处理。
 
         mode: memory_only / history_only / everywhere
         memory_ids / turn_ids / event_ids: 精确目标 ID 列表
@@ -110,7 +110,7 @@ class ForgetTool(BaseTool):
 
         # 超限预警
         total_ids = len(memory_ids or []) + len(turn_ids or []) + len(event_ids or [])
-        if total_ids > MAX_INLINE_SHIELD_TARGETS:
+        if mode != "memory_only" and total_ids > MAX_INLINE_SHIELD_TARGETS:
             logger.warning(
                 "forget 超限: total_ids=%d > MAX_INLINE_SHIELD_TARGETS=%d，退化为 selector Shield",
                 total_ids, MAX_INLINE_SHIELD_TARGETS,
@@ -137,6 +137,8 @@ class ForgetTool(BaseTool):
             db.commit()
 
             explanation = MODE_EXPLANATIONS.get(mode, "")
+            if mode == "memory_only" and not result["target_count"]:
+                explanation = "没有匹配的有效记忆，聊天和任务未更改。"
             return {
                 "ok": True,
                 "operation_key": result["operation_key"],
@@ -242,7 +244,7 @@ class ForgetStatusTool(BaseTool):
                 "shielded_at": op.shielded_at.isoformat() if op.shielded_at else None,
                 "verified_at": op.verified_at.isoformat() if op.verified_at else None,
                 "purged_at": op.purged_at.isoformat() if op.purged_at else None,
-                "target_count": target_count,
+                "target_count": op.target_count if op.mode == "memory_only" else target_count,
                 "stages": stages,
                 "batches": batch_info,
                 "actions_total": action_count,

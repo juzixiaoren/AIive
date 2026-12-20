@@ -73,7 +73,8 @@ class ForgetVisibilityService:
                     or_(Event.trace_id == row.trace_id, Event.turn_id.in_(sources["turn_record"])),
                 ).all()
                 if any(
-                    ForgetVisibilityService.blocked_target_ids(session, kind, [(sid, None) for sid in ids])
+                    ForgetVisibilityService.blocked_target_ids(session, kind, [(sid, None) for sid in ids],
+                                                             _ignore_memory_only=True)
                     for kind, ids in sources.items()
                 ) or ForgetVisibilityService.blocked_target_ids(
                     session, "event", [(event_id, created_at) for event_id, created_at in events],
@@ -113,6 +114,11 @@ class ForgetVisibilityService:
         q = session.query(ForgetShield).filter(
             ForgetShield.status == "active",
         )
+
+        if not memory_id:
+            q = q.filter(~ForgetShield.forget_operation_id.in_(
+                session.query(ForgetOperation.id).filter(ForgetOperation.mode == "memory_only"),
+            ))
 
         # 实体级直接命中
         entity_conditions: list[Any] = []
@@ -273,7 +279,8 @@ class ForgetVisibilityService:
                 session, target_type, id_time_pairs,
                 include_tombstones=include_tombstones,
                 _expand_provenance=_expand_provenance,
-                _ignore_memory_only=_ignore_memory_only,
+                # 旧版普通遗忘会留下事件标记。它们只能阻止重抽，不能隐藏历史。
+                _ignore_memory_only=_ignore_memory_only or target_type != "memory_record",
                 require_resolved=require_resolved,
             )
         except Exception:
@@ -815,7 +822,7 @@ class ForgetVisibilityService:
                 ForgetTombstone.target_id.in_(target_ids),
                 ~ForgetTombstone.forget_operation_id.in_(session.query(ForgetOperation.id).filter(
                     ForgetOperation.mode == "memory_only",
-                )) if ignore_memory_only else true(),
+                )) if ignore_memory_only or target_type != "memory_record" else true(),
                 ForgetTombstone.block_visibility.is_(True),
             )
             .all()
@@ -829,16 +836,7 @@ class ForgetVisibilityService:
         target_id: str,
     ) -> bool:
         """单条检查：目标是否未被子 tombstone 屏蔽。"""
-        blocked = (
-            session.query(ForgetTombstone.id)
-            .filter(
-                ForgetTombstone.target_type == target_type,
-                ForgetTombstone.target_id == target_id,
-                ForgetTombstone.block_visibility.is_(True),
-            )
-            .first()
-        )
-        return blocked is None
+        return not ForgetVisibilityService.batch_is_tombstone_blocked(session, target_type, [target_id])
 
     @staticmethod
     def is_tombstone_blocked_reingestion(

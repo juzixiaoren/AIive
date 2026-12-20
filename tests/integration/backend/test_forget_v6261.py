@@ -75,8 +75,7 @@ def test_memory_only_does_not_reflect_to_sibling(db_session):
     first, second = memory(db, event), memory(db, event)
     execute_phase_a_shield(db, mode="memory_only", memory_ids=[first.id], requested_by=uid())
     db.commit()
-    # Phase A's source Event Shield exists intentionally. It must not erase
-    # an independently retained sibling solely through the reverse edge.
+    assert first.id not in Visibility.filter_memory_ids(db, [first.id])
     assert second.id in Visibility.filter_memory_ids(db, [second.id])
 
 
@@ -452,3 +451,44 @@ def test_write_merge_inherits_all_event_sources(db_session):
     assert {ref.source_id for ref in refs} == {event.id, other_event.id}
     shield(db, event)
     assert result.memory_id not in Visibility.filter_memory_ids(db, [result.memory_id])
+
+
+def test_memory_only_keeps_sealing_and_task_sources_until_history_deletion(db_session):
+    from aiive.forget.source_policy import SourceReferences, blocked_durable_references
+    from aiive.worker.job_source_guard import blocked_source_reason
+
+    db = db_session
+    _, turn, event = source(db)
+    record = memory(db, event)
+    job = claimed("segment_sealing", {})
+    refs = SourceReferences(events={event.id: None}, turns={turn.id: None, turn.turn_id: None})
+    task_sources = {"memory_record": [record.id], "turn_record": [turn.id], "event": [event.id]}
+    execute_phase_a_shield(db, mode="memory_only", canonical_key=record.canonical_key)
+    db.commit()
+    assert not blocked_source_reason(db, job, refs)
+    assert not blocked_durable_references(db, task_sources)
+    assert Visibility.is_tombstone_blocked_reingestion(db, source_event_id=event.id)
+    _, _, new_event = source(db)
+    new_record = memory(db, new_event)
+    assert not Visibility.is_tombstone_blocked_reingestion(db, source_event_id=new_event.id)
+    assert Visibility.filter_memory_ids(db, [record.id, new_record.id]) == [new_record.id]
+    shield(db, event)
+    assert blocked_source_reason(db, job, refs)
+    assert ("turn_record", turn.id) in blocked_durable_references(db, task_sources)
+    assert new_record.id in Visibility.filter_memory_ids(db, [new_record.id])
+
+
+def test_memory_only_scope_rolls_back_atomically(db_session):
+    db = db_session
+    _, _, event = source(db)
+    old, sibling = memory(db, event), memory(db, event)
+    old.scope_type, old.scope_id = "thread", event.thread_id
+    db.commit()
+    savepoint = db.begin_nested()
+    op = execute_phase_a_shield(db, mode="memory_only", scope_type="thread", scope_id=event.thread_id)
+    assert op["target_count"] == 1
+    assert old.lifecycle_state == "forgotten" and sibling.lifecycle_state == "active"
+    savepoint.rollback()
+    db.expire_all()
+    assert old.lifecycle_state == "active" and old.content == "private memory"
+    assert not Visibility.is_tombstone_blocked_reingestion(db, source_event_id=event.id)

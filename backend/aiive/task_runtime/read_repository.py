@@ -49,17 +49,15 @@ def inherit_sources(
         return
     ref = ContentProvenanceRef
     columns = db.query(ref.source_type, ref.source_id)
-    existing = {(kind, identity) for kind, identity in columns.filter_by(
-        owner_type=owner_type, owner_id=owner_id,
-    )}
+    existing = columns.filter_by(owner_type=owner_type, owner_id=owner_id)
     inherited: set[tuple[str, str]] = set()
     # Keep composite IN predicates below SQLite's legacy bind parameter limit.
     for group in batched(dict.fromkeys(parents), 400):
-        rows = columns.filter(tuple_(ref.owner_type, ref.owner_id).in_(group)).distinct()
+        rows = columns.filter(tuple_(ref.owner_type, ref.owner_id).in_(group)).except_(existing)
         inherited.update((kind, identity) for kind, identity in rows)
     db.add_all([
         ref(owner_type=owner_type, owner_id=owner_id, source_type=kind, source_id=identity)
-        for kind, identity in sorted(inherited - existing)
+        for kind, identity in sorted(inherited)
     ])
 
 

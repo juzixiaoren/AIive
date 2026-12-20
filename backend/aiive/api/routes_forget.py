@@ -26,7 +26,7 @@ router = APIRouter(prefix="/api/forget", tags=["forget"])
 class ForgetRequest(BaseModel):
     """结构化遗忘请求；敏感选择器只允许通过 JSON Body 传递。"""
 
-    mode: Literal["memory_only", "history_only", "everywhere"] = "everywhere"
+    mode: Literal["memory_only", "history_only", "everywhere"] = "memory_only"
     memory_ids: list[str] = Field(default_factory=list, max_length=MAX_INLINE_SHIELD_TARGETS)
     turn_ids: list[str] = Field(default_factory=list, max_length=MAX_INLINE_SHIELD_TARGETS)
     event_ids: list[str] = Field(default_factory=list, max_length=MAX_INLINE_SHIELD_TARGETS)
@@ -60,7 +60,7 @@ class ForgetRequest(BaseModel):
 
 @router.post("")
 def forget_endpoint(request: ForgetRequest):
-    """执行 Phase 6A Forget Saga；Phase A 成功后才返回。"""
+    """普通遗忘同步完成，历史删除在屏蔽生效后返回。"""
     result = _api_tool(ForgetTool, "forget").execute(ToolExecutionContext("forget"), dict(
         mode=request.mode,
         memory_ids=request.memory_ids or None,

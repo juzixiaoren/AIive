@@ -221,6 +221,7 @@ def _resolve_task(db: Session, claimed: ClaimedJob, sources: JobSources) -> None
     if not TaskReadRepository(db).task_visible(task):
         sources.unresolved = "task_content_source_blocked"
         return
+    sources.historical_memories = True
     from aiive.db.forget_models import ContentProvenanceRef
     for ref in db.query(ContentProvenanceRef).filter(ContentProvenanceRef.owner_id == task.id,
             ContentProvenanceRef.owner_type.in_(["agent_task", "goal_plan"])).all():

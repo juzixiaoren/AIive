@@ -1,4 +1,4 @@
-"""Phase A 立即屏蔽事务。
+"""普通遗忘同步清除长期记忆。涉及历史删除时执行 Phase A 立即屏蔽事务。
 
 职责:
   单次短事务内完成:
@@ -19,9 +19,10 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from itertools import batched
 from typing import Any
 
-from sqlalchemy import cast
+from sqlalchemy import bindparam, cast, null, text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
@@ -166,6 +167,29 @@ def execute_phase_a_shield(
         shielded_at=now,
     )
     session.add(operation)
+    session.flush()
+
+    # 文件是长期记忆的投影，两种路径都在事务提交后刷新。
+    from aiive.config import settings
+    if settings.aiive_memory_file_projection_enabled:
+        session.add(OutboxJob(
+            operation_id=f"forget:{op_id}:file_projection",
+            job_type="memory_markdown_project",
+            status="pending",
+            payload={"schema_version": 1, "forget_operation_id": op_id},
+            trace_id=op_id,
+            max_retries=3,
+        ))
+
+    if mode == "memory_only":
+        operation.target_count = _forget_memories(session, op_id, selector_payload, now)
+        operation.status = "verified"
+        operation.verified_at = operation.purged_at = now
+        session.flush()
+        return {
+            "operation_id": op_id, "operation_key": op_key, "status": operation.status,
+            "shielded_at": now.isoformat(), "target_count": operation.target_count,
+        }
 
     # 3. 冻结 ForgetSelectorManifest
     manifest = ForgetSelectorManifest(
@@ -191,7 +215,7 @@ def execute_phase_a_shield(
 
     # 6. Tombstone（仅 bounded explicit IDs / memory）
     target_count = _write_tombstones_and_forget_memories(
-        session, op_id, mode, memory_ids, turn_ids, event_ids, now,
+        session, op_id, memory_ids, turn_ids, event_ids, now,
     )
 
     # 6b. 有界显式 memory_ids：Phase A 立即屏蔽其来源 Event。
@@ -211,18 +235,6 @@ def execute_phase_a_shield(
     # 9. RetrievalIndexEntry tombstone（仅 bounded memory_ids）
     if memory_ids:
         _tombstone_retrieval_entries(session, memory_ids, now)
-
-    # 10. 遗忘 Shield 生效后重建文件投影，确保宽选择器也立即从派生视图隐藏。
-    from aiive.config import settings
-    if settings.aiive_memory_file_projection_enabled:
-        session.add(OutboxJob(
-            operation_id=f"forget:{op_id}:file_projection",
-            job_type="memory_markdown_project",
-            status="pending",
-            payload={"schema_version": 1, "forget_operation_id": op_id},
-            trace_id=op_id,
-            max_retries=3,
-        ))
 
     # 11. enqueue Cascade OutboxJob + ForgetStageRun
     cascade_op_id = f"forget:{op_id}:cascade"
@@ -445,7 +457,6 @@ def _materialize_entity_shields(
 def _write_tombstones_and_forget_memories(
     session: Session,
     operation_id: str,
-    mode: str,
     memory_ids: list[str] | None,
     turn_ids: list[str] | None,
     event_ids: list[str] | None,
@@ -457,7 +468,6 @@ def _write_tombstones_and_forget_memories(
     """
     target_count = 0
 
-    is_audit_readable = (mode == "memory_only")
 
     # Memory Tombstones
     if memory_ids and len(memory_ids) <= MAX_INLINE_SHIELD_TARGETS:
@@ -484,7 +494,7 @@ def _write_tombstones_and_forget_memories(
                 block_visibility=True,
                 block_reingestion=True,
                 content_purged=False,
-                allow_audit_read=is_audit_readable,
+                allow_audit_read=False,
                 reason_code="forget",
                 created_at=now,
             )
@@ -502,7 +512,7 @@ def _write_tombstones_and_forget_memories(
             MemoryVectorProjection.memory_id.in_(memory_ids)
         ).delete(synchronize_session=False)
 
-    # Event Tombstones (memory_only: allow_audit_read=true)
+    # Event Tombstones
     if event_ids and len(event_ids) <= MAX_INLINE_SHIELD_TARGETS:
         for eid in event_ids:
             tombstone = ForgetTombstone(
@@ -513,7 +523,7 @@ def _write_tombstones_and_forget_memories(
                 block_visibility=True,
                 block_reingestion=True,
                 content_purged=False,
-                allow_audit_read=is_audit_readable,
+                allow_audit_read=False,
                 reason_code="forget",
                 source_event_id=eid,
                 created_at=now,
@@ -532,7 +542,7 @@ def _write_tombstones_and_forget_memories(
                 block_visibility=True,
                 block_reingestion=True,
                 content_purged=False,
-                allow_audit_read=is_audit_readable,
+                allow_audit_read=False,
                 reason_code="forget",
                 source_turn_record_id=tid,
                 created_at=now,
@@ -668,16 +678,93 @@ def _tombstone_retrieval_entries(
         .filter(
             RetrievalIndexEntry.source_type == "memory_record",
             RetrievalIndexEntry.source_id.in_(memory_ids),
-            RetrievalIndexEntry.is_searchable.is_(True),
         )
         .all()
     )
     for entry in entries:
+        entry.extra_metadata = {}
         entry.search_text = ""
         entry.snippet = ""
         entry.title = "[forgotten]"
         entry.is_searchable = False
-        # 删关联 token
+    if entries:
         session.query(RetrievalIndexToken).filter(
-            RetrievalIndexToken.entry_id == entry.id
-        ).delete()
+            RetrievalIndexToken.entry_id.in_([entry.id for entry in entries])
+        ).delete(synchronize_session=False)
+
+
+def clear_memory_content(db: Session, memory_ids: list[str], now: datetime) -> None:
+    """清除记忆本体及其直接向量、图谱投影。"""
+    ids_bind = bindparam("ids", expanding=True)
+    db.query(MemoryRecord).filter(MemoryRecord.id.in_(memory_ids)).update({
+        "content": "[forgotten]", "structured_value": null(), "graph_facts": null(),
+        "lifecycle_state": "forgotten", "updated_at": now,
+    }, synchronize_session="fetch")
+    db.query(MemoryVectorProjection).filter(
+        MemoryVectorProjection.memory_id.in_(memory_ids)
+    ).delete(synchronize_session=False)
+    # --- 时序知识图谱：关系行必须物理删除（隐私承诺），实体锚点随后清理 ---
+    graph_entity_ids = [
+        row[0] for row in db.execute(sa_text(
+            "SELECT DISTINCT subject_entity_id FROM graph_relations "
+            + "WHERE source_memory_id IN :ids "
+            + "UNION SELECT DISTINCT object_entity_id FROM graph_relations "
+            + "WHERE source_memory_id IN :ids"
+        ).bindparams(ids_bind), {"ids": memory_ids}).all()
+    ]
+    db.execute(sa_text(
+        "DELETE FROM graph_relations WHERE source_memory_id IN :ids"
+    ).bindparams(ids_bind), {"ids": memory_ids})
+    for entity_id in graph_entity_ids:
+        still_used = db.execute(sa_text(
+            "SELECT 1 FROM graph_relations WHERE subject_entity_id = :eid "
+            + "OR object_entity_id = :eid LIMIT 1"
+        ), {"eid": entity_id}).first()
+        if still_used is None:
+            db.execute(sa_text("DELETE FROM graph_entities WHERE id = :eid"), {"eid": entity_id})
+
+
+def _forget_memories(
+    db: Session, operation_id: str, selector: dict[str, Any], now: datetime,
+) -> int:
+    """普通遗忘在同一事务完成。保留来源 ID 防止重抽，不屏蔽来源。"""
+    from aiive.forget.content_scope import select_json_array_members
+
+    query = db.query(MemoryRecord.id, MemoryRecord.source_event_id).filter(
+        MemoryRecord.lifecycle_state != "forgotten",
+    )
+    if selector["selector_type"] == "canonical_key":
+        query = query.filter(MemoryRecord.canonical_key == selector["canonical_key"])
+    elif selector["selector_type"] == "scope":
+        query = query.filter(MemoryRecord.scope_type == selector["scope_type"],
+                             MemoryRecord.scope_id == selector["scope_id"])
+    else:
+        query = query.filter(MemoryRecord.id.in_(selector["memory_ids"]))
+
+    targets = {mid: eid for mid, eid in query.all()}
+    for batch in batched(targets, MAX_INLINE_SHIELD_TARGETS):
+        ids = list(batch)
+        # 兼容早期仅在 evidence 或记录本身保存来源的记忆。
+        sources = {(mid, targets[mid]) for mid in ids if targets[mid]}
+        sources.update((mid, eid) for mid, eid in db.query(
+            MemoryEvidence.memory_id, MemoryEvidence.source_event_id,
+        ).filter(MemoryEvidence.memory_id.in_(ids)) if eid)
+        ref = ContentProvenanceRef
+        existing = set(db.query(ref.owner_id, ref.source_id).filter(
+            ref.owner_type == "memory_record", ref.owner_id.in_(ids), ref.source_type == "event",
+        ))
+        db.add_all(ref(owner_type="memory_record", owner_id=mid, source_type="event", source_id=eid)
+                   for mid, eid in sources - existing)
+        db.add_all(ForgetTombstone(
+            forget_operation_id=operation_id, target_type="memory_record", target_id=mid,
+            block_visibility=True, block_reingestion=True, content_purged=True,
+            purged_at=now, reason_code="forget", created_at=now,
+        ) for mid in ids)
+        clear_memory_content(db, ids, now)
+        db.query(MemoryEvidence).filter(MemoryEvidence.memory_id.in_(ids)).delete(synchronize_session=False)
+        # 混合块的正文仍可能含旧偏好，失效整个缓存块，其他记忆本体保留。
+        blocks = select_json_array_members(db, "core_memory_blocks", "id", "source_memory_ids", ids)
+        if blocks:
+            db.query(CoreMemoryBlock).filter(CoreMemoryBlock.id.in_(blocks)).delete(synchronize_session="fetch")
+        _tombstone_retrieval_entries(db, ids, now)
+    return len(targets)
