@@ -25,6 +25,7 @@ from aiive.db.models import (
     Event,
 )
 from aiive.db.forget_models import ContentProvenanceRef
+from aiive.forget.durable_sources import SET_KIND, SHARED_OWNERS, share_sources, source_rows
 from aiive.forget.source_policy import blocked_durable_references
 from aiive.forget.visibility_service import ForgetVisibilityService
 
@@ -47,16 +48,20 @@ def inherit_sources(
 ) -> None:
     if not parents:
         return
-    ref = ContentProvenanceRef
+    ref = source_rows()
     columns = db.query(ref.source_type, ref.source_id)
-    existing = columns.filter_by(owner_type=owner_type, owner_id=owner_id)
+    existing = columns.filter(ref.owner_type == owner_type, ref.owner_id == owner_id)
     inherited: set[tuple[str, str]] = set()
     # Keep composite IN predicates below SQLite's legacy bind parameter limit.
     for group in batched(dict.fromkeys(parents), 400):
         rows = columns.filter(tuple_(ref.owner_type, ref.owner_id).in_(group)).except_(existing)
         inherited.update((kind, identity) for kind, identity in rows)
+    if owner_type in SHARED_OWNERS and len(inherited) > 1 and all(
+        kind in {"event", "turn_record", "memory_record"} for kind, _ in inherited
+    ):
+        inherited = {(SET_KIND, share_sources(db, inherited))}
     db.add_all([
-        ref(owner_type=owner_type, owner_id=owner_id, source_type=kind, source_id=identity)
+        ContentProvenanceRef(owner_type=owner_type, owner_id=owner_id, source_type=kind, source_id=identity)
         for kind, identity in sorted(inherited)
     ])
 
@@ -116,11 +121,9 @@ class ReadVisibilityContext:
             include("turn_record", identity)
         if by_type:
             try:
-                rows = self.db.query(
-                    ContentProvenanceRef.owner_type, ContentProvenanceRef.owner_id,
-                    ContentProvenanceRef.source_type, ContentProvenanceRef.source_id,
-                ).filter(or_(*(
-                    (ContentProvenanceRef.owner_type == kind) & ContentProvenanceRef.owner_id.in_(ids)
+                ref = source_rows()
+                rows = self.db.query(ref.owner_type, ref.owner_id, ref.source_type, ref.source_id).filter(or_(*(
+                    (ref.owner_type == kind) & ref.owner_id.in_(ids)
                     for kind, ids in by_type.items()
                 ))).all()
             except Exception:

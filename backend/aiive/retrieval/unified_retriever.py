@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+from time import perf_counter
 import json
 from collections.abc import Iterable
 from typing import Any, cast
@@ -125,6 +126,7 @@ class UnifiedRetriever:
         attempted_routes = sum((exact_enabled, memory_enabled, index_enabled))
         degraded_routes = 0
 
+        started = perf_counter()
         try:
             exact_hits = self._exact_route(request) if exact_enabled else []
         except Exception:
@@ -133,6 +135,7 @@ class UnifiedRetriever:
             degraded_routes += 1
             notes.append("exact_route_degraded")
 
+        exact_done = perf_counter()
         memory_recall_degraded = ""
         try:
             if memory_enabled:
@@ -151,6 +154,7 @@ class UnifiedRetriever:
             # 显式写入 notes，绝不把降级结果当成 BM25 已生效。
             notes.append(f"memory_recall_degraded:{memory_recall_degraded}")
 
+        memory_done = perf_counter()
         try:
             index_hits = self._index_route(request, include_sleeping, overfetch) if index_enabled else []
         except Exception:
@@ -159,6 +163,7 @@ class UnifiedRetriever:
             degraded_routes += 1
             notes.append("index_route_degraded")
 
+        index_done = perf_counter()
         if attempted_routes > 0 and degraded_routes == attempted_routes:
             notes.append("all_routes_degraded")
 
@@ -191,8 +196,15 @@ class UnifiedRetriever:
         if request.mode == RetrievalMode.AUTO:
             validated = self._load_complete_auto_content(validated)
 
+        validation_done = perf_counter()
         # 4. 最终去重 + token budget 打包
         hits = self._dedup_and_budget(validated, max_results, request.token_budget)
+        logger.info(
+            "retrieval phases ms exact=%.1f memory=%.1f index=%.1f validation=%.1f packing=%.1f hits=%d",
+            (exact_done - started) * 1000, (memory_done - exact_done) * 1000,
+            (index_done - memory_done) * 1000, (validation_done - index_done) * 1000,
+            (perf_counter() - validation_done) * 1000, len(hits),
+        )
         degradation_notes = {
             "exact_route_degraded", "memory_route_degraded", "index_route_degraded",
             "all_routes_degraded", "retrieval_pipeline_degraded",

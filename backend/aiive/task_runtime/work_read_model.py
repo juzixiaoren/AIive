@@ -614,6 +614,10 @@ class WorkReadModel:
             bucket, reason = "waiting", "goal_paused"
         elif items:
             bucket, reason = "attention", items[0]["kind"]
+        elif task.status == "blocked_user" and events and events[0].event_type == "task_watching":
+            publication = (task.task_state or {}).get("github_publication") or {}
+            bucket = "waiting"
+            reason = "waiting_ci" if publication.get("ci") == "pending" else "watching"
         elif task.status in {
             "blocked_node",
             "reconciling",
@@ -1032,6 +1036,7 @@ class WorkReadModel:
                 "task_id",
                 "title",
                 "task_status",
+                "bucket_reason",
                 "created_at",
                 "updated_at",
             )

@@ -89,6 +89,11 @@ def discard_task_traces(task_ids: set[str]) -> None:
             path.unlink(missing_ok=True)
 
 
+def cleanup_expired_traces() -> None:
+    if settings.aiive_worker_context_trace_dir:
+        _prune(_private_root(), 0)
+
+
 def _prune(root: Path, incoming: int) -> None:
     total = incoming
     cutoff = time.time() - 86400

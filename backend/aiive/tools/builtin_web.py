@@ -46,6 +46,7 @@ class HttpRequestTool(BaseTool):
         method: str,
         url: str,
         headers: dict[str, str] | None = None,
+        credential: str = "",
         json_body: dict[str, object] | None = None,
         timeout_seconds: int = 15,
     ):
@@ -56,6 +57,7 @@ class HttpRequestTool(BaseTool):
                 method,
                 url,
                 headers=headers,
+                credential=credential,
                 json_body=json_body,
                 timeout_seconds=timeout_seconds,
             )
@@ -64,6 +66,7 @@ class HttpRequestTool(BaseTool):
             preflight_blocked = (
                 code.startswith("forbidden_request_header:")
                 or code in {
+                    "credential_unavailable", "credential_origin_mismatch",
                     "unsupported_http_method", "invalid_headers", "invalid_json_body",
                     "invalid_timeout", "invalid_url", "only_public_http_https_urls_allowed",
                     "non_standard_port_blocked", "private_host_blocked", "host_resolution_failed",

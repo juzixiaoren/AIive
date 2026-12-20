@@ -504,7 +504,7 @@ def test_main_agent_can_page_worker_artifact(db_session) -> None:
     assert len({item["id"] for item in all_items}) == status["artifact_count"] == 26
 
 
-def test_pr_status_recovers_publication_without_publish_action(db_session, monkeypatch) -> None:
+def test_pr_status_cannot_replace_publish_action(db_session, monkeypatch) -> None:
     from aiive.control.capability_broker import CapabilityBroker
 
     task = _task(
@@ -523,12 +523,12 @@ def test_pr_status_recovers_publication_without_publish_action(db_session, monke
     )
     agent = ScriptedWorkerAgent(
         worker_call("get_task_pr_status", {}),
-        worker_call('finish', {'summary': "done"}),
+        worker_call("finish", {"summary": "done"}),
+        worker_call("finish", {"summary": "publication missing", "report_status": "partial"}),
     )
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert result["status"] == TaskStatus.SUCCEEDED.value
-    assert task.task_state["github_publication"]["head"] == "f" * 40
-    assert task.task_state["github_publication"]["ci"] == "passed"
+    assert result["status"] == TaskStatus.PARTIAL.value
+    assert not task.task_state.get("github_publication")
 
 
 def test_main_agent_cannot_read_forgotten_artifact(db_session) -> None:

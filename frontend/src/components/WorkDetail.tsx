@@ -149,7 +149,7 @@ export default function WorkDetail({
     <div className="work-detail">
       <header>
         <span className="work-eyebrow">
-          {statusLabel(task.task_status)}
+          {statusLabel(task.task_status, task.bucket_reason)}
         </span>
         <h2>{task.title}</h2>
         <p>{task.goal}</p>

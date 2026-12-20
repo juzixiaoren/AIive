@@ -1,6 +1,7 @@
 """Native model/tool/observation cycle shared by chat streams and leased task runs."""
 from __future__ import annotations
 
+from time import perf_counter
 from collections.abc import Callable
 from typing import Any
 
@@ -34,7 +35,12 @@ def discover_capabilities(
 
 
 def model_decision(bound: Any, messages: list[Any], **options: Any) -> AIMessage:
-    return normalize_calls(bound.invoke(messages, **options))
+    started = perf_counter()
+    response = bound.invoke(messages, **options)
+    elapsed = (perf_counter() - started) * 1000
+    result = normalize_calls(response)
+    result.response_metadata = {**result.response_metadata, "aiive_latency_ms": elapsed}
+    return result
 
 
 def compile_agent(

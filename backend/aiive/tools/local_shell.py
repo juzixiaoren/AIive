@@ -97,8 +97,10 @@ def bash_version(path: str) -> str:
 
 
 def shell_env(overlay: dict[str, str | None] | None = None) -> dict[str, str]:
-    """Worker Shell 使用服务器进程完整环境，仅按覆盖参数增删变量。"""
-    env = os.environ.copy()
+    """与 Git、测试共用子进程环境，保留任务指定的覆盖值。"""
+    from aiive.project_paths import worker_subprocess_env
+
+    env = worker_subprocess_env()
     for name, value in (overlay or {}).items():
         if value is None:
             env.pop(name, None)

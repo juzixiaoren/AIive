@@ -141,7 +141,6 @@ class PersistentTaskRuntime:
                           if candidate is not None else None)
         task, run = self.repo.start_run(task_id, trigger="report" if pending_report else trigger)
         self.active_run_id = run.id
-        first_run = run.run_index == 1
         self.db.commit()
         unknown = self.db.query(AgentAction.id).filter_by(task_id=task.id, status=ActionStatus.UNKNOWN.value).first()
         if unknown:
@@ -173,10 +172,6 @@ class PersistentTaskRuntime:
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
             raise TaskNotRunnableError("run_owner_changed")
         self.db.commit()
-
-        if first_run:
-            from aiive.selfdev.development import refresh_main
-            refresh_main()
 
         correction_failures = int((task.task_state or {}).get("validation_failures", 0))
         cycles = 0
@@ -221,6 +216,17 @@ class PersistentTaskRuntime:
             if not ready_for_model:
                 # 对话里还有未结算的工具调用：先回到执行节点，不调用模型。
                 return {"next_node": "continue"}
+            state = task.task_state or {}
+            if not state.get("development_started"):
+                from aiive.project_paths import source_root
+
+                initial = (task.task_brief or {}).get("initial_input") or {}
+                paths = state.get("project_guidance_paths") or []
+                if initial.get("publish_pr_requested") or str(source_root() / "AGENTS.md") in paths:
+                    from aiive.selfdev.development import refresh_main
+
+                    refresh_main()
+                    task.task_state = {**state, "development_started": True}
             _broker, available, execution = self._registries(task)
             definitions = self._definitions(task, execution)
             descriptors = {tool.safety.capability_id: tool.safety.descriptor_hash for tool in execution.registrations()}
@@ -674,8 +680,18 @@ class PersistentTaskRuntime:
                         + "确实无法满足的项请用 partial 或 failed 并写入 unresolved。",
                         issues=issues,
                     ), None
-                self.repo.append_event(task.id, "verification_submitted", {"claims": claims, "status": proposal.report_status},
-                                       visibility="internal", run_id=run.id)
+                # A passing check is useful evidence even when the overall goal remains unverified.
+                from aiive.task_runtime.verification import verification_report
+
+                steps = [item["method"] for item in verification_report(task, proposal.verification_claims)
+                         if item.get("refs")]
+                if proposal.report_status == "succeeded" and (
+                    (task.task_brief or {}).get("initial_input") or {}
+                ).get("publish_pr_requested"):
+                    steps.append("published_pr_ci_passed")
+                self.repo.append_event(task.id, "verification_submitted", {
+                    "claims": claims, "status": proposal.report_status, "verified_steps": steps,
+                }, visibility="internal", run_id=run.id)
                 return {
                     "ok": True, "status": proposal.report_status,
                     **({"stop_reason": proposal.stop_reason} if proposal.stop_reason else {}),
@@ -1335,19 +1351,24 @@ class PersistentTaskRuntime:
             payload = result.get("result") or {}
             state = task.task_state or {}
             publication = dict(state.get("github_publication") or {})
-            if payload.get("head") and (action.capability_id == "publish_task_pr" or not publication):
-                publication = {
-                    "hash": payload["head"], "head": payload["head"],
-                    "ci": payload.get("ci"), "state": payload.get("state"),
-                }
-                if payload.get("ci"):
-                    publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
-            elif publication and payload.get("head"):
-                publication["ci"] = payload.get("ci") if payload["head"] == publication["head"] else "head_changed"
-                if payload.get("state") == "closed":
+            if payload.get("head") and action.capability_id == "publish_task_pr":
+                publication = {k: payload.get(k) for k in (
+                    "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256",
+                )}
+                publication.update(action_id=action.id, published_at=utcnow().isoformat())
+            elif payload.get("head") and publication:
+                same_pr = all(payload.get(k) == publication.get(k) for k in ("repository", "number", "head"))
+                publication["ci"] = payload.get("ci") if same_pr else "head_changed"
+                if same_pr:
+                    publication["state"] = payload.get("state")
+            if publication:
+                if publication.get("state") == "closed":
                     publication["ci"] = "pull_request_closed"
-                publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
-            task.task_state = {**state, "github_publication": publication}
+                if publication.get("ci") == "pending":
+                    publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
+                else:
+                    publication.pop("next_check", None)
+                task.task_state = {**state, "github_publication": publication}
         if outcome == "succeeded" and action.capability_id in {"promote_slot", "run_selfdev_repair"}:
             payload = result.get("result") or {}
             promotion = payload.get("promotion") if action.capability_id == "run_selfdev_repair" else payload
@@ -1569,7 +1590,8 @@ class PersistentTaskRuntime:
     def _merge_usage(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
         merged = dict(left)
         for key, value in right.items():
-            merged[key] = int(merged.get(key, 0)) + int(value or 0)
+            old = int(merged.get(key, 0))
+            merged[key] = max(old, value) if key == "peak_input_tokens" else old + int(value or 0)
         return merged
 
     def _wait_for_desktop(self, task: AgentTask, run: AgentRun, node_id: str) -> bool:

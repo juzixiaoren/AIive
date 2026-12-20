@@ -675,17 +675,19 @@ def build_scope(
     # Evidence can depend on a Memory/Event outside its owning Task's origin.
     # Keep raw provenance IDs after scrub so future copies remain attributable.
     from sqlalchemy import or_, and_
+    from aiive.forget.durable_sources import source_rows
+    ref = source_rows()
     dependency_conditions = []
     for kind, ids in (
         ("event", scope.raw_event_ids if mode == "memory_only" else scope.event_ids),
         ("memory_record", scope.memory_ids), ("turn_record", scope.turn_tokens),
     ):
         if ids:
-            dependency_conditions.append(and_(ContentProvenanceRef.source_type == kind,
-                                               ContentProvenanceRef.source_id.in_(ids)))
+            dependency_conditions.append(and_(ref.source_type == kind,
+                                               ref.source_id.in_(ids)))
     if dependency_conditions:
-        inbox_dependencies = db.query(ContentProvenanceRef.owner_id).filter(
-            ContentProvenanceRef.owner_type == "turn_event_inbox", or_(*dependency_conditions))
+        inbox_dependencies = db.query(ref.owner_id).filter(
+            ref.owner_type == "turn_event_inbox", or_(*dependency_conditions))
         scope.turn_event_inbox_ids.update(row[0] for row in db.query(TurnEventInbox.id).filter(
             TurnEventInbox.id.in_(inbox_dependencies), TurnEventInbox.created_at <= scope.cutoff).all())
         for model, owner_type, attr in (
@@ -696,8 +698,8 @@ def build_scope(
             (AgentTaskCheckpoint, "agent_task_checkpoint", "agent_task_checkpoint_ids"),
             (AgentRun, "agent_run", "agent_run_ids"),
         ):
-            dependent_ids = db.query(ContentProvenanceRef.owner_id).filter(
-                ContentProvenanceRef.owner_type == owner_type, or_(*dependency_conditions))
+            dependent_ids = db.query(ref.owner_id).filter(
+                ref.owner_type == owner_type, or_(*dependency_conditions))
             dependent = db.query(model.id, model.task_id).filter(model.id.in_(dependent_ids),
                                                                 model.created_at <= scope.cutoff).all()
             getattr(scope, attr).update(r[0] for r in dependent)
@@ -715,8 +717,8 @@ def build_scope(
         run_ids = {run_id for action in dependent_actions for run_id in (action.run_id, action.execution_run_id) if run_id}
         scope.agent_run_ids.update(r[0] for r in db.query(AgentRun.id).filter(
             AgentRun.id.in_(run_ids), AgentRun.created_at <= scope.cutoff).all())
-        root_ids = {r[0] for r in db.query(ContentProvenanceRef.owner_id).filter(
-            ContentProvenanceRef.owner_type.in_(["agent_task", "goal_plan"]), or_(*dependency_conditions)).all()}
+        root_ids = {r[0] for r in db.query(ref.owner_id).filter(
+            ref.owner_type.in_(["agent_task", "goal_plan"]), or_(*dependency_conditions)).all()}
         # The current task state/plan/report is a merged content object. A direct
         # dependency authorizes scrubbing the root, not only references inside it.
         scope.agent_task_ids.update(root_ids)

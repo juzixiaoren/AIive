@@ -159,10 +159,15 @@ def _resource_issues(task: AgentTask) -> list[str]:
     state = task.task_state or {}
     if initial.get("publish_pr_requested"):
         publication = state.get("github_publication") or {}
-        if not publication.get("head"):
+        if not all(publication.get(k) for k in ("head", "action_id", "patch_sha256", "source_commit", "number", "repository")):
             return ["github_publication_missing:publish_task_pr"]
         if publication.get("ci") != "passed":
             return [f"github_ci_{publication.get('ci') or 'unchecked'}:get_task_pr_status"]
+        from aiive.tools.builtin_selfdev import _build_publish_payload
+
+        current = _build_publish_payload(frozen_base=publication["source_commit"])
+        if current.get("patch_sha256") != publication["patch_sha256"]:
+            return ["github_changes_after_publication:check_diff_and_republish"]
     if initial.get("promote_requested") and not state.get("promotion_completed"):
         return ["promotion_missing:promote_slot"]
     if initial.get("rollback_requested") and not state.get("rollback_accepted"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import os
 import json
 import re
 import socket
@@ -25,7 +26,8 @@ class WebAccessError(ValueError):
 
 
 _HTTP_REQUEST_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
-_FORBIDDEN_REQUEST_HEADERS = frozenset({
+SENSITIVE_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key"})
+_FORBIDDEN_REQUEST_HEADERS = SENSITIVE_HEADERS | frozenset({
     "host", "content-length", "transfer-encoding", "connection", "keep-alive",
     "upgrade", "proxy-connection", "te", "trailer",
 })
@@ -185,7 +187,7 @@ def _validate_http_headers(headers: Mapping[str, object] | None) -> dict[str, st
     for key, value in headers.items():
         if not isinstance(value, str):
             raise WebAccessError("invalid_headers")
-        if not key.strip() or any(marker in key or marker in value for marker in ("\r", "\n", "\0")):
+        if not key.strip() or key != key.strip() or any(marker in key or marker in value for marker in ("\r", "\n", "\0")):
             raise WebAccessError("invalid_headers")
         if key.casefold() in _FORBIDDEN_REQUEST_HEADERS:
             raise WebAccessError(f"forbidden_request_header:{key.casefold()}")
@@ -201,10 +203,38 @@ def _response_header_value(headers: dict[str, str], name: str) -> str:
     return ""
 
 
+def _redact_echo(value: Any, secret: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, dict):
+        return {_redact_echo(k, secret): _redact_echo(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_echo(v, secret) for v in value]
+    return value
+
+
+def _authorization(name: str, url: str, host: str) -> str:
+    """Resolve a server-owned credential only for its configured HTTPS origin."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.port not in (None, 443):
+        raise WebAccessError("credential_origin_mismatch")
+    try:
+        binding = json.loads(os.environ.get("AIIVE_HTTP_CREDENTIALS", "{}"))[name]
+        allowed, value = binding["host"], binding["authorization"]
+        if not isinstance(value, str) or not value.strip() or not value.isascii() or not value.isprintable():
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise WebAccessError("credential_unavailable") from None
+    if allowed != host:
+        raise WebAccessError("credential_origin_mismatch")
+    return value
+
+
 def _collect_response_headers(headers: httpx.Headers) -> dict[str, str]:
     collected: dict[str, list[str]] = {}
     for key, value in headers.multi_items():
-        collected.setdefault(key, []).append(value)
+        if key.casefold() not in SENSITIVE_HEADERS:
+            collected.setdefault(key, []).append(value)
     return {key: ", ".join(values) for key, values in collected.items()}
 
 
@@ -213,6 +243,7 @@ def http_request(
     url: str,
     *,
     headers: Mapping[str, object] | None = None,
+    credential: str = "",
     json_body: Any = None,
     timeout_seconds: float | None = None,
     transport: httpx.BaseTransport | None = None,
@@ -243,6 +274,9 @@ def http_request(
     except (httpx.InvalidURL, ValueError):
         raise WebAccessError("invalid_url") from None
     host, addresses = _validate_public_url(logical_url)
+    authorization = _authorization(credential, logical_url, host) if credential else ""
+    if authorization:
+        request_headers["Authorization"] = authorization
     targets = (logical_url,) if transport is not None else tuple(
         _pin_url_to_address(logical_url, address) for address in addresses
     )
@@ -275,9 +309,14 @@ def http_request(
                     status_code = response.status_code
                     response_headers = _collect_response_headers(response.headers)
                     data = b"" if normalized_method == "HEAD" else _read_web_body(response)
-                    return _http_request_result(
+                    result = _http_request_result(
                         logical_url, normalized_method, status_code, response_headers, data,
                     )
+                    if authorization:
+                        # Echo endpoints may return the Authorization value or just the token.
+                        secret = authorization.split(" ", 1)[-1].strip() or authorization
+                        return _redact_echo(result, secret)
+                    return result
                 finally:
                     response.close()
         except WebAccessError:

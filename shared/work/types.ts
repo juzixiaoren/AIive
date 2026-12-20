@@ -104,6 +104,7 @@ export interface WorkView {
     | "created_at"
     | "updated_at"
   > & {
+    bucket_reason?: string;
     goal: string;
     usage?: { actions: number; control_calls: number; control_rejections: number };
     report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
@@ -237,7 +238,9 @@ const statuses: Record<string, string> = {
   dispatched: "已派发",
   invalidated: "已失效",
 };
-export function statusLabel(value: string): string {
+export function statusLabel(value: string, reason?: string): string {
+  if (value === "blocked_user" && reason === "waiting_ci") return "等待 CI，自动继续";
+  if (value === "blocked_user" && reason === "watching") return "等待事件，自动继续";
   return statuses[value] || value;
 }
 export function deviceLabel(device: Device): string {

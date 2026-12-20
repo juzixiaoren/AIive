@@ -109,7 +109,7 @@ def evidence_visible(db: Session, insight: ExperienceInsight, *, confirm_outcome
 def source_payload(db: Session, uses: list[dict[str, Any]]) -> dict[str, list[str]]:
     """Flatten inputs for existing Forget guards on generated content."""
     sources: dict[str, set[str]] = {"turn_record": set(), "event": set(), "memory_record": set()}
-    from aiive.db.forget_models import ContentProvenanceRef
+    from aiive.forget.durable_sources import source_rows
     for use in uses:
         if use.get("builtin"):
             continue
@@ -146,9 +146,10 @@ def source_payload(db: Session, uses: list[dict[str, Any]]) -> dict[str, list[st
                     ("task_event_ids", "agent_task_event"), ("artifact_ids", "task_artifact"),
                 ):
                     owners.extend((child_type, key) for key in episode.refs.get(field, []))
-            columns = (ContentProvenanceRef.owner_type, ContentProvenanceRef.owner_id)
+            refs = source_rows()
+            columns = (refs.owner_type, refs.owner_id)
             dependencies = (source for group in batched(owners, 350)
-                            for source in db.query(ContentProvenanceRef).filter(tuple_(*columns).in_(group)))
+                            for source in db.query(refs.source_type, refs.source_id).filter(tuple_(*columns).in_(group)).distinct())
             for source in dependencies:
                 if source.source_type not in sources:
                     raise ValueError("experience_source_unavailable")

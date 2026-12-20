@@ -592,7 +592,7 @@ def test_collect_llm_usage_aggregates_prompt_cache_details():
 
     usage = AgentGraph._collect_llm_usage([  # pyright: ignore[reportPrivateUsage]
         AIMessage(
-            content="tool call",
+            content="tool call", response_metadata={"aiive_latency_ms": 41.5},
             usage_metadata={
                 "input_tokens": 100,
                 "output_tokens": 10,
@@ -604,7 +604,7 @@ def test_collect_llm_usage_aggregates_prompt_cache_details():
             },
         ),
         AIMessage(
-            content="answer",
+            content="answer", response_metadata={"aiive_latency_ms": 27.5},
             usage_metadata={
                 "input_tokens": 40,
                 "output_tokens": 5,
@@ -613,6 +613,9 @@ def test_collect_llm_usage_aggregates_prompt_cache_details():
         ),
     ])
 
+    assert [r["actual_prompt_tokens"] for r in usage.requests] == [100, 40]
+    assert usage.as_dict()["peak_input_tokens"] == 100
+    assert usage.as_dict()["model_latency_ms"] == 69
     assert usage.calls_reported == 2
     assert usage.input_tokens == 140
     assert usage.output_tokens == 15

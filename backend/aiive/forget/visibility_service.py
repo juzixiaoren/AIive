@@ -469,11 +469,11 @@ class ForgetVisibilityService:
 
         if _expand_provenance and target_type in {"segment_summary", "epoch_checkpoint"}:
             from aiive.db.models import SegmentSummary, EpochCheckpoint
-            from aiive.forget.durable_sources import summary_sources_visible
+            from aiive.forget.durable_sources import blocked_summary_ids
             if target_type == "segment_summary":
                 rows = session.query(SegmentSummary).filter(SegmentSummary.id.in_(ids)).all()
                 blocked.update(set(ids) - {r.id for r in rows})
-                blocked.update(r.id for r in rows if not summary_sources_visible(session, r))
+                blocked.update(blocked_summary_ids(session, rows))
             else:
                 rows = session.query(EpochCheckpoint).filter(EpochCheckpoint.id.in_(ids)).all()
                 blocked.update(set(ids) - {r.id for r in rows})

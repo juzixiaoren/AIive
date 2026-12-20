@@ -35,7 +35,7 @@ from aiive.tools.registry import ToolRegistry
 SKILL_CHARS = 12_000
 
 
-def worker_environment() -> dict[str, Any]:
+def worker_environment(*, development: bool = False) -> dict[str, Any]:
     from aiive.selfdev.development import development_status
     from aiive.tools.local_shell import resolve_bash
 
@@ -43,7 +43,7 @@ def worker_environment() -> dict[str, Any]:
     shell_cwd, _ = worker_shell_defaults()
     return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
             "cwd": str(Path.cwd()), "shell_cwd": str(shell_cwd), "canonical_source_root": str(source),
-            "development": development_status(),
+            "development": development_status() if development else {},
             "source_git_metadata": "present" if (source / ".git").exists() else "absent",
             "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
             "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None}
@@ -92,7 +92,7 @@ class ContextEngine:
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "project_guidance": project_guidance(task),
-            "runtime": worker_environment(),
+            "runtime": worker_environment(development=bool(state.get("development_started"))),
             "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),

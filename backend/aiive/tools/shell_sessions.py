@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 
 from aiive.runtime.tool_output_store import tool_output_root
 from aiive.storage.data_paths import data_path, data_root
-from aiive.tools.local_shell import run_bash
+from aiive.tools.local_shell import run_bash, shell_env
 
 # Files let a different Outbox worker poll or cancel the owning process session.
 RETENTION_SECONDS = 7 * 86400
@@ -64,7 +64,7 @@ def start_session(
         process = subprocess.Popen(
             [sys.executable, "-m", "aiive.tools.shell_sessions", task_id, session_id],
             cwd=backend, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env={**os.environ.copy(), "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
+            env={**shell_env(), "AIIVE_DATA_DIR": str(data_root()), "PYTHONPATH": backend},
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )

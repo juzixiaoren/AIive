@@ -30,6 +30,9 @@ def test_http_request_is_registered_for_workers_and_main_agent() -> None:
 
 def test_http_request_post_json_rpc_returns_status_headers_and_body(monkeypatch) -> None:
     monkeypatch.setattr(web_client, "_resolve_public_host", _public_dns)
+    monkeypatch.setenv("AIIVE_HTTP_CREDENTIALS", json.dumps({
+        "coffee": {"host": "gwmcp.lkcoffee.com", "authorization": "Bearer test-token"},
+    }))
     seen: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -51,7 +54,7 @@ def test_http_request_post_json_rpc_returns_status_headers_and_body(monkeypatch)
     result = http_request(
         "post",
         "https://gwmcp.lkcoffee.com/order/user/mcp",
-        headers={"Authorization": "Bearer test-token"},
+        credential="coffee",
         json_body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         timeout_seconds=10,
         transport=httpx.MockTransport(handle),
@@ -148,3 +151,29 @@ def test_http_request_tool_blocks_private_target_with_deterministic_failure() ->
     assert result["error_type"] == "http_request_blocked"
     assert result["outcome_known"] is True
     assert result["side_effect_started"] is False
+
+
+def test_http_request_secret_never_enters_observation(monkeypatch):
+    from aiive.core.function_calling import normalize_calls
+    from langchain_core.messages import AIMessage
+
+    monkeypatch.setattr(web_client, "_resolve_public_host", _public_dns)
+    monkeypatch.setenv("AIIVE_HTTP_CREDENTIALS", json.dumps({
+        "demo": {"host": "example.com", "authorization": "Bearer dummy-test-token"},
+    }))
+    def echo(request):
+        return httpx.Response(200, headers={"Set-Cookie": "sid=private", "X-Copy": "dummy-test-token"},
+                              json={"auth": request.headers["Authorization"]})
+    transport = httpx.MockTransport(echo)
+    for url in ("http://example.com", "https://other.example.com", "https://example.com:80"):
+        with pytest.raises(WebAccessError, match="credential_origin_mismatch"):
+            http_request("GET", url, credential="demo", transport=transport)
+    result = http_request("GET", "https://example.com", credential="demo", transport=transport)
+    assert result["ok"] and "set-cookie" not in result["headers"]
+    assert "dummy-test-token" not in json.dumps(result)
+    args = {"headers": {"Authorization": "dummy-test-token"}}
+    message = AIMessage(content="", tool_calls=[{"name": "http_request", "args": args, "id": "call"}],
+                        additional_kwargs={"tool_calls": [args]})
+    cleaned = normalize_calls(message)
+    assert cleaned.additional_kwargs["aiive_call_errors"]
+    assert "dummy-test-token" not in str(cleaned)

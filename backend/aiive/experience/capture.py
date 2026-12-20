@@ -283,7 +283,7 @@ def _build_task(
     if outcome is None or task.completed_at is None or not reader.task_visible(task):
         return None, []
     actions = reader.actions(task.id, limit=100_000)
-    events = reader.signals(task.id, ["tool_search", "tool_describe", "task_outcome_verified",
+    events = reader.signals(task.id, ["tool_search", "tool_describe", "task_outcome_verified", "verification_submitted",
                                       "experience_used", "task_completed", "task_cancelled", "task_resumed"], limit=100_000)
     discoveries = [event for event in events if event.event_type in {"tool_search", "tool_describe"}]
     searches = [event for event in discoveries if event.event_type == "tool_search" and "matched" in event.payload
@@ -291,6 +291,8 @@ def _build_task(
     resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
     completion = next((event for event in events if event.event_type in {"task_completed", "task_cancelled"} and event.sequence > resume), None)
     proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
+    verified_steps = next((event.payload.get("verified_steps", []) for event in events
+                           if event.event_type == "verification_submitted" and event.sequence > resume), [])
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"
     runs = reader.filter_children("agent_run", db.query(AgentRun).filter_by(task_id=task.id).all())
@@ -311,7 +313,7 @@ def _build_task(
               "artifact_ids": [item.id for item in reader.artifacts(task.id, limit=100_000)]},
         uses=merge_uses(*(event.payload.get("uses") or [] for event in events
                           if event.event_type in {"tool_search", "experience_used"})),
-        metrics={"actions": len(actual), "tool_calls": len(actual),
+        metrics={"actions": len(actual), "tool_calls": len(actual), "verified_steps": verified_steps,
                  "tool_failures": sum(action.status == "failed" for action in actual),
                  "searches": len(searches), "search_misses": sum(not event.payload["matched"] for event in searches),
                  "tokens": token_usage or None,

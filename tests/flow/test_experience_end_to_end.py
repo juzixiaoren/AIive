@@ -693,6 +693,7 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
     _poll()
     key = stable_id("task", origin.id)
     assert db.get(ExperienceEpisode, key).outcome == "verified_success"
+    assert db.get(ExperienceEpisode, key).metrics["verified_steps"] == ["tool_result"]
     assert "verified_success" in {s.kind for s in visible_signals(db, key)}
     assert db.query(ExperienceInsight).count() == 0
 

@@ -124,6 +124,15 @@ def normalize_calls(message: AIMessage) -> AIMessage:
             else:
                 errors[call_id] = issue
             call["args"] = {}
+        if name == "http_request" and isinstance(call["args"], dict):
+            from aiive.web.client import SENSITIVE_HEADERS
+            args = call["args"]
+            headers = args.get("headers")
+            if isinstance(headers, dict) and any(str(k).strip().casefold() in SENSITIVE_HEADERS for k in headers):
+                call["args"] = {}
+                errors[call_id] = output_error("credential_reference_required", path="headers",
+                                               expected="use credential name instead of raw secrets",
+                                               received="sensitive header")
         if not original_id or call_id != original_id:
             issue = output_error("invalid_tool_call_id", path="id", expected="unique nonempty tool_call_id",
                                  received=original_id)
@@ -132,8 +141,10 @@ def normalize_calls(message: AIMessage) -> AIMessage:
             else:
                 errors[call_id] = issue
         calls.append(call)
-    return message.model_copy(update={"tool_calls": calls, "invalid_tool_calls": [],
-                                      "additional_kwargs": {**message.additional_kwargs, "aiive_call_errors": errors}})
+    extra = {**message.additional_kwargs, "aiive_call_errors": errors}
+    if errors:
+        extra.pop("tool_calls", None)
+    return message.model_copy(update={"tool_calls": calls, "invalid_tool_calls": [], "additional_kwargs": extra})
 
 
 @dataclass
@@ -206,7 +217,10 @@ def validate_calls(message: AIMessage, registry: ToolRegistry | FunctionSpecs, *
 def response_usage(message: AIMessage) -> dict[str, int]:
     usage = message.usage_metadata
     if usage:
-        return {"prompt_tokens": int(usage.get("input_tokens", 0)),
+        details = usage.get("input_token_details") or {}
+        return {**({"cache_read_tokens": int(details["cache_read"])} if "cache_read" in details else {}),
+                **({"cache_write_tokens": int(details["cache_creation"])} if "cache_creation" in details else {}),
+                "prompt_tokens": int(usage.get("input_tokens", 0)),
                 "completion_tokens": int(usage.get("output_tokens", 0)),
                 "total_tokens": int(usage.get("total_tokens", 0))}
     raw = message.response_metadata.get("token_usage", message.response_metadata.get("usage", {}))

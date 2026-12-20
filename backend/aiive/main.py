@@ -369,6 +369,9 @@ def create_app() -> FastAPI:
                 except Exception:
                     logger.exception("Attachment cleanup failed")
                 await asyncio.sleep(3600)
+        # Load the tokenizer once before readiness so the first retrieval never pays its import cost.
+        from aiive.runtime.token_counter import LiteLLMTokenCounter
+        await asyncio.to_thread(LiteLLMTokenCounter.count_text, "AIive")
         gc_task = asyncio.create_task(attachment_gc())
         try:
             yield

@@ -61,6 +61,9 @@ class ExperienceEffectEvaluator:
                 "correction": _rate(sum(bool(kinds & {"corrected", "explicit_negative"})
                                        for kinds in signal_kinds), user_episodes),
                 "rework": _rate(sum("rework" in kinds for kinds in signal_kinds), user_episodes),
+                "task_verified": _rate(sum(outcome == "verified_success" for _, outcome in task_outcomes), len(task_outcomes)),
+                "task_with_verified_steps": _rate(sum(bool(row.metrics.get("verified_steps")) for row, _ in task_outcomes),
+                                                  len(task_outcomes)),
                 "task_failure": _rate(sum(outcome == "failed" for _, outcome in task_outcomes), len(task_outcomes)),
                 "tool_failure": _rate(sum(row.metrics["tool_failures"] for row in episodes),
                                       sum(row.metrics["tool_calls"] for row in episodes)),

@@ -422,3 +422,30 @@ def test_recent_evidence_skips_hidden_batches_and_stops_early(db_session):
         event.remove(db, "loaded_as_persistent", track)
     assert [row.id for row in recent] == ["159", "158", "157"]
     assert 40 < len(loaded) < 200
+
+
+def test_shared_sources_preserve_history_deletion_and_mixed_inheritance(db_session):
+    from aiive.forget.durable_sources import SET_KIND, persist_sources, sources_visible
+    from aiive.task_runtime.read_repository import inherit_sources
+    from tests.integration.backend.test_forget_goal_read_bypasses import signal, forget
+
+    db = db_session
+    model = seed(db, 1)
+    a, b = signal(db, "thread"), signal(db, "thread")
+    persist_sources(db, "agent_task", "parent", {"event_ids": [a.id, b.id]})
+    for i in (1, 2):
+        db.add(AgentTaskEvent(id=str(i), task_id="00000", sequence=i, event_type="task_created", payload={}))
+        inherit_sources(db, "agent_task_event", str(i), [("agent_task", "parent")])
+    pointers = db.query(ContentProvenanceRef).filter_by(owner_type="agent_task_event", source_type=SET_KIND).all()
+    assert len(pointers) == 2 and pointers[0].source_id == pointers[1].source_id
+    assert db.query(ContentProvenanceRef).filter_by(owner_type=SET_KIND).count() == 2
+    assert sources_visible(db, "agent_task_event", "1")
+    inherit_sources(db, "agent_action", "copy", [("agent_task_event", "1")])
+    assert sources_visible(db, "agent_action", "copy")
+    assert len(model.timeline("00000")["items"]) == 2
+    from aiive.forget.content_scope import load_scope
+
+    scope = load_scope(db, forget(db, b), "history_only")
+    assert scope and {"1", "2"} <= scope.agent_task_event_ids
+    assert not sources_visible(db, "agent_action", "copy")
+    assert not model.timeline("00000")["items"]

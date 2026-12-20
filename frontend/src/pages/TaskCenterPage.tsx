@@ -49,7 +49,7 @@ export default function TaskCenterPage({ taskId, onSelectTask }: {
               onClick={() => onSelectTask(item.task_id)}
             >
               <strong>{item.title}</strong>
-              <span>{statusLabel(item.task_status)}</span>
+              <span>{statusLabel(item.task_status, item.bucket_reason)}</span>
               {item.primary_attention && (
                 <small>
                   {item.primary_attention.title} · {item.attention_count}{" "}

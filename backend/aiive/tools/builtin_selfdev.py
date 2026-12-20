@@ -125,7 +125,7 @@ class RunSelfdevTestsTool(BaseTool):
         return result
 
 
-def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
+def _build_publish_payload(expected_head: str | None = None, *, frozen_base: str = "") -> dict[str, Any]:
     """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
     import base64
     import hashlib
@@ -143,29 +143,32 @@ def _build_publish_payload(expected_head: str | None = None) -> dict[str, Any]:
 
     root = source_root()
     try:
-        target = os.environ.get("AIIVE_GITHUB_BASE_BRANCH", "main")
-        if not re.fullmatch(r"[\w-][\w./-]*", target):
-            return {"ok": False, "error": "github_target_branch_invalid"}
-        # 源码目录可能只是运行槽位的文件副本。先确认 Git 根和命名远端，
-        # 避免使用上级仓库，或把不存在的 origin 当成 URL 发起网络请求。
-        top = run_git(["rev-parse", "--show-toplevel"], root, check=False)
-        if (top.returncode or Path(top.stdout.strip()).resolve() != root.resolve()
-                or run_git(["remote", "get-url", "origin"], root, check=False).returncode):
-            return {"ok": False, "error": "github_target_tip_unavailable",
-                    "instruction": "检查 runtime.canonical_source_root 是否为 Git 仓库根目录，使用 git remote -v 核对 origin。"}
-        listing = run_git(
-            ["-c", "credential.interactive=false", "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{target}"],
-            root, check=False,
-        )
-        remote = listing.stdout.split()
-        if listing.returncode or not remote or not re.fullmatch(r"[0-9a-f]{40}", remote[0]):
-            return {"ok": False, "error": "github_target_tip_unavailable",
-                    "instruction": f"确认 origin 可访问、已登录并且远端分支 {target} 存在。"}
-        base = remote[0]
-        if run_git(["cat-file", "-e", f"{base}^{{commit}}"], root, check=False).returncode:
-            fetched = run_git(["-c", "credential.interactive=false", "fetch", "--no-tags", "origin", base], root, check=False)
-            if fetched.returncode:
-                return {"ok": False, "error": "github_target_commit_unavailable"}
+        # 验收时只用本次发布的基线重算补丁，不依赖远端此刻的 main。
+        base = frozen_base
+        if not base:
+            target = os.environ.get("AIIVE_GITHUB_BASE_BRANCH", "main")
+            if not re.fullmatch(r"[\w-][\w./-]*", target):
+                return {"ok": False, "error": "github_target_branch_invalid"}
+            # 源码目录可能只是运行槽位的文件副本。先确认 Git 根和命名远端，
+            # 避免使用上级仓库，或把不存在的 origin 当成 URL 发起网络请求。
+            top = run_git(["rev-parse", "--show-toplevel"], root, check=False)
+            if (top.returncode or Path(top.stdout.strip()).resolve() != root.resolve()
+                    or run_git(["remote", "get-url", "origin"], root, check=False).returncode):
+                return {"ok": False, "error": "github_target_tip_unavailable",
+                        "instruction": "检查 runtime.canonical_source_root 是否为 Git 仓库根目录，使用 git remote -v 核对 origin。"}
+            listing = run_git(
+                ["-c", "credential.interactive=false", "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{target}"],
+                root, check=False,
+            )
+            remote = listing.stdout.split()
+            if listing.returncode or not remote or not re.fullmatch(r"[0-9a-f]{40}", remote[0]):
+                return {"ok": False, "error": "github_target_tip_unavailable",
+                        "instruction": f"确认 origin 可访问、已登录并且远端分支 {target} 存在。"}
+            base = remote[0]
+            if run_git(["cat-file", "-e", f"{base}^{{commit}}"], root, check=False).returncode:
+                fetched = run_git(["-c", "credential.interactive=false", "fetch", "--no-tags", "origin", base], root, check=False)
+                if fetched.returncode:
+                    return {"ok": False, "error": "github_target_commit_unavailable"}
         local_head = run_git(["rev-parse", "HEAD"], root, check=True).stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{40}", local_head):
             return {"ok": False, "error": "github_source_commit_unknown"}
@@ -247,7 +250,7 @@ class PublishTaskPrTool(BaseTool):
         remember_pr(result)
         if result.get("ok"):
             digest = payload["patch_sha256"]
-            result = {**result, "artifacts": [{
+            result = {**result, "patch_sha256": digest, "source_commit": payload["source_commit"], "artifacts": [{
                 "name": f"changes-{digest[:10]}.patch",
                 "content_base64": payload["patch_base64"],
                 "mime_type": "text/x-diff",

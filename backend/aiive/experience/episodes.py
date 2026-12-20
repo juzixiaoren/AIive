@@ -181,6 +181,8 @@ def recall(db: Session, query: str, family: str, *, exclude_task: str | None = N
         items.append((score, row.id, {
             "kind": "episode", "id": row.id, "version": episode_version(row), "title": trace["goal"],
             "text": json.dumps({"episode_id": row.id, "outcome": outcome, "attempts": episode_attempts(row),
+                                **({"verified_steps": row.metrics["verified_steps"]}
+                                   if row.metrics.get("verified_steps") else {}),
                                 "result": trace["result"]}, ensure_ascii=False),
         }))
     return [item for _, _, item in sorted(items, key=lambda x: (-x[0], x[1]))[:2]]

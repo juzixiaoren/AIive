@@ -1322,30 +1322,11 @@ class TurnExecutionService:
                     uses=ag_result.context_snapshot.selection_trace.get("experience_uses", []),
                 )
 
-            # Phase 1: write token estimation record for observability (§7.7)
-            if assembled_ctx is not None:
-                tc = assembled_ctx.total_token_count
+            # 每行对应一次实际请求。整轮累计值已写入 turn 事件，不混入窗口统计。
+            for request in ag_result.llm_usage.requests:
                 db.add(LLMCall(
-                    id=str(_uuid.uuid4()),
-                    trace_id=ag_result.trace_id,
-                    thread_id=turn.thread_id,
-                    model=self._profile.full_name,
-                    latency_ms=0,
-                    input_preview=(ag_result.user_message or "")[:200],
-                    output_preview=ag_result.reply[:200] if ag_result.reply else None,
-                    estimated_prompt_tokens=tc.estimated_tokens,
-                    safe_prompt_tokens=tc.safe_tokens,
-                    actual_prompt_tokens=(
-                        ag_result.llm_usage.input_tokens
-                        if ag_result.llm_usage.calls_reported
-                        else None
-                    ),
-                    actual_completion_tokens=(
-                        ag_result.llm_usage.output_tokens
-                        if ag_result.llm_usage.calls_reported
-                        else None
-                    ),
-                    token_source=tc.source,
+                    trace_id=ag_result.trace_id, thread_id=turn.thread_id,
+                    model=self._profile.full_name, **request,
                 ))
 
             # 自动记忆抽取统一走 Outbox，与 Turn/Event 在同一事务提交。

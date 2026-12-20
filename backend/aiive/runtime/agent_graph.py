@@ -251,6 +251,7 @@ class ToolRecord:
 class LLMUsageStats:
     """一次 Agent 图执行中所有主模型调用的聚合 token 用量。"""
 
+    requests: list[dict[str, Any]] = field(default_factory=list)
     calls_reported: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -267,6 +268,8 @@ class LLMUsageStats:
     def as_dict(self) -> dict[str, int | float | None]:
         return {
             "calls_reported": self.calls_reported,
+            "peak_input_tokens": max((r["actual_prompt_tokens"] or 0 for r in self.requests), default=0),
+            "model_latency_ms": sum(r["latency_ms"] for r in self.requests),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
@@ -350,6 +353,7 @@ class AgentGraph:
                 if isinstance(candidate, dict):
                     raw_usage = candidate
 
+            previous = stats.input_tokens, stats.output_tokens, stats.calls_reported
             if isinstance(usage, dict):
                 stats.calls_reported += 1
                 stats.input_tokens += int(usage.get("input_tokens", 0) or 0)
@@ -369,6 +373,15 @@ class AgentGraph:
                 stats.input_tokens += normalized["prompt_tokens"]
                 stats.output_tokens += normalized["completion_tokens"]
                 stats.total_tokens += normalized["total_tokens"]
+
+            if isinstance(response_metadata, dict) and "aiive_latency_ms" in response_metadata:
+                reported = stats.calls_reported > previous[2]
+                stats.requests.append({
+                    "latency_ms": response_metadata["aiive_latency_ms"],
+                    "actual_prompt_tokens": stats.input_tokens - previous[0] if reported else None,
+                    "actual_completion_tokens": stats.output_tokens - previous[1] if reported else None,
+                    **response_metadata.get("aiive_estimate", {}),
+                })
 
             # raw usage 仅用于补足 LangChain 尚未映射的缓存字段，避免重复累计。
             if raw_usage:
@@ -498,6 +511,7 @@ class AgentGraph:
         zone = self._user_timezone or "UTC"
         counter = LiteLLMTokenCounter()
         model_requests = 0
+        estimate: dict[str, Any] = {}
         loaded_aliases: list[str] = []
 
         def load_discovery_receipt(raw: str) -> str:
@@ -581,14 +595,19 @@ class AgentGraph:
             if injection:
                 call_messages.append(SystemMessage(content=injection))
 
-            if input_snapshot is not None and (timings or injection or loaded_aliases):
+            if input_snapshot is not None:
                 wire = convert_to_openai_messages(call_messages)
                 for msg, record in zip(call_messages, wire, strict=True):
                     if isinstance(msg, AIMessage):
                         record[PROVIDER_METADATA] = assistant_metadata(msg)
                 count = counter.count_messages(_model, wire, tools_schema)
+                estimate.update(estimated_prompt_tokens=count.estimated_tokens, safe_prompt_tokens=count.safe_tokens,
+                                token_source=count.source)
                 if input_limit is not None and count.safe_tokens > input_limit:
                     raise ContextBudgetExceededError(count.safe_tokens, input_limit, hard_input_limit=input_limit)
+                if not (timings or injection or loaded_aliases):
+                    model_requests += 1
+                    return call_messages
                 runtime_times = [
                     {"event_id": item["event_id"], "timestamp_utc": item["created_at"],
                      "projection": item["time_projection"]}
@@ -719,6 +738,7 @@ class AgentGraph:
                 return {"messages": [AIMessage(content="上下文因遗忘操作失效，本轮已停止。请重新发送消息。",
                                                response_metadata={"provider": "aiive"})]}
             resp = model_decision(llm_with_tools, _model_input(msgs, injection_text, injected))
+            resp.response_metadata["aiive_estimate"] = estimate.copy()
             if resp.tool_calls:
                 resp.response_metadata[_RECORDED_AT] = datetime.now(timezone.utc)
             tc_count = len(getattr(resp, "tool_calls", None) or [])

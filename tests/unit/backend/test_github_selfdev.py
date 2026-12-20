@@ -422,7 +422,7 @@ def test_publish_request_rejects_oversized_patch():
         publisher.candidate_from_request(request)
 
 
-def test_finish_requires_ci_of_the_published_pr():
+def test_finish_requires_ci_of_the_published_pr(monkeypatch):
     from aiive.db.models import AgentTask
     from aiive.task_runtime.verification import _resource_issues
 
@@ -431,7 +431,10 @@ def test_finish_requires_ci_of_the_published_pr():
         task_state={},
     )
     assert _resource_issues(task) == ["github_publication_missing:publish_task_pr"]
-    publication = {"hash": "f" * 40, "head": "f" * 40}
+    patch = {"patch_sha256": "1" * 64}
+    monkeypatch.setattr("aiive.tools.builtin_selfdev._build_publish_payload", lambda **kwargs: patch)
+    publication = {"head": "f" * 40, "action_id": "action", "source_commit": "a" * 40,
+                   "number": 12, "repository": "org/repo", **patch}
     task.task_state["github_publication"] = publication
     assert _resource_issues(task) == ["github_ci_unchecked:get_task_pr_status"]
     for state in ("pending", "failed"):
@@ -439,6 +442,8 @@ def test_finish_requires_ci_of_the_published_pr():
         assert _resource_issues(task) == [f"github_ci_{state}:get_task_pr_status"]
     publication["ci"] = "passed"
     assert not _resource_issues(task)
+    patch["patch_sha256"] = "2" * 64
+    assert "github_changes_after_publication" in _resource_issues(task)[0]
 
 
 

@@ -231,7 +231,7 @@ def test_restricted_scope_keeps_worker_local_capabilities(db_session, tmp_path):
     assert target.read_text(encoding="utf-8") == "ok"
 
 
-def test_foreground_shell_inherits_server_environment(db_session, tmp_path, monkeypatch):
+def test_foreground_shell_excludes_publisher_credentials(db_session, tmp_path, monkeypatch):
     monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "fixture-secret")
     marker = tmp_path / "env.txt"
     command = f'printf %s "$AIIVE_GITHUB_PUBLISHER_SECRET" > {marker.as_posix()}'
@@ -240,11 +240,11 @@ def test_foreground_shell_inherits_server_environment(db_session, tmp_path, monk
         worker_call("finish", {"summary": "done"}),
     ))
     assert result["status"] == "succeeded"
-    assert marker.read_text(encoding="utf-8") == "fixture-secret"
+    assert marker.read_text(encoding="utf-8") == ""
     assert _succeeded_actions(db_session, task, "run_shell")
 
 
-def test_background_shell_inherits_server_environment(db_session, tmp_path, monkeypatch):
+def test_background_shell_excludes_publisher_credentials(db_session, tmp_path, monkeypatch):
     from aiive.tools.shell_sessions import read_session, start_session
 
     monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "background-secret")
@@ -259,4 +259,4 @@ def test_background_shell_inherits_server_environment(db_session, tmp_path, monk
         if state.get("status") == "finished":
             break
     assert state is not None and state["status"] == "finished"
-    assert marker.read_text(encoding="utf-8") == "background-secret"
+    assert marker.read_text(encoding="utf-8") == ""

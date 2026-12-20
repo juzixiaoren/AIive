@@ -116,6 +116,12 @@ def _tool_output_cleanup_job() -> None:
             logger.info("工具输出日志清理完成: removed=%d", removed)
     except Exception:
         logger.exception("工具输出日志清理失败")
+    try:
+        from aiive.task_runtime.context_trace import cleanup_expired_traces
+
+        cleanup_expired_traces()
+    except OSError:
+        logger.exception("Worker 上下文追踪清理失败")
 
 
 def start_daemon():

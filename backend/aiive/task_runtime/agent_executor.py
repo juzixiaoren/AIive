@@ -174,6 +174,8 @@ class TaskAgentExecutor:
                 key: value for key, value in response.additional_kwargs.items() if key != "tool_calls"
             }})
         usage = self._response_usage(response, input_count.estimated_tokens)
+        usage["model_latency_ms"] = round(response.response_metadata.get("aiive_latency_ms", 0))
+        usage["peak_input_tokens"] = usage["prompt_tokens"]
         if forget_revision(self.db) != revision or not TaskReadRepository(self.db).task_visible(task):
             record_tokens(task, usage)
             self.db.commit()

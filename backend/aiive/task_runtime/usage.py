@@ -24,7 +24,10 @@ def record_control_rejection(task: AgentTask) -> None:
 
 def record_tokens(task: AgentTask, usage: dict[str, int]) -> None:
     totals = dict(task.usage or {})
-    for key in ("prompt_tokens", "completion_tokens", "estimated_token_calls"):
+    if "prompt_tokens" in usage:
+        totals["peak_input_tokens"] = max(int(totals.get("peak_input_tokens", 0)), usage["prompt_tokens"])
+    for key in ("prompt_tokens", "completion_tokens", "estimated_token_calls", "model_latency_ms",
+                "cache_read_tokens", "cache_write_tokens"):
         if key in usage:
             totals[key] = int(totals.get(key, 0)) + usage[key]
     task.usage = totals

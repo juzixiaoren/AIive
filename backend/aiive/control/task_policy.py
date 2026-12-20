@@ -36,7 +36,8 @@ class TaskPolicyEngine:
         if issues:
             return ActionPolicyDecision("block", ";".join(issues))
         safety = registration.safety
-        if safety.can_access_secret and not scope.allow_secrets:
+        uses_credential = capability_id == "http_request" and bool(arguments.get("credential"))
+        if (safety.can_access_secret or uses_credential) and not scope.allow_secrets:
             return ActionPolicyDecision("block", "secret_access_not_in_task_scope")
         if capability_id == "install_mcp_sandbox" and arguments.get("env_keys") and not scope.allow_secrets:
             return ActionPolicyDecision("block", "mcp_environment_access_not_in_task_scope")

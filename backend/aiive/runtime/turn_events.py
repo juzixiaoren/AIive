@@ -312,9 +312,11 @@ def trigger_event_sources(
             return None
     else:
         return None
+    from aiive.forget.durable_sources import source_rows
+    edges = source_rows()
     for kind, owner_id in parents:
-        refs.update((r.source_type, r.source_id) for r in db.query(ContentProvenanceRef).filter_by(
-            owner_type=kind, owner_id=owner_id).all())
+        refs.update((r.source_type, r.source_id) for r in db.query(edges.source_type, edges.source_id).filter(
+            edges.owner_type == kind, edges.owner_id == owner_id))
     grouped: dict[str, list[str]] = {}
     for kind, token in refs:
         grouped.setdefault(kind, []).append(token)
