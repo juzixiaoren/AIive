@@ -125,7 +125,7 @@ class RunSelfdevTestsTool(BaseTool):
         return result
 
 
-def _build_publish_payload(expected_head: str | None = None, *, frozen_base: str = "") -> dict[str, Any]:
+def build_publish_payload(expected_head: str | None = None, *, frozen_base: str = "") -> dict[str, Any]:
     """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
     import base64
     import hashlib
@@ -243,7 +243,7 @@ class PublishTaskPrTool(BaseTool):
         state = development_status()
         if state and state.get("status") != "aligned":
             return {"ok": False, "error": "development_baseline_unverified", "development": state}
-        payload = _build_publish_payload(expected_head)
+        payload = build_publish_payload(expected_head)
         if not payload.get("source_commit"):
             return payload
         result = _github_task_request(ctx, payload)

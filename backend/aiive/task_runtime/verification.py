@@ -163,9 +163,9 @@ def _resource_issues(task: AgentTask) -> list[str]:
             return ["github_publication_missing:publish_task_pr"]
         if publication.get("ci") != "passed":
             return [f"github_ci_{publication.get('ci') or 'unchecked'}:get_task_pr_status"]
-        from aiive.tools.builtin_selfdev import _build_publish_payload
+        from aiive.tools.builtin_selfdev import build_publish_payload
 
-        current = _build_publish_payload(frozen_base=publication["source_commit"])
+        current = build_publish_payload(frozen_base=publication["source_commit"])
         if current.get("patch_sha256") != publication["patch_sha256"]:
             return ["github_changes_after_publication:check_diff_and_republish"]
     if initial.get("promote_requested") and not state.get("promotion_completed"):

@@ -432,7 +432,7 @@ def test_finish_requires_ci_of_the_published_pr(monkeypatch):
     )
     assert _resource_issues(task) == ["github_publication_missing:publish_task_pr"]
     patch = {"patch_sha256": "1" * 64}
-    monkeypatch.setattr("aiive.tools.builtin_selfdev._build_publish_payload", lambda **kwargs: patch)
+    monkeypatch.setattr("aiive.tools.builtin_selfdev.build_publish_payload", lambda **kwargs: patch)
     publication = {"head": "f" * 40, "action_id": "action", "source_commit": "a" * 40,
                    "number": 12, "repository": "org/repo", **patch}
     task.task_state["github_publication"] = publication
