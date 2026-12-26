@@ -409,6 +409,9 @@ def test_worker_inherits_runtime_dependencies_not_service_credentials(monkeypatc
 
     for key in ("DATABASE_URL", "AIIVE_LLM_API_KEY", "FUTURE_SERVICE_KEY", "AIIVE_HTTP_CREDENTIALS"):
         monkeypatch.setenv(key, "fixture-credential")
+    android = {"JAVA_HOME": "/opt/jdk", "ANDROID_HOME": "/opt/sdk", "ANDROID_SDK_ROOT": "/opt/sdk"}
+    for key, path in android.items():
+        monkeypatch.setenv(key, path)
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
@@ -417,5 +420,6 @@ def test_worker_inherits_runtime_dependencies_not_service_credentials(monkeypatc
     monkeypatch.setenv("GIT_CONFIG_VALUE_1", "/source")
     env = worker_subprocess_env()
     assert "fixture-credential" not in env.values()
+    assert android.items() <= env.items()
     assert env["HTTPS_PROXY"] == "http://proxy.example"
     assert env["GIT_CONFIG_COUNT"] == "1" and env["GIT_CONFIG_VALUE_0"] == "/source"
