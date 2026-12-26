@@ -406,6 +406,11 @@ class MemoryWriteService:
             return replay
         existing_active = self._load_existing_or_wake_sleeping(proposal, run_context)
         resolution = self._resolver.resolve(proposal, existing_active)
+        if plan and resolution.operation == "create" and gate_decision.decision == "active":
+            from aiive.memory.conflict_confirmation import ProposalConflictPlan
+
+            if isinstance(plan, ProposalConflictPlan):
+                resolution = plan.combine(proposal, existing_active) or resolution
         tid = run_context.thread_id
 
         if resolution.operation == "reinforce":
@@ -880,7 +885,7 @@ class MemoryWriteService:
         if decision in ("accept_new", "revise", "merge"):
             target: MemoryRecord | None = None
             if target_id:
-                targets = self._db.query(MemoryRecord).filter(MemoryRecord.id == target_id).with_for_update().all()
+                targets = self._db.query(MemoryRecord).filter(MemoryRecord.id == target_id).populate_existing().with_for_update().all()
                 target = targets[0] if targets else None
             if target_id and (target is None or target.scope_type != proposal.scope_type or target.scope_id != proposal.scope_id
                     or target.validity_state != "valid" or target.lifecycle_state not in {"active", "candidate"}
@@ -893,7 +898,12 @@ class MemoryWriteService:
                     outcome=WriteOutcome.FAILED,
                     reason="没有可取代的现有记忆",
                 )
-            operation = "revise" if decision in ("revise", "merge") else "supersede"
+            if decision == "merge" and gate_decision.decision == "active":
+                return self._execute_merge(
+                    proposal, ResolutionResult(operation="merge", existing_records=[target], reason="合并互补记忆"),
+                    gate_decision, thread_id,
+                )
+            operation = "revise" if decision == "revise" else "supersede"
             resolution = ResolutionResult(
                 operation=operation,
                 existing_record=target,
@@ -1170,9 +1180,22 @@ class MemoryWriteService:
                 ContentProvenanceRef.source_type == "event",
             ).all()
         }
-        proposal.source_event_ids = sorted(set(proposal.source_event_ids) | inherited)
+        proposal.source_event_ids = list(dict.fromkeys([*proposal.source_event_ids, *sorted(inherited)]))
+        from aiive.memory.graph_types import GraphFact
+        from aiive.memory.memory_types import Sensitivity
 
+        facts = {(f.subject, f.predicate, f.object) for f in proposal.graph_facts}
+        sensitivity = [level.value for level in Sensitivity]
         for old in resolution.existing_records:
+            if sensitivity.index(old.sensitivity) > sensitivity.index(proposal.sensitivity):
+                proposal.sensitivity = old.sensitivity
+            proposal.keywords = list(dict.fromkeys([*proposal.keywords, *(old.keywords or [])]))
+            for raw in old.graph_facts or []:
+                fact = GraphFact.model_validate(raw)
+                key = (fact.subject, fact.predicate, fact.object)
+                if key not in facts:
+                    proposal.graph_facts.append(fact)
+                    facts.add(key)
             old.validity_state = ValidityState.SUPERSEDED.value
             old.record_version += 1
             old.updated_at = datetime.now(timezone.utc)
@@ -1183,6 +1206,7 @@ class MemoryWriteService:
             validity_state=ValidityState.VALID.value,
         )
 
+        new_record.pinned = any(old.pinned for old in resolution.existing_records)
         # Update bidirectional links
         for old in resolution.existing_records:
             old.superseded_by = new_record.id

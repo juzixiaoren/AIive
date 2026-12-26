@@ -318,7 +318,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "单值键按冲突策略修订或替换旧值，多值键允许不同内容并存。请检查 written、outcome 和 state。\n"
          + MEMORY_KEY_GUIDE,
          {
-             "content": {"type": "str", "description": "记忆内容文本；身份键只填纯值", "minLength": 1},
+             "content": {"type": "str", "description": "完整的新记忆，合并时保留新旧事实和条件；身份键只填纯值", "minLength": 1},
+             "merge_into": {"type": "str", "description": "已有同主题记忆 ID，合并互补信息，沿用旧键。与 replace_id 二选一。"},
+             "replace_id": {"type": "str", "description": "用户明确纠正的旧记忆 ID，替代旧值。不要用于追加偏好。"},
              "memory_type": {
                  "type": "str",
                  "description": "user_profile / agent_self / project / policy / procedural / episodic / knowledge / environment",
@@ -361,6 +363,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          "语义搜索长期记忆（最常用的深挖工具）。根据查询语义检索所有类型记忆，" +
          "支持按 memory_type 过滤，受 Runtime ScopeContext 约束。空查询返回空。",
          {
+             "browse": {"type": "bool", "description": "整理记忆时设为 true，按更新时间列出当前范围有效记忆，忽略查询和类型过滤。"},
+             "cursor": {"type": "str", "description": "遍历时原样传入 next_cursor，返回 null 表示结束。"},
              "query": {"type": "str", "description": "自然语言查询"},
              "memory_types": {"type": "list", "description": "可选过滤: user_profile/project/policy/procedural/episodic/knowledge"},
              "top_k": {"type": "int", "default": recall.memory_tool_top_k, "minimum": 1, "maximum": 100},

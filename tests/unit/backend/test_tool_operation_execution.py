@@ -257,7 +257,6 @@ def test_remember_or_update_commits_memory_and_receipt_atomically(operation_sess
     assert memory_id in automatically_recalled_ids()
     with operation_session_factory.begin() as db:
         execute_phase_a_shield(db, mode="history_only", event_ids=[event_id], requested_by="test")
-    context.memory_tool_calls = 0
     assert execute("memory_search", {"query": "user.preference.theme"})["result"]["results"] == []
     assert execute("memory_timeline", {"memory_id": memory_id})["ok"] is False
     assert execute("get_tool_operation_status", {"operation_id": operation.id})["ok"] is False

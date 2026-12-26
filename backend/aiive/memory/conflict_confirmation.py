@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid as _uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aiive.config import settings
+from aiive.memory.conflict_resolver import ResolutionResult
 from aiive.context.run_context import RunContext
 from aiive.db.models import (
     Event,
@@ -117,6 +119,29 @@ class ProposalConflictPlan:
     old_memory_id: str = ""
     old_record_version: int = 0
     old_content: str = ""
+
+    def combine(self, proposal: MemoryProposal, locked: Sequence[MemoryRecord]) -> ResolutionResult | None:
+        """Only combine with the exact same-key candidate the model saw before locking."""
+        from aiive.memory.conflict_adjudication import VERDICT_COMPATIBLE, VERDICT_COMPLEMENTARY
+
+        decision = self.adjudication
+        if not decision.combine_with or decision.degraded:
+            return None
+        versions = {c.memory_id: c.record_version for c in self.candidates}
+        target = next((r for r in locked if r.id == decision.combine_with
+                       and r.record_version == versions.get(r.id) and r.lifecycle_state == "active"
+                       and r.memory_type == proposal.memory_type and r.sensitivity == proposal.sensitivity
+                       and not r.pinned and r.retention_policy == proposal.retention_policy == "normal"
+                       and not r.structured_value and not proposal.structured_value), None)
+        if not target:
+            return None
+        if decision.verdict == VERDICT_COMPATIBLE:
+            return ResolutionResult(operation="reinforce", existing_record=target)
+        if decision.verdict == VERDICT_COMPLEMENTARY and decision.merged_content:
+            proposal.content = decision.merged_content
+            proposal.compute_content_hash()
+            return ResolutionResult(operation="merge", existing_records=[target], reason=decision.reason)
+        return None
 
 
 @dataclass
@@ -705,7 +730,7 @@ class MemoryConflictService:
         from aiive.memory.memory_write_service import MemoryWriteService
 
         writer = MemoryWriteService(db)
-        proposal = cls._rebuild_proposal(case, decision, run_context, old_record)
+        proposal = cls._rebuild_proposal(case, decision, run_context)
         if proposal is None:
             cls._mark_status(case, STATUS_STALE, decision=decision, reason="proposal_snapshot_invalid")
             db.commit()
@@ -856,7 +881,6 @@ class MemoryConflictService:
         case: MemoryConflictCase,
         decision: ReplyDecision,
         run_context: RunContext,
-        old_record: MemoryRecord | None,
     ) -> MemoryProposal | None:
         """从案例快照重建提案；补充"用户回复"这一真实证据。"""
         payload = case.proposal_payload or {}
@@ -890,24 +914,6 @@ class MemoryConflictService:
         proposal.source_turn_record_id = run_context.turn_record_id
         if reply_events:
             proposal.source_event_ids = reply_events
-        if decision.decision == DECISION_MERGE and old_record is not None:
-            # 合并：把旧记忆的关系事实并入新记录，图谱只跟随这一份 canonical 记录。
-            merged_facts = list(proposal.graph_facts or [])
-            existing_keys = {
-                (fact.subject, fact.predicate, fact.object) for fact in merged_facts
-            }
-            for raw in (old_record.graph_facts or []):
-                try:
-                    from aiive.memory.graph_types import GraphFact
-
-                    fact = GraphFact.model_validate(raw)
-                except Exception:
-                    logger.debug("合并旧记忆关系事实失败，跳过该条", exc_info=True)
-                    continue
-                if (fact.subject, fact.predicate, fact.object) in existing_keys:
-                    continue
-                merged_facts.append(fact)
-            proposal.graph_facts = merged_facts
         # 保持原 proposal_id 与 idempotency_key：本次写入是同一个提案的最终落库，
         # 审计行（memory_proposals）已由建案阶段占用该幂等键，重算会产生第二行并
         # 触发 proposal_id 唯一约束冲突。

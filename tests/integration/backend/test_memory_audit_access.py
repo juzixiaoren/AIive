@@ -292,3 +292,72 @@ def test_summary_and_checkpoint_share_event_closure(db_session):
     shield(db_session, event)
     assert summary.id in Visibility.blocked_target_ids(db_session, "segment_summary", [(summary.id, None)])
     assert checkpoint.id in Visibility.blocked_target_ids(db_session, "epoch_checkpoint", [(checkpoint.id, None)])
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_complementary_preferences_keep_both_sources_and_only_one_current_record(db_session, automatic):
+    from aiive.memory.conflict_adjudication import ConflictAdjudication
+    from aiive.memory.conflict_candidates import ConflictCandidate
+    from aiive.memory.conflict_confirmation import ProposalConflictPlan
+    from aiive.tools.builtin_memory_write import RememberOrUpdateTool
+    from aiive.tools.builtin_memory_recall import MemorySearchTool
+    from tests.tool_helpers import tool_method
+
+    _, _, first = source(db_session)
+    old = memory(db_session, first)
+    old.memory_type = "user_profile"
+    old.canonical_key = "user.preference.tea"
+    old.content = "喜欢伯牙绝弦"
+    old.keywords = ["伯牙绝弦"]
+    thread, turn, event = source(db_session)
+    turn.request_event_id = event.id
+    turn.source = "user"
+    event.payload = {"text": "我还喜欢桂馥兰香"}
+    db_session.flush()
+    ctx = RunContext(thread_id=thread.id, trace_id="tea", turn_id=turn.turn_id,
+                     turn_record_id=turn.id, source_event_ids=[event.id])
+    combined = "喜欢伯牙绝弦和桂馥兰香"
+    if automatic:
+        proposal = MemoryProposal(
+            memory_type="user_profile", canonical_key=old.canonical_key,
+            content="喜欢桂馥兰香", confidence=0.99, source_event_ids=[event.id],
+            evidence=[EvidenceItem(source_event_id=event.id, source_type="user_message", trust_level="trusted")],
+        )
+        plan = ProposalConflictPlan(proposal_id=proposal.proposal_id, candidates=[ConflictCandidate(
+            memory_id=old.id, canonical_key=old.canonical_key, content=old.content,
+            memory_type=old.memory_type, scope_type=old.scope_type, scope_id=old.scope_id,
+            record_version=old.record_version, confidence=old.confidence, trust_level=old.trust_level,
+        )], adjudication=ConflictAdjudication(verdict="complementary", action="proceed",
+                                            combine_with=old.id, merged_content=combined))
+        result = MemoryWriteService(db_session)._write_single_in_transaction(
+            proposal, ctx, conflict_plan={proposal.proposal_id: plan},
+        ).to_dict()
+    else:
+        result = tool_method(RememberOrUpdateTool)(db_session, ctx, content=combined, merge_into=old.id)
+    assert result["operation"] == "merge", result
+    db_session.flush()
+    page = tool_method(MemorySearchTool)(db_session, ctx, browse=True)
+    assert [row["content"] for row in page["results"]] == [combined]
+    assert old.validity_state == "superseded"
+    assert db_session.query(MemoryLineage).filter_by(predecessor_id=old.id, operation="merge").count() == 1
+    shield(db_session, first)
+    assert not tool_method(MemorySearchTool)(db_session, ctx, browse=True)["results"]
+
+
+def test_inventory_pages_skip_other_scopes_and_survive_many_reads(db_session):
+    from aiive.tools.builtin_memory_recall import MemorySearchTool
+    from tests.tool_helpers import tool_method
+
+    thread, _, event = source(db_session)
+    records = [memory(db_session, event) for _ in range(10)]
+    other = memory(db_session, event)
+    other.scope_type, other.scope_id = "project", "another"
+    db_session.flush()
+    ctx = RunContext(thread_id=thread.id, trace_id="review")
+    cursor = ""
+    seen = []
+    for _ in records:
+        page = tool_method(MemorySearchTool)(db_session, ctx, browse=True, cursor=cursor, top_k=1)
+        seen.append(page["results"][0]["memory_id"])
+        cursor = page["next_cursor"]
+    assert cursor is None and sorted(seen) == sorted(r.id for r in records)

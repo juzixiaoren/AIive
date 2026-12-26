@@ -12,7 +12,8 @@ from aiive.context.run_context import RunContext, require_ctx
 
 class RememberOrUpdateTool(DatabaseTool):
     @override
-    def _run(self, db: Session, ctx: RunContext | None, content: str, memory_type: str = "fact", memory_key: str = "", keywords: list[str] | None = None):
+    def _run(self, db: Session, ctx: RunContext | None, content: str, memory_type: str = "fact", memory_key: str = "", keywords: list[str] | None = None,
+             merge_into: str = "", replace_id: str = ""):
         """创建或更新记忆，通过 MemoryWriteService 统一写入（查重下沉到服务层）。
 
         execution_mode = "user_required"：写入失败时本工具返回 error，Turn 不得声称成功。
@@ -28,6 +29,17 @@ class RememberOrUpdateTool(DatabaseTool):
             return {**WriteResult(WriteOutcome.FAILED, reason=reason).to_dict(),
                     "error": reason, "canonical_key": ""}
         ctx = replace(ctx, execution_mode="user_required")
+
+        target_id = merge_into or replace_id
+        target = None
+        if target_id:
+            from aiive.memory.memory_store import MemoryStore
+            from aiive.memory.scope_resolver import build_scope_context
+
+            target = MemoryStore(db).get_visible_by_id(target_id)
+            if (merge_into and replace_id) or not target or (target.scope_type, target.scope_id) not in build_scope_context(db, ctx, ctx.thread_id).chain():
+                return {"ok": False, "error": "provide_one_visible_memory_target"}
+            memory_key, memory_type = target.canonical_key or "", target.memory_type
 
         normalizer = ProposalNormalizer()
         result = normalizer.normalize(
@@ -56,7 +68,16 @@ class RememberOrUpdateTool(DatabaseTool):
         # 关键：provenance 注入后重算幂等键，确保键包含真实来源与内容，彻底避免固定键冲突
         result.proposal.compute_request_idempotency()
 
-        write_result = MemoryWriteService(db).write(result.proposal, run_context=ctx)
+        service = MemoryWriteService(db)
+        if target is not None:
+            result.proposal.scope_type = target.scope_type
+            result.proposal.scope_id = target.scope_id
+            result.proposal.sensitivity = target.sensitivity
+            write_result = service.write(result.proposal, run_context=ctx,
+                                         decision="merge" if merge_into else "accept_new",
+                                         decision_target_id=target_id)
+        else:
+            write_result = service.write(result.proposal, run_context=ctx)
         payload = {
             **write_result.to_dict(),
             "memory_type": result.proposal.memory_type,

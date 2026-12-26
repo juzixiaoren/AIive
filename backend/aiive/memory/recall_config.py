@@ -19,9 +19,7 @@ class RecallConfig:
     automatic_recall_top_k: int = 8
     recall_relevance_threshold: float = 0.08  # lowered for CJK bigram noise
 
-    # --- Agent-Initiated Recall limits (Kernel enforcement) ---
-    max_memory_tool_calls_per_turn: int = 6
-    max_total_recall_token_budget: int = 2400
+    # 单次返回规模。多次检索共用对话的上下文管理。
     memory_tool_top_k: int = 8
     memory_tool_token_budget: int = 1000
 

@@ -2,6 +2,7 @@
 
 from aiive.tools.base import DatabaseTool
 
+from datetime import datetime
 import logging
 import json
 
@@ -14,28 +15,7 @@ logger = logging.getLogger(__name__)
 from typing import override, Any
 
 
-def _recall_limits(db: Session, ctx: RunContext, requested: int | None):
-    from aiive.db.models import AgentTask
-    from aiive.memory.recall_config import RecallConfig
-
-    config = RecallConfig()
-    task = None
-    if ctx.task_id and ctx.agent_run_id:
-        task = db.query(AgentTask).filter_by(id=ctx.task_id).populate_existing().with_for_update().one()
-        stored = (task.usage or {}).get("recall") or {}
-        if stored.get("run_id") != ctx.agent_run_id:
-            stored = {}
-        ctx.memory_tool_calls = int(stored.get("calls", 0))
-        ctx.memory_recall_tokens = int(stored.get("tokens", 0))
-    remaining = config.max_total_recall_token_budget - ctx.memory_recall_tokens
-    budget = min(requested or config.memory_tool_token_budget, remaining)
-    if ctx.memory_tool_calls >= config.max_memory_tool_calls_per_turn or budget <= 0:
-        return 0, task
-    ctx.memory_tool_calls += 1
-    return budget, task
-
-
-def _pack_recall_results(ctx: RunContext, task: Any, results: list[dict[str, Any]], budget: int):
+def _pack_recall_results(results: list[dict[str, Any]], budget: int):
     from aiive.runtime.token_counter import LiteLLMTokenCounter
 
     selected = []
@@ -45,11 +25,6 @@ def _pack_recall_results(ctx: RunContext, task: Any, results: list[dict[str, Any
         if used + size <= budget:
             selected.append(row)
             used += size
-    ctx.memory_recall_tokens += used
-    if task is not None:
-        task.usage = {**(task.usage or {}), "recall": {
-            "run_id": ctx.agent_run_id, "calls": ctx.memory_tool_calls, "tokens": ctx.memory_recall_tokens,
-        }}
     return selected, used
 
 
@@ -63,6 +38,8 @@ class MemorySearchTool(DatabaseTool):
         top_k: int | None = None,
         token_budget: int | None = None,
         include_archived: bool = False,
+        browse: bool = False,
+        cursor: str = "",
     ):
         """Agent-Initiated Recall: query-aware 搜索长期记忆（只读，不触发写入）。
 
@@ -87,14 +64,32 @@ class MemorySearchTool(DatabaseTool):
         from aiive.retrieval.unified_retriever import UnifiedRetriever
 
         ctx = require_ctx(ctx, "memory_search")
+        if browse or cursor:
+            from aiive.memory.memory_store import MemoryStore
+
+            before, _, after_id = cursor.partition("|")
+            limit = top_k or RecallConfig().memory_tool_top_k
+            scope = build_scope_context(db, ctx, ctx.thread_id)
+            records = MemoryStore(db).list_all(
+                limit + 1, state="active", scope_chain=scope.chain(),
+                before_time=datetime.fromisoformat(before) if before else None, after_id=after_id,
+            )
+            policy = MemoryPolicyEngine()
+            page = records[:limit]
+            return {
+                "ok": True,
+                "results": [{
+                    "memory_id": r.id, "memory_type": r.memory_type, "canonical_key": r.canonical_key,
+                    "scope_type": r.scope_type, "content": policy.render_content(r.content, r.sensitivity, MemoryReadChannel.TOOL),
+                } for r in page],
+                "next_cursor": f"{page[-1].updated_at.isoformat()}|{page[-1].id}" if len(records) > limit else None,
+            }
         if not query or not query.strip():
             return {"ok": True, "results": [], "hint": "Empty query. Provide a non-empty query."}
 
         rcfg = RetrievalConfig()
         effective_top_k = top_k if top_k is not None else RecallConfig().memory_tool_top_k
-        effective_token_budget, task = _recall_limits(db, ctx, token_budget)
-        if not effective_token_budget:
-            return {"ok": False, "error_type": "recall_budget_exhausted", "results": []}
+        effective_token_budget = token_budget or RecallConfig().memory_tool_token_budget
 
         scope = build_scope_context(db, ctx, ctx.thread_id)
         retriever = UnifiedRetriever(db, rcfg)
@@ -142,7 +137,7 @@ class MemorySearchTool(DatabaseTool):
             if mid:
                 touched_ids.append(str(mid))
 
-        results, used = _pack_recall_results(ctx, task, results, effective_token_budget)
+        results, used = _pack_recall_results(results, effective_token_budget)
         returned_ids = {row["memory_id"] for row in results}
         touched_ids = [item for item in touched_ids if item in returned_ids]
 
@@ -202,9 +197,7 @@ class HistorySearchTool(DatabaseTool):
 
         rcfg = RetrievalConfig()
         effective_top_k = top_k if top_k is not None else RecallConfig().memory_tool_top_k
-        effective_budget, task = _recall_limits(db, ctx, token_budget)
-        if not effective_budget:
-            return {"ok": False, "error_type": "recall_budget_exhausted", "results": []}
+        effective_budget = token_budget or RecallConfig().memory_tool_token_budget
 
         scope = build_scope_context(db, ctx, ctx.thread_id)
         mode = RetrievalMode.DEEP if deep else RetrievalMode.SEARCH
@@ -220,7 +213,7 @@ class HistorySearchTool(DatabaseTool):
         result = retriever.retrieve(req)
 
         results = [h.model_dump(exclude_none=True) for h in result.hits]
-        results, used = _pack_recall_results(ctx, task, results[:effective_top_k], effective_budget)
+        results, used = _pack_recall_results(results[:effective_top_k], effective_budget)
         return {
             "ok": True,
             "query": query,

@@ -127,6 +127,8 @@ class ConflictAdjudication:
     """一次语义裁决的结果。"""
 
     verdict: str = VERDICT_UNCERTAIN
+    combine_with: str = ""
+    merged_content: str = ""
     reason: str = ""
     question: str = ""
     confidence: float = 0.0
@@ -571,6 +573,8 @@ class SemanticConflictAdjudicator:
         pending_names = list(pending_entity_names or [])
         example = json.dumps({
             "verdict": "uncertain",
+            "combine_with": "同键同主题的重复或互补候选 memory_id，否则空字符串",
+            "merged_content": "互补时给出保留双方全部事实和限定条件的完整陈述，否则空字符串",
             "reason": "一句话说明为什么",
             "question": "如果需要问用户，给出一个具体的中文问题；否则空字符串",
             "confidence": 0.5,
@@ -624,6 +628,8 @@ class SemanticConflictAdjudicator:
             "结论只能取以下之一：",
             "- compatible：两者不冲突，可以共存；",
             "- complementary：新记忆补充了已有记忆没有的信息，不否定它；",
+            "- 同一偏好主题（例如同一家店喜欢的两款茶）可用 combine_with 加 merged_content 合并。",
+            "- 仅当新事实已被旧记录完整包含时，compatible 可填 combine_with 表示重复。仅有相似之处不能合并。",
             "- conditional：两者在不同条件/场景下各自成立；",
             "- temporal_change：同一事实随时间变化，新记忆描述的是更新后的情况；",
             "- contradiction：两者在同一条件下互相否定，只有一个能成立；",
@@ -681,6 +687,8 @@ class SemanticConflictAdjudicator:
             confidence = 0.0
         return ConflictAdjudication(
             verdict=verdict,
+            combine_with=str(payload.get("combine_with") or "").strip(),
+            merged_content=str(payload.get("merged_content") or "").strip(),
             reason=str(payload.get("reason", ""))[:1000],
             question=str(payload.get("question", ""))[:1000],
             confidence=min(max(confidence, 0.0), 1.0),
