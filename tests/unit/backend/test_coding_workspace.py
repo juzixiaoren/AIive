@@ -370,3 +370,97 @@ def test_structured_patch_rejects_unsafe_or_stale_input_before_writes(tmp_path, 
         invoke_test_tool(ApplyPatchTool, patch, path=str(tmp_path))
     assert path.read_bytes() == b"duplicate\nduplicate\n"
     assert not (tmp_path / "new.txt").exists()
+
+
+def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, tmp_path, monkeypatch):
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.task_runtime.context_engine import worker_environment
+    from aiive.tools.registry import get_tool_registry
+
+    if not resolve_bash() or not shutil.which("git"):
+        pytest.skip("Bash and Git required")
+    source, app = tmp_path / "source", tmp_path / "app"
+    for folder, text in [(source, "development"), (app, "deployed")]:
+        folder.mkdir()
+        (folder / "probe.txt").write_bytes(f"{text}\n".encode())
+    monkeypatch.chdir(app)
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("AIIVE_MANAGED_SOURCE_BRANCH", "aiive/local-development")
+    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    registry = get_tool_registry()
+    runtime_info = worker_environment()
+    assert runtime_info["cwd"] == runtime_info["shell_cwd"] == str(source)
+    for name, key in [("list_files", "path"), ("search_files", "path"), ("apply_patch", "path"), ("run_shell", "cwd")]:
+        tool = registry.get(name)
+        assert CapabilityBroker.resolve_arguments(tool, {})[key] == str(source)
+        assert CapabilityBroker.resolve_arguments(tool, {key: "."})[key] == str(source)
+        assert CapabilityBroker.resolve_arguments(tool, {key: str(app)})[key] == str(app)
+
+    thread = Thread(title="Managed checkout")
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(
+        thread_id=thread.id, goal="Update development probe", enqueue=False,
+        task_brief={"scope": {"capability_policy": "unified"}},
+    )
+    steps = [
+        _call("read_file", path="probe.txt"),
+        _call("apply_patch", patch=f"*** Begin Patch\n*** Update File: {source / 'probe.txt'}\n"
+              "@@\n-development\n+updated\n*** End Patch"),
+        _call("run_shell", command="grep -Fx updated probe.txt", cwd="."),
+        _call("run_shell", command="grep -Fx updated probe.txt"),
+        ("task_finish", {"summary": "Checked checkout."}),
+    ]
+    worker = TaskAgentExecutor(db_session, chat_model=ScriptedCodingModel(steps))
+    result = PersistentTaskRuntime(db_session, agent_executor=worker).run(task.id)
+    assert result["status"] == "succeeded", result
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [row.status for row in actions] == ["succeeded"] * 4
+    assert _result(db_session, actions[0])["path"] == str(source / "probe.txt")
+    assert (source / "probe.txt").read_bytes() == b"updated\n"
+    assert (app / "probe.txt").read_bytes() == b"deployed\n"
+    monkeypatch.delenv("AIIVE_MANAGED_SOURCE_BRANCH")
+    assert CapabilityBroker.resolve_arguments(registry.get("list_files"), {})["path"] == str(app)
+
+
+def test_patch_subprocesses_use_worker_environment(tmp_path, monkeypatch):
+    from aiive.tools.workspace_files import ApplyPatchTool
+    from tests.tool_helpers import invoke_test_tool
+
+    monkeypatch.setenv("AIIVE_GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "fixture")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "safe.directory")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", str(tmp_path))
+    calls = []
+    run = subprocess.run
+
+    def capture(argv, **kwargs):
+        if argv[:2] == ["git", "apply"]:
+            calls.append(kwargs["env"])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", capture)
+    result = invoke_test_tool(ApplyPatchTool, "*** Begin Patch\n*** Add File: new.txt\n+ok\n*** End Patch",
+                              path=str(tmp_path))
+    assert result["ok"] and len(calls) == 2
+    for env in calls:
+        assert "AIIVE_GITHUB_TOKEN" not in env
+        assert env["GIT_CONFIG_COUNT"] == "1" and env["GIT_CONFIG_KEY_0"] == "safe.directory"
+        assert env["GIT_CONFIG_VALUE_0"] == str(tmp_path)
+
+
+def test_structured_patch_checks_root_and_reports_ambiguous_file(tmp_path):
+    from aiive.tools.structured_patch import to_unified_diff
+
+    file = tmp_path / "probe"
+    file.write_bytes(b"a\nb\na\n")
+    with pytest.raises(ValueError, match="outside patch directory"):
+        to_unified_diff(tmp_path, f"*** Begin Patch\n*** Add File: {tmp_path.parent / 'probe'}\n+x\n*** End Patch")
+    with pytest.raises(ValueError, match="unique file"):
+        to_unified_diff(tmp_path, f"*** Begin Patch\n*** Delete File: {file}\n*** Delete File: probe\n*** End Patch")
+    with pytest.raises(ValueError, match="probe: 2 matches at lines 1, 3"):
+        to_unified_diff(tmp_path, "*** Begin Patch\n*** Update File: probe\n@@\n-a\n+x\n*** End Patch")
+    assert file.read_bytes() == b"a\nb\na\n"

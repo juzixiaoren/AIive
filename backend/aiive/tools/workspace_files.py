@@ -15,6 +15,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, override
 
+from aiive.project_paths import worker_subprocess_env
 from aiive.tools.base import BaseTool, ToolError, ToolExecutionContext
 from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, WHOLE_FILE_CHARS
 
@@ -303,7 +304,7 @@ class ApplyPatchTool(FileMutationTool):
             strip = int(bool(re.search(r"^(?:diff --git a/|--- a/|\+\+\+ b/)", patch, re.M)))
         argv = ["git", "apply", f"-p{strip}", "--recount", "--whitespace=nowarn"]
         diff = (patch.rstrip("\n") + "\n").encode("utf-8")
-        environment = {**os.environ, "GIT_CEILING_DIRECTORIES": str(cwd.parent)}
+        environment = {**worker_subprocess_env(), "GIT_CEILING_DIRECTORIES": str(cwd.parent)}
         check = subprocess.run([*argv, "--numstat", "-z", "-"], input=diff, cwd=cwd, env=environment,
                                capture_output=True, timeout=30)
         if check.returncode:

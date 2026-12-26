@@ -18,6 +18,7 @@ from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
 from aiive.desktop.registry_overlay import build_registry_for_thread
 from aiive.mcp.bootstrap import MCPTool, registered_tool_ids
+from aiive.project_paths import worker_cwd
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
 from aiive.tools.base import BaseTool, outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
@@ -156,14 +157,18 @@ class CapabilityBroker:
 
     @staticmethod
     def resolve_arguments(registration: BaseTool, arguments: dict[str, Any]) -> dict[str, Any]:
-        """路径参数按真实文件系统解析；相对路径以进程 cwd 为基准。"""
-        if registration.executor_kind == "desktop_node":
+        """先解析一次，再把同一组路径交给策略、锁和执行器。远端路径交给目标节点。"""
+        paths = registration.definition.path_parameters
+        if registration.executor_kind == "desktop_node" or not paths:
             return arguments
-        return {
-            key: str(Path(value).expanduser().resolve())
-            if key in registration.definition.path_parameters and isinstance(value, str) and value
-            else value for key, value in arguments.items()
-        }
+        root = worker_cwd()
+        resolved = dict(arguments)
+        properties = (registration.input_schema or {}).get("properties", {})
+        for key in paths:
+            value = arguments.get(key, properties.get(key, {}).get("default"))
+            if isinstance(value, str) and value:
+                resolved[key] = str((root / Path(value).expanduser()).resolve())
+        return resolved
 
     @staticmethod
     def _lifecycle_block(task: AgentTask, capability_id: str) -> str | None:

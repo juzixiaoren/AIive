@@ -77,7 +77,7 @@ Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供�
 
 `apply_patch` 接受标准 Unified Diff，也可提交以 `*** Begin Patch` 和 `*** End Patch` 包裹的 Add File、Update File、Delete File。后者使用相对路径和唯一匹配的上下文，先转换整批补丁，再交给 Git 应用。重命名请使用 Unified Diff。
 
-Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对进程工作目录的路径，Shell 可在任意目录运行；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
+Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对 runtime.cwd 的路径。Shell 与文件工具的默认目录一致，托管开发时从开发仓库启动，非托管时使用进程工作目录，仍可显式指定其他目录；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 
 全局 Tool Trust 在 Action 派发意图处读取。Worker 本机文件读写、删除与 Shell 不进入人工审批；其他独立业务能力保留原有审批规则。Full Trust 免除其余 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。
 

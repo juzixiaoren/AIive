@@ -37,12 +37,16 @@ def runtime_root() -> Path:
     return Path(os.environ.get("AIIVE_RUNTIME_DIR") or slots_root().parent / "runtime").expanduser().resolve()
 
 
+def worker_cwd() -> Path:
+    """Shared base for local Worker paths, including omitted directory arguments."""
+    return source_root() if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH") else Path.cwd()
+
+
 def worker_shell_defaults() -> tuple[Path, str | None]:
     """Keep the slot on the host interpreter only. Python searches cwd before PYTHONPATH."""
-    if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH"):
-        checkout = source_root()
-        return checkout, str(checkout / "backend")
-    return Path.cwd(), os.environ.get("PYTHONPATH")
+    cwd = worker_cwd()
+    pythonpath = str(cwd / "backend") if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH") else os.environ.get("PYTHONPATH")
+    return cwd, pythonpath
 
 
 # Only execution dependencies cross the service / Worker boundary. Task-specific

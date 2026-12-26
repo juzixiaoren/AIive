@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 
-def _update(original: list[str], body: list[str]) -> list[str]:
+def _update(name: str, original: list[str], body: list[str]) -> list[str]:
     result: list[str] = []
     cursor = 0
     pos = 0
@@ -34,12 +34,15 @@ def _update(original: list[str], body: list[str]) -> list[str]:
         if anchor:
             start = next((i for i in range(cursor, len(original)) if original[i].strip() == anchor), -1)
             if start < 0:
-                raise ValueError(f"Missing @@ anchor: {anchor}")
+                raise ValueError(f"{name}: Missing @@ anchor after line {cursor}: {anchor}")
         last = len(original) - len(before)
         matches = [i for i in range(start, last + 1)
                    if (not at_end or i == last) and original[i:i + len(before)] == before]
         if len(matches) != 1:
-            raise ValueError("Update File requires one exact match. Supply more context or refresh the file.")
+            if matches:
+                locations = ", ".join(str(i + 1) for i in matches[:5])
+                raise ValueError(f"{name}: {len(matches)} matches at lines {locations}. Supply unique context.")
+            raise ValueError(f"{name}: No exact match after line {start}. Refresh this file and check whitespace.")
         result.extend(original[cursor:matches[0]])
         result.extend(after)
         cursor = matches[0] + len(before)
@@ -67,11 +70,17 @@ def to_unified_diff(cwd: Path, patch: str) -> str:
         if not header:
             raise ValueError("Expected *** Add File:, *** Delete File: or *** Update File:")
         operation, name = header.groups()
-        target = cwd / name
-        if (name != name.strip() or any(c in name for c in '\t\r\0\\"')
-                or Path(name).anchor or ".." in Path(name).parts or ".git" in Path(name).parts
+        path = Path(name)
+        if path.is_absolute():
+            if not path.is_relative_to(cwd):
+                raise ValueError(f"{name} is outside patch directory {cwd}. Set path to the intended directory.")
+            path = path.relative_to(cwd)
+        target = cwd / path
+        if (not path.parts or path.anchor or ".." in path.parts or ".git" in path.parts
+                or name != name.strip() or any(c in path.as_posix() for c in '\t\r\0\\"')
                 or target.resolve() != target or target in seen):
-            raise ValueError("Expected a unique relative file path without symlinks")
+            raise ValueError(f"{name}: Expected a unique file inside {cwd} without symlinks")
+        name = path.as_posix()
         seen.add(target)
         pos += 1
         start = pos
@@ -103,7 +112,7 @@ def to_unified_diff(cwd: Path, patch: str) -> str:
                     raise ValueError("Delete File takes no body")
                 mode, right = "deleted file mode 100644\n", "/dev/null"
             else:
-                new = _update(old, body)
+                new = _update(name, old, body)
                 if new == old:
                     raise ValueError("Update File contains no changes")
         diff = f"diff --git a/{name} b/{name}\n{mode}"

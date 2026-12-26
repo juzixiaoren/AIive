@@ -1,6 +1,7 @@
 """Local Bash execution and task process sessions."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, override
 
 from aiive.context.run_context import RunContext
@@ -19,7 +20,7 @@ class RunShellTool(BaseTool):
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         default_cwd, pythonpath = worker_shell_defaults()
-        workdir = cwd or str(default_cwd)
+        workdir = str((default_cwd / Path(cwd).expanduser()).resolve()) if cwd else str(default_cwd)
         if strict:
             # Apply equally to foreground and persisted background scripts.
             command = "set -eo pipefail\n" + command

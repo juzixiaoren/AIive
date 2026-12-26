@@ -14,7 +14,6 @@ import json
 import os
 import platform
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, get_args
 
 from langchain_core.messages import BaseMessage, SystemMessage
@@ -23,7 +22,7 @@ from sqlalchemy.orm import Session, load_only
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
 from aiive.db.models import AgentAction, AgentTask, AgentTaskEvent
-from aiive.project_paths import source_root, worker_shell_defaults
+from aiive.project_paths import source_root, worker_cwd
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
@@ -40,9 +39,9 @@ def worker_environment(*, development: bool = False) -> dict[str, Any]:
     from aiive.tools.local_shell import resolve_bash
 
     source = source_root()
-    shell_cwd, _ = worker_shell_defaults()
+    cwd = str(worker_cwd())
     return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
-            "cwd": str(Path.cwd()), "shell_cwd": str(shell_cwd), "canonical_source_root": str(source),
+            "cwd": cwd, "shell_cwd": cwd, "canonical_source_root": str(source),
             "development": development_status() if development else {},
             "source_git_metadata": "present" if (source / ".git").exists() else "absent",
             "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),

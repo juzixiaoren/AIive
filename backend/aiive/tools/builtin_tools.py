@@ -192,7 +192,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         # 本机 Shell（常驻核心能力）：真实 bash，无需 Desktop Node。
         ("run_shell", RunShellTool,
          "在 AIive 所在主机上用真实 bash 执行一条命令，返回退出码、stdout、stderr 与超时状态。"
-         + "省略 cwd 时从后端进程默认工作目录开始；相对 cwd 也按该目录解析。命令继承完整服务器环境，"
+         + "省略 cwd 或使用相对路径时与文件工具共用工作目录。命令仅继承执行所需的环境变量，"
          + "在此之上叠加任务环境与 env 覆盖；支持完整 Bash 和后台会话。"
          + "符号导航用 python -m aiive.tools.code_navigation <definition|references> 文件 行 列，行和 UTF-16 列均从 1 开始。"
          + "stdout/stderr 会流式写入日志，结果里只回填有限预览与总字节数（truncated 标记预览被截）；"
@@ -212,7 +212,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              },
              "cwd": {
                  "type": "str",
-                 "description": "后端 Bash 开始执行的目录。省略时使用 runtime.shell_cwd；显式相对路径按 runtime.cwd 解析。",
+                 "default": ".", "description": "后端 Bash 工作目录。相对路径从 runtime.cwd 解析。",
                  "minLength": 1,
              },
              "timeout_seconds": {
@@ -221,7 +221,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                  "minimum": 0,
                  "maximum": 86400,
              },
-             "env": {"type": "dict", "description": "在进程环境与任务环境之上覆盖变量，null 移除变量"},
+             "env": {"type": "dict", "description": "在执行环境与任务环境之上覆盖变量，null 移除变量"},
              "background": {"type": "bool", "description": "立即返回 session_id，使用 shell_session 查询或取消；仅持久任务可用"},
          }, "medium", True, False),
         ("shell_session", ShellSessionTool, "等待本任务的 Bash 会话输出或结束，按字符偏移续读 stdout/stderr，或请求取消。",
@@ -233,7 +233,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "cancel": {"type": "bool", "description": "发出取消请求并立即返回"}},
          "low", False, False),
         ("read_file", ReadFileTool, f"读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；整文件超过 {WHOLE_FILE_CHARS} 字符返回路径和总字符数，请指定 start_line=1, limit={WHOLE_FILE_CHARS} 分页。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
-         {"path": {"type": "str", "required": True, "description": "绝对路径，或相对后端进程 cwd 的路径"},
+         {"path": {"type": "str", "required": True, "description": "绝对路径，或相对工作目录的路径"},
           "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
           "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
           "end_line": {"type": "int", "minimum": 1, "description": "可选的最后一行，包含该行"},
@@ -261,12 +261,12 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("write_file", WriteFileTool, "在真实文件系统路径创建或完整覆盖写入文件，不映射到任务候选；expected_sha256 可防止覆盖并发改动。",
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
-        ("apply_patch", ApplyPatchTool, "在指定目录应用 Unified Diff（strip 默认自动推断）或 *** Begin Patch 格式（相对路径，省略 strip）。",
+        ("apply_patch", ApplyPatchTool, "在指定目录应用 Unified Diff（strip 默认自动推断）或 *** Begin Patch 格式（目录内的绝对或相对路径，省略 strip）。",
          {"patch": {"type": "str", "required": True,
                     "description": "标准 Unified Diff 或 *** Begin Patch\n*** Add File: example.py\n+value = 1\n*** End Patch。"
                                    + "也支持 Delete File 和 Update File（@@ 后用空格、-、+ 标记上下文、删除、新增行）。"},
           "strip": {"type": "int", "minimum": 0},
-          "path": {"type": "str", "description": "应用补丁的目录，默认进程 cwd"}},
+          "path": {"type": "str", "description": "应用补丁的目录，默认为工作目录"}},
          "medium", True, False),
         # 提醒 / 任务
         ("schedule_reminder", ScheduleReminderTool,
@@ -405,7 +405,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "单页受字符预算约束，返回 total_lines/total_chars/next_offset/next_char_offset；"
          + f"整文件超过 {WHOLE_FILE_CHARS} 字符时返回路径和总字符数，请用 offset/limit 分页读取，不要一次读全文。",
          {
-             "path": {"type": "str", "description": "真实文件路径，绝对路径或相对进程 cwd", "minLength": 1, "required": True},
+             "path": {"type": "str", "description": "真实文件路径，绝对路径或相对工作目录", "minLength": 1, "required": True},
              "offset": {"type": "int", "description": "起始行号，从 0 开始；默认 0", "minimum": 0},
              "limit": {"type": "int", "description": f"本次最多读取行数，默认 {TEXT_PAGE_LINES}，上限 {MAX_TEXT_PAGE_LINES}", "minimum": 1, "maximum": MAX_TEXT_PAGE_LINES},
              "max_chars": {"type": "int", "description": f"单页字符预算，默认 {TEXT_PAGE_CHARS}，上限 {WHOLE_FILE_CHARS}", "minimum": 1, "maximum": WHOLE_FILE_CHARS},
