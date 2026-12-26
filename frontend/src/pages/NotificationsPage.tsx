@@ -126,8 +126,8 @@ export default function NotificationsPage({ onOpenWork }: { onOpenWork: (taskId:
 
   return (
     <div>
-      <div className="flex items-center gap-3 mb-4">
-        <h2 className="text-lg font-semibold text-content">通知</h2>
+      <div className="flex flex-wrap items-center gap-3 mb-4">
+        <h2 className="text-2xl font-semibold tracking-tight text-title">通知</h2>
         {/* 分类切换 */}
         <div className="flex gap-1 bg-surface-muted rounded-lg p-0.5">
           {(["pending", "failed", "done"] as const).map(cat => (

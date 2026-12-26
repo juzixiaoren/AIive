@@ -1,3 +1,4 @@
+import { Icon } from "../ui/Elements";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import "./tool-trust.css";
 
@@ -183,7 +184,7 @@ export function ToolTrustControl({ apiFetch }: { apiFetch: (path: string, init?:
       data-danger={settings?.mode === "full_trust"} title={unavailable ? "无法同步工具信任模式" : "工具信任设置"}
       onClick={() => { setQuery(""); dialog.current?.showModal(); reloadDraft(); }}>
       {settings ? modes[settings.mode] : unavailable ? "工具信任" : "信任模式…"}
-      <span aria-hidden="true">⌄</span>
+      <Icon name="shield" size={16} />
     </button>
     <dialog ref={dialog} className="tool-trust-dialog" aria-labelledby={titleId}
       onCancel={event => { if (saving) event.preventDefault(); }}>

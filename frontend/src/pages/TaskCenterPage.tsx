@@ -1,3 +1,4 @@
+import { Icon } from "../../../shared/ui/Elements";
 import { buckets, statusLabel, type Bucket } from "../../../shared/work/types";
 import { useWorkCenter } from "../hooks/useWorkCenter";
 import WorkDetail from "../components/WorkDetail";
@@ -19,7 +20,7 @@ export default function TaskCenterPage({ taskId, onSelectTask }: {
           onClick={() => void controller.refresh()}
           disabled={state.inboxLoading}
         >
-          刷新
+          <Icon name="refresh" size={16} />刷新
         </button>
       </div>
       {connectionError && <p role="status">{connectionError}</p>}
@@ -72,7 +73,7 @@ export default function TaskCenterPage({ taskId, onSelectTask }: {
             </button>
           )}
         </aside>
-        <div>
+        <div className="work-pane">
           {state.detailError && <p role="alert">{state.detailError}</p>}
           <WorkDetail key={state.selected} state={state} controller={controller} onOpenWork={onSelectTask} />
         </div>

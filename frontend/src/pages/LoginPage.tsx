@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useAuth } from "../hooks/useAuth";
-import { BASE_PATH } from "../lib/base";
+import { Landscape } from "../../../shared/ui/Elements";
 
 function EyeIcon({ open }: { open: boolean }) {
   return open ? (
@@ -65,14 +65,10 @@ export default function LoginPage() {
   const message = localError || error;
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-background px-4 py-10">
-      <div className="w-full max-w-sm rounded-2xl border border-divider bg-surface p-6 sm:p-8 shadow-sm">
+    <div className="login-page min-h-screen flex items-center justify-center bg-background px-4 py-10">
+      <div className="w-full max-w-sm rounded-3xl border border-divider bg-surface p-6 sm:p-8 shadow-sm">
         <div className="flex flex-col items-center text-center">
-          <img
-            src={`${BASE_PATH}aiive-logo.png`}
-            alt="AIive Logo"
-            className="h-14 w-14 object-contain drop-shadow-sm"
-          />
+          <Landscape />
           <h1 className="mt-3 text-2xl font-bold tracking-tight text-title">AIive</h1>
           <p className="mt-1 text-sm text-muted">个人 Agent OS</p>
         </div>
@@ -166,7 +162,7 @@ export default function LoginPage() {
         </form>
 
         <p className="mt-5 text-center text-[11px] leading-relaxed text-faint">
-          {isSetup ? "仅在首次部署时出现，注册后不再显示" : "仅限本机所有者账号登录"}
+          {isSetup ? "仅在首次部署时出现，注册后不再显示" : "仅限所有者账号登录"}
         </p>
       </div>
     </div>

@@ -18,7 +18,7 @@ type Episode = {
   completed_at: string;
   feedback?: string;
   uses: Use[];
-  metrics: Record<string, number | null>;
+  metrics: { verified_steps?: string[]; tool_calls?: number; tool_failures?: number; tokens?: number | null };
   signals?: { kind: string; source_id: string; created_at: string; method?: string }[];
   refs?: Record<string, string | string[] | null>;
 };
@@ -94,6 +94,8 @@ const labels: Record<string, string> = {
   conflict_pending: "等待偏好确认",
   conditions: "适用条件", match_terms: "匹配词", steps: "步骤", required_capabilities: "所需能力",
   expected_result: "预期结果", verification: "验证", recovery: "失败恢复", root_cause: "根因",
+  task_verified: "整体验收通过率", task_with_verified_steps: "有步骤证据的任务占比",
+  published_pr_ci_passed: "PR 发布且 CI 通过", tool_result: "工具回执", test: "测试执行",
   correction: "用户纠正率", task_failure: "任务失败率", tool_failure: "工具失败率",
   skill_success: "Skill 成功率", skill_rework: "Skill 返工率",
   actions: "动作数", tokens: "Token 数", duration_ms: "耗时（毫秒）",
@@ -296,6 +298,15 @@ export default function SelfEvolutionPage({ onOpenWork }: { onOpenWork: (id: str
       </h3>
       {detail.section === "episodes" && <>
         <p className="text-sm text-muted">{label(detail.row.family)} · {label(detail.row.outcome)} · {time(detail.row.completed_at)}</p>
+        <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl bg-surface-muted px-4 py-3 text-sm">
+          <div><dt className="text-xs text-muted">工具调用</dt><dd>{detail.row.metrics.tool_calls ?? "—"}</dd></div>
+          <div><dt className="text-xs text-muted">调用失败</dt><dd>{detail.row.metrics.tool_failures ?? "—"}</dd></div>
+          <div><dt className="text-xs text-muted">累计 Token</dt><dd>{detail.row.metrics.tokens?.toLocaleString() ?? "—"}</dd></div>
+          {Boolean(detail.row.metrics.verified_steps?.length) && <div>
+            <dt className="text-xs text-muted">已有步骤证据</dt>
+            <dd>{Array.from(new Set(detail.row.metrics.verified_steps)).map(label).join("、")}</dd>
+          </div>}
+        </dl>
         {detail.row.result_preview && <section>
           <h4 className="font-medium">{detail.row.kind === "turn" ? "当时的答复" : "任务报告"}</h4>
           <p className="mt-1 whitespace-pre-wrap break-words text-sm">{detail.row.result_preview}</p>

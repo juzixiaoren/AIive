@@ -1,3 +1,4 @@
+import { Landscape } from "../../../shared/ui/Elements";
 /**
  * Android 登录 / 首次初始化界面（V49）
  * - 未初始化：创建唯一所有者账号（用户名 + 密码 + 确认密码）
@@ -63,7 +64,7 @@ export default function LoginScreen({ initialized, onAuthenticated, onInitialize
     <div className="auth-shell">
       <form className="auth-card" onSubmit={submit} noValidate>
         <div className="auth-brand">
-          <img src="./aiive-logo.png" alt="AIive" className="auth-logo" />
+          <Landscape />
           <strong>AIive</strong>
           <span>个人 Agent OS</span>
         </div>

@@ -109,7 +109,7 @@ export default function CapabilitiesPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-lg font-semibold text-content">能力</h2>
+        <h2 className="text-2xl font-semibold tracking-tight text-title">能力</h2>
         <p className="text-xs text-faint mt-1">只读展示已安装能力和 ToolRegistry 中的安全声明；安装与激活通过 Chat 和真实冒烟流程完成。</p>
       </div>
       {error && <div className="bg-danger-soft border border-danger-border text-danger-text rounded-lg px-3 py-2 text-sm">{error}</div>}

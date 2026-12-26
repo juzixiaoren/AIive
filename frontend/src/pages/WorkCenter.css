@@ -1,5 +1,6 @@
 .work-center {
-  color: var(--color-content, inherit);
+  container-type: inline-size;
+  color: var(--color-content);
 }
 .work-heading {
   display: flex;
@@ -24,14 +25,14 @@
   font-size: 12px;
 }
 .work-center button {
-  border: 1px solid #8885;
+  border: 1px solid var(--color-divider);
   border-radius: 8px;
   padding: 8px 12px;
   font-size: 14px;
   text-align: left;
 }
 .work-center button:hover {
-  background: #8881;
+  background: var(--color-surface-muted);
 }
 .work-center button:disabled {
   opacity: 0.45;
@@ -45,26 +46,52 @@
 }
 .work-buckets [aria-selected="true"],
 .work-list [aria-current="true"] {
-  border-color: #169568;
-  background: #16956818;
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
 }
 .work-layout {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
-  gap: 28px;
+  gap: 20px;
 }
 .work-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
   align-self: start;
+  position: sticky;
+  top: 0;
+  overflow-y: auto;
+  max-height: calc(100dvh - 180px);
+  scrollbar-width: thin;
+  padding: 3px;
 }
 .work-list > button {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 16px;
+  border-radius: 14px;
+  overflow-wrap: anywhere;
 }
+.work-list button:not([aria-current="true"]) { background: var(--color-surface); }
+.work-list button:hover { border-color: var(--color-primary-ring); }
+.work-list button span { color: var(--color-muted); font-size: 13px; }
+.work-pane { min-width: 0; }
+.work-detail, .work-empty {
+  padding: clamp(16px, 3cqw, 32px);
+  border-radius: 18px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+}
+.work-center .work-empty {
+  margin: 3px 0;
+  color: var(--color-muted);
+  text-align: center;
+  padding-block: 72px;
+}
+.work-heading p { color: var(--color-muted); font-size: 14px; }
+.work-heading button { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; }
 .work-detail {
   min-width: 0;
 }
@@ -73,7 +100,7 @@
 .work-detail > details {
   margin-bottom: 24px;
   padding-bottom: 20px;
-  border-bottom: 1px solid #8883;
+  border-bottom: 1px solid var(--color-divider);
 }
 .work-detail h2 {
   font-size: 19px;
@@ -81,14 +108,14 @@
   margin: 10px 0;
 }
 .work-detail header h2 {
-  font-size: 26px;
+  font-size: 22px;
 }
 .work-detail h3 {
   font-weight: 600;
 }
 .work-eyebrow {
   font-size: 12px;
-  color: #18845f;
+  color: var(--color-primary-hover);
 }
 .work-attention {
   border: 1px solid #d5983e66;
@@ -114,7 +141,7 @@
   display: block;
   padding: 10px;
   background: transparent;
-  border: 1px solid #8885;
+  border: 1px solid var(--color-divider);
   border-radius: 6px;
   width: 100%;
   color: inherit;
@@ -125,7 +152,7 @@
 }
 .work-center fieldset {
   padding: 12px;
-  border: 1px solid #8884;
+  border: 1px solid var(--color-divider);
   border-radius: 8px;
   margin: 16px 0;
 }
@@ -139,7 +166,7 @@
   overflow: auto;
   font-size: 12px;
   padding: 12px;
-  background: #8881;
+  background: var(--color-surface-muted);
   border-radius: 6px;
 }
 .work-center img {
@@ -149,7 +176,7 @@
 }
 .work-file,
 .work-report {
-  border: 1px solid #8883;
+  border: 1px solid var(--color-divider);
   border-radius: 10px;
   padding: 14px;
   margin: 12px 0;
@@ -158,7 +185,7 @@
 .work-steps {
   list-style: none;
   padding-left: 16px;
-  border-left: 2px solid #16956840;
+  border-left: 2px solid var(--color-primary-border);
 }
 .work-timeline li,
 .work-steps > li {
@@ -171,17 +198,24 @@
 }
 .work-center progress {
   width: 100%;
-  accent-color: #169568;
+  accent-color: var(--color-primary);
 }
 .work-center [role="alert"] {
-  color: #c74848;
+  color: var(--color-danger-text);
 }
-@media (max-width: 760px) {
+@container (max-width: 730px) {
   .work-layout {
     grid-template-columns: 1fr;
   }
   .work-list {
-    max-height: 320px;
+    position: static;
+    max-height: 28dvh;
     overflow: auto;
   }
+}
+
+@container (max-width: 480px) {
+  .work-buckets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .work-buckets button { font-size: 13px; text-align: center; padding: 10px 0; }
+  .work-heading p { display: none; }
 }

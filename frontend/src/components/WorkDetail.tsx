@@ -124,7 +124,7 @@ export default function WorkDetail({
   } | null>(null);
   const view = state.view;
   if (!view)
-    return <p>{state.detailLoading ? "正在读取工作…" : "选择一项工作查看详情。"}</p>;
+    return <p className="work-empty">{state.detailLoading ? "正在读取工作…" : "选择一项工作查看详情。"}</p>;
   const task = view.task,
     goal = view.goal;
   const save = (changes: PlanChanges) => {

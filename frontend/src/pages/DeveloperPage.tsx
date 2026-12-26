@@ -121,7 +121,7 @@ export default function DeveloperPage({ selectedTraceId }: { selectedTraceId?: s
   return (
     <div className="space-y-5">
       <div>
-        <h2 className="text-lg font-semibold text-content">开发者诊断</h2>
+        <h2 className="text-2xl font-semibold tracking-tight text-title">开发者诊断</h2>
         <p className="text-xs text-faint mt-1">只读页面。敏感 payload、输入和输出默认折叠，不提供 seal、rollover、retry 或 requeue 操作。</p>
       </div>
 

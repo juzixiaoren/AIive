@@ -347,7 +347,7 @@ function ContextRun({ traceId }: { traceId: string }) {
 
   return (
     <div>
-      <h2 className="mb-1 text-lg font-semibold text-content">上下文快照</h2>
+      <h2 className="mb-1 text-2xl font-semibold tracking-tight text-title">上下文快照</h2>
       <p className="mb-4 break-all font-mono text-xs text-faint">Trace ID {traceId}</p>
       {snapshots.length > 1 && (
         <label className="mb-4 flex flex-wrap items-center gap-2 text-sm text-code">

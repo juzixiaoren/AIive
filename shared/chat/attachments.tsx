@@ -1,3 +1,4 @@
+import { Icon } from "../ui/Elements";
 import { randomId } from "../randomId";
 import { recoverAttachmentDraft } from "./draft";
 import { useEffect, useRef, useState, type RefObject } from "react";
@@ -83,12 +84,14 @@ export function AttachmentComposer({ fetcher, uploadUrl, readCredential, disable
     if (item.preview) URL.revokeObjectURL(item.preview);
     setItems(old => old.filter(i => i.key !== item.key));
   }
-  return <div style={{ padding: 8, width: "100%", boxSizing: "border-box", overflowWrap: "anywhere" }}>
-    <label style={{ cursor: "pointer", display: "inline-block", padding: 8, border: "1px solid #8886", borderRadius: 8 }}>📎 文件<input style={{ display: "none" }} aria-label="选择附件" type="file" multiple accept={accept} disabled={disabled} onChange={e => { select(e.target.files); e.target.value = ""; }} /></label>
-    <label style={{ cursor: "pointer", display: "inline-block", padding: 8, border: "1px solid #8886", borderRadius: 8 }}> 🖼 图片<input style={{ display: "none" }} aria-label="选择图片" type="file" multiple accept="image/png,image/jpeg,image/webp" disabled={disabled} onChange={e => { select(e.target.files); e.target.value = ""; }} /></label>
-    <small>也可在消息框中粘贴截图或文件</small>
+  return <div className="attachments">
+    <div className="attachment-actions">
+      <label><Icon name="file" size={17} />文件<input aria-label="选择附件" type="file" multiple accept={accept} disabled={disabled} onChange={e => { select(e.target.files); e.target.value = ""; }} /></label>
+      <label><Icon name="image" size={17} />图片<input aria-label="选择图片" type="file" multiple accept="image/png,image/jpeg,image/webp" disabled={disabled} onChange={e => { select(e.target.files); e.target.value = ""; }} /></label>
+      <small>支持粘贴文件或截图</small>
+    </div>
     {error && <p role="alert">{error}</p>}
-    {items.map(item => <div key={item.key} style={{ border: "1px solid #8886", padding: 6 }}>
+    {items.map(item => <div key={item.key} className="attachment-file">
       {item.preview && <img src={item.preview} alt={item.file.name} style={{ maxHeight: 100 }} />}
       <span>{item.file.name} · {(item.file.size / 1024).toFixed(1)} KiB · {item.file.type || "文件"}</span>
       {!item.attachment && !item.error && <progress max={100} value={item.progress} aria-label="上传进度" />}
@@ -119,7 +122,7 @@ export function AttachmentCards({ attachments = [], fetcher, nativeSave, hashByt
       const a = document.createElement("a"); a.href = url; a.download = file.filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) { setError(e instanceof Error ? e.message : "读取失败"); }
   }
-  return <div>{attachments.map(file => <div key={file.id} style={{ border: "1px solid #8886", padding: 6 }}>
+  return <div>{attachments.map(file => <div key={file.id} className="attachment-file">
     <span>{file.filename} · {(file.size / 1024).toFixed(1)} KiB · {file.mime}</span>
     {file.mime.startsWith("image/") && <button onClick={() => void open(file, true)}>查看图片</button>}
     <button onClick={() => void open(file, false)}>保存附件</button>

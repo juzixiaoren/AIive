@@ -3,173 +3,6 @@
 @tailwind utilities;
 
 /*
- * 语义颜色令牌（light / dark）
- * - 所有组件颜色都引用这里的 CSS 变量，切换主题只需给根容器加 .mode-light / .mode-dark。
- * - 浅色为默认（:root）；深色见下方 .site-shell.mode-dark 与 prefers-color-scheme。
- * - 背景图复用个人站素材，随主题切换（见 .site-shell）。
- */
-:root {
-  --color-bg: #f8fafc;            /* 主背景（slate-50） */
-  --color-surface: #ffffff;       /* 卡片 / 气泡 / 输入框（white） */
-  --color-surface-muted: #f1f5f9; /* 次级底色（slate-100） */
-  --color-content: #1e293b;       /* 主文字（slate-800） */
-  --color-title: #334155;         /* 标题文字（slate-700） */
-  --color-muted: #64748b;         /* 次要文字（slate-500） */
-  --color-faint: #94a3b8;         /* 弱化提示（slate-400） */
-  --color-subtle: #cbd5e1;        /* 极弱分隔 / 图标（slate-300） */
-  --color-divider: #e2e8f0;       /* 边框 / 分割线（slate-200） */
-  --color-code: #475569;          /* 代码 / 预格式化（slate-600） */
-
-  --color-primary: #3b82f6;       /* 主题色（blue-500） */
-  --color-primary-hover: #2563eb; /* 主题色 hover（blue-600） */
-  --color-primary-soft: #eff6ff;  /* 主题色浅底（blue-50） */
-  --color-primary-border: #bfdbfe;/* 主题色描边（blue-200） */
-  --color-primary-ring: #93c5fd;  /* 主题色 spinner / ring（blue-300） */
-  --color-on-primary: #ffffff;    /* 主题色之上的反白文字 */
-
-  --color-danger: #ef4444;        /* 危险（red-500） */
-  --color-danger-hover: #dc2626;  /* 危险 hover（red-600） */
-  --color-danger-soft: #fef2f2;   /* 危险浅底（red-50） */
-  --color-danger-border: #fecaca; /* 危险描边（red-200） */
-  --color-danger-text: #dc2626;   /* 危险文字（red-600/700） */
-
-  --color-success: #10b981;       /* 成功（emerald-500） */
-  --color-success-soft: #ecfdf5;  /* 成功浅底（emerald-50） */
-  --color-success-border: #a7f3d0;/* 成功描边（emerald-200） */
-  --color-success-text: #059669;  /* 成功文字（emerald-600/700） */
-
-  --color-warning: #d97706;       /* 警告（amber-600） */
-  --color-warning-soft: #fffbeb;  /* 警告浅底（amber-50） */
-  --color-warning-border: #fde68a;/* 警告描边（amber-200） */
-  --color-warning-text: #b45309;  /* 警告文字（amber-700/800） */
-
-  --color-accent: #a855f7;        /* 强调（purple-500） */
-  --color-accent-soft: #faf5ff;   /* 强调浅底（purple-50） */
-  --color-accent-border: #e9d5ff; /* 强调描边（purple-200） */
-  --color-accent-text: #9333ea;   /* 强调文字（purple-600/700） */
-
-  /* 代码高亮 token（GitHub Light 配色） */
-  --hljs-comment: #6a737d;
-  --hljs-keyword: #d73a49;
-  --hljs-entity: #6f42c1;
-  --hljs-string: #032f62;
-  --hljs-constant: #005cc5;
-  --hljs-tag: #22863a;
-}
-
-/*
- * 双主题（复用个人站机制）：手动 .mode-light / .mode-dark 优先于系统偏好。
- * - 浅色为默认（:root）。
- * - 深色：系统为暗且未强制浅色时，或手动选深色时启用。
- */
-@media (prefers-color-scheme: dark) {
-  .site-shell:not(.mode-light) {
-    color-scheme: dark;
-
-    /* ===== Dark theme (auto) ===== */
-    --color-bg: #0f172a;
-    --color-surface: #1e293b;
-    --color-surface-muted: #334155;
-    --color-content: #e2e8f0;
-    --color-title: #f8fafc;
-    --color-muted: #94a3b8;
-    --color-faint: #64748b;
-    --color-subtle: #475569;
-    --color-divider: #334155;
-    --color-code: #cbd5e1;
-
-    --color-primary: #60a5fa;
-    --color-primary-hover: #93c5fd;
-    --color-primary-soft: #172554;
-    --color-primary-border: #3b82f6;
-    --color-primary-ring: #60a5fa;
-    --color-on-primary: #0b1220;
-
-    --color-danger: #f87171;
-    --color-danger-hover: #ef4444;
-    --color-danger-soft: #450a0a;
-    --color-danger-border: #ef4444;
-    --color-danger-text: #fca5a5;
-
-    --color-success: #34d399;
-    --color-success-soft: #064e3b;
-    --color-success-border: #10b981;
-    --color-success-text: #6ee7b7;
-
-    --color-warning: #fbbf24;
-    --color-warning-soft: #78350f;
-    --color-warning-border: #f59e0b;
-    --color-warning-text: #fcd34d;
-
-    --color-accent: #c084fc;
-    --color-accent-soft: #4c1d95;
-    --color-accent-border: #a855f7;
-    --color-accent-text: #d8b4fe;
-
-    /* 代码高亮 token（GitHub Dark 配色） */
-    --hljs-comment: #8b949e;
-    --hljs-keyword: #ff7b72;
-    --hljs-entity: #d2a8ff;
-    --hljs-string: #a5d6ff;
-    --hljs-constant: #79c0ff;
-    --hljs-tag: #7ee787;
-  }
-}
-
-/* 手动深色 */
-.site-shell.mode-dark {
-  color-scheme: dark;
-
-  /* ===== Dark theme (manual) ===== */
-  --color-bg: #0f172a;
-  --color-surface: #1e293b;
-  --color-surface-muted: #334155;
-  --color-content: #e2e8f0;
-  --color-title: #f8fafc;
-  --color-muted: #94a3b8;
-  --color-faint: #64748b;
-  --color-subtle: #475569;
-  --color-divider: #334155;
-  --color-code: #cbd5e1;
-
-  --color-primary: #60a5fa;
-  --color-primary-hover: #93c5fd;
-  --color-primary-soft: #172554;
-  --color-primary-border: #3b82f6;
-  --color-primary-ring: #60a5fa;
-  --color-on-primary: #0b1220;
-
-  --color-danger: #f87171;
-  --color-danger-hover: #ef4444;
-  --color-danger-soft: #450a0a;
-  --color-danger-border: #ef4444;
-  --color-danger-text: #fca5a5;
-
-  --color-success: #34d399;
-  --color-success-soft: #064e3b;
-  --color-success-border: #10b981;
-  --color-success-text: #6ee7b7;
-
-  --color-warning: #fbbf24;
-  --color-warning-soft: #78350f;
-  --color-warning-border: #f59e0b;
-  --color-warning-text: #fcd34d;
-
-  --color-accent: #c084fc;
-  --color-accent-soft: #4c1d95;
-  --color-accent-border: #a855f7;
-  --color-accent-text: #d8b4fe;
-
-  /* 代码高亮 token（GitHub Dark 配色） */
-  --hljs-comment: #8b949e;
-  --hljs-keyword: #ff7b72;
-  --hljs-entity: #d2a8ff;
-  --hljs-string: #a5d6ff;
-  --hljs-constant: #79c0ff;
-  --hljs-tag: #7ee787;
-}
-
-/*
  * 代码高亮（highlight.js / rehype-highlight）
  * - 不引入 highlight.js 静态主题（全局单主题，深色模式下不可读），
  *   改用上方随主题切换的 --hljs-* 变量为常用 token 上色。
@@ -227,24 +60,6 @@
 }
 .hljs-strong {
   font-weight: 600;
-}
-
-/* ===== 复用个人站背景图（随主题切换） ===== */
-.site-shell {
-  background-color: var(--color-bg);
-  background-image: url("/终末地视频帧-_sx5INNN.jpg");
-  background-size: cover;
-  background-position: center;
-  background-attachment: fixed;
-  background-repeat: no-repeat;
-}
-@media (prefers-color-scheme: dark) {
-  .site-shell:not(.mode-light) {
-    background-image: url("/bg.9e174372.jpg");
-  }
-}
-.site-shell.mode-dark {
-  background-image: url("/bg.9e174372.jpg");
 }
 
 /*
@@ -328,3 +143,84 @@
 .prose ul, .prose ol { margin: 0.4rem 0; padding-left: 1.25rem; }
 .prose :first-child { margin-top: 0; }
 .prose :last-child { margin-bottom: 0; }
+
+@layer components {
+  .site-shell { height: 100vh; height: 100dvh; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .site-shell :is(button, a, summary, input, select):focus-visible { outline: 2px solid var(--color-primary-ring); outline-offset: 2px; }
+  .site-shell :is(button, a) { @apply transition-colors; }
+  .site-shell :is(button, select):disabled { cursor: not-allowed; }
+  .app-rail, .nav-drawer > div {
+    @apply flex flex-col gap-5 border-r border-divider px-4 py-5;
+    width: clamp(216px, 18vw, 252px);
+    background: color-mix(in srgb, var(--color-surface-muted) 70%, var(--color-bg));
+  }
+  .brand-lockup { @apply flex items-center gap-2.5 px-2 text-title text-xl font-semibold tracking-tight; }
+  .brand-lockup img { width: 34px; height: 34px; object-fit: contain; }
+  .navigation { @apply flex-1 min-h-0 overflow-y-auto; scrollbar-width: thin; }
+  .navigation h2 { @apply px-3 pt-1 mb-2 text-xs font-medium text-faint; }
+  .navigation section + section { @apply mt-5 pt-4 border-t border-divider; }
+  .navigation a {
+    @apply flex gap-3 items-center text-sm text-muted font-medium rounded-xl px-3 py-2.5 mb-1;
+    min-height: 42px;
+  }
+  .navigation a:hover, .account button:hover, .theme-switch:hover { @apply bg-surface text-title; }
+  .navigation [aria-current] { @apply bg-primary-soft text-primary-hover font-semibold; }
+  .unread { @apply ml-auto rounded-full text-on-primary bg-primary text-xs px-1.5 text-center; min-width: 20px; }
+  .appearance, .account { @apply flex gap-1 items-center justify-between text-muted; }
+  .account { @apply px-2 border-t border-divider pt-3 text-sm; }
+  .account button, .theme-switch, .nav-drawer button, .menu-toggle {
+    @apply inline-flex items-center justify-center rounded-lg p-2 gap-1.5 text-sm;
+    min-height: 38px;
+  }
+  .theme-switch, .appearance .tool-trust-trigger { font-size: 13px; }
+  .menu-toggle { display: none; position: relative; }
+  .menu-dot { @apply absolute top-1 right-0 w-2 h-2 bg-primary rounded-full; }
+  .nav-drawer { margin: 0; padding: 0; color: inherit; height: 100dvh; max-height: none; background: var(--color-bg); }
+  .nav-drawer > div { width: min(82vw, 300px); height: 100%; }
+  .nav-drawer::backdrop { background: #0f221c55; }
+  .workspace { padding-inline: clamp(16px, 3.5vw, 52px); }
+  .workspace-page, .messages { scrollbar-width: thin; scrollbar-color: var(--color-subtle) transparent; }
+  .workspace-page { padding-inline: 3px; overflow-wrap: anywhere; }
+  .workspace-page :is(input, select, textarea) { max-width: 100%; }
+  .workspace-page > div > :is(h1,h2):first-child { @apply text-2xl text-title tracking-tight font-semibold; }
+  .chat-heading { @apply flex items-center justify-between py-5 border-b border-divider; }
+  .chat-heading h1 { @apply text-xl text-title font-semibold; }
+  .chat-heading span, .inspect-link, .compose-hint { @apply text-xs text-faint; }
+  .inspect-link { @apply inline-flex items-center mt-2 gap-1.5 py-1 hover:text-primary; }
+  .messages { padding-inline: 3px 8px; }
+  .messages > div, .messages > button { flex-shrink: 0; }
+  .message-body { overflow-wrap: anywhere; }
+  .message-body .prose { font-size: inherit; line-height: 1.8; }
+  .message-body .prose table { display: block; overflow-x: auto; }
+  .chat-footer { @apply pt-2 pb-4; }
+  .compose-box {
+    @apply grid rounded-3xl bg-surface border border-divider p-2 items-end;
+    grid-template-columns: minmax(0, 1fr) auto;
+    box-shadow: var(--elevation);
+  }
+  .compose-box:focus-within { border-color: var(--color-primary-ring); }
+  .compose-box textarea { @apply bg-transparent border-0 px-3 py-2 text-base w-full min-w-0 outline-none; grid-area: 1/1/2/3; }
+  .compose-box .attachments { grid-area: 2/1; }
+  .compose-action { @apply inline-flex justify-center items-center p-2.5 text-sm text-on-primary rounded-full disabled:opacity-50; min-width: 42px; min-height: 42px; }
+  .compose-hint { @apply text-center mt-3; }
+  .login-page { background: radial-gradient(ellipse at 50% 0%, var(--color-primary-soft), var(--color-bg) 70%); }
+  .login-page > div { box-shadow: var(--elevation); }
+  .login-page .landscape { width: 200px; }
+  .login-page :is(input, button[type=submit]) { @apply rounded-xl py-3; }
+  @media (max-width: 850px) {
+    .site-shell { flex-direction: column; }
+    .app-rail { @apply w-full flex-row items-center gap-2 px-3 py-2 border-b border-r-0; }
+    .app-rail :is(.account, .navigation), .theme-switch span, .compose-hint { display: none; }
+    .app-rail .brand-lockup { @apply text-lg p-0; }
+    .app-rail .brand-lockup img { width: 26px; height: 26px; }
+    .appearance { margin-left: auto; }
+    .menu-toggle { display: inline-flex; }
+    .workspace { padding-inline: 12px; }
+    .workspace-page { padding-top: 16px; }
+    .chat-heading { display: none; }
+    .chat-footer { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    .messages { padding-right: 3px; }
+    .navigation a { min-height: 46px; }
+  }
+  @media (max-width: 380px) { .app-rail .brand-lockup img { display: none; } }
+}

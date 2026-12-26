@@ -96,7 +96,7 @@ export default function RetrievalInspector({ traceId }: { traceId?: string }) {
   return (
     <div className="space-y-5">
       <div>
-        <h2 className="text-lg font-semibold text-content">检索检查器</h2>
+        <h2 className="text-2xl font-semibold tracking-tight text-title">检索检查器</h2>
         <p className="text-xs text-faint font-mono break-all">trace_id: {traceId}</p>
       </div>
       {retrieval && (

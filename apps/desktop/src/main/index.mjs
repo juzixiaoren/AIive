@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, nativeImage, Tray, Menu, utilityProcess } from "electron";
+import { app, nativeTheme, BrowserWindow, ipcMain, nativeImage, Tray, Menu, utilityProcess } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -50,6 +50,7 @@ function createWindow() {
     height: 860,
     minWidth: 900,
     minHeight: 640,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#131a18" : "#fafbf9",
     icon: resourceIconPath(),
     webPreferences: {
       preload: path.resolve(desktopRoot, "src/preload/index.cjs"),

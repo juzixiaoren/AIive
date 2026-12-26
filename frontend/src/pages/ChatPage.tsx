@@ -1,3 +1,4 @@
+import { Icon, Welcome } from "../../../shared/ui/Elements";
 import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
@@ -818,22 +819,17 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col py-4 relative">
-      {/* 顶部标题栏：标题 + 当前线程 + 清空按钮 */}
-      <div className="flex items-center justify-between pb-3 mb-1 border-b border-divider">
-        <div className="flex items-baseline gap-2">
-          <span className="text-sm font-semibold text-title">对话</span>
-          {threadId && (
-            <span className="text-[11px] font-mono text-faint">thread:{threadId.slice(0, 8)}</span>
-          )}
-        </div>
+    <div className="chat-panel flex-1 min-h-0 flex flex-col">
+      <div className="chat-heading">
+        <h1 title={threadId || undefined}>对话</h1>
+        <span>{syncFailed ? "同步失败" : !conversationReady ? "同步中" : execState === "idle" ? "已同步" : "处理中"}</span>
       </div>
-
+      <div className="relative flex flex-col min-h-0 flex-1">
       {/* 消息列表区域：占满剩余高度并独立滚动 */}
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto py-4 pr-1"
+        className="messages flex-1 min-h-0 flex flex-col gap-6 overflow-y-auto py-6"
       >
         {hasMoreHistory && (
           <button
@@ -845,21 +841,19 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
             {loadingHistory ? "加载中…" : "加载更早消息"}
           </button>
         )}
-        {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center flex-1 text-faint gap-2">
-            <svg className="w-10 h-10 text-subtle" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" /></svg>
-            <p className="text-sm">发送消息开始对话</p>
-          </div>
-        )}
+        {messages.length === 0 && <Welcome onPick={conversationReady && !input && execState === "idle" ? text => {
+          setInput(text);
+          textareaRef.current?.focus();
+        } : undefined} />}
         {messages.map((msg) => (
           <div key={msg.id} className={`flex flex-col animate-fade-in ${msg.role === "user" ? "items-end" : "items-start"}`}>
             {/* 消息气泡，根据角色不同应用不同样式 */}
-            <div className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm ${
+            <div className={`message-body min-w-0 text-[15px] leading-relaxed ${
               msg.role === "user"
-                ? "bg-primary text-on-primary rounded-br-md"
+                ? "max-w-[88%] bg-primary-soft text-content rounded-2xl rounded-br-md px-4 py-3"
                 : msg.role === "action"
-                  ? "bg-warning-soft text-warning-text rounded-lg border border-warning-border text-xs"
-                  : "bg-surface text-content rounded-bl-md border border-divider"
+                  ? "bg-warning-soft text-warning-text rounded-lg border border-warning-border text-xs px-4 py-2"
+                  : "w-full text-content"
             }`}>
               {/* 流式加载中时显示“正在分析”跳动省略号（即时反馈） */}
               <AttachmentCards hashBytes={sha256} attachments={msg.attachments} fetcher={attachmentFetch} />
@@ -879,7 +873,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
                     return <span className="whitespace-pre-wrap">{msg.content}</span>;
                   }
                   if (!msg.content) return null;
-                  return <Markdown content={msg.content} variant={msg.role === "user" ? "colored" : "surface"} />;
+                  return <Markdown content={msg.content} variant="surface" />;
                 })()
               )}
             </div>
@@ -1036,28 +1030,11 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
                 ))}
               </div>
             )}
-            {/* 元信息：trace_id（可点击跳转上下文检查器）、thread_id */}
-            {msg.role !== "action" && (
-              <span className="text-[11px] text-faint mt-1 px-1 select-none">
-                {msg.role === "agent" ? (
-                  msg.content === "" && loading ? (
-                    <span className="text-subtle animate-pulse">生成中...</span>
-                  ) : msg.traceId ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <button
-                        onClick={() => onInspectTrace?.(msg.traceId)}
-                        className="underline hover:text-primary font-mono"
-                      >trace:{msg.traceId.slice(0, 8)}</button>
-                      <span className="text-subtle">·</span>
-                      <span className="font-mono">thread:{msg.threadId.slice(0, 8)}</span>
-                    </span>
-                  ) : (
-                    <span className="font-mono">thread:{msg.threadId.slice(0, 8)}</span>
-                  )
-                ) : (
-                  <span className="font-mono">thread:{msg.threadId}</span>
-                )}
-              </span>
+            {msg.role === "agent" && msg.traceId && (
+              <button onClick={() => onInspectTrace?.(msg.traceId)}
+                className="inspect-link" title={"追踪 ID " + msg.traceId + " · 对话 ID " + msg.threadId}>
+                <Icon name="context" size={14} />查看上下文
+              </button>
             )}
           </div>
         ))}
@@ -1067,7 +1044,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
       {showScrollBtn && (
         <button
           onClick={scrollToBottom}
-          className="absolute bottom-24 right-6 z-10 flex items-center gap-1.5 rounded-full bg-surface border border-divider shadow-md px-3 py-1.5 text-xs text-muted hover:text-primary hover:border-primary-ring transition-all animate-fade-in"
+          className="absolute bottom-2 right-3 z-10 flex items-center gap-1.5 rounded-full bg-surface border border-divider shadow-md px-3 py-1.5 text-xs text-muted hover:text-primary hover:border-primary-ring transition-all animate-fade-in"
         >
           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 14l-7 7-7-7M12 3v18" />
@@ -1081,8 +1058,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
         </button>
       )}
 
-      {/* 底部输入区：贴底固定，顶部分隔线 */}
-      <div className="pt-3 border-t border-divider">
+      </div>
+      <div className="chat-footer">
         {/* 错误提示 */}
         {error && (
           <div className="mb-2 rounded-lg border border-danger-border bg-danger-soft px-4 py-2.5 text-sm text-danger-hover animate-fade-in">
@@ -1108,9 +1085,9 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
           </div>
         )}
 
-        <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL("api/attachments", window.location.href).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
-        {/* 输入区域 */}
-        <div className="flex gap-2 items-end">
+        <div className="compose-box">
+          <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL(BASE_PATH + "api/attachments", window.location.origin).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+
           <textarea
             ref={textareaRef}
             rows={1}
@@ -1118,15 +1095,16 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder={conversationReady ? "输入消息...（Enter 发送，Shift+Enter 换行）" : syncFailed ? "对话同步失败" : "正在同步对话…"}
+            placeholder={conversationReady ? "发消息给 AIive…" : syncFailed ? "对话同步失败" : "正在同步对话…"}
             disabled={!conversationReady || loading || execState !== "idle"}
-            className="flex-1 resize-none rounded-xl border border-divider bg-surface px-4 py-2.5 text-sm text-content placeholder-faint focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-soft disabled:opacity-50 shadow-sm leading-relaxed max-h-40 overflow-y-auto"
+            aria-label="消息"
+            className="resize-none text-content placeholder-faint disabled:opacity-50 leading-relaxed max-h-40 overflow-y-auto"
           />
           {execState === "running" ? (
             <button
               onClick={handleStop}
               disabled={!conversationReady || stopping}
-              className="rounded-xl bg-danger px-6 py-2.5 text-sm font-medium text-on-primary hover:bg-danger-hover active:scale-95 disabled:opacity-60 transition-all shadow-sm"
+              className="compose-action bg-danger"
             >
               {stopping ? "停止中…" : "停止"}
             </button>
@@ -1134,7 +1112,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
             <button
               type="button"
               disabled
-              className="rounded-xl bg-muted px-6 py-2.5 text-sm font-medium text-on-primary opacity-60 cursor-not-allowed shadow-sm"
+              className="compose-action bg-muted"
             >
               处理中
             </button>
@@ -1142,12 +1120,15 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
             <button
               onClick={handleSend}
               disabled={!conversationReady || attachmentBlocked || (!input.trim() && !attachments.length)}
-              className="rounded-xl bg-primary px-6 py-2.5 text-sm font-medium text-on-primary hover:bg-primary-hover active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all shadow-sm"
+              aria-label="发送消息"
+              title="发送消息"
+              className="compose-action bg-primary hover:bg-primary-hover"
             >
-              发送
+              <Icon name="send" size={21} />
             </button>
           )}
         </div>
+        <p className="compose-hint">Enter 发送 · Shift + Enter 换行</p>
       </div>
     </div>
   );

@@ -138,7 +138,7 @@ export default function MemoriesPage() {
   return (
     <div className="space-y-5">
       <div>
-        <h2 className="text-lg font-semibold text-content">记忆</h2>
+        <h2 className="text-2xl font-semibold tracking-tight text-title">记忆</h2>
         <p className="text-xs text-faint mt-1">按内容或记忆类型搜索，最多显示最近更新的 100 条匹配记忆。</p>
       </div>
 

@@ -21,7 +21,12 @@
 .mobile-tabs button {
   background: transparent;
   color: var(--text-secondary);
-  padding: 12px 28px;
+  flex: 1;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 6px 10px;
   border-radius: 10px;
 }
 .mobile-tabs button[aria-current="true"] {
@@ -83,7 +88,9 @@
 .mobile-buckets [aria-selected="true"],
 .mobile-buckets [aria-pressed="true"] {
   color: var(--accent);
-  border-color: var(--accent);
+  border-color: var(--color-primary-border);
+  background: var(--color-primary-soft);
+  font-weight: 600;
 }
 .mobile-inbox {
   display: flex;
@@ -97,8 +104,9 @@
   gap: 10px;
   align-items: start;
   text-align: left;
-  padding: 18px;
-  box-shadow: var(--shadow);
+  padding: 16px;
+  border-radius: 16px;
+  overflow-wrap: anywhere;
 }
 .mobile-detail section {
   border-bottom: 1px solid var(--border);
@@ -203,7 +211,7 @@
 }
 .mobile-work-card-chat button {
   background: var(--accent);
-  color: white;
+  color: var(--color-on-primary);
   border-radius: 8px;
   padding: 10px 16px;
 }

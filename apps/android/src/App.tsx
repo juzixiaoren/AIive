@@ -1,3 +1,4 @@
+import { Icon, Welcome } from "../../../shared/ui/Elements";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
 import { randomId } from "../../../shared/randomId";
@@ -144,6 +145,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const historyRefreshPendingRef = useRef(false);
   const activeTurnRecordIdRef = useRef("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [readingHistory, setReadingHistory] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const configured = hasBackendConfig();
 
@@ -170,7 +172,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
     localStorage.setItem(appConfig.themeKey, theme);
-    const themeColor = theme === "dark" ? "#111214" : "#f5f5f3";
+    const themeColor = getComputedStyle(document.documentElement).getPropertyValue("--color-bg").trim();
     document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute("content", themeColor);
   }, [theme]);
 
@@ -187,9 +189,8 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
   useEffect(() => {
     const element = scrollRef.current;
-    if (!element) return;
-    element.scrollTo({ top: element.scrollHeight, behavior: streaming ? "auto" : "smooth" });
-  }, [messages, streaming]);
+    if (element && active && !readingHistory) element.scrollTop = element.scrollHeight;
+  }, [active, messages, readingHistory]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -322,6 +323,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
     const draftKey = JSON.stringify([threadId, content, attachments.map(file => file.id).sort()]);
     if (pendingTurnRef.current?.key !== draftKey) pendingTurnRef.current = { key: draftKey, id: randomId() };
+    setReadingHistory(false);
     const userMessage: ChatMessage = { id: messageId(), role: "user", content, attachments };
     const replyId = messageId();
     const replyPlaceholder: ChatMessage = { id: replyId, role: "assistant", content: "" };
@@ -458,9 +460,9 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           <img src="./aiive-logo.png" alt="" className="brand-logo" />
           <div className="brand-copy">
             <strong>AIive</strong>
-            <span className={configured ? "connection online" : "connection unconfigured"}>
+            <span className={conversationReady ? "connection online" : "connection unconfigured"}>
               <i aria-hidden="true" />
-              {configured ? "已连接" : "未配置服务器"}
+              {!configured ? "未配置" : syncFailed ? "同步失败" : conversationReady ? "已同步" : "同步中"}
             </span>
           </div>
         </div>
@@ -474,7 +476,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
             aria-label="退出登录"
             title="退出登录"
           >
-            退出
+            <Icon name="logout" />
           </button>
           <button
             type="button"
@@ -488,18 +490,16 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         </div>
       </header>
 
-      <main className="conversation" ref={scrollRef}>
+      <main className="conversation" ref={scrollRef} onScroll={({ currentTarget: el }) => {
+        // Leave a reader in place during streaming, resume following within one line of the end.
+        setReadingHistory(el.scrollHeight - el.clientHeight - el.scrollTop > 24);
+      }}>
         <div className="message-list">
           {messages.length === 0 && (
-            <section className="empty-state">
-              <img src="./aiive-logo.png" alt="AIive" className="empty-logo" />
-              <h1>想聊点什么？</h1>
-              <p>
-                {configured
-                  ? "我会在这里陪你继续每一次对话。"
-                  : "请先在 apps/android/src/config.ts 中填写服务器地址，再重新构建 APK。"}
-              </p>
-            </section>
+            <Welcome onPick={conversationReady && !input && execState === "idle" ? text => {
+              setInput(text);
+              textareaRef.current?.focus();
+            } : undefined} />
           )}
 
           {messages.map((message) => (
@@ -568,6 +568,9 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
       </main>
 
       <footer className="composer-area">
+        {readingHistory && <button className="jump-latest" onClick={() => setReadingHistory(false)}>
+          <Icon name="send" size={16} />回到底部
+        </button>}
         <div className="composer-inner">
           {error && (
             <div className="error-banner">
@@ -582,6 +585,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
                 : remoteRunning ? "Agent 正在其他设备回复…" : "Agent 正在回复…"}
             </div>
           )}
+          <div className="mobile-compose-box">
             <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
           <div className={`composer ${streaming ? "is-streaming" : ""}`}>
             <textarea
@@ -618,7 +622,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               {execState === "running" ? <StopIcon /> : <SendIcon />}
             </button>
           </div>
-          <p className="composer-note">AI 可能会出错，请核对重要信息</p>
+          </div>
         </div>
       </footer>
     </div>
@@ -642,9 +646,9 @@ export function MobileShell({ username, onLogout }: { username: string; onLogout
     {tab === "work" && <WorkCenter key={task} taskId={task} />}
     {tab === "reminders" && <ReminderInbox />}
     <nav className="mobile-tabs" aria-label="底部导航">
-      <button aria-current={tab === "chat"} onClick={() => setTab("chat")}>对话</button>
-      <button aria-current={tab === "work"} onClick={() => { setTask(""); setTab("work"); }}>工作</button>
-      <button aria-current={tab === "reminders"} onClick={() => setTab("reminders")}>提醒</button>
+      <button aria-current={tab === "chat"} onClick={() => setTab("chat")}><Icon name="chat" size={21} />对话</button>
+      <button aria-current={tab === "work"} onClick={() => { setTask(""); setTab("work"); }}><Icon name="tasks" size={21} />工作</button>
+      <button aria-current={tab === "reminders"} onClick={() => setTab("reminders")}><Icon name="notifs" size={21} />提醒</button>
     </nav>
   </div>;
 }

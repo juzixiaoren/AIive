@@ -113,7 +113,7 @@ export default function EventTimeline({ traceId }: { traceId?: string }) {
 
   return (
     <div>
-      <h2 className="text-lg font-semibold text-content mb-1">事件时间线</h2>
+      <h2 className="text-2xl font-semibold tracking-tight text-title mb-1">事件时间线</h2>
       {traceId && <p className="text-xs text-faint mb-4 font-mono">trace_id: {traceId}</p>}
       {loading && <div className="text-center text-faint text-sm py-12">加载中…</div>}
       {!loading && error && <div className="text-center text-danger text-sm py-12">{error}</div>}

@@ -1,12 +1,13 @@
+import { Icon } from "../../shared/ui/Elements";
 /**
  * 应用根组件
  * - 认证门禁（V49）：未登录只渲染登录页，登录后才挂载私人数据页面与通知通道
- * - 管理顶部 Tab 导航栏（对话、记忆、能力、事件、上下文、检索、通知；开发者页在构建开关开启时显示）
+ * - 管理侧边 导航栏（对话、记忆、能力、事件、上下文、检索、通知；开发者页在构建开关开启时显示）
  * - 通过全局通知通道（WebSocket）实时同步未读通知数量并在 Tab 标签上显示角标
  * - 支持从对话页面传递 trace_id 到上下文检查器
  */
 
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useRef, useEffect, useState } from "react";
 import { BASE_PATH } from "./lib/base";
 import { useNotificationCount } from "./hooks/useNotificationSocket";
 import { AuthProvider, useAuth } from "./hooks/useAuth";
@@ -105,6 +106,16 @@ function safeInternalPath(candidate: unknown): string | null {
  */
 function AppGate() {
   const { phase, username } = useAuth();
+  const [mode, setMode] = useState(() => window.localStorage.getItem("aiive.appearance"));
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme = mode ?? (mq.matches ? "dark" : "light");
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [mode]);
   useEffect(() => {
     const { pathname, search, hash } = window.location;
     if (phase === "anonymous" && pathname !== loginPath) {
@@ -128,14 +139,20 @@ function AppGate() {
       </Suspense>
     );
   }
-  return <AuthenticatedApp username={username} />;
+  return <AuthenticatedApp username={username} mode={mode} setMode={value => {
+    if (value) window.localStorage.setItem("aiive.appearance", value);
+    else window.localStorage.removeItem("aiive.appearance");
+    setMode(value);
+  }} />;
 }
 
 /**
  * 已登录应用主体
- * 负责顶部导航和各页面模块的切换展示
+ * 负责主导航和各页面模块的切换展示
  */
-function AuthenticatedApp({ username }: { username: string }) {
+function AuthenticatedApp({ username, mode, setMode }: {
+  username: string; mode: string | null; setMode: (value: string | null) => void;
+}) {
   const { logout } = useAuth();
   const [{ tab, taskId, traceId }, setRoute] = useState(routeFromLocation);
 
@@ -165,105 +182,75 @@ function AuthenticatedApp({ username }: { username: string }) {
     { key: "events", label: "事件" },
     { key: "context", label: "上下文" },
     { key: "retrieval", label: "检索" },
-    { key: "notifs", label: `通知${notifCount > 0 ? ` ${notifCount}` : ""}` },
+    { key: "notifs", label: "通知" },
     ...(developerUiEnabled ? [{ key: "developer" as Tab, label: "开发者" }] : []),
   ];
 
-  // 双主题：null = 跟随系统；"light"/"dark" = 手动覆盖
-  const getSystemDark = useCallback(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
-    []
-  );
-  const [mode, setMode] = useState<"light" | "dark" | null>(null);
-  const [systemDark, setSystemDark] = useState(getSystemDark);
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const handler = () => setSystemDark(mq.matches);
-    mq.addEventListener("change", handler);
-    return () => mq.removeEventListener("change", handler);
-  }, []);
-  const effectiveMode: "light" | "dark" = mode ?? (systemDark ? "dark" : "light");
-  const toggleMode = useCallback(() => {
-    setMode((prev) => {
-      const current = prev ?? (getSystemDark() ? "dark" : "light");
-      return current === "dark" ? "light" : "dark";
-    });
-  }, [getSystemDark]);
-
-  return (
-    <div
-      className={
-        "site-shell h-screen flex flex-col bg-background overflow-hidden" +
-        (mode ? ` mode-${mode}` : "")
-      }
-    >
-      {/* 顶部导航栏 */}
-      <header className="border-b border-divider bg-surface px-3 sm:px-6 py-3 sm:py-4 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 shadow-sm">
-        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          <img
-            src={`${BASE_PATH}aiive-logo.png`}
-            alt="AIive Logo"
-            className="h-8 w-8 sm:h-10 sm:w-10 object-contain drop-shadow-sm"
-          />
-          <h1 className="text-xl font-bold tracking-tight text-content">AIive</h1>
-          <span className="hidden sm:inline text-xs text-faint bg-surface-muted px-2 py-0.5 rounded">个人管家</span>
-        </div>
-        {/* Tab 切换按钮组 */}
-        <nav aria-label="主导航" className="order-last w-full sm:order-none sm:w-auto flex gap-1 bg-surface-muted rounded-lg p-1 overflow-x-auto">
-          {tabs.map(t => {
+  const drawer = useRef<HTMLDialogElement>(null);
+  const navigation = (
+    <nav aria-label="主导航" className="navigation">
+      {["日常", "开发与诊断"].map((heading, index) => (
+        <section key={heading}>
+          <h2>{heading}</h2>
+          {tabs.filter(t => (traceTabs.includes(t.key) || t.key === "evolution") === Boolean(index)).map(t => {
             const href = t.key === tab
               ? tabHref(t.key, taskId || traceId)
               : tabHref(t.key, traceTabs.includes(t.key) ? traceId : undefined);
-            return <a
-              key={t.key}
-              href={href}
-              aria-current={tab === t.key ? "page" : undefined}
+            return <a key={t.key} href={href} aria-current={tab === t.key ? "page" : undefined}
               onClick={event => {
                 if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                 event.preventDefault();
+                if (drawer.current?.open) drawer.current.close();
                 if (tab !== t.key) navigate(href);
-              }}
-              className={`px-4 py-1.5 text-sm rounded-md transition-all whitespace-nowrap ${
-                tab === t.key
-                  ? "bg-surface text-content shadow-sm font-medium"
-                  : "text-muted hover:text-title"
-              }`}
-            >
-              {t.label}
+              }}>
+              <Icon name={t.key} />{t.label}
+              {t.key === "notifs" && notifCount > 0 && <span className="unread">{notifCount}</span>}
             </a>;
           })}
-        </nav>
+        </section>
+      ))}
+    </nav>
+  );
+  const brand = <div className="brand-lockup"><img src={BASE_PATH + "aiive-logo.png"} alt="" />AIive</div>;
+  const account = <div className="account">
+    <span title={username} className="truncate">{username}</span>
+    <button aria-label="退出登录" title="退出登录" onClick={logout}><Icon name="logout" /></button>
+  </div>;
+  const controls = <div className="appearance">
+    <ToolTrustControl apiFetch={fetchSettings} />
+    <button className="theme-switch" onClick={() => setMode(mode === "dark" ? "light" : mode === "light" ? null : "dark")}
+      title={mode === "dark" ? "切换到浅色" : mode === "light" ? "跟随系统" : "切换到深色"}
+      aria-label="切换主题">
+      {mode === "dark" ? <MoonIcon /> : mode === "light" ? <SunIcon /> : <Icon name="context" size={16} />}
+      <span>{mode === "dark" ? "深色" : mode === "light" ? "浅色" : "自动"}</span>
+    </button>
+  </div>;
 
-        <div className="flex items-center gap-2 shrink-0">
-          <ToolTrustControl apiFetch={fetchSettings} />
-          {/* 账号标识与退出登录 */}
-          <span className="hidden md:inline max-w-[10rem] truncate text-xs text-muted" title={username}>
-            {username}
-          </span>
-          <button
-            type="button"
-            onClick={logout}
-            className="rounded-md border border-divider px-3 py-1.5 text-sm font-medium text-content transition-colors hover:bg-surface-muted"
-            title="退出登录"
-          >
-            退出登录
-          </button>
-          {/* 主题切换（复用个人站双主题机制，可跟随系统） */}
-          <button
-            type="button"
-            onClick={toggleMode}
-            className="flex items-center gap-1.5 rounded-md border border-divider px-3 py-1.5 text-sm font-medium text-content transition-colors hover:bg-surface-muted"
-            title={effectiveMode === "dark" ? "切换到浅色" : "切换到深色"}
-            aria-label="切换主题"
-          >
-            {effectiveMode === "dark" ? <SunIcon /> : <MoonIcon />}
-            <span className="hidden sm:inline">{effectiveMode === "dark" ? "浅色" : "深色"}</span>
-          </button>
-        </div>
+  return (
+    <div className="site-shell flex bg-background text-content overflow-hidden">
+      <header className="app-rail">
+        <button className="menu-toggle" aria-label="打开主导航" onClick={() => drawer.current?.showModal()}>
+          <Icon name="menu" />
+          {notifCount > 0 && <span className="menu-dot" />}
+        </button>
+        {brand}
+        {navigation}
+        {controls}
+        {account}
       </header>
+      <dialog className="nav-drawer" ref={drawer} aria-label="导航"
+        onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+        <div>
+          <div className="flex items-center justify-between">{brand}
+            <button aria-label="关闭导航" onClick={() => drawer.current?.close()}><Icon name="close" /></button>
+          </div>
+          {navigation}
+          {account}
+        </div>
+      </dialog>
 
       {/* 主内容区域，按当前选中的 Tab 渲染对应页面 */}
-      <main className={`flex-1 min-h-0 w-full mx-auto px-4 flex flex-col ${tab === "tasks" ? "max-w-6xl" : "max-w-3xl"}`}>
+      <main className={`workspace flex-1 min-h-0 min-w-0 w-full mx-auto flex flex-col ${tab === "tasks" ? "max-w-7xl" : tab === "chat" ? "max-w-4xl" : "max-w-5xl"}`}>
         <Suspense fallback={<div className="py-8 text-sm text-muted">加载中…</div>}>
           <div className={tab === "chat" ? "flex flex-col flex-1 min-h-0" : "hidden"}>
             {/* 对话持续挂载，切换工作中心不结束 SSE。 */}
@@ -272,7 +259,7 @@ function AuthenticatedApp({ username }: { username: string }) {
         </Suspense>
         <Suspense fallback={<div className="py-8 text-sm text-muted">加载中…</div>}>
           {tab !== "chat" && (
-            <div className="flex-1 min-h-0 overflow-y-auto py-6">
+            <div className="workspace-page flex-1 min-h-0 overflow-y-auto py-6">
               {tab === "memories" && <MemoriesPage />}
               {tab === "tasks" && <TaskCenterPage taskId={taskId} onSelectTask={openWork} />}
               {tab === "capabilities" && <CapabilitiesPage />}
