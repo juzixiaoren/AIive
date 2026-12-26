@@ -22,7 +22,7 @@ from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker, PreparedCapability
 from aiive.control.task_policy import ActionPolicyDecision
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.core.function_calling import correction_allowed, function_definition, function_name_hint
+from aiive.core.function_calling import correction_allowed, function_name_hint
 from aiive.core.llm_client import LLMClientError
 from aiive.core.message_time import as_utc
 from aiive.db.models import (
@@ -48,7 +48,8 @@ from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
 from aiive.task_runtime.tool_injection import (
-    bound_capabilities, discovery_state, merge_state, normalize_query, record_definition, record_search, worker_tool_name,
+    activate_tools, bound_capabilities, discovery_state, merge_state, normalize_query, record_search,
+    wire_definition, worker_tool_name,
 )
 from aiive.task_runtime.usage import record_control_call, record_control_rejection, record_tokens
 from aiive.tools.base import outcome_is_unknown
@@ -328,18 +329,14 @@ class PersistentTaskRuntime:
     # ------------------------------------------------------------------ 绑定与同步
     def _registries(self, task: AgentTask) -> tuple[CapabilityBroker, ToolRegistry, ToolRegistry]:
         broker = CapabilityBroker(self.db)
-        available = broker.available_registry(task)
+        available = broker.available_registry(task).snapshot()
         return broker, available, broker.registry_for(task, available=available)
 
     def _definitions(self, task: AgentTask, execution: ToolRegistry) -> list[dict[str, Any]]:
         """本轮绑定给模型的工具：控制调用 + 常驻能力 + 已加载定义（原生 Schema）。"""
         return [
             *self.controls.definitions(),
-            *({"type": "function", "function": {
-                **function_definition(registration), "name": worker_tool_name(registration.safety.capability_id),
-            }}
-              for registration in sorted(bound_capabilities(execution, discovery_state(task.task_state)),
-                                         key=lambda tool: tool.safety.capability_id)),
+            *(wire_definition(tool) for tool in bound_capabilities(execution, discovery_state(task.task_state))),
         ]
 
     def _sync_conversation(self, task: AgentTask) -> bool:
@@ -573,6 +570,10 @@ class PersistentTaskRuntime:
                     "instruction": "该工具不在本任务授权范围内，未执行任何操作。请改用已授权的能力。",
                 }))
                 continue
+            # 宽松接口可能按历史名称调用。先校验范围，再让下一轮看到当前契约（含参数纠错）。
+            discovery = discovery_state(task.task_state)
+            activate_tools(execution, discovery, [capability_id], mode="call")
+            task.task_state = merge_state(task.task_state, discovery)
             validation = validate_tool_params(registration, arguments)
             if not validation.ok:
                 rejected.append(tool_error(call, validation.error_payload(name)))
@@ -1033,10 +1034,6 @@ class PersistentTaskRuntime:
             if cached is not None:
                 payload.update(cached["receipt"])
                 payload["reason"] = "duplicate_query"
-                for key in payload["loaded"]:
-                    definition = execution.definition(key)
-                    if definition is not None:
-                        discovery = record_definition(merge_state(state, discovery), key, definition["descriptor_hash"])
             else:
                 search = broker.search_capabilities(task, query, namespace_ids=namespace_ids, limit=proposal.limit, available=available)
                 usage["discovery_queries"] = int(usage.get("discovery_queries", 0)) + 1
@@ -1044,7 +1041,6 @@ class PersistentTaskRuntime:
                 namespaces = [item["namespace_id"] for item in search["namespaces"]]
                 discovery = record_search(
                     state, query, matched, namespace_ids=namespace_ids, matched_namespace_ids=namespaces,
-                    loaded=search["loaded"],
                 )
                 payload.update(
                     matched=matched,
@@ -1055,7 +1051,6 @@ class PersistentTaskRuntime:
                     } for item in search["tools"]],
                     matched_namespace_ids=namespaces, mode=search["mode"], status=search["status"],
                     any_in_scope=any(item["in_scope"] for item in search["tools"]),
-                    loaded=[item["capability_id"] for item in search["loaded"]],
                 )
                 if search.get("experience_uses"):
                     payload["uses"] = search["experience_uses"]
@@ -1067,17 +1062,26 @@ class PersistentTaskRuntime:
                     discovery["queries"][-1].update(catalog_hash=fingerprint, limit=proposal.limit, receipt={
                         key: value for key, value in payload.items() if key != "uses"
                     })
+            # 缓存仅复用检索排名，不能重放旧的加载承诺。
+            changes = activate_tools(execution, discovery, payload["matched"])
+            payload.update(loaded=changes.loaded, deferred=changes.deferred)
+            if changes.deferred:
+                payload["instruction"] = "deferred 中的工具未加载。需要时用 task_describe_capability 指定 ID 加载。"
         else:
             capability_id = proposal.capability_id.strip()
             definition = broker.describe_capability(task, capability_id, available=available)
             in_scope = bool(definition and definition.get("in_scope"))
             event_type = "tool_describe"
             if definition is not None and in_scope:
-                discovery = record_definition(state, capability_id, definition["descriptor_hash"])
+                changes = activate_tools(execution, discovery, [capability_id], mode="describe")
                 name = worker_tool_name(capability_id)
-                payload = {"ok": True, "capability_id": capability_id, "function_name": name, "loaded": True,
-                           "descriptor_hash": definition["descriptor_hash"],
-                           "instruction": f"{name} 的定义已加载，下一轮可以直接调用。"}
+                if changes.loaded:
+                    payload = {"ok": True, "capability_id": capability_id, "function_name": name, "loaded": True,
+                               "descriptor_hash": definition["descriptor_hash"], "released": changes.released,
+                               "instruction": f"{name} 的定义已加载，下一轮可以直接调用。"}
+                else:
+                    payload = control_error("tool_capacity", "definition_does_not_fit",
+                                            "模型工具容量不足，无法加载该定义。请使用其他能力。")
             elif definition is not None:
                 payload = control_error(
                     "capability_scope_denied", "capability_not_in_task_scope",

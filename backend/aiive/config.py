@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # Override for Worker decisions and compaction, subject to the same context window.
     aiive_worker_max_output_tokens: int | None = Field(default=None, gt=0)
     aiive_worker_compaction_ratio: float = Field(default=0.85, gt=0, le=1)
+    # 动态工具按输入窗口占比自动加载。函数数量上限包含控制工具和常驻工具。
+    aiive_worker_tool_budget_ratio: float = Field(default=0.10, gt=0, le=1)
+    aiive_worker_max_tools: int = Field(default=128, gt=0)
     aiive_tool_result_inline_tokens: int = Field(default=2000, gt=0)
     aiive_worker_recent_messages: int = Field(default=6, ge=1)
     # Worker 初始对话中来源会话原文的上限：超出时保留最近的原文，更早的由 Worker

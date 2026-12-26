@@ -6,9 +6,14 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
-from aiive.core.function_calling import model_function_name
+from aiive.config import settings
+from aiive.core.function_calling import function_definition, model_function_name
+from aiive.runtime.context_budget import ContextBudget
+from aiive.runtime.token_counter import LiteLLMTokenCounter
+from aiive.task_runtime.control_tools import CONTROL_NAMES
 from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
@@ -19,8 +24,6 @@ WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
     "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
     "read_experience_episode", "report_harness_issue",
 )
-FULL_INJECTION_MAX_CHARS = 36_000
-MAX_LOADED_DEFINITIONS = 16
 # 仅保留最近几次搜索的精简回执，完整历史在任务事件中。
 RECENT_QUERY_RESULTS = 6
 STATE_KEY = "tool_discovery"
@@ -52,7 +55,9 @@ def discovery_state(task_state: dict[str, Any] | None) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     queries = raw.get("queries")
     loaded = raw.get("loaded")
+    used = raw.get("used")
     return {
+        "used": list(used) if isinstance(used, list) else [],
         "queries": [item for item in queries if isinstance(item, dict)] if isinstance(queries, list) else [],
         "loaded": [item for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else [],
     }
@@ -61,9 +66,8 @@ def discovery_state(task_state: dict[str, Any] | None) -> dict[str, Any]:
 def record_search(
     task_state: dict[str, Any] | None, query: str, capability_ids: list[str],
     *, namespace_ids: list[str] | None = None, matched_namespace_ids: list[str] | None = None,
-    loaded: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """记录匹配与装载的 ID，工具 Schema 每次按当前注册表重新解析。"""
+    """记录查询与匹配的 ID，工具 Schema 每次按当前注册表重新解析。"""
     state = discovery_state(task_state)
     entry = {
         "query": normalize_query(query),
@@ -77,24 +81,7 @@ def record_search(
     ]
     queries.append(entry)
     state["queries"] = queries[-RECENT_QUERY_RESULTS:]
-    if loaded:
-        _update_loaded(state, loaded)
     return state
-
-
-def record_definition(
-    task_state: dict[str, Any] | None, capability_id: str, descriptor_hash: str,
-) -> dict[str, Any]:
-    """记录已加载定义，只保存 id 与指纹；Schema 在绑定时按当前注册表重建。"""
-    state = discovery_state(task_state)
-    _update_loaded(state, [{"capability_id": capability_id, "descriptor_hash": descriptor_hash}])
-    return state
-
-
-def _update_loaded(state: dict[str, Any], entries: list[dict[str, str]]) -> None:
-    updated_ids = {item["capability_id"] for item in entries}
-    loaded = [item for item in state["loaded"] if item.get("capability_id") not in updated_ids]
-    state["loaded"] = (loaded + entries)[-MAX_LOADED_DEFINITIONS:]
 
 
 def merge_state(task_state: dict[str, Any] | None, discovery: dict[str, Any]) -> dict[str, Any]:
@@ -104,79 +91,91 @@ def merge_state(task_state: dict[str, Any] | None, discovery: dict[str, Any]) ->
     return merged
 
 
-def _definition_size(definition: dict[str, Any]) -> int:
-    return len(json.dumps({
-        "capability_id": definition["capability_id"],
-        "description": definition.get("description", ""),
-        "input_schema": definition["input_schema"],
-    }, ensure_ascii=False))
+def wire_definition(tool: BaseTool) -> dict[str, Any]:
+    return {"type": "function", "function": {
+        **function_definition(tool), "name": worker_tool_name(tool.safety.capability_id),
+    }}
 
 
-def select_search_definitions(
-    execution: ToolRegistry, candidates: list[dict[str, Any]],
-    *, resident_ids: tuple[str, ...] = WORKER_RESIDENT_CAPABILITIES,
-) -> list[dict[str, str]]:
-    """按检索顺序选择能与常驻定义一同绑定的 Schema 引用。"""
-    remaining = FULL_INJECTION_MAX_CHARS
-    bound_resident = set()
-    for definition in resident_definitions(execution, resident_ids):
-        size = _definition_size(definition)
-        remaining -= size
-        bound_resident.add(definition["capability_id"])
-    selected = []
-    for candidate in candidates:
-        if candidate.get("in_scope") is not True:
+def _schema_tokens(tool: BaseTool) -> int:
+    return LiteLLMTokenCounter.count_text(json.dumps(wire_definition(tool), ensure_ascii=False))
+
+
+def _active(execution: ToolRegistry, discovery: dict[str, Any]) -> dict[str, BaseTool]:
+    """任务只持久化引用。权限、在线状态和契约指纹以本轮快照为准。"""
+    active = {}
+    for item in discovery.get("loaded", []):
+        key = item.get("capability_id")
+        if not key or key in WORKER_RESIDENT_CAPABILITIES:
             continue
-        capability_id = candidate["capability_id"]
-        definition = execution.definition(capability_id)
-        if definition is None or definition["descriptor_hash"] != candidate["descriptor_hash"]:
-            continue
-        if capability_id in bound_resident:
-            continue
-        size = _definition_size(definition)
-        if size <= remaining:
-            remaining -= size
-            selected.append({"capability_id": capability_id, "descriptor_hash": definition["descriptor_hash"]})
-            if len(selected) == MAX_LOADED_DEFINITIONS:
-                break
-    return selected
+        tool = execution.get(key)
+        if tool is not None and tool.safety.descriptor_hash == item.get("descriptor_hash"):
+            active[key] = tool
+    return active
 
 
-def bound_capabilities(
-    execution: ToolRegistry,
-    discovery: dict[str, Any],
-    *,
-    resident_ids: tuple[str, ...] = WORKER_RESIDENT_CAPABILITIES,
-) -> list[BaseTool]:
-    """本轮直接绑定给模型的工具：常驻能力 + 已加载定义，按当前注册表重建。
+def bound_capabilities(execution: ToolRegistry, discovery: dict[str, Any]) -> list[BaseTool]:
+    """绑定只投影当前有效的清单，保持顺序，不在发送前再次裁剪。"""
+    resident = [tool for key in WORKER_RESIDENT_CAPABILITIES if (tool := execution.get(key)) is not None]
+    return [*resident, *_active(execution, discovery).values()]
 
-    已加载项只保存 id 与定义指纹；工具被卸载或定义变化时不绑定旧 Schema，
-    模型需要重新 task_describe_capability。最近显式加载的一个定义总是绑定，
-    其余按剩余空间装填。
+
+@dataclass
+class BindingChanges:
+    loaded: list[str]
+    deferred: list[str]
+    released: list[str]
+
+
+def activate_tools(
+    execution: ToolRegistry, discovery: dict[str, Any], requested: list[str], *,
+    mode: Literal["search", "describe", "call"] = "search",
+) -> BindingChanges:
+    """搜索、缓存命中、显式加载和直接调用共用同一份任务清单。
+
+    搜索和直接调用只增不减。只有按 ID 显式加载才可换出旧定义，
+    先换出未使用的搜索结果，再按实际调用或显式加载时间从早到晚换出。
     """
-    selected: list[BaseTool] = []
-    seen: set[str] = set()
-    remaining = FULL_INJECTION_MAX_CHARS
-    for capability_id in resident_ids:
-        registration = execution.get(capability_id)
-        definition = execution.definition(capability_id)
-        if registration is None or definition is None:
+    active = _active(execution, discovery)
+    used = [key for key in discovery.get("used", []) if key in active]
+    changes = BindingChanges([], [], [])
+    resident = {k for k in WORKER_RESIDENT_CAPABILITIES if execution.get(k) is not None}
+    slots = settings.aiive_worker_max_tools - len(CONTROL_NAMES) - len(resident)
+    input_limit = ContextBudget.worker().hard_input_limit
+    budget = int(input_limit * settings.aiive_worker_tool_budget_ratio)
+    sizes: dict[str, int] | None = None
+    for key in dict.fromkeys(requested):
+        tool = execution.get(key)
+        if tool is None:
             continue
-        seen.add(capability_id)
-        remaining -= _definition_size(definition)
-        selected.append(registration)
-    loaded = list(discovery.get("loaded") or [])
-    for index, item in enumerate(reversed(loaded)):
-        capability_id = str(item.get("capability_id") or "")
-        expected = str(item.get("descriptor_hash") or "")
-        registration = execution.get(capability_id) if capability_id else None
-        definition = execution.definition(capability_id) if registration is not None else None
-        if registration is None or definition is None or definition["descriptor_hash"] != expected or capability_id in seen:
+        if key in resident:
+            changes.loaded.append(key)
             continue
-        size = _definition_size(definition)
-        if size > remaining and index != 0:
-            continue
-        seen.add(capability_id)
-        remaining -= size
-        selected.append(registration)
-    return selected
+        if key not in active:
+            if sizes is None:
+                sizes = {k: _schema_tokens(t) for k, t in active.items()}
+            size = _schema_tokens(tool)
+            if slots <= 0 or size >= input_limit:
+                changes.deferred.append(key)
+                continue
+            if mode == "describe":
+                # 一个大定义允许单独超出自动加载预算，仍受完整请求的上下文预算约束。
+                victims = [k for k in active if k not in used] + used
+                for victim in victims:
+                    if len(active) < slots and sum(sizes.values()) + size <= budget:
+                        break
+                    del active[victim], sizes[victim]
+                    changes.released.append(victim)
+            elif len(active) >= slots or sum(sizes.values()) + size > budget:
+                changes.deferred.append(key)
+                continue
+            sizes[key] = size
+            active[key] = tool
+        if mode != "search":
+            used = [k for k in used if k != key and k in active] + [key]
+        changes.loaded.append(key)
+    discovery["used"] = used
+    discovery["loaded"] = [
+        {"capability_id": k, "descriptor_hash": tool.safety.descriptor_hash} for k, tool in active.items()
+    ]
+    return changes

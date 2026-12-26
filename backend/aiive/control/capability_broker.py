@@ -19,7 +19,6 @@ from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, C
 from aiive.desktop.registry_overlay import build_registry_for_thread
 from aiive.mcp.bootstrap import MCPTool, registered_tool_ids
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
-from aiive.task_runtime.tool_injection import WORKER_RESIDENT_CAPABILITIES
 from aiive.tools.base import BaseTool, outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
 from aiive.tools.tool_validation import validate_tool_params
@@ -73,9 +72,7 @@ class CapabilityBroker:
         limit: int = DEFAULT_LIMIT,
         available: ToolRegistry | None = None,
     ) -> dict[str, Any]:
-        """检索同一快照中的目录，为 Worker 选择预算内的执行定义引用。"""
-        from aiive.task_runtime.tool_injection import select_search_definitions
-
+        """只返回目录匹配和当前授权。绑定由任务按已有清单决定。"""
         available = (available if available is not None else self.available_registry(task)).snapshot()
         execution = self.registry_for(task, available=available)
         from aiive.experience.families import family_for
@@ -100,9 +97,6 @@ class CapabilityBroker:
         ))
         for entry in result["tools"]:
             entry["in_scope"] = execution.get(entry["capability_id"]) is not None
-        result["loaded"] = select_search_definitions(
-            execution, result["tools"], resident_ids=WORKER_RESIDENT_CAPABILITIES,
-        )
         return result
 
     def describe_capability(

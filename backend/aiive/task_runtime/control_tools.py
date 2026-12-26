@@ -51,7 +51,7 @@ class SearchCapabilitiesArgs(_Args):
     namespace_ids: list[str] = Field(
         default_factory=list, max_length=MAX_LIMIT, description="只在指定命名空间内搜索；省略时全局搜索。",
     )
-    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="最多加载的工具定义数量。")
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="最多返回的匹配数量。")
 
 
 class DescribeCapabilityArgs(_Args):
@@ -128,7 +128,7 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_finish": ("finish", FinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
     "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
     "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。文件监听作用于指定的真实路径。"),
-    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并加载已授权的工具定义。定义变更时用 task_describe_capability 刷新。"),
+    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "查找工具，按剩余空间加载已授权定义。对 deferred 或已变更的工具用 task_describe_capability。"),
     "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
     "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
     "task_load_skill": ("load_skill", LoadSkillArgs, "加载一个 Skill，按 next_offset 续读说明。"),

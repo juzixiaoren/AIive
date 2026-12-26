@@ -66,7 +66,9 @@ Worker 执行链：Function Calling → 共享参数校验 → 控制调用生�
 
 ## 上下文与发现
 
-Worker 的工具搜索接受 `query`、可选 `namespace_ids` 和 `limit`（默认 5，最大 8）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名，并返回轻量摘要。授权范围内的候选按顺序加载最多五个定义；自动加载与常驻定义共用 24,000 字符预算，显式 describe 可单独加载较大的定义。
+Worker 的工具搜索接受 query、可选 namespace_ids 和 limit（默认 8，最大 16）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名。Broker 返回目录匹配与授权标识。Runtime 在当前任务的有效清单上追加有空间的定义。查询缓存只复用匹配结果，回执的 loaded 与 deferred 依据本次可用容量生成。
+
+动态定义预算按 AIIVE_WORKER_TOOL_BUDGET_RATIO（默认 10%）乘以可输入窗口计算，按发送的函数定义估算 token。AIIVE_WORKER_MAX_TOOLS 默认为 128，含控制和常驻。普通搜索不换出已有工具。显式 task_describe_capability 在必要时先换出未使用的候选，再换出最久未使用的定义，并报告 released。单个大定义可超出自动预算，不裁剪 Schema。历史名称直接调用沿用授权策略，有空间时补入清单。记录使用顺序不改变模型端声明顺序。查询历史滚动、上下文压缩与续跑均不清空清单。
 
 Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 按 AIIVE_WORKER_COMPACTION_RATIO（默认 85%）触发完整调用批次的增量摘要，未被已提交摘要覆盖的工具消息保持原文；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 

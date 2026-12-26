@@ -5,7 +5,7 @@ from datetime import timedelta
 import json
 from langchain_core.messages import AIMessage
 from aiive.task_runtime.control_tools import ControlRegistry
-from aiive.task_runtime.tool_injection import bound_capabilities, discovery_state, merge_state, record_definition
+from aiive.task_runtime.tool_injection import activate_tools, bound_capabilities, discovery_state, merge_state
 import uuid
 
 import pytest
@@ -86,11 +86,11 @@ def setup_job(db, *, seed_clock=True):
     claimed = ClaimedJob(str(uuid.uuid4()), "agent_task_run", {"task_id": task.id}, None, 0, 3, "claim", 1, "test")
     ensure_running_claim(claimed, db=db)
     if seed_clock:
-        from aiive.task_runtime.tool_injection import merge_state, record_definition
         from aiive.tools.registry import get_tool_registry
 
-        definition = get_tool_registry().definition("get_runtime_identity")
-        task.task_state = merge_state(task.task_state, record_definition({}, "get_runtime_identity", definition["descriptor_hash"]))
+        discovery = discovery_state(task.task_state)
+        activate_tools(get_tool_registry(), discovery, ["get_runtime_identity"], mode="describe")
+        task.task_state = merge_state(task.task_state, discovery)
     db.commit()
     return task.id, claimed
 
@@ -320,7 +320,9 @@ def test_loaded_definition_is_not_truncated_when_bound():
                       'additionalProperties': False},
     )))
     definition = registry.definition("large")
-    state = merge_state({}, record_definition({}, "large", definition["descriptor_hash"]))
+    discovery = discovery_state({})
+    activate_tools(registry, discovery, ["large"], mode="describe")
+    state = merge_state({}, discovery)
     names = {item.safety.capability_id for item in bound_capabilities(registry, discovery_state(state))}
 
     assert "large" in names  # 最近显式加载的定义按原样绑定

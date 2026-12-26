@@ -16,13 +16,12 @@ from aiive.task_runtime.router import normalize_task_brief
 from aiive.task_runtime.runtime import PersistentTaskRuntime
 from aiive.task_runtime.schemas import HandoffContext, TaskStatus
 from aiive.task_runtime.tool_injection import (
+    activate_tools,
     bound_capabilities,
     discovery_state,
     merge_state,
-    record_definition,
     record_search,
     resident_definitions,
-    select_search_definitions,
 )
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import (
@@ -43,14 +42,14 @@ def _task(db_session, scope: dict, goal: str = "发现并使用工具"):
     )
 
 
-def _probe_registration(description: str = "probe tool") -> ToolDefinition:
+def _probe_registration(description: str = "probe tool", key: str = "probe_tool") -> BaseTool:
     class FakeTool24(BaseTool):
 
         def _run(self, **_):
             return {"ok": True}
 
     return FakeTool24(ToolDefinition(
-        safety=CapabilitySafetySchema(capability_id="probe_tool", definition_source="local_builtin",
+        safety=CapabilitySafetySchema(capability_id=key, definition_source="local_builtin",
                                       definition_trust_level="trusted", risk_level="low"),
         description=description, parameters={"query": {"type": "str", "required": True}},
     ))
@@ -95,7 +94,9 @@ def test_discovery_covers_tools_outside_restricted_scope(db_session) -> None:
     task = _task(db_session, {"allowed_capabilities": ["get_runtime_identity"]})
     results = CapabilityBroker(db_session).search_capabilities(task, "web", limit=5)
     web = next(item for item in results["tools"] if item["capability_id"] == "web_search")
-    assert web["in_scope"] is False and results["loaded"] == []
+    assert web["in_scope"] is False
+    denied = activate_tools(CapabilityBroker(db_session).registry_for(task), {}, ["web_search"])
+    assert denied.loaded == denied.deferred == []
     definition = CapabilityBroker(db_session).describe_capability(task, "web_search")
     assert definition is not None and definition["in_scope"] is False
     assert "input_schema" not in definition and "parameters" not in definition
@@ -124,7 +125,10 @@ def test_scope_normalization_restricts_only_explicit_grants() -> None:
 def test_loaded_definition_is_rebuilt_and_stale_hash_is_flagged() -> None:
     registry = ToolRegistry()
     registry.register(_probe_registration())
-    state = merge_state({}, record_definition({}, "probe_tool", registry.definition("probe_tool")["descriptor_hash"]))
+    # 旧任务没有 used 字段，恢复时也要严格按原指纹重建。
+    state = merge_state({}, {"loaded": [
+        {"capability_id": "probe_tool", "descriptor_hash": registry.definition("probe_tool")["descriptor_hash"]},
+    ]})
     assert "probe_tool" in _bound_ids(registry, state)
 
     registry.register(_probe_registration("probe tool v2"))
@@ -177,7 +181,8 @@ def test_runtime_discovery_creates_no_action_and_records_state(db_session, monke
     discovery = discovery_state(task.task_state)
     assert discovery["queries"][0]["query"] == "probe_tool"
     assert "probe_tool" in discovery["queries"][0]["capability_ids"]
-    assert [item["capability_id"] for item in discovery["loaded"]] == ["probe_tool"]
+    assert [item["capability_id"] for item in discovery["loaded"]] == ["probe_tool", "get_runtime_identity"]
+    assert "get_runtime_identity" in {item["function"]["name"] for item in agent.tools[-1]}
     assert task.usage["discovery_steps"] == 2
     # 搜索结果作为 Tool 消息进入对话，下一轮仍在模型视野内。
     assert any("probe_tool" in str(message.content) for message in agent.contexts[1])
@@ -205,6 +210,77 @@ def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session
     result = runtime.run(task.id)
     assert result["status"] == "partial" and not result["report"].get("stop_reason")
     assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 11
+
+
+def test_worker_retains_eight_plus_ten_definitions_across_runs(db_session, monkeypatch):
+    registry = ToolRegistry()
+    first = ["get_task_pr_status", *(f"alpha_{i}" for i in range(7))]
+    second = [f"beta_{i}" for i in range(10)]
+    for key in first + second:
+        registry.register(_probe_registration(key=key))
+    monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
+
+    def search(self, task, query, **kwargs):
+        keys = first if query == "alpha" else second
+        return {"tools": [{"capability_id": key, "in_scope": True} for key in keys],
+                "mode": "lexical", "namespaces": [], "status": "ready"}
+
+    monkeypatch.setattr(CapabilityBroker, "search_capabilities", search)
+    task = _task(db_session, {"capability_policy": "unified"})
+    agent = ScriptedWorkerAgent(
+        worker_call("search_capabilities", {"query": "alpha"}),
+        worker_call("search_capabilities", {"query": "beta", "limit": 10}),
+        *(worker_call("search_capabilities", {"query": "alpha"}) for _ in range(6)),
+        worker_call("finish", {"summary": "done"}),
+    )
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    assert runtime.run(task.id)["continued"]
+    assert runtime.run(task.id)["status"] == "succeeded"
+    assert task.usage["discovery_queries"] == 2
+    names = [[t["function"]["name"] for t in tools] for tools in agent.tools]
+    assert names[1] == names[0] + first
+    assert all(items == names[1] + second for items in names[2:])
+
+
+def test_cached_search_rechecks_capacity_and_describe_reports_replacement(db_session, monkeypatch):
+    from aiive.config import settings
+    from aiive.task_runtime.control_tools import CONTROL_NAMES
+
+    registry = ToolRegistry()
+    for key in ["alpha_tool", "beta_tool"]:
+        registry.register(_probe_registration(key=key))
+    monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
+    monkeypatch.setattr(settings, "aiive_worker_max_tools", len(CONTROL_NAMES) + 1)
+    task = _task(db_session, {"capability_policy": "unified"})
+    search = worker_call("search_capabilities", {"query": "alpha_tool", "limit": 1})
+    agent = ScriptedWorkerAgent(
+        search, worker_call("describe_capability", {"capability_id": "beta_tool"}), search,
+        worker_call("finish", {"summary": "done"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    first, described, repeated = [json.loads(m.content) for m in agent.contexts[-1] if m.type == "tool"]
+    assert first["loaded"] == ["alpha_tool"]
+    assert described["released"] == ["alpha_tool"]
+    assert repeated["reason"] == "duplicate_query"
+    assert repeated["loaded"] == [] and repeated["deferred"] == ["alpha_tool"]
+    assert agent.tools[-1][-1]["function"]["name"] == "beta_tool"
+
+
+def test_explicit_load_preserves_used_tools_and_residents_under_pressure(monkeypatch):
+    from aiive.config import settings
+    from aiive.task_runtime.control_tools import CONTROL_NAMES
+
+    registry = ToolRegistry()
+    for key in ("read_file", "used_tool", "unused_tool", "new_tool"):
+        registry.register(_probe_registration(key=key))
+    monkeypatch.setattr(settings, "aiive_worker_max_tools", len(CONTROL_NAMES) + 3)
+    state = discovery_state({})
+    activate_tools(registry, state, ["used_tool", "unused_tool"])
+    activate_tools(registry, state, ["used_tool"], mode="call")
+    assert activate_tools(registry, state, ["new_tool"]).deferred == ["new_tool"]
+    assert activate_tools(registry, state, ["new_tool"], mode="describe").released == ["unused_tool"]
+    restored = json.loads(json.dumps(merge_state({}, state)))
+    assert _bound_ids(registry, restored) == {"read_file", "used_tool", "new_tool"}
 
 
 def test_control_arguments_are_strict() -> None:
@@ -284,12 +360,14 @@ def test_historical_loaded_definition_respects_current_scope(db_session) -> None
     task = _task(db_session, {"allowed_capabilities": ["echo"]})
     broker = CapabilityBroker(db_session)
     discovered = broker.available_registry(task)
-    summary = discovered.summary("web_search")
-    state = record_definition({}, "web_search", summary["descriptor_hash"])
+    state = discovery_state({})
+    assert activate_tools(discovered, state, ["web_search"], mode="describe").loaded == ["web_search"]
     assert "web_search" not in _bound_ids(broker.registry_for(task), state)
 
 
-def test_auto_load_budget_and_explicit_oversized_definition() -> None:
+def test_auto_load_budget_and_explicit_oversized_definition(monkeypatch) -> None:
+    from aiive.config import settings
+    from aiive.runtime.token_counter import LiteLLMTokenCounter
     from aiive.tool_discovery.documents import DiscoveryMetadata
     from aiive.tool_discovery.service import DiscoveryService
 
@@ -307,13 +385,21 @@ def test_auto_load_budget_and_explicit_oversized_definition() -> None:
             }},
             discovery=DiscoveryMetadata(aliases=("find budget test",)),
         )))
+    # 固定计数器，让是否超预算不依赖本机 tokenizer 或 fallback。
+    monkeypatch.setattr(LiteLLMTokenCounter, "count_text", staticmethod(len))
+    monkeypatch.setattr(settings, "aiive_llm_context_window", 300_000)
+    monkeypatch.setattr(settings, "aiive_worker_tool_budget_ratio", 0.10)
     candidates = DiscoveryService().search(registry, "find budget test", limit=8)["tools"]
-    selected = select_search_definitions(registry, [{**item, "in_scope": True} for item in candidates])
-    assert len(selected) == 7
-    assert "budget_0" not in {item["capability_id"] for item in selected}
+    discovery = discovery_state({})
+    selected = activate_tools(registry, discovery, [item["capability_id"] for item in candidates])
+    assert len(selected.loaded) == 7
+    assert selected.deferred == ["budget_0"]
 
     oversized = registry.definition("budget_0")
-    state = merge_state({}, record_definition({}, "budget_0", oversized["descriptor_hash"]))
+    described = activate_tools(registry, discovery, ["budget_0"], mode="describe")
+    assert described.released == selected.loaded
+    assert described.loaded == ["budget_0"]
+    state = merge_state({}, discovery)
     assert "budget_0" in _bound_ids(registry, state)  # 最近显式加载的定义不截断
     assert next(item for item in bound_capabilities(registry, discovery_state(state))
                 if item.safety.capability_id == "budget_0").definition.input_schema == oversized["input_schema"]
@@ -331,7 +417,10 @@ def test_worker_discovery_does_not_change_main_turn_definitions(db_session):
     registry.register(_probe_registration())
     try:
         task = _task(db_session, {"capability_policy": "unified"})
-        assert CapabilityBroker(db_session).search_capabilities(task, "probe_tool")["loaded"]
+        broker = CapabilityBroker(db_session)
+        matches = broker.search_capabilities(task, "probe_tool")["tools"]
+        changes = activate_tools(broker.registry_for(task), {}, [item["capability_id"] for item in matches])
+        assert "probe_tool" in changes.loaded
         assert main_definitions() == before
     finally:
         registry.unregister("probe_tool")
