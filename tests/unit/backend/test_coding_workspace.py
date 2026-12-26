@@ -127,7 +127,7 @@ def test_workspace_edit_patch_and_failed_test_recovery(db_session, tmp_path, mon
 
 
 
-@pytest.mark.parametrize("invalid", ["zero", "malformed"])
+@pytest.mark.parametrize("invalid", ["zero", "malformed", "truncated", "truncated_text"])
 @pytest.mark.parametrize("recovers", [True, False])
 def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_path, monkeypatch, invalid, recovers):
     from langchain_core.messages import ToolMessage
@@ -147,6 +147,10 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
     )
     bad = {
         "zero": AIMessage(content="I will read the file."),
+        "truncated_text": AIMessage(content="Starting", response_metadata={"finish_reason": "length"}),
+        "truncated": AIMessage(content="", response_metadata={"finish_reason": "length"}, invalid_tool_calls=[
+            {"name": "apply_patch", "args": '{"patch":"partial', "id": "cut", "error": "invalid JSON"},
+        ]),
         "malformed": AIMessage(content="", invalid_tool_calls=[
             {"name": None, "args": "{broken", "id": "bad_call", "error": "invalid JSON"},
         ]),
@@ -163,11 +167,16 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
                 assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 0
                 # 畸形调用有成对错误回执；没有调用时以对话内提示要求模型改用工具。
                 feedback = messages[-1]
-                if invalid == "malformed":
+                if invalid in {"malformed", "truncated"}:
                     assert isinstance(feedback, ToolMessage) and feedback.status == "error"
-                    assert any(issue["path"] == "arguments" for issue in json.loads(feedback.content)["issues"])
+                    receipt = json.loads(feedback.content)
+                    assert any(issue["path"] == "arguments" for issue in receipt["issues"])
+                    if invalid == "truncated":
+                        assert receipt["error_type"] == "output_truncated" and "拆成" in receipt["instruction"]
                 else:
                     assert "工具" in str(feedback.content) and not isinstance(feedback, ToolMessage)
+                    if invalid == "truncated_text":
+                        assert "上限" in str(feedback.content)
             return super().invoke(messages, **kwargs) if recovers else bad
 
     model = CorrectingModel([_call("read_file", path=str(source / "probe.txt")),

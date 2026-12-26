@@ -88,6 +88,16 @@ def test_invalid_json_arguments_never_repaired_or_executed():
     assert "secret" not in str(result.retry_turn(normalized))
 
 
+def test_length_stop_does_not_execute_auto_closed_streaming_arguments():
+    original = message(("probe", {"rows": []}), ("probe", {"rows": [{"count": 2}]}),
+                       response_metadata={"finish_reason": "length"})
+    normalized = normalize_calls(original)
+    assert normalized.tool_calls[0]["args"] == {"rows": []}
+    assert normalized.tool_calls[1]["args"] == {}
+    assert set(normalized.additional_kwargs["aiive_call_errors"]) == {"call_1"}
+    assert validate_calls(normalized, registry()).errors["call_1"]["error_type"] == "output_truncated"
+
+
 def test_duplicate_ids_rejected_and_repair_pairing_is_unambiguous():
     original = message(("probe", {"rows": []}), ("probe", {"rows": []}))
     original.tool_calls[1]["id"] = "call_0"

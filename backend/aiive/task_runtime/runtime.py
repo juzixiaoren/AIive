@@ -22,7 +22,7 @@ from aiive.control.approval_service import TaskApprovalService
 from aiive.control.capability_broker import CapabilityBroker, PreparedCapability
 from aiive.control.task_policy import ActionPolicyDecision
 from aiive.control.tool_trust import ToolTrustPolicy
-from aiive.core.function_calling import correction_allowed, function_name_hint
+from aiive.core.function_calling import correction_allowed, function_name_hint, output_truncated
 from aiive.core.llm_client import LLMClientError
 from aiive.core.message_time import as_utc
 from aiive.db.models import (
@@ -592,8 +592,11 @@ class PersistentTaskRuntime:
         if valid_calls == 0:
             correction_failures += 1
             if not message.tool_calls:
-                store.note(NO_TOOL_CALL_NOTE, kind="runtime_note", dedupe_key=f"no_tool_call:{assistant_event.id}")
-                first_error = {"issues": [{"code": "tool_call_count"}]}
+                truncated = output_truncated(message)
+                note = ("输出达到上限，没有收到工具调用。请缩短输出，直接提交一个完整的小步骤。"
+                        if truncated else NO_TOOL_CALL_NOTE)
+                store.note(note, kind="runtime_note", dedupe_key=f"no_tool_call:{assistant_event.id}")
+                first_error = {"issues": [{"code": "output_truncated" if truncated else "tool_call_count"}]}
             state["validation_failures"] = correction_failures
             state["validation_feedback"] = first_error or {"issues": [{"code": "tool_call_count"}]}
         else:

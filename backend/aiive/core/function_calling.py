@@ -96,6 +96,10 @@ def output_error(code: str, *, path: str = "$", expected: str = "one valid funct
             "instruction": "只修正函数调用结构或参数，不重复无关内容；此前调用未执行。"}
 
 
+def output_truncated(message: AIMessage) -> bool:
+    return message.response_metadata.get("finish_reason") in {"length", "max_tokens"}
+
+
 def normalize_calls(message: AIMessage) -> AIMessage:
     """Convert LangChain invalid_tool_calls into paired, non-executable diagnostics.
 
@@ -104,7 +108,9 @@ def normalize_calls(message: AIMessage) -> AIMessage:
     calls: list[Any] = []
     errors = dict(message.additional_kwargs.get("aiive_call_errors", {}))
     seen: set[str] = set()
-    for raw, invalid in [(call, False) for call in message.tool_calls] + [(call, True) for call in message.invalid_tool_calls]:
+    truncated = output_truncated(message)
+    batch = [(call, False) for call in message.tool_calls] + [(call, True) for call in message.invalid_tool_calls]
+    for index, (raw, invalid) in enumerate(batch):
         call = dict(raw)
         original_id = str(call.get("id") or "")
         call_id = original_id if original_id and original_id not in seen else f"call_{uuid.uuid4().hex}"
@@ -116,7 +122,17 @@ def normalize_calls(message: AIMessage) -> AIMessage:
             call["name"] = "invalid_function"
             errors[call_id] = output_error("invalid_function_name", path="name", expected="function name",
                                            received=type(name).__name__)
-        if invalid or not isinstance(call.get("args"), dict):
+        # Some streaming adapters close an incomplete JSON object. If parsing did not
+        # flag a fragment, the final call is still incomplete on a length stop.
+        if truncated and (invalid or index == len(batch) - 1):
+            issue = output_error("output_truncated", path="arguments", expected="complete tool arguments",
+                                 received="output token limit")
+            issue["error_type"] = "output_truncated"
+            issue["issues"][0]["message"] = "工具调用达到模型输出上限"
+            issue["instruction"] = "本次调用在输出上限处被截断，未执行。拆成更小的独立步骤，每次只发送一个完整调用。"
+            errors[call_id] = issue
+            call["args"] = {}
+        elif invalid or not isinstance(call.get("args"), dict):
             issue = output_error("invalid_tool_arguments", path="arguments", expected="JSON object",
                                  received=type(call.get("args")).__name__)
             if call_id in errors:
