@@ -157,7 +157,7 @@
   .brand-lockup { @apply flex items-center gap-2.5 px-2 text-title text-xl font-semibold tracking-tight; }
   .brand-lockup img { width: 34px; height: 34px; object-fit: contain; }
   .navigation { @apply flex-1 min-h-0 overflow-y-auto; scrollbar-width: thin; }
-  .navigation h2 { @apply px-3 pt-1 mb-2 text-xs font-medium text-faint; }
+  .navigation section > p { @apply px-3 pt-1 mb-2 text-xs font-medium text-faint; }
   .navigation section + section { @apply mt-5 pt-4 border-t border-divider; }
   .navigation a {
     @apply flex gap-3 items-center text-sm text-muted font-medium rounded-xl px-3 py-2.5 mb-1;

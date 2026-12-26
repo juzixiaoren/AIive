@@ -61,7 +61,7 @@ const starters = [
 export function Welcome({ onPick }: { onPick?: (text: string) => void }) {
   return <section className="welcome">
     <Landscape />
-    <h2>今天想做点什么？</h2>
+    <p>今天想做点什么？</p>
     {onPick && <div className="suggestions">
       {starters.map(([icon, label, text]) => <button type="button" key={label} onClick={() => onPick(text)}>
         <Icon name={icon} size={16} />{label}

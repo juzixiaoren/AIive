@@ -1120,11 +1120,10 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
             <button
               onClick={handleSend}
               disabled={!conversationReady || attachmentBlocked || (!input.trim() && !attachments.length)}
-              aria-label="发送消息"
               title="发送消息"
               className="compose-action bg-primary hover:bg-primary-hover"
             >
-              <Icon name="send" size={21} />
+              <Icon name="send" size={21} /><span className="sr-only">发送</span>
             </button>
           )}
         </div>

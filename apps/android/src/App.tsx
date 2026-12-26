@@ -661,6 +661,9 @@ export function MobileShell({ username, onLogout }: { username: string; onLogout
  */
 export default function App() {
   const [phase, setPhase] = useState<"loading" | "anonymous" | "authenticated">("loading");
+  useEffect(() => {
+    if (phase !== "authenticated") document.documentElement.dataset.theme = initialTheme();
+  }, [phase]);
   const [initialized, setInitialized] = useState(true);
   const [username, setUsername] = useState("");
 

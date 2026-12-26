@@ -191,7 +191,7 @@ function AuthenticatedApp({ username, mode, setMode }: {
     <nav aria-label="主导航" className="navigation">
       {["日常", "开发与诊断"].map((heading, index) => (
         <section key={heading}>
-          <h2>{heading}</h2>
+          <p>{heading}</p>
           {tabs.filter(t => (traceTabs.includes(t.key) || t.key === "evolution") === Boolean(index)).map(t => {
             const href = t.key === tab
               ? tabHref(t.key, taskId || traceId)
