@@ -363,7 +363,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          "语义搜索长期记忆（最常用的深挖工具）。根据查询语义检索所有类型记忆，" +
          "支持按 memory_type 过滤，受 Runtime ScopeContext 约束。空查询返回空。",
          {
-             "browse": {"type": "bool", "description": "整理记忆时设为 true，按更新时间列出当前范围有效记忆，忽略查询和类型过滤。"},
+             "browse": {"type": "bool", "description": "设为 true 时按更新时间分页浏览当前范围有效记忆，忽略查询和类型过滤。"},
              "cursor": {"type": "str", "description": "遍历时原样传入 next_cursor，返回 null 表示结束。"},
              "query": {"type": "str", "description": "自然语言查询"},
              "memory_types": {"type": "list", "description": "可选过滤: user_profile/project/policy/procedural/episodic/knowledge"},
