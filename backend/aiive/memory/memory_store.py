@@ -244,7 +244,7 @@ class MemoryStore:
 
     def list_all(
         self, limit: int = 100, *, search: str = "", state: str = "", pinned_only: bool = False,
-        before_time: datetime | None = None, after_id: str = "",
+        before_time: datetime | None = None, after_id: str = "", ids: Sequence[str] | None = None,
     ) -> Sequence[MemoryRecord]:
         """Filter the inspection view before taking its most recently updated visible records."""
         from aiive.memory.memory_policy import MemoryPolicyEngine, MemoryReadChannel
@@ -256,6 +256,8 @@ class MemoryStore:
             query = query.filter(MemoryRecord.lifecycle_state == state)
         if pinned_only:
             query = query.filter(MemoryRecord.pinned.is_(True))
+        if ids is not None:
+            query = query.filter(MemoryRecord.id.in_(ids))
         if before_time is not None:
             query = query.filter(or_(
                 MemoryRecord.updated_at < before_time,

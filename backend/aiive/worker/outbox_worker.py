@@ -45,6 +45,20 @@ RETRY_BACKOFF_BASE = 2
 RETRY_BACKOFF_MAX = 60
 
 
+def claimable_at(now: datetime):
+    """共享领取条件，排除尚未到期的重试和租约生效中的作业。"""
+    return and_(
+        or_(
+            OutboxJob.status == "pending",
+            and_(
+                OutboxJob.status == "running",
+                or_(OutboxJob.lease_expires_at.is_(None), OutboxJob.lease_expires_at <= now),
+            ),
+        ),
+        or_(OutboxJob.available_at.is_(None), OutboxJob.available_at <= now),
+    )
+
+
 class OutboxWorker:
     """发件箱工作器：claim → 分派 Handler → 根据 HandlerResult 更新 Outbox。
 
@@ -82,26 +96,7 @@ class OutboxWorker:
                 db.query(OutboxJob)
                 .filter(
                     OutboxJob.job_type.in_(allowed),
-                    # 租约判断并入 SQL：租约仍有效的 running 行不进入候选，
-                    # 避免队头是有效租约 running 时直接返回 None 导致队头阻塞
-                    # （重启后主分片停摆至租约过期）。
-                    # SQLite 的 DateTime 存储为无时区文本，SQLAlchemy 绑定参数时
-                    # 会以相同格式（UTC、无 offset）序列化 aware 的 now，比较语义
-                    # 与 Postgres（timestamptz）一致，无需额外 naive/aware 归一。
-                    or_(
-                        OutboxJob.status == "pending",
-                        and_(
-                            OutboxJob.status == "running",
-                            or_(
-                                OutboxJob.lease_expires_at.is_(None),
-                                OutboxJob.lease_expires_at <= now,
-                            ),
-                        ),
-                    ),
-                    or_(
-                        OutboxJob.available_at.is_(None),
-                        OutboxJob.available_at <= now,
-                    ),
+                    claimable_at(now),
                 )
                 .order_by(OutboxJob.created_at.asc())
                 .limit(1)

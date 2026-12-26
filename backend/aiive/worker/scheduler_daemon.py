@@ -26,7 +26,7 @@ from aiive.db.models import (
     TurnRecord,
 )
 from aiive.memory.recall_config import MaintenanceConfig, RecallConfig
-from aiive.worker.job_types import ENABLED_OUTBOX_JOB_TYPES
+from aiive.worker.job_types import ENABLED_OUTBOX_JOB_TYPES, TOOL_OPERATION_TYPES
 from aiive.config import settings
 from aiive.runtime.epoch_manager import EpochManager
 from aiive.runtime.task_manager import TaskManager
@@ -43,8 +43,7 @@ _outbox_worker = None  # 由 main.py lifespan 注册，避免循环依赖
 _OUTBOX_POLL_INTERVAL = 5       # 秒：poll 之间的间隔
 
 # 嵌套副作用工具（tool_operation）专用 poll：与主 poll 分片，避免 Worker 自我饿死
-_TOOL_OP_TYPES = frozenset({"tool_operation"})
-_MAIN_POLL_TYPES = ENABLED_OUTBOX_JOB_TYPES - _TOOL_OP_TYPES
+_MAIN_POLL_TYPES = ENABLED_OUTBOX_JOB_TYPES - TOOL_OPERATION_TYPES
 _TOOL_OP_POLL_INTERVAL = 2      # 秒：tool_operation 专用 poll 间隔（快于主 poll）
 
 # Phase 3: Idle Scanner + Enqueue Reconciler
@@ -216,7 +215,7 @@ def schedule_outbox_poll() -> None:
     # 嵌套工具必须能在主队列等待其结果时独立执行。各分片内不并发补跑。
     for job_id, interval, types in (
         ("outbox_poll", _OUTBOX_POLL_INTERVAL, _MAIN_POLL_TYPES),
-        ("tool_operation_poll", _TOOL_OP_POLL_INTERVAL, _TOOL_OP_TYPES),
+        ("tool_operation_poll", _TOOL_OP_POLL_INTERVAL, TOOL_OPERATION_TYPES),
     ):
         scheduler.add_job(
             _outbox_worker.poll, IntervalTrigger(seconds=interval),

@@ -4,11 +4,12 @@ API路由模块：诊断检查器
 - 提供事件诊断检查接口
 """
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from aiive.core.assistant_protocol import public_event_payload
@@ -20,10 +21,11 @@ from aiive.db.models import (
     RetrievalCandidate,
     MemoryRecallRun,
     MemoryRecallCandidate,
-    MemoryRecord,
+    OutboxJob,
 )
 
 from aiive.forget.visibility_service import ForgetVisibilityService
+from aiive.memory.memory_store import MemoryStore
 from aiive.runtime.context_preview import context_content_preview
 
 logger = logging.getLogger(__name__)
@@ -297,14 +299,13 @@ def get_memory_recall_run(run_id: str, db: Session = Depends(get_db)):
             .filter(MemoryRecallCandidate.run_id == run_id)
             .all()
         )
-        visible = ForgetVisibilityService.filter_memory_ids(db, [c.memory_id for c in candidates])
+        ids = [c.memory_id for c in candidates]
         metadata = {
             row.id: {
                 "scope_type": row.scope_type,
                 "last_accessed_at": row.last_accessed_at,
             }
-            for row in db.query(MemoryRecord.id, MemoryRecord.scope_type, MemoryRecord.last_accessed_at)
-            .filter(MemoryRecord.id.in_(visible), MemoryRecord.lifecycle_state != "forgotten")
+            for row in MemoryStore(db).list_all(limit=len(ids), ids=ids)
         }
         return {
             "run_id": run.id,
@@ -335,6 +336,27 @@ def get_memory_recall_run(run_id: str, db: Session = Depends(get_db)):
         raise
 
 
+@router.get("/inspector/queues")
+def inspector_queues(db: Session = Depends(get_db)):
+    """只返回分片计数和时间，不暴露具体作业、参数或错误。"""
+    from aiive.worker.job_types import ENABLED_OUTBOX_JOB_TYPES, TOOL_OPERATION_TYPES
+    from aiive.worker.outbox_worker import claimable_at
+
+    ready = claimable_at(datetime.now(UTC))
+    lane = case((OutboxJob.job_type.in_(TOOL_OPERATION_TYPES), "tools"), else_="main")
+    available = func.coalesce(OutboxJob.available_at, OutboxJob.created_at)
+    since = case((OutboxJob.lease_expires_at > available, OutboxJob.lease_expires_at), else_=available)
+    rows = db.query(
+        lane.label("lane"),
+        func.count().filter(ready).label("ready"),
+        func.min(since).filter(ready).label("oldest"),
+        func.max(OutboxJob.terminal_at).filter(OutboxJob.status == "completed").label("latest"),
+        func.count().filter(OutboxJob.status == "deadletter").label("dead"),
+    ).filter(OutboxJob.job_type.in_(ENABLED_OUTBOX_JOB_TYPES)).group_by(lane)
+    return {row.lane: {"ready": row.ready, "oldest": row.oldest, "latest": row.latest, "dead": row.dead}
+            for row in rows}
+
+
 @router.get("/inspector/events")
 def inspector_events(
     thread_id: str | None = Query(None),
@@ -362,6 +384,7 @@ def inspector_events(
         # 取最近的 limit 条再反转为升序展示——若直接升序取前 N 条，
         # 系统运行一段时间后该接口永远只返回最旧的一批事件
         events = list(reversed(q.order_by(Event.created_at.desc()).limit(limit).all()))
+        hidden = ForgetVisibilityService.blocked_target_ids(db, "event", [(e.id, e.created_at) for e in events])
         return [
             {
                 "id": e.id,
@@ -370,7 +393,7 @@ def inspector_events(
                 "payload": public_event_payload(e.payload),
                 "created_at": e.created_at.isoformat(),
             }
-            for e in events
+            for e in events if e.id not in hidden
         ]
     except Exception:
         logger.exception("诊断事件查询失败")

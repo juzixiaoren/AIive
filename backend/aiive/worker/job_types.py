@@ -21,3 +21,5 @@ ENABLED_OUTBOX_JOB_TYPES: frozenset[str] = (
     | GOAL_TRIGGER_JOB_TYPES
     | {MAIN_AGENT_TASK_TERMINAL}
 )
+
+TOOL_OPERATION_TYPES = frozenset({"tool_operation"})

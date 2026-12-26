@@ -201,17 +201,17 @@ def test_run_shell_truncates_large_output(tmp_path, monkeypatch) -> None:
 
 def test_run_shell_inherits_and_overlays_environment(tmp_path, monkeypatch) -> None:
     _require_bash()
-    monkeypatch.setenv("AIIVE_TEST_INHERITED", "parent")
+    monkeypatch.setenv("TZ", "UTC")
     monkeypatch.setenv("AIIVE_TEST_REPLACED", "parent")
-    monkeypatch.setenv("AIIVE_TEST_REMOVED", "parent")
+    monkeypatch.setenv("ALL_PROXY", "parent")
     result = run_bash(
-        'printf "%s|%s|%s" "$AIIVE_TEST_INHERITED" "$AIIVE_TEST_REPLACED" "$AIIVE_TEST_REMOVED"',
+        'printf "%s|%s|%s" "$TZ" "$AIIVE_TEST_REPLACED" "$ALL_PROXY"',
         cwd=str(tmp_path),
         timeout_seconds=20,
-        env={"AIIVE_TEST_REPLACED": "task", "AIIVE_TEST_REMOVED": None},
+        env={"AIIVE_TEST_REPLACED": "task", "ALL_PROXY": None},
     )
     assert result["ok"] is True
-    assert result["stdout"] == "parent|task|"
+    assert result["stdout"] == "UTC|task|"
 
 
 def test_run_shell_missing_cwd_returns_structured_error(tmp_path) -> None:
@@ -382,13 +382,15 @@ def test_bash_probe_timeout_is_retryable_and_success_is_cached(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="GNU bash, version 5\n", stderr="")
 
     monkeypatch.setattr(local_shell.subprocess, "run", run)
-    monkeypatch.setenv("AIIVE_TEST_BASH_PROBE", "inherited")
+    monkeypatch.setenv("AIIVE_TEST_BASH_PROBE", "private")
+    monkeypatch.setenv("TZ", "UTC")
     assert bash_version("fake-bash") == ""
     assert bash_version("fake-bash") == "GNU bash, version 5"
     assert bash_version("fake-bash") == "GNU bash, version 5"
     assert len(calls) == 2
     assert calls[0]["timeout"] == 3
-    assert calls[0]["env"]["AIIVE_TEST_BASH_PROBE"] == "inherited"
+    assert calls[0]["env"]["TZ"] == "UTC"
+    assert "AIIVE_TEST_BASH_PROBE" not in calls[0]["env"]
 
 
 def test_sed_range_can_run_as_scoped_read_only_shell(tmp_path):

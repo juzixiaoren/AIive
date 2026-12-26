@@ -56,6 +56,47 @@ function loadActiveThread(owner: string): { threadId: string; traceIds: string[]
   }
 }
 
+type QueueStats = { ready: number; oldest: string | null; latest: string | null; dead: number };
+
+function QueueSummary() {
+  const [queues, setQueues] = useState<Record<string, QueueStats>>();
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(false);
+    setQueues(undefined);
+    async function load() {
+      const response = await apiFetch("api/inspector/queues", { signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!controller.signal.aborted) setQueues(data);
+    }
+    void load().catch(() => { if (!controller.signal.aborted) setError(true); });
+    return () => controller.abort();
+  }, [refresh]);
+  return (
+    <section className="rounded-xl border border-divider bg-surface p-4 shadow-sm">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-medium text-title">后台队列</h3>
+        <button className="text-xs text-primary-hover" onClick={() => setRefresh(n => n + 1)}>刷新</button>
+      </div>
+      {!queues ? <p className="mt-2 text-xs text-muted">{error ? "队列状态暂不可用" : "正在读取…"}</p> : (
+        <div className="mt-3 grid gap-3 text-xs md:grid-cols-2">
+          {(["main", "tools"] as const).map(key => {
+            const stats = queues[key];
+            return <div key={key} className="space-y-1 rounded-lg bg-surface-muted p-3 text-muted">
+              <p className="text-title">{key === "main" ? "主队列" : "工具队列"} · 可领取 {stats?.ready ?? 0} · 历史死信 {stats?.dead ?? 0}</p>
+              {stats?.oldest && <p>最早可领取 {new Date(stats.oldest).toLocaleString()}</p>}
+              <p>最近完成 {stats?.latest ? new Date(stats.latest).toLocaleString() : "暂无记录"}</p>
+            </div>;
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function DeveloperPage({ selectedTraceId, owner }: { selectedTraceId?: string; owner: string }) {
   const stored = loadActiveThread(owner);
   const [threadId, setThreadId] = useState(stored.threadId);
@@ -126,6 +167,7 @@ export default function DeveloperPage({ selectedTraceId, owner }: { selectedTrac
         <p className="text-xs text-faint mt-1">只读页面。敏感 payload、输入和输出默认折叠，不提供 seal、rollover、retry 或 requeue 操作。</p>
       </div>
 
+      <QueueSummary />
       <form onSubmit={loadThread} className="bg-surface border border-divider rounded-xl p-4 shadow-sm space-y-3">
         <label className="block text-xs text-muted">Thread ID</label>
         <div className="flex gap-2">
