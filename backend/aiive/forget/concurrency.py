@@ -114,12 +114,14 @@ def acquire_forget_exclusive_lock(session: Session) -> None:
 
 
 def forget_revision(session: Session) -> int:
-    """Committed Forget operation watermark for short-lived context snapshots.
+    """History visibility revision shared by chat, workers and history readers.
 
-    Operations are append-only; a changed watermark invalidates the whole snapshot,
-    conservatively including unrelated Forget. No lock spans an external model call.
+    Editing long-term memory affects future recall only. Its tool receipt and
+    the current conversation must remain usable, including between model calls.
     """
     from sqlalchemy import func
     from aiive.db.forget_models import ForgetOperation
     ensure_read_committed(session)
-    return int(session.query(func.count(ForgetOperation.id)).scalar() or 0)
+    return int(session.query(func.count(ForgetOperation.id)).filter(
+        ForgetOperation.mode.in_(("history_only", "everywhere")),
+    ).scalar() or 0)

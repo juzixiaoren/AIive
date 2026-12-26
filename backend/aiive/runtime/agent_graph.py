@@ -735,7 +735,7 @@ class AgentGraph:
                 return {"messages": [AIMessage(content="", response_metadata={"provider": "aiive"})]}
             from aiive.forget.concurrency import forget_revision
             if context_forget_revision is not None and forget_revision(self._db) != context_forget_revision:
-                return {"messages": [AIMessage(content="上下文因遗忘操作失效，本轮已停止。请重新发送消息。",
+                return {"messages": [AIMessage(content="聊天历史已删除，本轮上下文失效。请重新发送消息。",
                                                response_metadata={"provider": "aiive"})]}
             resp = model_decision(llm_with_tools, _model_input(msgs, injection_text, injected))
             resp.response_metadata["aiive_estimate"] = estimate.copy()
@@ -1283,6 +1283,11 @@ class AgentGraph:
             return MemorySignalDecision(
                 action=MemorySignalAction.SKIP.value, confidence=1.0,
                 reason="explicit_memory_write_attempted",
+            )
+        if any(record.get("name") == "forget" for record in records):
+            # Do not extract a fresh preference from the quoted fact being removed.
+            return MemorySignalDecision(
+                action=MemorySignalAction.SKIP.value, confidence=1.0, reason="explicit_forget_attempted",
             )
         return self._classify_memory_signal(message, reply, trace_id, message_source)
 

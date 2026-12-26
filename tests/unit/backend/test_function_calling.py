@@ -212,3 +212,41 @@ def test_all_registered_model_schemas_cover_required_handler_arguments():
                 assert set(exported[key].get("properties", {})) == properties, key
     for tool in ControlRegistry().definitions():
         Draft202012Validator.check_schema(tool["function"]["parameters"])
+
+
+def test_memory_cleanup_can_continue_the_same_turn(db_session):
+    from langchain_core.messages import HumanMessage
+    from aiive.forget.concurrency import forget_revision
+    from aiive.forget.phase_a_shield import execute_phase_a_shield
+    from aiive.memory.memory_store import MemoryStore
+    from aiive.runtime.agent_graph import AgentGraph
+    from tests.integration.backend.test_forget_v6261 import memory, source
+
+    _, _, event = source(db_session)
+    records = [memory(db_session, event) for _ in range(4)]
+    prior = forget_revision(db_session)
+
+    def cleanup(rows):
+        receipt = execute_phase_a_shield(db_session, mode="memory_only", memory_ids=[r.id for r in records])
+        db_session.commit()
+        return {"removed": receipt["target_count"]}
+
+    class Assistant:
+        def invoke(self, messages):
+            if isinstance(messages[-1], HumanMessage):
+                return message(("probe", {"rows": [{"count": 4}]}))
+            assert isinstance(messages[-1], ToolMessage)
+            assert "removed" in messages[-1].content
+            return AIMessage(content="cleanup complete")
+
+    graph = AgentGraph(FakeLLMClient(), db_session)
+    registered = registry(cleanup)
+    compiled, _, _ = graph._build_graph(
+        Assistant(), build_langchain_tools(registered), registered, context_forget_revision=prior,
+    )
+    result = compiled.invoke({"messages": [HumanMessage(content="clean up")], "tool_records": []})
+    assert result["messages"][-1].content == "cleanup complete"
+    assert forget_revision(db_session) == prior
+    assert not MemoryStore(db_session).list_all()
+    signal = graph._memory_signal_for_turn("forget", "done", "trace", "user", [{"name": "forget"}])
+    assert signal.action == "skip"
