@@ -311,6 +311,9 @@ def create_app() -> FastAPI:
         from aiive.tools.registry import get_tool_registry
         if settings.aiive_tool_discovery_vector_enabled:
             get_discovery_service().warm(get_tool_registry())
+        # Load the tokenizer once before readiness so the first retrieval never pays its import cost.
+        from aiive.runtime.token_counter import LiteLLMTokenCounter
+        await asyncio.to_thread(LiteLLMTokenCounter.count_text, "AIive")
         try:
             start_daemon()
         except Exception:
@@ -369,9 +372,6 @@ def create_app() -> FastAPI:
                 except Exception:
                     logger.exception("Attachment cleanup failed")
                 await asyncio.sleep(3600)
-        # Load the tokenizer once before readiness so the first retrieval never pays its import cost.
-        from aiive.runtime.token_counter import LiteLLMTokenCounter
-        await asyncio.to_thread(LiteLLMTokenCounter.count_text, "AIive")
         gc_task = asyncio.create_task(attachment_gc())
         try:
             yield

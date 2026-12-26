@@ -79,3 +79,25 @@ class TestOutboxWorker:
         terminal = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="task_completed").one()
         assert terminal.visibility == "conversation"
         assert reconcile_queued_tasks(db_session) == 0
+
+
+def test_late_outbox_poll_keeps_both_shards_scheduled(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from aiive.worker import scheduler_daemon as daemon
+    from aiive.worker.job_types import ENABLED_OUTBOX_JOB_TYPES
+
+    scheduler = BackgroundScheduler()
+    monkeypatch.setattr(daemon, "scheduler", scheduler)
+    monkeypatch.setattr(daemon, "_outbox_worker", _make_worker())
+    daemon.schedule_outbox_poll()
+    jobs = {job.id: job for job in scheduler.get_jobs()}
+    assert jobs["tool_operation_poll"].kwargs["only_types"] == {"tool_operation"}
+    assert jobs["outbox_poll"].kwargs["only_types"] == ENABLED_OUTBOX_JOB_TYPES - {"tool_operation"}
+    now = datetime.now(timezone.utc)
+    for job in jobs.values():
+        assert job.max_instances == 1 and job.coalesce and job.misfire_grace_time is None
+        first = job.trigger.get_next_fire_time(None, now)
+        # No callback ran at the first deadline. A one-shot trigger would return None.
+        following = job.trigger.get_next_fire_time(first, first + timedelta(minutes=1))
+        assert following is not None and following > first
