@@ -250,7 +250,7 @@ def test_cached_search_rechecks_capacity_and_describe_reports_replacement(db_ses
     for key in ["alpha_tool", "beta_tool"]:
         registry.register(_probe_registration(key=key))
     monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
-    monkeypatch.setattr(settings, "aiive_worker_max_tools", len(CONTROL_NAMES) + 1)
+    monkeypatch.setattr(settings, "aiive_llm_max_tools", len(CONTROL_NAMES) + 1)
     task = _task(db_session, {"capability_policy": "unified"})
     search = worker_call("search_capabilities", {"query": "alpha_tool", "limit": 1})
     agent = ScriptedWorkerAgent(
@@ -273,7 +273,7 @@ def test_explicit_load_preserves_used_tools_and_residents_under_pressure(monkeyp
     registry = ToolRegistry()
     for key in ("read_file", "used_tool", "unused_tool", "new_tool"):
         registry.register(_probe_registration(key=key))
-    monkeypatch.setattr(settings, "aiive_worker_max_tools", len(CONTROL_NAMES) + 3)
+    monkeypatch.setattr(settings, "aiive_llm_max_tools", len(CONTROL_NAMES) + 3)
     state = discovery_state({})
     activate_tools(registry, state, ["used_tool", "unused_tool"])
     activate_tools(registry, state, ["used_tool"], mode="call")
@@ -388,7 +388,7 @@ def test_auto_load_budget_and_explicit_oversized_definition(monkeypatch) -> None
     # 固定计数器，让是否超预算不依赖本机 tokenizer 或 fallback。
     monkeypatch.setattr(LiteLLMTokenCounter, "count_text", staticmethod(len))
     monkeypatch.setattr(settings, "aiive_llm_context_window", 300_000)
-    monkeypatch.setattr(settings, "aiive_worker_tool_budget_ratio", 0.10)
+    monkeypatch.setattr(settings, "aiive_tool_budget_ratio", 0.10)
     candidates = DiscoveryService().search(registry, "find budget test", limit=8)["tools"]
     discovery = discovery_state({})
     selected = activate_tools(registry, discovery, [item["capability_id"] for item in candidates])

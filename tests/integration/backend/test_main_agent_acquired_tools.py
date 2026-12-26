@@ -61,3 +61,64 @@ def test_main_dynamically_binds_transform_on_the_same_turn(db, monkeypatch):
     assert "The row total is 15." in str(result)
     from aiive.db.models import AgentTask
     assert db.query(AgentTask).count() == 1
+
+
+def test_main_retains_first_transform_after_discovering_five_more(db, monkeypatch):
+    from langchain_core.messages import ToolMessage
+
+    from aiive.db.models import Capability, Event
+    from aiive.forget.durable_sources import persist_sources
+    from aiive.runtime.agent_graph import AgentGraph
+    from aiive.runtime.turn_execution import TurnExecutionService
+    from aiive.tools.registry import compute_descriptor_hash
+    from tests.support import FakeLLMClient
+
+    ToolTrustPolicy.save(db, "full_trust", None)
+    thread = _thread(db)
+    event = Event(thread_id=thread.id, trace_id=thread.id, event_type="user_message", payload={"content": "sum"})
+    db.add(event)
+    keys = []
+    for i in range(6):
+        definition = {"description": f"Sum rows {i}", "expression": "sum(rows)", "language": "jmespath"}
+        digest = compute_descriptor_hash(definition)
+        key = f"json_transform:sum_rows_{i}:{digest}"
+        capability = Capability(capability_id=key, name=f"sum_rows_{i}", definition=definition,
+                                state="active", descriptor_hash=digest)
+        db.add(capability)
+        db.flush()
+        persist_sources(db, "capability", capability.id, {"source_event_id": event.id})
+        keys.append(key)
+    db.commit()
+
+    def search(db, catalog, execution, query, family, **options):
+        hits = keys[:1] if query == "first" else keys[1:]
+        return {"tools": [{"capability_id": key} for key in [*hits, "run_shell"]]}
+
+    class Model:
+        def bind_tools(self, tools):
+            self.names = {tool.name for tool in tools}
+            return self
+
+        def invoke(self, messages):
+            results = [m for m in messages if isinstance(m, ToolMessage)]
+            aliases = {name for name in self.names if name.startswith("transform_")}
+            assert "run_shell" not in self.names
+            if not results:
+                assert not aliases
+                name, args = "search_worker_capabilities", {"query": "first"}
+            elif len(results) == 1:
+                assert len(aliases) == 1
+                self.first = next(iter(aliases))
+                name, args = "search_worker_capabilities", {"query": "more"}
+            elif len(results) == 2:
+                assert len(aliases) == 6 and self.first in aliases
+                name, args = self.first, {"data": {"rows": [7, 8]}}
+            else:
+                assert json.loads(str(results[-1].content).split("\n")[-1])["value"] == 15
+                return AIMessage(content="Sum is 15.")
+            return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"call_{len(results)}"}])
+
+    monkeypatch.setattr("aiive.runtime.agent_core.discover_capabilities", search)
+    monkeypatch.setattr(AgentGraph, "_build_langchain_llm", lambda self: Model())
+    result = TurnExecutionService(FakeLLMClient()).execute_turn("Sum rows with the first transform", thread_id=thread.id)
+    assert "Sum is 15." in str(result)

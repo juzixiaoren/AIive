@@ -57,6 +57,8 @@ from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalA
 from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextSnapshotData, ContextSnapshotItem
 from aiive.core.message_time import message_stamp, timestamp, with_message_stamp
 from aiive.runtime.execution_context import TurnExecutionContext
+from aiive.runtime.context_budget import ContextBudget
+from aiive.runtime.tool_bindings import DynamicTools
 from aiive.runtime.policy_engine import check_tool_calls, PolicyAction
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.runtime.thread_state import ThreadState
@@ -512,7 +514,7 @@ class AgentGraph:
         counter = LiteLLMTokenCounter()
         model_requests = 0
         estimate: dict[str, Any] = {}
-        loaded_aliases: list[str] = []
+        dynamic = DynamicTools(len(tools), input_limit or ContextBudget.default().hard_input_limit)
 
         def load_discovery_receipt(raw: str) -> str:
             nonlocal llm_with_tools, tools_schema
@@ -537,7 +539,9 @@ class AgentGraph:
                 return raw
             acquire_forget_shared_lock(self._db)
             catalog = build_registry_for_thread(self._db, thread_id)
-            bindings = {}
+            by_alias = {}
+            candidates = {}
+            sources = {}
             for identity in identities:
                 if not isinstance(identity, str):
                     continue
@@ -546,25 +550,31 @@ class AgentGraph:
                 if not isinstance(capability, JsonTransformTool) or not turn_record_id:
                     continue
                 alias = "transform_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
-                bindings[identity] = alias
-                if alias in loaded_aliases:
-                    continue
-                if len(loaded_aliases) == 5:
-                    registry.unregister(loaded_aliases.pop(0))
-                registry.register(capability.with_definition(replace(
+                by_alias[alias] = identity
+                sources[alias] = capability.source_id
+                candidates[alias] = capability.with_definition(replace(
                     capability.definition, safety=replace(capability.safety, capability_id=alias),
-                )))
-                loaded_aliases.append(alias)
-                inherit_sources(self._db, "experience_turn_context", turn_record_id, [("capability", capability.source_id)])
+                ))
+            changes = dynamic.activate(candidates, mode="describe" if receipt.get("available") else "search")
+            added = [alias for alias in changes.loaded if registry.get(alias) is None]
+            for alias in changes.released:
+                registry.unregister(alias)
+            for alias in added:
+                registry.register(dynamic.active[alias])
+                inherit_sources(self._db, "experience_turn_context", turn_record_id, [("capability", sources[alias])])
             self._db.commit()
-            if loaded_aliases:
+            if added or changes.released:
                 tools[:] = build_langchain_tools(registry, run_context=run_context)
                 tools_schema = function_definitions(registry)
                 llm_with_tools = bind_discovered(tools)
-            if bindings:
-                receipt["bound_tools"] = {identity: alias for identity, alias in bindings.items() if alias in loaded_aliases}
-                return _json.dumps(receipt, ensure_ascii=False)
-            return raw
+            if not candidates:
+                return raw
+            receipt["bound_tools"] = {by_alias[alias]: alias for alias in changes.loaded}
+            if changes.deferred:
+                receipt["deferred"] = [by_alias[alias] for alias in changes.deferred]
+            if changes.released:
+                receipt["released"] = changes.released
+            return _json.dumps(receipt, ensure_ascii=False)
 
         def _model_input(
             msgs: list[BaseMessage], injection: str | None, injected: list[dict[str, Any]],
@@ -605,7 +615,7 @@ class AgentGraph:
                                 token_source=count.source)
                 if input_limit is not None and count.safe_tokens > input_limit:
                     raise ContextBudgetExceededError(count.safe_tokens, input_limit, hard_input_limit=input_limit)
-                if not (timings or injection or loaded_aliases):
+                if not (timings or injection or dynamic.active):
                     model_requests += 1
                     return call_messages
                 runtime_times = [
@@ -1044,6 +1054,7 @@ class AgentGraph:
                 raw_content = str(tm.content) if tm else ""
                 tool_name = str(tc.get("name") or "")
 
+                dynamic.touch(tool_name)
                 if tool_name == "search_worker_capabilities" and tm is not None and tm.status == "success":
                     raw_content = load_discovery_receipt(raw_content)
                     tm.content = raw_content

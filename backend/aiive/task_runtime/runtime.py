@@ -47,9 +47,10 @@ from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
+from aiive.runtime.tool_bindings import wire_definition
 from aiive.task_runtime.tool_injection import (
     activate_tools, bound_capabilities, discovery_state, merge_state, normalize_query, record_search,
-    wire_definition, worker_tool_name,
+    worker_tool_name,
 )
 from aiive.task_runtime.usage import record_control_call, record_control_rejection, record_tokens
 from aiive.tools.base import outcome_is_unknown

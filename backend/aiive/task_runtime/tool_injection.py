@@ -4,15 +4,12 @@
 """
 from __future__ import annotations
 
-import json
 import unicodedata
-from dataclasses import dataclass
 from typing import Any, Literal
 
-from aiive.config import settings
-from aiive.core.function_calling import function_definition, model_function_name
+from aiive.core.function_calling import model_function_name
 from aiive.runtime.context_budget import ContextBudget
-from aiive.runtime.token_counter import LiteLLMTokenCounter
+from aiive.runtime.tool_bindings import BindingChanges, DynamicTools
 from aiive.task_runtime.control_tools import CONTROL_NAMES
 from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
@@ -91,16 +88,6 @@ def merge_state(task_state: dict[str, Any] | None, discovery: dict[str, Any]) ->
     return merged
 
 
-def wire_definition(tool: BaseTool) -> dict[str, Any]:
-    return {"type": "function", "function": {
-        **function_definition(tool), "name": worker_tool_name(tool.safety.capability_id),
-    }}
-
-
-def _schema_tokens(tool: BaseTool) -> int:
-    return LiteLLMTokenCounter.count_text(json.dumps(wire_definition(tool), ensure_ascii=False))
-
-
 def _active(execution: ToolRegistry, discovery: dict[str, Any]) -> dict[str, BaseTool]:
     """任务只持久化引用。权限、在线状态和契约指纹以本轮快照为准。"""
     active = {}
@@ -120,13 +107,6 @@ def bound_capabilities(execution: ToolRegistry, discovery: dict[str, Any]) -> li
     return [*resident, *_active(execution, discovery).values()]
 
 
-@dataclass
-class BindingChanges:
-    loaded: list[str]
-    deferred: list[str]
-    released: list[str]
-
-
 def activate_tools(
     execution: ToolRegistry, discovery: dict[str, Any], requested: list[str], *,
     mode: Literal["search", "describe", "call"] = "search",
@@ -136,46 +116,18 @@ def activate_tools(
     搜索和直接调用只增不减。只有按 ID 显式加载才可换出旧定义，
     先换出未使用的搜索结果，再按实际调用或显式加载时间从早到晚换出。
     """
-    active = _active(execution, discovery)
-    used = [key for key in discovery.get("used", []) if key in active]
-    changes = BindingChanges([], [], [])
     resident = {k for k in WORKER_RESIDENT_CAPABILITIES if execution.get(k) is not None}
-    slots = settings.aiive_worker_max_tools - len(CONTROL_NAMES) - len(resident)
-    input_limit = ContextBudget.worker().hard_input_limit
-    budget = int(input_limit * settings.aiive_worker_tool_budget_ratio)
-    sizes: dict[str, int] | None = None
-    for key in dict.fromkeys(requested):
-        tool = execution.get(key)
-        if tool is None:
-            continue
-        if key in resident:
-            changes.loaded.append(key)
-            continue
-        if key not in active:
-            if sizes is None:
-                sizes = {k: _schema_tokens(t) for k, t in active.items()}
-            size = _schema_tokens(tool)
-            if slots <= 0 or size >= input_limit:
-                changes.deferred.append(key)
-                continue
-            if mode == "describe":
-                # 一个大定义允许单独超出自动加载预算，仍受完整请求的上下文预算约束。
-                victims = [k for k in active if k not in used] + used
-                for victim in victims:
-                    if len(active) < slots and sum(sizes.values()) + size <= budget:
-                        break
-                    del active[victim], sizes[victim]
-                    changes.released.append(victim)
-            elif len(active) >= slots or sum(sizes.values()) + size > budget:
-                changes.deferred.append(key)
-                continue
-            sizes[key] = size
-            active[key] = tool
-        if mode != "search":
-            used = [k for k in used if k != key and k in active] + [key]
-        changes.loaded.append(key)
-    discovery["used"] = used
+    active = _active(execution, discovery)
+    bindings = DynamicTools(
+        len(CONTROL_NAMES) + len(resident), ContextBudget.worker().hard_input_limit,
+        active=active, used=[k for k in discovery.get("used", []) if k in active],
+    )
+    candidates = {key: tool for key in requested if key not in resident and (tool := execution.get(key)) is not None}
+    changes = bindings.activate(candidates, mode=mode)
+    visible = resident.union(changes.loaded)
+    changes.loaded = [key for key in dict.fromkeys(requested) if key in visible]
+    discovery["used"] = bindings.used
     discovery["loaded"] = [
-        {"capability_id": k, "descriptor_hash": tool.safety.descriptor_hash} for k, tool in active.items()
+        {"capability_id": k, "descriptor_hash": tool.safety.descriptor_hash} for k, tool in bindings.active.items()
     ]
     return changes

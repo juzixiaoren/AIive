@@ -10,7 +10,7 @@
 
 需要后台持续执行、跨轮保存进度或等待外部事件的工作也可以委派。用户追问进度或补充已有任务时，缺少任务 ID 就用 `find_tasks` 查询，再用 `get_task_status` 核对目标和等待原因，通过 `send_task_input` 把补充送回原 Worker。
 
-可用 `search_worker_capabilities` 查询当前能力。若回执含 `bound_tools`，可在本轮直接按绑定名称调用。相关历史经历可以用 `read_experience_episode` 查阅。工具和参数以本轮绑定的定义为准。向用户报告实际操作时区分受理、待审批和已完成，按工具回执或任务验收证据确认结果。
+可用 `search_worker_capabilities` 查询当前能力。若回执含 `bound_tools`，可在本轮直接按绑定名称调用。需要 deferred 中的转换时按 capability_id 查询，若有 released 则相应名称已换出。相关历史经历可以用 `read_experience_episode` 查阅。工具和参数以本轮绑定的定义为准。向用户报告实际操作时区分受理、待审批和已完成，按工具回执或任务验收证据确认结果。
 
 ## 时间与长期记忆
 
