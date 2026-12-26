@@ -19,6 +19,7 @@ import WorkFile from "./WorkFile";
 import WorkPlanEditor from "./WorkPlanEditor";
 import { ContinuationForm } from "../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../shared/work/WorkReport";
+import { WorkFeedback } from "../../../shared/work/WorkFeedback";
 import { WorkPullRequest } from "../../../shared/work/WorkPullRequest";
 import { WorkResume } from "../../../shared/work/WorkResume";
 import { Subagents } from "../../../shared/work/Subagents";
@@ -160,7 +161,8 @@ export default function WorkDetail({
         <p role="status">部分执行记录未能完整读取，请刷新或检查工作状态。</p>
       )}
       {task.last_error && <p role="alert">{task.last_error}</p>}
-      <WorkPullRequest pr={view.github_pr} />
+      {view.next_check_at && <p>下次检查 · {new Date(view.next_check_at).toLocaleString()}</p>}
+        <WorkPullRequest pr={view.github_pr} />
         <WorkResume task={view.task} controller={controller} busy={state.busy} />
       <Subagents view={view} onSelect={(id) => controller.select(id)} statusLabel={statusLabel} />
       {view.attention_items.length > 0 && (
@@ -329,6 +331,9 @@ export default function WorkDetail({
         {task.report && (
           <WorkReport key={`${task.task_id}:${view.visibility_revision}:${task.report.next_cursor}`}
             report={task.report} taskId={task.task_id} api={controller.api} className="work-report" />
+        )}
+        {view.experience_id && (
+          <WorkFeedback key={view.experience_id} id={view.experience_id} api={controller.api} />
         )}
         {!task.report && !view.artifacts.length && !view.evidence.length && (
           <p>暂时没有成果。</p>

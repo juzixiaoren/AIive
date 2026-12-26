@@ -1,3 +1,5 @@
+import { useLayoutEffect } from "react";
+import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { sendsMessage } from "../../../shared/chat/composer";
@@ -49,9 +51,10 @@ function messageId(): string {
   }
 }
 
-function loadChat(): Required<StoredChat> {
+function loadChat(owner: string): Required<StoredChat> {
   try {
-    const value = JSON.parse(localStorage.getItem(appConfig.storageKey) || "{}") as StoredChat;
+    const value = JSON.parse(localStorage.getItem(appConfig.storageKey) || "{}") as StoredChat & { owner?: string };
+    if (value.owner !== owner) return { threadId: "", messages: [] };
     return {
       threadId: value.threadId || "",
       messages: (value.messages || []).filter(
@@ -118,7 +121,8 @@ function historyToMessages(messages: ThreadHistoryMessage[]): ChatMessage[] {
 }
 
 export function ChatApp({ username, onLogout, active, onOpenWork }: { username: string; onLogout: () => void; active: boolean; onOpenWork: (id: string) => void }) {
-  const [initialChat] = useState(loadChat);
+  const owner = JSON.stringify([appConfig.backendBaseUrl, username]);
+  const [initialChat] = useState(() => loadChat(owner));
   const [messages, setMessages] = useState<ChatMessage[]>(initialChat.messages);
   // localStorage 仅作为展示缓存：启动阶段 Thread 权威来源是服务器。
   const [threadId, setThreadId] = useState("");
@@ -177,15 +181,16 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   }, [theme]);
 
   useEffect(() => {
+    if (!threadId || streaming) return;
     try {
       localStorage.setItem(
         appConfig.storageKey,
-        JSON.stringify({ threadId, messages: messages.filter((message) => message.content || message.workCards?.length || message.approvals?.length).slice(-200) }),
+        JSON.stringify({ owner, threadId, messages: messages.filter((message) => message.content || message.workCards?.length || message.approvals?.length).slice(-200) }),
       );
     } catch {
       // Storage exhaustion must never interrupt a conversation.
     }
-  }, [messages, threadId]);
+  }, [messages, threadId, owner, streaming]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -194,12 +199,60 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
+  const historyWindow = useRef<{ thread: string; cursor: number | null; expanded: boolean; revision?: number } | null>(null);
+  const historyVersion = useRef(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const previousHeight = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && previousHeight.current !== null) {
+      el.scrollTop += el.scrollHeight - previousHeight.current;
+      previousHeight.current = null;
+    }
+  }, [messages]);
+
+  const readHistory = useCallback(async (tid: string) => {
+    const version = ++historyVersion.current;
+    const prev = historyWindow.current;
+    const expanded = prev?.thread === tid && prev.expanded;
+    const page = await readHistoryWindow(
+      (before, from) => getThreadMessages(tid, before, from), expanded ? prev.cursor : undefined,
+    );
+    if (version !== historyVersion.current) return;
+    historyWindow.current = { thread: tid, cursor: page.cursor, revision: page.revision, expanded };
+    setMessages(historyToMessages(page.messages));
+  }, []);
+
+  async function loadOlder() {
+    const prev = historyWindow.current;
+    if (!prev || prev.cursor === null || prev.thread !== threadId || loadingOlder || streamingRef.current) return;
+    const version = ++historyVersion.current;
+    setLoadingOlder(true);
+    try {
+      const page = await getThreadMessages(threadId, prev.cursor);
+      if (version !== historyVersion.current) return;
+      if (page.visibility_revision !== prev.revision) {
+        await readHistory(threadId);
+        return;
+      }
+      const older = historyToMessages(page.messages);
+      historyWindow.current = { ...prev, cursor: page.next_cursor, expanded: true };
+      previousHeight.current = scrollRef.current?.scrollHeight ?? null;
+      setReadingHistory(true);
+      setMessages(current => [...older, ...current]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "读取历史失败");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
   /** 启动握手 / stale 恢复：current Thread → 服务器历史 → 执行状态。 */
   const syncConversation = useCallback(async (): Promise<boolean> => {
     try {
       const tid = await getCurrentConversation();
       if (!tid) throw new Error("未取得当前对话");
-      setMessages(historyToMessages((await getThreadMessages(tid)).messages));
+      await readHistory(tid);
       applyStatus(await getExecutionStatus(tid));
       setThreadId(tid);
       setError("");
@@ -208,7 +261,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
       setError(cause instanceof Error ? cause.message : "对话恢复失败");
       return false;
     }
-  }, [applyStatus]);
+  }, [applyStatus, readHistory]);
 
   const { ready: conversationReady, failed: syncFailed, retry: retryConversation } =
     useConversationBootstrap(configured, syncConversation);
@@ -217,11 +270,11 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const refreshHistory = useCallback(async () => {
     if (!threadId) return;
     try {
-      setMessages(historyToMessages((await getThreadMessages(threadId)).messages));
+      await readHistory(threadId);
     } catch {
       // 历史刷新失败不打断当前会话，下一次操作会再次对齐。
     }
-  }, [threadId]);
+  }, [threadId, readHistory]);
 
   // 订阅线程 WebSocket：其他设备开始执行/结束/取消时同步按钮状态。
   useEffect(() => {
@@ -334,6 +387,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     setRemoteRunning(false);
     activeTurnRecordIdRef.current = "";
     setStreaming(true);
+    historyVersion.current++;
     streamingRef.current = true;
     setMessages((current) => [...current, userMessage, replyPlaceholder]);
 
@@ -370,7 +424,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         setMessages((current) => current.filter(
           (message) => message.id !== userMessage.id && message.id !== replyId,
         ));
-        setMessages(historyToMessages((await getThreadMessages(result.threadId || threadId)).messages));
+        await readHistory(result.threadId || threadId);
       } else {
         setThreadId(result.threadId);
         setMessages((current) => current.map((message) => (
@@ -495,6 +549,10 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         setReadingHistory(el.scrollHeight - el.clientHeight - el.scrollTop > 24);
       }}>
         <div className="message-list">
+          {historyWindow.current?.cursor != null && <button type="button" className="load-older"
+            disabled={loadingOlder || streaming} onClick={() => void loadOlder()}>
+            {loadingOlder ? "加载中…" : "加载更早消息"}
+          </button>}
           {messages.length === 0 && (
             <Welcome onPick={conversationReady && !input && execState === "idle" ? text => {
               setInput(text);

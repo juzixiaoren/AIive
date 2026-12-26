@@ -222,11 +222,16 @@ class PersistentTaskRuntime:
 
                 initial = (task.task_brief or {}).get("initial_input") or {}
                 paths = state.get("project_guidance_paths") or []
-                if initial.get("publish_pr_requested") or str(source_root() / "AGENTS.md") in paths:
+                development = any(initial.get(key) for key in (
+                    "selfdev", "publish_pr_requested", "promote_requested", "rollback_requested",
+                ))
+                if development or str(source_root() / "AGENTS.md") in paths:
                     from aiive.selfdev.development import refresh_main
+                    from aiive.task_runtime.project_guidance import remember_project_paths
 
                     refresh_main()
-                    task.task_state = {**state, "development_started": True}
+                    remember_project_paths(task, [str(source_root())])
+                    task.task_state = {**(task.task_state or {}), "development_started": True}
             _broker, available, execution = self._registries(task)
             definitions = self._definitions(task, execution)
             descriptors = {tool.safety.capability_id: tool.safety.descriptor_hash for tool in execution.registrations()}
@@ -633,7 +638,7 @@ class PersistentTaskRuntime:
         if kind == "watch":
             self.repo.transition_task(
                 task, TaskStatus.BLOCKED_USER.value, event_type="task_watching",
-                event_payload={"watch": outcome["watch"]}, visibility="conversation",
+                event_payload={"watch": outcome["watch"], "watch_id": outcome.get("watch_id")}, visibility="conversation",
             )
             self.repo.finish_run(run, summary={"watching": outcome["watch"]})
             self.repo.checkpoint(task.id, reason="watching")
@@ -717,7 +722,7 @@ class PersistentTaskRuntime:
                 payload = {"ok": True, "watch_id": watch.id, "watch_type": watch.watch_type,
                            "instruction": "任务开始等待，条件成立后会自动恢复。"}
                 task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
-                return payload, {"kind": "watch", "watch": proposal.watch}
+                return payload, {"kind": "watch", "watch": proposal.watch, "watch_id": watch.id}
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 broker, catalog, _ = self._registries(task)
                 payload = self._record_discovery(task, run, proposal, broker, catalog)
@@ -1356,18 +1361,15 @@ class PersistentTaskRuntime:
                     "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256",
                 )}
                 publication.update(action_id=action.id, published_at=utcnow().isoformat())
-            elif payload.get("head") and publication:
-                same_pr = all(payload.get(k) == publication.get(k) for k in ("repository", "number", "head"))
-                publication["ci"] = payload.get("ci") if same_pr else "head_changed"
-                if same_pr:
-                    publication["state"] = payload.get("state")
+            elif (payload.get("head") and publication
+                  and all(payload.get(k) == publication.get(k) for k in ("repository", "number"))):
+                same_head = payload["head"] == publication.get("head")
+                publication["ci"] = payload.get("ci") if same_head else "head_changed"
+                publication["state"] = payload.get("state")
             if publication:
                 if publication.get("state") == "closed":
                     publication["ci"] = "pull_request_closed"
-                if publication.get("ci") == "pending":
-                    publication["next_check"] = (utcnow() + timedelta(minutes=1)).isoformat()
-                else:
-                    publication.pop("next_check", None)
+                publication.pop("next_check", None)
                 task.task_state = {**state, "github_publication": publication}
         if outcome == "succeeded" and action.capability_id in {"promote_slot", "run_selfdev_repair"}:
             payload = result.get("result") or {}

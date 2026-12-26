@@ -41,11 +41,12 @@ type EpochStatus = {
   sealed_segment_count: number;
 };
 
-function loadActiveThread(): { threadId: string; traceIds: string[] } {
+function loadActiveThread(owner: string): { threadId: string; traceIds: string[] } {
   try {
     const raw = localStorage.getItem("aiive_active_thread");
     if (!raw) return { threadId: "", traceIds: [] };
-    const data = JSON.parse(raw) as { threadId?: string; messages?: Array<{ traceId?: string }> };
+    const data = JSON.parse(raw) as { owner?: string; threadId?: string; messages?: Array<{ traceId?: string }> };
+    if (data.owner !== owner) return { threadId: "", traceIds: [] };
     return {
       threadId: data.threadId || "",
       traceIds: Array.from(new Set((data.messages || []).map(message => message.traceId || "").filter(Boolean))).reverse(),
@@ -55,8 +56,8 @@ function loadActiveThread(): { threadId: string; traceIds: string[] } {
   }
 }
 
-export default function DeveloperPage({ selectedTraceId }: { selectedTraceId?: string }) {
-  const stored = loadActiveThread();
+export default function DeveloperPage({ selectedTraceId, owner }: { selectedTraceId?: string; owner: string }) {
+  const stored = loadActiveThread(owner);
   const [threadId, setThreadId] = useState(stored.threadId);
   const [traceId, setTraceId] = useState(selectedTraceId || stored.traceIds[0] || "");
   const [events, setEvents] = useState<DebugEvent[]>([]);

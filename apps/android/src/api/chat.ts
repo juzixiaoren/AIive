@@ -93,8 +93,10 @@ export async function getCurrentConversation(): Promise<string> {
 export async function getThreadMessages(
   threadId: string,
   beforeSequence?: number,
+  fromSequence?: number,
 ): Promise<ThreadHistoryPage> {
   const query = new URLSearchParams({ page_size: "50" });
+  if (fromSequence !== undefined) query.set("from_sequence", String(fromSequence));
   if (beforeSequence !== undefined) query.set("before_sequence", String(beforeSequence));
   const response = await apiFetch(
     `threads/${encodeURIComponent(threadId)}/messages?${query.toString()}`,

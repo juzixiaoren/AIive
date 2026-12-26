@@ -5,7 +5,7 @@ import pytest
 from aiive.task_runtime.work_read_model import WorkReadModel, approval_preview
 
 
-def project(status="queued", goal=None, events=None, approvals=None, actions=None, publication=None):
+def project(status="queued", goal=None, events=None, approvals=None, actions=None, publication=None, watch=None):
     task = Obj(
         id="t",
         thread_id="thread",
@@ -17,7 +17,7 @@ def project(status="queued", goal=None, events=None, approvals=None, actions=Non
         updated_at=datetime.now(UTC),
     )
     return WorkReadModel(None).project(
-        task, actions or [], events or [], approvals or [], [], 0
+        task, actions or [], events or [], approvals or [], [], 0, watch=watch
     )
 
 
@@ -104,8 +104,12 @@ def test_task_question_vs_watcher():
     assert project("blocked_user", events=[q])["bucket"] == "attention"
     assert project("blocked_user", events=[w, q])["bucket"] == "waiting"
     assert project("blocked_user", events=[w])["bucket_reason"] == "watching"
-    ci = {"ci": "pending"}
-    assert project("blocked_user", events=[w], publication=ci)["bucket_reason"] == "waiting_ci"
+    ci = {"ci": "pending", "action_id": "published"}
+    timer = Obj(watch_type="time", config={})
+    assert project("blocked_user", events=[w], publication=ci)["bucket_reason"] == "watching"
+    assert project("blocked_user", events=[w], publication=ci, watch=timer)["bucket_reason"] == "waiting_time"
+    timer.config["purpose"] = "github_ci"
+    assert project("blocked_user", events=[w], publication=ci, watch=timer)["bucket_reason"] == "waiting_ci"
     assert project("blocked_user", events=[q, w], publication=ci)["bucket"] == "attention"
 
 

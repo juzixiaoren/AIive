@@ -15,7 +15,8 @@ const modelUrl = moduleUrl('../src/features/chat/messageModel.ts');
 const { ChatApiError, chatApiErrorFromPayload, chatApiErrorFromResponse } = await import(
   moduleUrl('../../shared/chat/errors.ts'),
 );
-const { normalizeToolCallStatus, readHistoryWindow } = await import(modelUrl);
+const { normalizeToolCallStatus } = await import(modelUrl);
+const { readHistoryWindow } = await import(moduleUrl('../../shared/chat/history.ts'));
 const { loadStored, saveStored } = await import(moduleUrl(
   '../src/features/chat/messageStorage.ts', { '"./messageModel"': JSON.stringify(modelUrl) },
 ));

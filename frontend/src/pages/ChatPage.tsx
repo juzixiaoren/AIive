@@ -1,3 +1,4 @@
+import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
 import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -36,14 +37,14 @@ import Markdown from "../components/Markdown";
 import ToolCallCard from "../features/chat/ToolCallCard";
 import type { Message, ToolCallItem } from "../features/chat/types";
 import { loadStored, saveStored } from "../features/chat/messageStorage";
-import { normalizeToolCallStatus, genMessageId, historyMessage, readHistoryWindow } from "../features/chat/messageModel";
+import { normalizeToolCallStatus, genMessageId, historyMessage } from "../features/chat/messageModel";
 import { useConversationBootstrap } from "../../../shared/chat/useConversationBootstrap";
 
-export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: { onInspectTrace?: (tid: string) => void; onOpenWork?: (taskId: string) => void; active?: boolean }) {
+export default function ChatPage({ onInspectTrace, onOpenWork, active = true, owner }: { owner?: string; onInspectTrace?: (tid: string) => void; onOpenWork?: (taskId: string) => void; active?: boolean }) {
   // 惰性初始化：只在首次挂载读取 localStorage。若每次渲染都重读，
   // 新线程首条消息流式期间 threadId 持久化会使挂载恢复 effect 重新触发，
   // 服务端历史整体覆盖消息列表，正在流式接收的占位消息被抹掉（回复丢失）。
-  const [stored] = useState(loadStored);
+  const [stored] = useState(() => loadStored(owner));
   const [messages, setMessages] = useState<Message[]>(stored.messages);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachmentBlocked, setAttachmentBlocked] = useState(false);
@@ -151,9 +152,9 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true }: 
   // 消息或线程 ID 变化时持久化到 localStorage（300ms 去抖：
   // 流式期间每个 token 都会触发本 effect，全量 JSON.stringify 会造成打字卡顿）
   useEffect(() => {
-    const timer = setTimeout(() => saveStored(threadId, messages), 300);
+    const timer = setTimeout(() => saveStored(threadId, messages, owner), 300);
     return () => clearTimeout(timer);
-  }, [threadId, messages]);
+  }, [threadId, messages, owner]);
 
   // 组件卸载时中止进行中的流式请求，避免后台 fetch 空转
   useEffect(() => () => { abortRef.current?.abort(); }, []);

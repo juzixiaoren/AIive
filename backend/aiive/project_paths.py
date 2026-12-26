@@ -45,12 +45,33 @@ def worker_shell_defaults() -> tuple[Path, str | None]:
     return Path.cwd(), os.environ.get("PYTHONPATH")
 
 
+# Only execution dependencies cross the service / Worker boundary. Task-specific
+# overrides are applied by the shell after this, MCP uses its own declared keys.
+_WORKER_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    "TERM", "TZ", "TMP", "TMPDIR", "TEMP", "SYSTEMROOT", "WINDIR", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "PATHEXT", "COMSPEC", "APPDATA", "LOCALAPPDATA",
+    "VIRTUAL_ENV", "PYTHONPATH", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "AIIVE_SOURCE_ROOT",
+})
+
+
 def worker_subprocess_env() -> dict[str, str]:
-    """Keep the backend's publisher transport credential out of candidate code and Git hooks."""
-    return {key: value for key, value in os.environ.items()
-            if key.upper() not in PUBLISHER_ENV_KEYS and key.upper() not in {
-                "AIIVE_MANAGED_SOURCE_BRANCH", "AIIVE_IMAGE_ROOT", "AIIVE_DEPLOY_COMMIT",
-            }}
+    env = {key: value for key, value in os.environ.items() if key.upper() in _WORKER_ENV}
+    # Preserve managed checkout ownership and routing, never credential helpers or extraHeader.
+    count = 0
+    for index in range(int(os.environ.get("GIT_CONFIG_COUNT") or 0)):
+        key = os.environ.get(f"GIT_CONFIG_KEY_{index}", "")
+        if key.lower() in {"safe.directory", "http.proxy", "http.https://github.com/.proxy"}:
+            env[f"GIT_CONFIG_KEY_{count}"] = key
+            env[f"GIT_CONFIG_VALUE_{count}"] = os.environ[f"GIT_CONFIG_VALUE_{index}"]
+            count += 1
+    if count:
+        env["GIT_CONFIG_COUNT"] = str(count)
+    return env
 
 
 def checkout_identity(root: Path) -> dict[str, Any]:

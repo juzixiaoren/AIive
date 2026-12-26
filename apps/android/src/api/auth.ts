@@ -52,6 +52,7 @@ export function setToken(token: string): void {
 export function clearToken(): void {
   try {
     localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(appConfig.storageKey);
   } catch {
     // 忽略存储异常
   }

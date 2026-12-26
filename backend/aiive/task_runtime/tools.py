@@ -55,7 +55,7 @@ class DelegateTaskTool(BaseTool):
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
-        *, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
+        *, selfdev: bool = False, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
         capability_gap_task_id: str = "", read_only: bool = False,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
@@ -75,6 +75,7 @@ class DelegateTaskTool(BaseTool):
                 "read_only": read_only,
             },
             "initial_input": {
+                **({"selfdev": True} if selfdev or capability_gap_task_id else {}),
                 **({"publish_pr_requested": True} if publish_pr else {}),
                 **({"promote_requested": True} if promote else {}),
                 **({"rollback_requested": True} if rollback else {}),
@@ -477,6 +478,8 @@ def build_main_agent_registry() -> ToolRegistry:
                 "description": "仅在用户明确要求全文审阅时传入相应附件 ID。系统核对读取覆盖范围。",
             },
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
+            "selfdev": {"type": "bool", "default": False,
+                        "description": "审查或修改 AIive 自身源码时设为 true，首轮加载开发与部署差异。不会授予发布或部署权限。"},
             "publish_pr": {"type": "bool", "default": False, "description": "用户明确要求时，提交经验证的草稿 PR 并检查 CI。"},
             "promote": {"type": "bool", "description": "用户明确要求晋升当次通过验证的候选时设为 true。"},
             "rollback": {"type": "bool", "description": "用户明确要求回滚运行版本时设为 true。"},

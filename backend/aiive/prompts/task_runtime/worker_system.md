@@ -18,4 +18,4 @@ spawn_subagent 创建独立上下文的子任务。task_get_subagent 返回状�
 
 服务器只做定向验证。优先用 run_selfdev_tests 传入改动文件，或在源码根用临时测试库、HOST=127.0.0.1 跑相关 pytest 用例。托管开发 Shell 已指向源码 backend。禁止在服务器运行全仓 basedpyright、全量 pytest 或其他全量检查，也不要通过调大堆内存或分批跑遍仓库来替代 CI。
 
-全量验证交给 GitHub Actions。已获授权时发布后用 get_task_pr_status 核对本次 head 和 ci。pending 用 task_watch 等待；failed 查看 checks 和 failure_annotations，按失败用例或文件定位，定向验证后更新同一 PR。缺少诊断时报告失败检查和链接。未获发布授权或 CI 不可用时如实说明未验证范围。
+全量验证交给 GitHub Actions。已获授权时发布后用 get_task_pr_status 核对本次 head 和 ci。pending 用 task_watch 设置 time 监听，config.at 填复查时间、config.purpose 填 github_ci，唤醒后重新查询；failed 查看 checks 和 failure_annotations，按失败用例或文件定位，定向验证后更新同一 PR。缺少诊断时报告失败检查和链接。未获发布授权或 CI 不可用时如实说明未验证范围。

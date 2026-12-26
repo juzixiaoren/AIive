@@ -58,3 +58,34 @@ export interface ThreadHistoryPage {
   has_more: boolean;
   visibility_revision?: number;
 }
+
+/** undefined refreshes the latest page. null means the oldest page was already expanded. */
+export async function readHistoryWindow(
+  fetchPage: (before?: number, from?: number) => Promise<ThreadHistoryPage>,
+  expandedCursor?: number | null,
+): Promise<{ messages: ThreadHistoryMessage[]; cursor: number | null; revision?: number }> {
+  const from = expandedCursor ?? undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const first = await fetchPage(undefined, from);
+    const revision = first.visibility_revision;
+    if (expandedCursor === undefined) return { messages: first.messages, cursor: first.next_cursor, revision };
+
+    const pages = [first.messages];
+    let cursor = first.next_cursor;
+    let sameRevision = true;
+    while (cursor !== null) {
+      const page = await fetchPage(cursor, from);
+      if (page.visibility_revision !== revision) {
+        sameRevision = false;
+        break;
+      }
+      if (page.next_cursor !== null && page.next_cursor >= cursor) {
+        throw new Error("历史消息分页无法继续");
+      }
+      pages.push(page.messages);
+      cursor = page.next_cursor;
+    }
+    if (sameRevision) return { messages: pages.reverse().flat(), cursor: expandedCursor, revision };
+  }
+  throw new Error("历史消息正在更新，请重试");
+}

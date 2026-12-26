@@ -20,6 +20,7 @@ import type {
 import { useWorkCenter } from "./useWorkCenter";
 import { ContinuationForm } from "../../../../shared/work/ContinuationForm";
 import { WorkReport } from "../../../../shared/work/WorkReport";
+import { WorkFeedback } from "../../../../shared/work/WorkFeedback";
 import { WorkPullRequest } from "../../../../shared/work/WorkPullRequest";
 import { WorkResume } from "../../../../shared/work/WorkResume";
 import { Subagents } from "../../../../shared/work/Subagents";
@@ -161,6 +162,7 @@ function WorkDetail({
         <p className="mobile-hint">{deviceLabel(view.target_device)}</p>
         <small>更新于 {new Date(task.updated_at).toLocaleString()}</small>
         {task.last_error && <p role="alert">{task.last_error}</p>}
+        {view.next_check_at && <p>下次检查 · {new Date(view.next_check_at).toLocaleString()}</p>}
         <WorkPullRequest pr={view.github_pr} />
         <WorkResume task={view.task} controller={controller} busy={state.busy} />
         <Subagents view={view} onSelect={(id) => controller.select(id)} statusLabel={statusLabel} />
@@ -328,6 +330,9 @@ function WorkDetail({
         {task.report && (
           <WorkReport key={`${task.task_id}:${view.visibility_revision}:${task.report.next_cursor}`}
             report={task.report} taskId={task.task_id} api={controller.api} className="mobile-file" />
+        )}
+        {view.experience_id && (
+          <WorkFeedback key={view.experience_id} id={view.experience_id} api={controller.api} />
         )}
         {!task.report && !view.artifacts.length && !view.evidence.length && (
           <p>暂时没有成果。</p>

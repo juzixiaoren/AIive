@@ -23,6 +23,8 @@ type RecallCandidate = {
   fused_score: number;
   selected: boolean;
   exclusion_reason: string;
+  scope_type?: string;
+  last_accessed_at?: string | null;
   token_cost: number;
 };
 
@@ -133,10 +135,15 @@ export default function RetrievalInspector({ traceId }: { traceId?: string }) {
             {recall.candidates.map(candidate => (
               <div key={`${candidate.route}:${candidate.memory_id}`} className="border border-divider rounded-lg p-3">
                 <div className="flex justify-between gap-3 text-xs">
-                  <span className="text-content">{candidate.route}</span>
+                  <span className="text-content">{candidate.route} · {candidate.selected ? "已选入" : candidate.exclusion_reason || "未选入"}</span>
                   <span className="font-mono text-primary">{candidate.fused_score.toFixed(4)}</span>
                 </div>
                 <p className="text-[11px] text-faint font-mono break-all mt-1">{candidate.memory_id}</p>
+                <p className="mt-1 text-xs text-muted">
+                  原始分 {candidate.raw_score.toFixed(4)} · {candidate.token_cost} tokens
+                  {candidate.scope_type && <> · 当前范围 {candidate.scope_type}</>}
+                  {candidate.last_accessed_at && <> · 最近使用 {new Date(candidate.last_accessed_at).toLocaleString()}</>}
+                </p>
               </div>
             ))}
           </div>

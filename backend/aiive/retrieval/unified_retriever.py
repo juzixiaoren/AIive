@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from aiive.db.models import EpochCheckpoint, MemoryRecord, SegmentSummary
 from aiive.memory.automatic_recall import AutomaticRecallEngine
 from aiive.memory.recall_config import RecallConfig, RetrievalConfig
-from aiive.memory.recall_models import MemoryRecallItem, MemoryRecallRequest
+from aiive.memory.recall_models import MemoryRecallItem, MemoryRecallRequest, ScopeContext
 from aiive.retrieval.index_tokenizer import tokenize_for_index
 from aiive.retrieval.raw_history_expander import RawHistoryExpander
 from aiive.retrieval.retrieval_index import RetrievalIndexManager
@@ -169,7 +169,8 @@ class UnifiedRetriever:
 
         # 1.5 K 节评分融合：先对三路命中计算 final_score（RRF + 归一化加权），
         # 再合并/回源/去重，保证跨路由融合基于各路由原始排名而非合并后状态。
-        self._fuse_scores(exact_hits, memory_hits, index_hits, self._config)
+        chain = request.scope_context.chain() if isinstance(request.scope_context, ScopeContext) else []
+        self._fuse_scores(exact_hits, memory_hits, index_hits, self._config, chain)
 
         # 2. 合并 + 初筛去重
         raw_merged = self._merge_keep_best(exact_hits + memory_hits + index_hits)
@@ -641,6 +642,7 @@ class UnifiedRetriever:
         memory_hits: list[RetrievalHit],
         index_hits: list[RetrievalHit],
         cfg: RetrievalConfig,
+        scope_chain: list[tuple[str, str | None]] | None = None,
     ) -> None:
         """原地计算每条命中的 final_score（K 节要求：RRF + 归一化加权，不量纲混加）。
 
@@ -648,8 +650,7 @@ class UnifiedRetriever:
         2. 同一 source 可能出现在多路，RRF 取各路分量均值（跨路由融合收益）。
         3. 确定性分量（lexical / exact / recency / authority / scope）均已归一化到
            [0,1]，按 retrieval_route_weights 加权求和；权重和归一以保证 final_score ∈ [0,1]。
-        4. scope 信号当前未接到 RetrievalHit，以中性 0.5 占位（仅贡献常数基线，
-           不影响相对排序；后续接 scope_score 后自然生效）。
+        4. 按作用范围链精确匹配类型和 ID。缺少链时不计该项权重。
         """
         routes: dict[str, list[RetrievalHit]] = {
             "exact": exact_hits,
@@ -667,19 +668,23 @@ class UnifiedRetriever:
 
         exact_keys = {(h.source_type, h.source_id) for h in exact_hits}
         w = cfg.retrieval_route_weights
-        w_sum = sum(w.values()) or 1.0
-        scope_neutral = 0.5  # scope 信号暂未接线，中性基线
+        scope_scores: dict[tuple[str, str | None], float] = {}
+        if scope_chain:
+            for position, pair in enumerate(scope_chain):
+                scope_scores.setdefault(pair, 1 - position / len(scope_chain))
+        w_sum = sum(weight for name, weight in w.items() if name != "scope" or scope_scores) or 1.0
         for hits in routes.values():
             for h in hits:
                 key = (h.source_type, h.source_id)
                 contribs = rrf_by_key.get(key, [])
                 rrf_score = sum(contribs) / len(contribs) if contribs else 0.0
                 exact_boost = 1.0 if key in exact_keys else 0.0
+                h.scope_score = scope_scores.get((h.scope_type, h.scope_id), 0.0) if scope_scores else None
                 final = (
                     w["rrf"] * rrf_score
                     + w["lexical"] * h.lexical_score
                     + w["exact"] * exact_boost
-                    + w["scope"] * scope_neutral
+                    + w["scope"] * (h.scope_score or 0.0)
                     + w["recency"] * h.recency_score
                     + w["authority"] * h.authority_score
                 )
@@ -809,7 +814,7 @@ class UnifiedRetriever:
             scope_type=h.scope_type,
             scope_id=h.scope_id,
             relevance_score=h.lexical_score,
-            scope_score=0.0,
+            scope_score=h.scope_score or 0.0,
             recency_score=h.recency_score,
             importance_score=h.authority_score,
             validity_state="valid",

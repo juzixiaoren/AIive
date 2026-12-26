@@ -26,6 +26,9 @@ class WatchModel(BaseModel):
 class TimeConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
+    purpose: Literal["github_ci"] | None = Field(
+        default=None, description="仅为复查本任务已发布 PR 的待定 CI 而定时唤醒时填写 github_ci。",
+    )
     at: str = Field(description="Trigger instant, e.g. 2026-11-19T09:00:00+08:00.")
 
     @field_validator("at")

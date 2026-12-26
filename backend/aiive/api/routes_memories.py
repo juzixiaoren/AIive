@@ -5,9 +5,10 @@ API路由模块：记忆管理
 - 提供记忆扫描和投影维护接口
 """
 import uuid as _uuid
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -17,6 +18,7 @@ from aiive.context.run_context import (
     RunContext,
 )
 from aiive.db.base import get_db
+from aiive.db.models import Event
 from aiive.memory.memory_maintenance import MemoryMaintenance
 from aiive.memory.memory_policy import MemoryPolicyEngine, MemoryReadChannel
 from aiive.memory.memory_store import MemoryStore
@@ -75,27 +77,30 @@ def _create_memory_response(
 
 
 @router.get("/memories")
-def list_memories(db: Session = Depends(get_db), q: str = "", state: str = "", pinned_only: bool = False):
-    """获取所有记忆列表
-
-    Args:
-        db: 数据库会话
-
-    Returns:
-        记忆列表，包含类型、生命周期状态、内容、置信度等
-    """
+def list_memories(
+    db: Session = Depends(get_db), q: str = "", state: str = "", pinned_only: bool = False,
+    page_size: Annotated[int, Query(ge=1, le=100)] | None = None,
+    before_time: datetime | None = None, after_id: str = "",
+):
+    """按更新时间和 ID 翻页。未指定分页大小时兼容旧版数组响应。"""
     from aiive.forget.visibility_service import ForgetVisibilityService
 
-    store = MemoryStore(db)
+    if (before_time is not None) != bool(after_id):
+        raise HTTPException(422, "before_time 与 after_id 需要同时提供")
     policy = MemoryPolicyEngine()
-    records = store.list_all(search=q, state=state, pinned_only=pinned_only)
-    # Phase 6A fail-closed：过滤被 forget 屏蔽的记忆（lifecycle=forgotten 已是子集，
-    # 此处再排除被 active Shield / Tombstone 覆盖的记忆）
-    blocked = ForgetVisibilityService.blocked_target_ids(
-        db, "memory_record",
-        [(r.id, r.created_at) for r in records],
+    records = MemoryStore(db).list_all(
+        limit=page_size + 1 if page_size else 100,
+        search=q, state=state, pinned_only=pinned_only, before_time=before_time, after_id=after_id,
     )
-    return [
+    page = records[:page_size]
+    traces: dict[str, str] = {}
+    if page_size:
+        sources = {r.source_event_id for r in page if r.source_event_id}
+        if sources:
+            events = db.query(Event.id, Event.trace_id, Event.created_at).filter(Event.id.in_(sources)).all()
+            hidden = ForgetVisibilityService.blocked_target_ids(db, "event", [(e.id, e.created_at) for e in events])
+            traces = {e.id: e.trace_id for e in events if e.trace_id and e.id not in hidden}
+    items = [
         {
             "id": r.id,
             "memory_type": r.memory_type,
@@ -103,15 +108,18 @@ def list_memories(db: Session = Depends(get_db), q: str = "", state: str = "", p
             "validity_state": r.validity_state,
             "content": policy.render_content(r.content, r.sensitivity, MemoryReadChannel.API),
             "sensitivity": r.sensitivity or "normal",
-            "source_event_id": r.source_event_id,
+            "source_event_id": r.source_event_id if not page_size or r.source_event_id in traces else None,
+            **({"source_trace_id": traces.get(r.source_event_id or ""), "scope_type": r.scope_type} if page_size else {}),
             "confidence": r.confidence,
             "pinned": r.pinned,
             "created_at": r.created_at.isoformat(),
             "updated_at": r.updated_at.isoformat(),
         }
-        for r in records
-        if r.id not in blocked
+        for r in page
     ]
+    if page_size is None:
+        return items
+    return {"items": items, "has_more": len(records) > page_size}
 
 
 @router.get("/memories/{memory_id}/relations")

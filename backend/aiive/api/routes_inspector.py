@@ -20,6 +20,7 @@ from aiive.db.models import (
     RetrievalCandidate,
     MemoryRecallRun,
     MemoryRecallCandidate,
+    MemoryRecord,
 )
 
 from aiive.forget.visibility_service import ForgetVisibilityService
@@ -296,6 +297,15 @@ def get_memory_recall_run(run_id: str, db: Session = Depends(get_db)):
             .filter(MemoryRecallCandidate.run_id == run_id)
             .all()
         )
+        visible = ForgetVisibilityService.filter_memory_ids(db, [c.memory_id for c in candidates])
+        metadata = {
+            row.id: {
+                "scope_type": row.scope_type,
+                "last_accessed_at": row.last_accessed_at,
+            }
+            for row in db.query(MemoryRecord.id, MemoryRecord.scope_type, MemoryRecord.last_accessed_at)
+            .filter(MemoryRecord.id.in_(visible), MemoryRecord.lifecycle_state != "forgotten")
+        }
         return {
             "run_id": run.id,
             "trace_id": run.trace_id,
@@ -308,6 +318,7 @@ def get_memory_recall_run(run_id: str, db: Session = Depends(get_db)):
             "created_at": run.created_at.isoformat() if run.created_at else None,
             "candidates": [
                 {
+                    **metadata.get(c.memory_id, {}),
                     "memory_id": c.memory_id,
                     "route": c.route,
                     "raw_score": c.raw_score,

@@ -70,6 +70,7 @@ class RetrievalHit(BaseModel):
     canonical_key: str | None = None
     scope_type: str = "global"
     scope_id: str | None = None
+    scope_score: float | None = None
     thread_id: str | None = None
     epoch_id: str | None = None
     segment_id: str | None = None

@@ -186,6 +186,7 @@ function AuthenticatedApp({ username, mode, setMode }: {
     ...(developerUiEnabled ? [{ key: "developer" as Tab, label: "开发者" }] : []),
   ];
 
+  const owner = JSON.stringify([BASE_PATH, username]);
   const drawer = useRef<HTMLDialogElement>(null);
   const navigation = (
     <nav aria-label="主导航" className="navigation">
@@ -254,13 +255,13 @@ function AuthenticatedApp({ username, mode, setMode }: {
         <Suspense fallback={<div className="py-8 text-sm text-muted">加载中…</div>}>
           <div className={tab === "chat" ? "flex flex-col flex-1 min-h-0" : "hidden"}>
             {/* 对话持续挂载，切换工作中心不结束 SSE。 */}
-            <ChatPage active={tab === "chat"} onOpenWork={openWork} onInspectTrace={id => navigate(tabHref("context", id))} />
+            <ChatPage owner={owner} active={tab === "chat"} onOpenWork={openWork} onInspectTrace={id => navigate(tabHref("context", id))} />
           </div>
         </Suspense>
         <Suspense fallback={<div className="py-8 text-sm text-muted">加载中…</div>}>
           {tab !== "chat" && (
             <div className="workspace-page flex-1 min-h-0 overflow-y-auto py-6">
-              {tab === "memories" && <MemoriesPage />}
+              {tab === "memories" && <MemoriesPage onInspectSource={id => navigate(tabHref("events", id))} />}
               {tab === "tasks" && <TaskCenterPage taskId={taskId} onSelectTask={openWork} />}
               {tab === "capabilities" && <CapabilitiesPage />}
               {tab === "evolution" && <SelfEvolutionPage onOpenWork={openWork} />}
@@ -268,7 +269,7 @@ function AuthenticatedApp({ username, mode, setMode }: {
               {tab === "context" && <ContextInspector traceId={traceId} />}
               {tab === "retrieval" && <RetrievalInspector traceId={traceId} />}
               {tab === "notifs" && <NotificationsPage onOpenWork={openWork} />}
-              {tab === "developer" && <DeveloperPage selectedTraceId={traceId} />}
+              {tab === "developer" && <DeveloperPage owner={owner} selectedTraceId={traceId} />}
             </div>
           )}
         </Suspense>

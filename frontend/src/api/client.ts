@@ -32,6 +32,7 @@ export function setToken(token: string): void {
 export function clearToken(): void {
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem("aiive_active_thread");
   } catch {
     // 忽略存储异常
   }

@@ -93,7 +93,9 @@ export interface Goal {
   blocked_reason: string;
 }
 export interface WorkView {
-  github_pr?: { repository: string; number: number; head: string; state: string; ci: string } | null;
+  next_check_at?: string | null;
+  experience_id?: string | null;
+  github_pr?: { published?: boolean; source_commit?: string | null; deployed_commit?: string | null; repository: string; number: number; head: string; state: string; ci: string } | null;
   parent_task_id?: string | null;
   subagents?: { task_id: string; title: string; goal: string; status: string }[];
   task: Pick<
@@ -240,7 +242,13 @@ const statuses: Record<string, string> = {
 };
 export function statusLabel(value: string, reason?: string): string {
   if (value === "blocked_user" && reason === "waiting_ci") return "等待 CI，自动继续";
-  if (value === "blocked_user" && reason === "watching") return "等待事件，自动继续";
+  if (value === "blocked_user" && reason) {
+    const waits: Record<string, string> = {
+      watching: "等待事件", waiting_time: "等待定时唤醒", waiting_file: "等待文件变化",
+      waiting_node: "等待设备", waiting_event: "等待事件", watch_ended: "监听已结束",
+    };
+    if (waits[reason]) return waits[reason];
+  }
   return statuses[value] || value;
 }
 export function deviceLabel(device: Device): string {

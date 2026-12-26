@@ -15,6 +15,8 @@ type MemoryItem = {
   pinned: boolean;
   created_at: string;
   updated_at: string;
+  scope_type: string;
+  source_trace_id?: string | null;
 };
 
 const ACTION_LABELS = { sleep: "休眠", wake: "唤醒", archive: "归档", forget: "遗忘" };
@@ -27,7 +29,9 @@ const STATE_LABELS: Record<string, string> = {
   archived: "归档",
 };
 
-export default function MemoriesPage() {
+export default function MemoriesPage({ onInspectSource }: { onInspectSource: (id: string) => void }) {
+  const [pages, setPages] = useState<Pick<MemoryItem, "id" | "updated_at">[]>([]);
+  const [hasMore, setHasMore] = useState(false);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [query, setQuery] = useState("");
   const [pinnedOnly, setPinnedOnly] = useState(false);
@@ -48,7 +52,12 @@ export default function MemoriesPage() {
     setLoading(true);
     setLoadError("");
     setMemories([]);
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ page_size: "25" });
+    const cursor = pages[pages.length - 1];
+    if (cursor) {
+      params.set("before_time", cursor.updated_at);
+      params.set("after_id", cursor.id);
+    }
     if (query.trim()) params.set("q", query.trim());
     if (state !== "all") params.set("state", state);
     if (pinnedOnly) params.set("pinned_only", "true");
@@ -56,8 +65,11 @@ export default function MemoriesPage() {
       try {
         const response = await apiFetch(`api/memories?${params}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const items = await response.json() as MemoryItem[];
-        if (!controller.signal.aborted) setMemories(items);
+        const result = await response.json() as { items: MemoryItem[]; has_more: boolean };
+        if (!controller.signal.aborted) {
+          setMemories(result.items);
+          setHasMore(result.has_more);
+        }
       } catch (err) {
         if (!controller.signal.aborted) setLoadError(`加载记忆失败：${err instanceof Error ? err.message : "未知错误"}`);
       } finally {
@@ -66,7 +78,7 @@ export default function MemoriesPage() {
     };
     const timer = window.setTimeout(() => void load(), query.trim() ? 180 : 0);
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [query, state, pinnedOnly, revision]);
+  }, [query, state, pinnedOnly, revision, pages]);
 
   const createMemory = async (event: FormEvent) => {
     event.preventDefault();
@@ -98,6 +110,7 @@ export default function MemoriesPage() {
       }
       setContent("");
       setPinned(false);
+      setPages([]);
       setRevision(value => value + 1);
     } catch (err) {
       setError(`创建记忆失败: ${err instanceof Error ? err.message : "未知错误"}`);
@@ -127,6 +140,7 @@ export default function MemoriesPage() {
         throw new Error(detail || result.reason || `HTTP ${response.status}`);
       }
       setActionStatus(action === "wake" ? "记忆已唤醒，可在「活跃」中查看。" : `记忆已${actionLabel}。`);
+      setPages([]);
       setRevision(value => value + 1);
     } catch (err) {
       setError(`${actionLabel}记忆失败: ${err instanceof Error ? err.message : "未知错误"}`);
@@ -139,7 +153,7 @@ export default function MemoriesPage() {
     <div className="space-y-5">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-title">记忆</h2>
-        <p className="text-xs text-faint mt-1">按内容或记忆类型搜索，最多显示最近更新的 100 条匹配记忆。</p>
+        <p className="text-xs text-faint mt-1">按内容或记忆类型搜索，按更新时间从新到旧排列。</p>
       </div>
 
       <form onSubmit={createMemory} className="bg-surface border border-divider rounded-xl p-4 shadow-sm space-y-3">
@@ -168,8 +182,8 @@ export default function MemoriesPage() {
       </form>
 
       <div className="flex flex-wrap items-center gap-3">
-        <input value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索记忆" placeholder="搜索记忆内容或类型" className="flex-1 rounded-lg border border-divider bg-surface px-3 py-2 text-sm text-content" />
-        <select value={state} onChange={event => setState(event.target.value)} className="rounded-lg border border-divider bg-surface px-3 py-2 text-sm text-content">
+        <input value={query} onChange={event => { setPages([]); setQuery(event.target.value); }} aria-label="搜索记忆" placeholder="搜索记忆内容或类型" className="flex-1 rounded-lg border border-divider bg-surface px-3 py-2 text-sm text-content" />
+        <select value={state} onChange={event => { setPages([]); setState(event.target.value); }} className="rounded-lg border border-divider bg-surface px-3 py-2 text-sm text-content">
           <option value="all">全部状态</option>
           <option value="candidate">候选</option>
           <option value="active">活跃</option>
@@ -177,7 +191,7 @@ export default function MemoriesPage() {
           <option value="archived">归档</option>
         </select>
         <label className="inline-flex items-center gap-2 text-sm text-muted">
-          <input type="checkbox" checked={pinnedOnly} onChange={event => setPinnedOnly(event.target.checked)} />
+          <input type="checkbox" checked={pinnedOnly} onChange={event => { setPages([]); setPinnedOnly(event.target.checked); }} />
           只看固定
         </label>
       </div>
@@ -188,12 +202,24 @@ export default function MemoriesPage() {
       {loading && <div className="text-center text-faint py-10">正在加载记忆…</div>}
       {!loading && !loadError && memories.length === 0 && <div className="text-center text-faint py-10">没有匹配的可见记忆</div>}
 
+      {(pages.length > 0 || hasMore) && (
+        <nav aria-label="记忆分页" className="flex items-center justify-end gap-4 text-xs text-muted">
+          <button className="py-2 disabled:opacity-40" disabled={loading || !pages.length} onClick={() => setPages(pages.slice(0, -1))}>上一页</button>
+          <span>第 {pages.length + 1} 页</span>
+          <button className="py-2 disabled:opacity-40" disabled={loading || !hasMore || !memories.length} onClick={() => {
+            const { id, updated_at } = memories[memories.length - 1];
+            setPages([...pages, { id, updated_at }]);
+          }}>下一页</button>
+        </nav>
+      )}
       <div className="space-y-3">
         {memories.map(memory => (
           <article key={memory.id} aria-busy={actingId === memory.id} className="bg-surface border border-divider rounded-xl p-4 shadow-sm">
             <div className="flex flex-wrap items-center gap-2 mb-2">
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary-soft text-primary-hover border border-primary-border">{memory.memory_type}</span>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface-muted text-code border border-divider">{STATE_LABELS[memory.lifecycle_state] || memory.lifecycle_state}</span>
+              <span className="text-xs text-faint">{memory.scope_type} · {new Date(memory.updated_at).toLocaleDateString()}</span>
+              {memory.source_trace_id && <button className="text-xs text-primary-hover hover:underline" onClick={() => onInspectSource(memory.source_trace_id!)}>查看来源</button>}
               {memory.pinned && <span className="text-[11px] px-2 py-0.5 rounded-full bg-warning-soft text-warning-text border border-warning-border">固定</span>}
               <span className="ml-auto text-[11px] text-faint font-mono">{memory.id.slice(0, 8)}</span>
             </div>

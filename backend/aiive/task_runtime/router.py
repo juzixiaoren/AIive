@@ -31,7 +31,7 @@ def enqueue_selfdev_task(
         task_brief={
             "acceptance_criteria": acceptance_criteria or [],
             "scope": {},
-            "initial_input": {**(initial_input or {}), "files": files or [], "promote_requested": promote,
+            "initial_input": {**(initial_input or {}), "selfdev": True, "files": files or [], "promote_requested": promote,
                               **({"publish_pr_requested": True} if publish_pr else {})},
         },
     )

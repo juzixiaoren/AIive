@@ -1478,6 +1478,21 @@ def test_sqlite_conflict_does_not_rollback_rebuild(db):
     assert db.query(RetrievalIndexRun).filter_by(outbox_job_id="oj_x").count() == 1
 
 
+def test_fusion_matches_scope_identity_and_ignores_missing_context():
+    retriever = UnifiedRetriever(None)
+    config = RetrievalConfig()
+    hit = RetrievalHit(source_type="memory_record", source_id="m", source_version="1",
+                       scope_type="project", scope_id="a")
+    retriever._fuse_scores([], [hit], [], config, [("project", "a"), ("global", None)])
+    assert hit.scope_score == 1.0
+    same_project = hit.final_score
+    retriever._fuse_scores([], [hit], [], config, [("project", "b"), ("global", None)])
+    assert hit.scope_score == 0.0
+    assert hit.final_score < same_project
+    retriever._fuse_scores([], [hit], [], config)
+    assert hit.scope_score is None
+
+
 def test_k_fusion_rrf_and_weighted_deterministic():
     """K 节评分融合：RRF + 归一化加权；final_score ∈ [0,1]、确定性，且 exact 加权生效。"""
     ur = UnifiedRetriever(None)  # _fuse_scores 不触达 db

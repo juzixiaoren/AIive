@@ -400,3 +400,20 @@ def test_sed_range_can_run_as_scoped_read_only_shell(tmp_path):
     result = run_bash(command, cwd=str(tmp_path))
     assert result["ok"]
     assert result["stdout"].splitlines() == ["def verify():", "    pass", "def enable():"]
+
+
+def test_worker_inherits_runtime_dependencies_not_service_credentials(monkeypatch):
+    from aiive.project_paths import worker_subprocess_env
+
+    for key in ("DATABASE_URL", "AIIVE_LLM_API_KEY", "FUTURE_SERVICE_KEY", "AIIVE_HTTP_CREDENTIALS"):
+        monkeypatch.setenv(key, "fixture-credential")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "fixture-credential")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "safe.directory")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "/source")
+    env = worker_subprocess_env()
+    assert "fixture-credential" not in env.values()
+    assert env["HTTPS_PROXY"] == "http://proxy.example"
+    assert env["GIT_CONFIG_COUNT"] == "1" and env["GIT_CONFIG_VALUE_0"] == "/source"

@@ -54,6 +54,12 @@ export class WorkClient {
   private path(id: string): string {
     return `agent-tasks/${encodeURIComponent(id)}`;
   }
+  experience(id: string) {
+    return this.json<{ feedback: string | null }>("experience/episodes/" + encodeURIComponent(id));
+  }
+  feedback(id: string, kind: "explicit_positive" | "explicit_negative" | "rework") {
+    return this.post<{ feedback: string | null }>("experience/episodes/" + encodeURIComponent(id) + "/feedback", { kind });
+  }
   currentThread(): Promise<{ thread_id: string }> {
     return this.json("conversation/current");
   }

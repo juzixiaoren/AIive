@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -18,12 +19,15 @@ from aiive.db.models import (
     AgentAction,
     AgentTask,
     AgentTaskEvent,
+    AgentTaskWatch,
     ApprovalRequest,
     ConversationState,
     DesktopNode,
+    ExperienceEpisode,
     TaskArtifact,
     TaskEvidence,
 )
+from aiive.experience.families import stable_id
 from aiive.task_runtime.goal_plan import (
     TERMINAL_GOAL_STATES,
     GoalPlan,
@@ -216,6 +220,7 @@ class WorkProjectionInputs:
     questions: list[PendingQuestion]
     high_sequence: int
     action_scan_limited: bool
+    watch: AgentTaskWatch | None = None
 
 
 class WorkReadRetry(RuntimeError):
@@ -365,6 +370,12 @@ class WorkReadModel:
         tasks = [task for task in tasks if task.id in visible_tasks]
         actions = group_by_task(self.reader.filter_children("agent_action", action_candidates))
         events = group_by_task(self.reader.filter_children("agent_task_event", event_candidates))
+        # Only the visible transition that actually suspended this task can explain a wait.
+        waiting = {key: rows[0].payload.get("watch_id") for key, rows in events.items()
+                   if rows and rows[0].event_type == "task_watching" and rows[0].payload.get("watch_id")}
+        watches = {row.task_id: row for row in self.db.query(AgentTaskWatch).filter(
+            AgentTaskWatch.id.in_(waiting.values()), AgentTaskWatch.status == "active",
+        ) if waiting.get(row.task_id) == row.id} if waiting else {}
         approvals = group_by_task(self.reader.filter_children("approval_request", approval_candidates))
         node_ids = {
             node_id for task in tasks for _, node_id, _ in [self._activity(task, actions.get(task.id, []))]
@@ -420,7 +431,7 @@ class WorkReadModel:
         return [
             WorkProjectionInputs(
                 task, actions.get(task.id, []), events.get(task.id, []), approvals.get(task.id, []),
-                questions.get(task.id, []), high.get(task.id, 0), task.id in budget_exceeded,
+                questions.get(task.id, []), high.get(task.id, 0), task.id in budget_exceeded, watches.get(task.id),
             )
             for task in tasks
         ]
@@ -434,7 +445,7 @@ class WorkReadModel:
     def _project_summary(self, inputs: WorkProjectionInputs, *, detail: bool) -> dict[str, Any]:
         projection = self.project(
             inputs.task, inputs.actions, inputs.events, inputs.approvals,
-            inputs.questions, inputs.high_sequence, detail=detail,
+            inputs.questions, inputs.high_sequence, detail=detail, watch=inputs.watch,
         )
         if inputs.action_scan_limited:
             projection["data_warning"] = projection["data_warning"] or "action_history_scan_limit"
@@ -475,6 +486,7 @@ class WorkReadModel:
         high: int,
         *,
         detail: bool = True,
+        watch: AgentTaskWatch | None = None,
     ) -> dict[str, Any]:
         plan, warning = self._parse_plan(task)
         items = []
@@ -617,7 +629,14 @@ class WorkReadModel:
         elif task.status == "blocked_user" and events and events[0].event_type == "task_watching":
             publication = (task.task_state or {}).get("github_publication") or {}
             bucket = "waiting"
-            reason = "waiting_ci" if publication.get("ci") == "pending" else "watching"
+            reason = "watching"
+            if watch is not None:
+                reason = "waiting_" + watch.watch_type
+                if (watch.watch_type == "time" and watch.config.get("purpose") == "github_ci"
+                        and publication.get("action_id") and publication.get("ci") == "pending"):
+                    reason = "waiting_ci"
+            elif events[0].payload.get("watch_id"):
+                reason = "watch_ended"
         elif task.status in {
             "blocked_node",
             "reconciling",
@@ -988,9 +1007,21 @@ class WorkReadModel:
         if not inputs:
             raise TaskContentUnavailable("task_unavailable")
         projection = self._project_detail(inputs[0])
+        publication = (task.task_state or {}).get("github_publication") or {}
+        published = self.db.get(AgentAction, publication["action_id"]) if publication.get("action_id") else None
         github_pr = next((pr for item in inputs[0].actions
                           if item.capability_id in {"publish_task_pr", "get_task_pr_status"}
                           and (pr := (item.result_summary or {}).get("github_pr"))), None)
+        if (published and published.task_id == task.id and published.capability_id == "publish_task_pr"
+                and published.status == "succeeded" and self.reader.visible_child("agent_action", published)
+                and all(publication.get(k) for k in ("repository", "number", "head"))):
+            github_pr = {key: publication.get(key) for key in ("repository", "number", "head", "state", "ci", "source_commit")}
+            github_pr.update(published=True, deployed_commit=os.getenv("AIIVE_LOADED_SOURCE_COMMIT"))
+        experience_id = None
+        if task.report and task.completed_at:
+            experience_id = self.db.query(ExperienceEpisode.id).filter_by(
+                id=stable_id("task", task.id), completed_at=task.completed_at,
+            ).scalar()
         goal = None
         if (task.task_state or {}).get("goal"):
             try:
@@ -1093,6 +1124,8 @@ class WorkReadModel:
             "parent_task_id": task.parent_task_id if task.parent_task_id and self.reader.get_task(task.parent_task_id) else None,
             "subagents": subagents,
             "github_pr": github_pr,
+            "experience_id": experience_id,
+            "next_check_at": inputs[0].watch.next_check_at if inputs[0].watch else None,
             "continuation": {
                 "source_task_id": source.id if source is not None else None,
                 "can_start": task.status in CONTINUABLE_STATUSES,

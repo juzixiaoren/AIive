@@ -237,7 +237,7 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     delegate = build_langchain_tools(build_main_agent_registry(), visible_tool_ids=["delegate_task"])[0]
     parameters = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]
     assert set(parameters) == {
-        "goal", "constraints", "acceptance_criteria", "read_only", "publish_pr", "promote", "rollback",
+        "goal", "constraints", "acceptance_criteria", "read_only", "selfdev", "publish_pr", "promote", "rollback",
         "target_node_id", "capability_gap_task_id", "full_read_attachment_ids", "only_tools",
     }
 
@@ -272,6 +272,21 @@ def test_delegate_task_accepts_read_only_as_task_intent(db_session) -> None:
                            expected_result="check", context_refs=[], read_only=False)
     plain = json.loads(delegate.invoke({"goal": "普通任务"}))
     assert db_session.get(AgentTask, plain["task_id"]).task_brief["scope"]["read_only"] is False
+
+
+@pytest.mark.parametrize("selfdev", [True, False])
+def test_development_state_at_first_worker_turn(db_session, monkeypatch, selfdev) -> None:
+    refreshes = []
+    monkeypatch.setattr("aiive.selfdev.development.refresh_main", lambda: refreshes.append(True))
+    monkeypatch.setattr("aiive.selfdev.development.development_status", lambda: {"head": "pending-review-sha"})
+    task = _task(db_session, _thread(db_session), task_brief={
+        "scope": {"allowed_capabilities": ["get_runtime_identity"]},
+        "initial_input": {"selfdev": selfdev},
+    })
+    agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "done"}))
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert ("pending-review-sha" in str(agent.contexts[0])) == selfdev
+    assert len(refreshes) == int(selfdev)
 
 
 def test_read_only_task_brief_reaches_worker_context(db_session) -> None:
