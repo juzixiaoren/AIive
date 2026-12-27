@@ -217,7 +217,7 @@ def test_direct_vector_and_index_rebuild_blocked(db_session, monkeypatch):
     assert not db.query(RetrievalIndexEntry).filter_by(source_id=record.id, is_searchable=True).count()
 
 
-def test_epoch_rollover_filters_mixed_snapshot_and_blocks_unknown(db_session):
+def test_epoch_rollover_omits_hidden_and_unresolved_items(db_session):
     from aiive.db.models import EpochCompactionInput
     from aiive.runtime.epoch_manager import EpochManager
     from aiive.runtime.working_state import WorkingStateService
@@ -233,21 +233,19 @@ def test_epoch_rollover_filters_mixed_snapshot_and_blocks_unknown(db_session):
     execute_phase_a_shield(db, mode="history_only", turn_ids=[old_turn.id], requested_by=uid())
     db.commit()
     ws = WorkingStateService().get_or_create(db, thread.id)
-    ws.open_loops = [{"description": "hidden", "source_turn_id": old_turn.id}, {"description": "safe", "source_turn_id": turn.id}]
+    ws.open_loops = [
+        {"description": "hidden", "source_turn_id": old_turn.id},
+        {"description": "safe", "source_turn_id": turn.id},
+        {"description": "unknown"},
+    ]
+    ws.verified_tool_states = [{"tool_name": "orphaned", "tool_call_id": "missing-event"}]
     db.flush()
+    job = claimed("epoch_rollover", {"thread_id": thread.id})
+    assert not resolve_job_sources(db, job).unresolved
     result = EpochManager().begin_epoch_sealing(db, thread.id)
     assert not result.stale, result.reason
     frozen = db.get(EpochCompactionInput, result.epoch_compaction_input_id)
     assert [item["description"] for item in frozen.open_loops] == ["safe"]
-    # A new active epoch exists, but unknown state must not produce another input.
-    ws.open_loops = [{"description": "unknown"}]
-    db.commit()
-    count = db.query(EpochCompactionInput).count()
-    job = claimed("epoch_rollover", {"thread_id": thread.id})
-    assert resolve_job_sources(db, job).unresolved
-    result = EpochManager().begin_epoch_sealing(db, thread.id)
-    assert result.stale
-    assert db.query(EpochCompactionInput).count() == count
 
 
 def test_bad_manifest_element_is_unresolved(db_session):

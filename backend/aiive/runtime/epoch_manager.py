@@ -495,10 +495,7 @@ class EpochManager:
         reason = epoch_rollover_sources(db, thread_id).unresolved
         if reason:
             return EpochSealingResult(old_epoch_id=active_epoch.id, stale=True, reason=reason)
-        try:
-            snapshot = WorkingStateService.safe_boundary_snapshot(db, ws) if ws else {}
-        except ValueError as error:
-            return EpochSealingResult(old_epoch_id=active_epoch.id, stale=True, reason=str(error))
+        snapshot = WorkingStateService.safe_boundary_snapshot(db, ws) if ws else {}
 
         # 冻结旧 Epoch 当前 open Segment（rollover 不复用 successor）
         if open_seg is not None:
