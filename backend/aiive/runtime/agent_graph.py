@@ -1088,7 +1088,7 @@ class AgentGraph:
                                 db, thread_id,
                                 ref=str(tc.get("id", "") or ""),
                                 description=str(tc.get("name", "") or ""),
-                                risk=reg.safety.risk_level,
+                                risk=reg.safety.risk_level, turn_record_id=turn_record_id,
                             )
                 _ws_commit(_register, turn_record_id)
 
@@ -1198,9 +1198,12 @@ class AgentGraph:
                             if not _operation_id:
                                 ws_c.update_verified_tool_state(
                                     db, thread_id, tool_name, {"ok": not _err, "tool_call_id": call_id},
+                                    turn_record_id=turn_record_id,
                                 )
                         if _ref:
-                            ws_c.add_artifact_ref(db, thread_id, str(_ref), "tool_result", str(_tc.get("name", "") or ""))
+                            ws_c.add_artifact_ref(
+                                db, thread_id, str(_ref), "tool_result", tool_name, turn_record_id=turn_record_id,
+                            )
                     _ws_commit(_finalize, turn_record_id, receipt.operation_id)
 
             if task_status_reads and turn_record_id:

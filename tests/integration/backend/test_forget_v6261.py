@@ -177,9 +177,12 @@ def test_evidence_and_mixed_working_state(db_session, tmp_path):
     assert [x["description"] for x in snapshot["open_loops"]] == ["new safe"]
     batch = EvidenceCollector(eval_dir=tmp_path, min_occurrences=1).collect(db)
     assert "private" not in str(batch.to_prompt_payload())
-    ws.open_loops = [{"description": "unknown"}]
-    with pytest.raises(ValueError, match="source_unresolved"):
-        WorkingStateService.safe_boundary_snapshot(db, ws)
+    ws.open_loops = [*ws.open_loops, {"description": "unknown"}]
+    ws.verified_tool_states = [{"tool_name": "legacy", "tool_call_id": "missing-event"}]
+    snapshot = WorkingStateService.safe_boundary_snapshot(db, ws)
+    assert snapshot["verified_tool_states"] == []
+    assert [x["description"] for x in snapshot["open_loops"]] == ["new safe"]
+    assert len(ws.verified_tool_states) == 1  # Filtering a projection does not mutate the stored state.
 
 
 def test_direct_vector_and_index_rebuild_blocked(db_session, monkeypatch):

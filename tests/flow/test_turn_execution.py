@@ -209,7 +209,11 @@ def test_tools_node_normalizes_and_maintains_working_state(patched, monkeypatch)
     ws_row = db.query(WorkingState).filter(WorkingState.thread_id == tid).first()
     assert ws_row is not None
     assert ws_row.running_tool_state == []  # 调用后已移除
-    assert any(s.get("tool_name") == "big_tool" for s in (ws_row.verified_tool_states or []))
+    # No final tool events exist yet, as with an interrupted chat stream.
+    snapshot = ws.safe_boundary_snapshot(db, ws_row)
+    assert [(s["tool_name"], s["turn_record_id"]) for s in snapshot["verified_tool_states"]] == [
+        ("big_tool", turn_id),
+    ]
     assert any(a.get("ref") == artifacts[0].ref for a in (ws_row.artifact_refs or []))
 
 

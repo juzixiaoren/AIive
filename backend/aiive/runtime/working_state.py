@@ -95,6 +95,7 @@ class WorkingStateService:
 
     def update_verified_tool_state(
         self, db: Session, thread_id: str, tool_name: str, state: dict[str, Any],
+        *, turn_record_id: str | None = None,
     ) -> None:
         """工具验证成功后：更新已验证工具状态。
 
@@ -102,16 +103,20 @@ class WorkingStateService:
         提升为顶层字段（Phase 3 以 tool_call_id 作为稳定键），同时保留完整 state。
         """
         ws = self.get_or_create(db, thread_id, for_update=True)
-        self._set_verified_tool_state(ws, tool_name, state)
+        self._set_verified_tool_state(ws, tool_name, state, turn_record_id)
 
     @staticmethod
-    def _set_verified_tool_state(ws: WorkingState, tool_name: str, state: dict[str, Any]) -> None:
+    def _set_verified_tool_state(
+        ws: WorkingState, tool_name: str, state: dict[str, Any], turn_record_id: str | None,
+    ) -> None:
         states = [
             item for item in (ws.verified_tool_states or [])
             if not isinstance(item, dict) or item.get("tool_name") != tool_name
         ]
         now = datetime.now(timezone.utc)
+        # The stream may close before tool events are persisted at turn finalization.
         states.append({
+            "turn_record_id": turn_record_id,
             "tool_name": tool_name,
             "tool_call_id": state.get("tool_call_id"),
             "state": state,
@@ -137,15 +142,16 @@ class WorkingStateService:
             "ok": operation.status == "committed",
             "tool_call_id": call_id,
             "operation_id": operation.id,
-        })
+        }, operation.turn_record_id)
 
     def add_uncommitted_side_effect(
         self, db: Session, thread_id: str, ref: str, description: str, risk: str,
+        *, turn_record_id: str | None = None,
     ) -> None:
         """副作用执行前：添加未提交副作用记录。"""
         ws = self.get_or_create(db, thread_id, for_update=True)
         effects = list(ws.uncommitted_side_effects or [])
-        effects.append({"ref": ref, "description": description, "risk": risk})
+        effects.append({"ref": ref, "description": description, "risk": risk, "turn_record_id": turn_record_id})
         if len(effects) > MAX_LIST_ITEMS:
             effects = effects[-MAX_LIST_ITEMS:]
         ws.uncommitted_side_effects = effects
@@ -167,11 +173,12 @@ class WorkingStateService:
 
     def add_artifact_ref(
         self, db: Session, thread_id: str, ref: str, kind: str, description: str,
+        *, turn_record_id: str | None = None,
     ) -> None:
         """Artifact 持久化时：写入 artifact 引用。"""
         ws = self.get_or_create(db, thread_id, for_update=True)
         refs = list(ws.artifact_refs or [])
-        refs.append({"ref": ref, "kind": kind, "description": description})
+        refs.append({"ref": ref, "kind": kind, "description": description, "turn_record_id": turn_record_id})
         if len(refs) > MAX_LIST_ITEMS:
             refs = refs[-MAX_LIST_ITEMS:]
         ws.artifact_refs = refs
@@ -285,12 +292,7 @@ class WorkingStateService:
 
     @staticmethod
     def safe_boundary_snapshot(db: Session, ws: WorkingState) -> dict[str, Any]:
-        """Copy only individually proven sources into a new compaction snapshot.
-
-        Legacy semantic items without provenance cannot be reconstructed from
-        updated_at. Refuse the snapshot rather than guess their source time.
-        Hidden items are omitted independently, retaining unrelated new items.
-        """
+        """Omit hidden or untraceable items individually, including after a stream disconnect."""
         from aiive.db.forget_models import ContentProvenanceRef
         from aiive.db.models import Artifact, Event, ApprovalRequest
         from aiive.runtime.compaction import build_working_state_snapshot
@@ -301,13 +303,13 @@ class WorkingStateService:
 
         def visible(item: Any) -> bool:
             if not isinstance(item, dict):
-                raise ValueError("working_state_source_unresolved")
+                return False
             sources = JobSources()
             for key in ("source_turn_id", "turn_record_id", "source_turn_record_id"):
                 value = item.get(key)
                 if value is not None:
                     if not isinstance(value, str) or not value.strip():
-                        raise ValueError("working_state_source_unresolved")
+                        return False
                     sources.turns[value] = None
             approval_id = item.get("id")
             if isinstance(approval_id, str):
@@ -332,7 +334,7 @@ class WorkingStateService:
                 for event in events:
                     sources.events[event.id] = event.created_at
             if sources.empty:
-                raise ValueError("working_state_source_unresolved")
+                return False
             return not blocked_source_reason(db, claimed, sources)
 
         snapshot = build_working_state_snapshot(ws)
@@ -340,16 +342,14 @@ class WorkingStateService:
             refs = db.query(ContentProvenanceRef).filter_by(
                 owner_type="working_state_objective", owner_id=ws.id,
             ).all()
-            if not refs or any(r.source_type != "turn_record" for r in refs):
-                raise ValueError("working_state_objective_source_unresolved")
-            if not all(visible({"source_turn_record_id": r.source_id}) for r in refs):
+            if not refs or not all(
+                r.source_type == "turn_record" and visible({"source_turn_record_id": r.source_id}) for r in refs
+            ):
                 snapshot["current_objective"] = None
         for field in ("open_loops", "active_constraints", "artifact_refs", "verified_tool_states",
                       "pending_approvals", "uncommitted_side_effects", "running_tool_state"):
             items = snapshot.get(field, [])
-            if not isinstance(items, list):
-                raise ValueError("working_state_field_not_array")
-            snapshot[field] = [item for item in items if visible(item)]
+            snapshot[field] = [item for item in items if visible(item)] if isinstance(items, list) else []
         return snapshot
 
     # ── 渲染为上下文字段 ──
