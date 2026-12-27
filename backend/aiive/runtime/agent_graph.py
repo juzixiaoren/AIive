@@ -1295,7 +1295,6 @@ class AgentGraph:
             "initial_messages": initial_messages,
             "context_snapshot": context_snapshot,
             "registry": registry,
-            "tools": tools,
             "compiled": compiled,
             "_records_raw": _records_raw,
             "pending_approvals": pending_approvals,
@@ -1478,7 +1477,6 @@ class AgentGraph:
         _records_raw = prep["_records_raw"]
         pending_approvals = prep["pending_approvals"]
         initial_messages = prep["initial_messages"]
-        tools = prep["tools"]
         try:
             result = compiled.invoke({"messages": initial_messages, "tool_records": []})
         except TurnCancelled as cancelled:
