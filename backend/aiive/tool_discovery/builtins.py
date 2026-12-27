@@ -21,7 +21,7 @@ _GROUPS = (
     ("knowledge", "文档与知识库", "读取文件正文，导入和检索持久化知识库",
      ("read_document", "ingest_document", "reindex_document", "search_knowledge", "read_knowledge_chunk")),
     ("web", "公开网页研究", "搜索公开网页并提取正文",
-     ("web_search", "fetch_web_page", "http_request")),
+     ("web_search", "fetch_web_page", "http_request", "manage_http_credential")),
     ("integrations", "MCP 集成管理", "搜索官方 Registry 与内置目录，规划、安装、验证和启用 MCP",
      ("search_mcp", "install_mcp_sandbox", "plan_capability", "manage_mcp_capability")),
     ("selfdev", "AIive 维护", "维护 AIive 源码、定向验证、统一 PR 与部署后核验",
@@ -56,6 +56,12 @@ _DETAILS = {
         "use_cases": ("向公开 HTTP 接口发送自定义方法和请求头", "POST JSON-RPC"),
         "input_concepts": ("HTTP 方法", "URL", "请求头", "JSON body"),
         "output_concepts": ("状态码", "响应头", "响应体"),
+    },
+    "manage_http_credential": {
+        "aliases": ("HTTPS 凭据", "凭据管理", "配置凭据", "api credential", "credentials"),
+        "use_cases": ("新增、更新、列出或删除 http_request 使用的 HTTPS 凭据", "无需重启即可热生效"),
+        "input_concepts": ("凭据名称", "绑定主机", "Authorization"),
+        "output_concepts": ("凭据名称", "绑定主机", "是否已设置"),
     },
     "create_selfdev_plan": {
         "aliases": ("源码调查", "plan a code change", "self improvement"),

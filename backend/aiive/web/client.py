@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
-import os
 import json
 import re
 import socket
@@ -218,12 +217,14 @@ def _authorization(name: str, url: str, host: str) -> str:
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.port not in (None, 443):
         raise WebAccessError("credential_origin_mismatch")
+    from aiive.web.credentials import CredentialStoreError, load_credential_binding
+
     try:
-        binding = json.loads(os.environ.get("AIIVE_HTTP_CREDENTIALS", "{}"))[name]
+        binding = load_credential_binding(name)
         allowed, value = binding["host"], binding["authorization"]
-        if not isinstance(value, str) or not value.strip() or not value.isascii() or not value.isprintable():
+        if not value.strip() or not value.isascii() or not value.isprintable():
             raise ValueError
-    except (ValueError, KeyError, TypeError):
+    except (CredentialStoreError, ValueError, KeyError, TypeError):
         raise WebAccessError("credential_unavailable") from None
     if allowed != host:
         raise WebAccessError("credential_origin_mismatch")

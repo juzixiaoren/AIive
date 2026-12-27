@@ -827,8 +827,14 @@ class AgentGraph:
                     len(msgs),
                 )
             if tc_count > 0:
+                from aiive.web.credentials import public_tool_arguments
+
                 for tc in resp.tool_calls:
-                    logger.info("[TRACE:graph] ASSISTANT(ns) tc: name=%s args=%s", tc.get("name", "?"), tc.get("args", {}))
+                    logger.info(
+                        "[TRACE:graph] ASSISTANT(ns) tc: name=%s args=%s",
+                        tc.get("name", "?"),
+                        public_tool_arguments(str(tc.get("name", "?")), tc.get("args", {}) or {}),
+                    )
             # 收集 tool_call 参数，供后续 tool_result 关联
             for tc in getattr(resp, "tool_calls", None) or []:
                 args_by_id[tc.get("id", "") or ""] = tc.get("args", {})
