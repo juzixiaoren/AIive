@@ -230,7 +230,7 @@ def _graph_failure(
         )
     logger.error(
         "chat_failure trace_id=%s stream=%s stage=%s model=%s code=%s status=%s upstream_status=%s "
-        "retryable=%s partial_tools=%d path=%s",
+        + "retryable=%s partial_tools=%d path=%s",
         trace_id, stream, stage, model, public.code, public.status_code,
         upstream_status if isinstance(upstream_status, int) else None,
         public.retryable, partial_tools, _failure_path(error),
