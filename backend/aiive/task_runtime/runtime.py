@@ -28,7 +28,7 @@ from aiive.core.message_time import as_utc
 from aiive.db.models import (
     AgentAction, AgentRun, AgentTask, AgentTaskEvent, TaskArtifact, TaskEvidence,
 )
-from aiive.runtime.agent_core import compile_agent
+from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent
 from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
 from aiive.task_runtime.context_engine import bounded_value
 from aiive.tools.page_limits import (
@@ -308,7 +308,7 @@ class PersistentTaskRuntime:
                 "assistant": "assistant", "end": "validation_abort", "tools": "tools",
             }[state["next_node"]], tools=dispatch, abort=lambda _: {}, confirm=lambda _: {},
         )
-        result = graph.invoke({"next_node": "prepare"}, config={"recursion_limit": 2**31 - 1})
+        result = graph.invoke({"next_node": "prepare"}, config=AGENT_GRAPH_CONFIG)
         if result.get("outcome") is not None:
             return result["outcome"]
 

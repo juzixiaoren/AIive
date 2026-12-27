@@ -45,7 +45,7 @@ from aiive.runtime.token_models import (
 )
 from aiive.runtime.token_counter import TokenCounter
 from aiive.core.function_calling import function_definitions
-from aiive.core.message_time import timestamp, with_message_stamp
+from aiive.core.message_time import AssistantPrefix, timestamp, tool_timing, with_message_stamp
 from aiive.core.scheduling_time import user_timezone as resolve_user_timezone
 from aiive.runtime.tool_normalizer import ToolResultNormalizer
 from aiive.runtime.working_state import WorkingStateService
@@ -1025,16 +1025,19 @@ class ContextAssembler:
                 calls = [item for item in batch if item["type"] == "tool_call"]
                 if not calls:
                     continue
-                assistant: dict[str, Any] = {"role": "assistant", "tool_calls": [], "_call_stamps": {}}
+                assistant: dict[str, Any] = {"role": "assistant", "tool_calls": []}
+                call_stamps: dict[str, str] = {}
                 first = calls[0]
-                if first.get("assistant_content"):
-                    assistant["content"] = first["assistant_content"]
+                # Old tool batches may contain a model-echoed metadata prefix.
+                content = AssistantPrefix().feed(first.get("assistant_content") or "", final=True)
+                if content:
+                    assistant["content"] = content
                 metadata = next((item[PROVIDER_METADATA] for item in calls if item.get(PROVIDER_METADATA)), None)
                 if metadata:
                     assistant[PROVIDER_METADATA] = metadata
                 for item in calls:
                     call = normalize_tool_call(item)
-                    assistant["_call_stamps"][call["id"]] = event_stamp(item, "tool_call", zone)
+                    call_stamps[call["id"]] = event_stamp(item, "tool_call", zone)
                     assistant["tool_calls"].append({
                         "id": call["id"], "type": "function",
                         "function": {"name": call["name"], "arguments": _json.dumps(call["args"], ensure_ascii=False)},
@@ -1051,7 +1054,7 @@ class ContextAssembler:
                         "tool_call_id": normalized["id"],
                         "content": with_message_stamp(
                             tool_result_content(normalized["result"], normalized["name"]),
-                            event_stamp(result_item, "tool_result", zone),
+                            tool_timing(event_stamp(result_item, "tool_result", zone), call_stamps.get(normalized["id"])),
                         ),
                         "name": normalized["name"],
                     })
@@ -1081,16 +1084,7 @@ class ContextAssembler:
                 result.append(message)
 
         flush_batches()
-        repaired = ContextAssembler._repair_tool_pairing(result)
-        for message in repaired:
-            stamps = message.pop("_call_stamps", {})
-            if stamps:
-                lines = "\n".join(
-                    f"{call['id']} {stamps[call['id']]}" for call in message.get("tool_calls", [])
-                )
-                if lines:
-                    message["content"] = with_message_stamp(str(message.get("content") or ""), lines)
-        return repaired
+        return ContextAssembler._repair_tool_pairing(result)
 
     @staticmethod
     def _repair_tool_pairing(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

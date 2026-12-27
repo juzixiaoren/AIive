@@ -13,7 +13,12 @@ from aiive.tools.registry import get_tool_registry
 
 def test_stream_and_final_stamp_filter_preserve_quoted_examples():
     stamp = "[time=2026-12-13T20:00:24.918374+08:00 zone=Asia/Shanghai source=assistant]"
-    for text, expected in [(stamp + "\r\n正文", "正文"), ("引用 " + stamp, "引用 " + stamp),
+    call = "call_00_9E6qN4H9oZXrOh5h2BgT1907 " + stamp.replace("assistant", "tool_call")
+    timing = stamp.replace("assistant", "tool_result") + " " + stamp.replace("assistant", "tool_call")
+    for text, expected in [(call, ""), (call + "\n" + call + "\n正文", "正文"),
+                           (timing + "\n正文", "正文"), ("call_me()", "call_me()"),
+                           ("引用 " + call, "引用 " + call), (call + " 示例", call + " 示例"),
+                           (stamp + "\r\n正文", "正文"), ("引用 " + stamp, "引用 " + stamp),
                            ("[time=any]", "[time=any]"), ("[time=", "[time="),
                            ("[链接](https://example.com)", "[链接](https://example.com)"),
                            (stamp.replace("assistant", "user"), stamp.replace("assistant", "user"))]:

@@ -174,9 +174,11 @@ def test_wire_message_times_match_persisted_events_and_snapshot(db, wire, monkey
         tool_id = tool["id"]
         started = next(e for e in events if e.event_type == "tool_call" and e.payload["tool_call_id"] == tool_id)
         ended = next(e for e in events if e.event_type == "tool_result" and e.payload["tool_call_id"] == tool_id)
-        assert tool_id + " " + message_stamp(started.created_at, "tool_call", zone) in batch["content"]
+        assert not batch.get("content")
         result = next(m for m in live if m.get("tool_call_id") == tool_id)
-        assert result["content"].startswith(message_stamp(ended.created_at, "tool_result", zone) + "\n")
+        assert result["content"].split("\n", 1)[0] == (
+            message_stamp(ended.created_at, "tool_result", zone) + " " + message_stamp(started.created_at, "tool_call", zone)
+        )
         assert started.created_at <= ended.created_at
         assert tool["function"]["arguments"] == "{}"
         assert "[time=" not in str(ended.payload)
@@ -188,7 +190,8 @@ def test_wire_message_times_match_persisted_events_and_snapshot(db, wire, monkey
     service.execute_turn("继续。", thread_id=thread_id)
     replay = requests[2]["messages"]
     assert sum(m.get("content") == first_input for m in replay) == 1
-    assert any(m["content"] == message_stamp(response.created_at, "assistant", zone) + "\n已检查。" for m in replay)
+    assert any(m.get("content") == message_stamp(response.created_at, "assistant", zone) + "\n已检查。" for m in replay)
+    assert not next(m for m in replay if m.get("tool_calls")).get("content")
     replay_tools = [m for m in replay if m.get("tool_call_id")]
     assert [m["tool_call_id"] for m in replay_tools] == [tool["id"] for tool in batch["tool_calls"]]
     assert [m["content"].split("\n", 1)[0] for m in replay_tools] == [
@@ -483,6 +486,27 @@ def test_unexecuted_batch_retains_metadata_without_a_public_tool_result(db, wire
     assert len(results) == 1 and results[0]["tool_call_id"] == "policy-call"
     if approval:
         assert results[0]["content"].endswith("\napproved receipt")
+
+
+@pytest.mark.asyncio
+async def test_long_stream_preserves_tool_pairs_without_echoing_timing(db, wire, monkeypatch):
+    client, responses, requests = wire
+    ids = [f"step-{i}" for i in range(10)]
+    echo = "call_00_old [time=2026-12-27T14:45:16.949580+08:00 zone=Asia/Shanghai source=tool_call]"
+    for tool_id in ids:
+        responses.append(reply(PRIVATE + tool_id, text=echo if tool_id == ids[1] else None, calls=[call(tool_id)]))
+    responses.append(reply(PRIVATE + "end", text="Finished"))
+    invocations = _probe(monkeypatch)
+    monkeypatch.setattr(AgentGraph, "_classify_memory_signal", lambda *args: MemorySignalDecision(
+        action="skip", confidence=1, reason="test",
+    ))
+    service = TurnExecutionService(client)
+    events = [event async for event in service.execute_turn_stream("Run probes", get_current_thread_id(db), "long-stream")]
+    assert events[-1]["type"] == "done"
+    assert len(invocations) == len(ids)
+    assert "".join(e["text"] for e in events if e["type"] == "token") == "Finished"
+    assert all(not m.get("content") for m in assistants(requests[-1]) if m.get("tool_calls"))
+    assert [m["tool_call_id"] for m in requests[-1]["messages"] if m["role"] == "tool"] == ids
 
 
 @pytest.mark.asyncio

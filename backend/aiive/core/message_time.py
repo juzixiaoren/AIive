@@ -22,10 +22,18 @@ def with_message_stamp(content: str, stamp: str) -> str:
     return f"{stamp}\n{content}" if content else stamp
 
 
-# Only strip the assistant's own projection at the start of a response.
+def tool_timing(result_stamp: str, call_stamp: str | None) -> str:
+    """Keep the observation payload after a single header line."""
+    return f"{result_stamp} {call_stamp}" if call_stamp else result_stamp
+
+
+_TIME = r"\[time=(?:unknown|\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d\d:\d\d)) zone=[\w./+-]+ source="
+_END = r"(?: basis=turn)?\]"
+_CALL = _TIME + "tool_call" + _END
 _STAMP = re.compile(
-    r"^\[time=(?:unknown|\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d\d:\d\d)) "
-    + r"zone=[\w./+-]+ source=assistant(?: basis=turn)?\]$"
+    _TIME + "assistant" + _END
+    + r"|call_[\w-]+ " + _CALL  # Legacy assistant tool-call header.
+    + "|" + _TIME + "tool_result" + _END + "(?: " + _CALL + ")?"
 )
 
 
@@ -40,11 +48,15 @@ class AssistantPrefix:
         if self.done:
             return text
         text = self.pending + text
-        head, newline, body = text.partition("\n")
-        if (not newline and not final and len(text) <= 192
-                and ("[time=".startswith(text) or text.startswith("[time="))):
-            self.pending = text
-            return ""
-        self.done = True
         self.pending = ""
-        return body if _STAMP.fullmatch(head.rstrip("\r")) else text
+        while True:
+            head, newline, body = text.partition("\n")
+            if not newline and not final and len(head) <= 192 and any(
+                prefix.startswith(head) or head.startswith(prefix) for prefix in ("[time=", "call_")
+            ):
+                self.pending = head
+                return ""
+            if not _STAMP.fullmatch(head.rstrip("\r")):
+                self.done = True
+                return text
+            text = body

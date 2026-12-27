@@ -365,7 +365,7 @@ class _StreamStub:
         self._chunks = chunks
         self.closed = False
 
-    def astream_events(self, state, version="v2"):  # noqa: ANN001
+    def astream_events(self, state, version="v2", config=None):  # noqa: ANN001
         del state, version
         from langchain_core.messages import AIMessage
 

@@ -40,7 +40,7 @@ from langchain_core.messages import convert_to_openai_messages
 from langchain_core.runnables import Runnable
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
-from aiive.runtime.agent_core import compile_agent, model_decision
+from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent, model_decision
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from sqlalchemy.orm import Session
@@ -54,7 +54,7 @@ from aiive.core.llm_client import LLMClient, LLMClientError, normalize_llm_error
 from aiive.core.function_calling import build_chat_model, validate_calls, correction_allowed
 from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalAction
 from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextSnapshotData, ContextSnapshotItem
-from aiive.core.message_time import message_stamp, timestamp, with_message_stamp
+from aiive.core.message_time import message_stamp, timestamp, tool_timing, with_message_stamp
 from aiive.runtime.execution_context import TurnExecutionContext
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.tool_bindings import DynamicTools
@@ -635,18 +635,22 @@ class AgentGraph:
             nonlocal model_requests
             call_messages: list[BaseMessage] = []
             timings: list[dict[str, Any]] = []
+            call_stamps: dict[str, str] = {}
             for index, msg in enumerate(msgs):
                 at = msg.response_metadata.get(_RECORDED_AT)
                 if at is None:
                     call_messages.append(msg)
                     continue
                 if isinstance(msg, AIMessage):
-                    ids = [call["id"] for call in msg.tool_calls]
-                    stamp = message_stamp(at, "tool_call", zone)
-                    lines = "\n".join(f"{call_id} {stamp}" for call_id in ids)
-                elif isinstance(msg, ToolMessage):
+                    # Leave the model's own prefix untouched. The observation carries both timestamps.
+                    for call in msg.tool_calls:
+                        if call_id := call.get("id"):
+                            call_stamps[call_id] = message_stamp(at, "tool_call", zone)
+                    call_messages.append(msg)
+                    continue
+                if isinstance(msg, ToolMessage):
                     ids = [msg.tool_call_id]
-                    lines = message_stamp(at, "tool_result", zone)
+                    lines = tool_timing(message_stamp(at, "tool_result", zone), call_stamps.get(msg.tool_call_id))
                 else:
                     ids = []
                     lines = message_stamp(at, "runtime_event", zone)
@@ -807,6 +811,8 @@ class AgentGraph:
                 raise
             except Exception as error:
                 raise normalize_llm_error(error, trace_id) from error
+            if resp.tool_calls and isinstance(resp.content, str):
+                resp.content = AssistantPrefix().feed(resp.content, final=True)
             resp.response_metadata["aiive_estimate"] = estimate.copy()
             if resp.tool_calls:
                 resp.response_metadata[_RECORDED_AT] = datetime.now(timezone.utc)
@@ -1478,7 +1484,7 @@ class AgentGraph:
         pending_approvals = prep["pending_approvals"]
         initial_messages = prep["initial_messages"]
         try:
-            result = compiled.invoke({"messages": initial_messages, "tool_records": []})
+            result = compiled.invoke({"messages": initial_messages, "tool_records": []}, config=AGENT_GRAPH_CONFIG)
         except TurnCancelled as cancelled:
             # 取消是主动收口，不是模型错误：交给 Turn 层标记 cancelled。
             cancelled.tool_records = self._tool_records_from_state(_records_raw)
@@ -1592,7 +1598,7 @@ class AgentGraph:
             return merged
 
         last_cancel_check = 0.0
-        event_stream = compiled.astream_events(input_state, version="v2")
+        event_stream = compiled.astream_events(input_state, config=AGENT_GRAPH_CONFIG, version="v2")
 
         try:
             async for event in event_stream:

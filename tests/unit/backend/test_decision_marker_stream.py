@@ -164,7 +164,7 @@ class _FakeCompiled:
         self.injected = injected
         self.nested = nested
 
-    async def astream_events(self, input_state: Any, version: str = "v2"):
+    async def astream_events(self, input_state: Any, version: str = "v2", config=None):
         del input_state, version
         started: list[Any] = [HumanMessage(content="原任务")]
         if self.injected:

@@ -1,17 +1,24 @@
 """Native model/tool/observation cycle shared by chat streams and leased task runs."""
 from __future__ import annotations
 
+import sys
 from time import perf_counter
 from collections.abc import Callable
 from typing import Any
 
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from aiive.core.function_calling import normalize_calls
 from aiive.tool_discovery.service import get_discovery_service
 from sqlalchemy.orm import Session
 from aiive.tools.registry import ToolRegistry
+
+
+# astream_events seeds LangChain's 25-step default before LangGraph sees the request.
+# Let the agent's own completion, cancellation and context handling govern the loop.
+AGENT_GRAPH_CONFIG: RunnableConfig = {"recursion_limit": sys.maxsize}
 
 
 def recall_experience(

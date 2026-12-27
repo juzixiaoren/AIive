@@ -28,7 +28,7 @@ from aiive.runtime.execution_context import TurnExecutionContext
 class _FakeCompiled:
     """替代 LangGraph 编译图，直接返回固定终态，避免真实 LLM 调用。"""
 
-    def invoke(self, state: dict) -> dict:
+    def invoke(self, state: dict, config=None) -> dict:
         return {"messages": [AIMessage(content="ok reply")], "tool_records": []}
 
 
