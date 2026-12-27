@@ -1,13 +1,7 @@
-"""Outbox 执行授权：与 Forget Phase A 排他锁互斥的 session-level 共享锁。
+"""Outbox 执行期间保护历史来源，普通记忆编辑无需等待整次任务。
 
-- PostgreSQL：独立连接上 `pg_advisory_lock_shared(FORGET_LOCK_NAMESPACE, FORGET_LOCK_KEY)`；
-  与 `execute_phase_a_shield()` 的事务级 `pg_advisory_xact_lock` 排他锁互斥。
-- 授权覆盖「重读 Job → 来源可见性检查 → 外部调用/副作用 → 结果提交」整段。
-- 嵌套 Forget（ConflictReply / Agent Task / Forget Tool）走显式交接：
-  `execute_phase_a_shield()` 进入前释放共享授权（`release_execution_authorization`），
-  Phase A 提交后由调用方 `resume_execution_authorization()` 重新获取，避免同线程死锁。
-- 释放失败时必须 invalidate 物理连接，绝不把仍持锁的连接归还连接池。
-- SQLite：no-op，仅用于逻辑测试；并发正确性以 PostgreSQL 为准。
+独立连接持有会话级共享锁，只有删除历史才交接授权并获取对应的排他锁。
+短事务使用独立锁，允许 Worker 在历史删除排队期间提交进度并退出。
 """
 from __future__ import annotations
 
@@ -24,13 +18,13 @@ from typing import Any, TypeVar
 
 from sqlalchemy import text as sa_text
 
-from aiive.forget.concurrency import FORGET_LOCK_KEY, FORGET_LOCK_NAMESPACE
+from aiive.forget.concurrency import EXECUTION_LOCK_KEY, FORGET_LOCK_NAMESPACE
 from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome, HandlerResult
 from aiive.worker.outbox_payload_contract import is_redacted_payload
 
 logger = logging.getLogger(__name__)
 
-_LOCK_PARAMS = {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY}
+_LOCK_PARAMS = {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY}
 # 嵌套 Forget 交接后重新取锁的最长等待：拿不到就保持「未授权」状态，
 # 由调用方在事务提交后重试，绝不在持排他锁的事务里无限等待。
 RESUME_LOCK_TIMEOUT_MS = 2000
@@ -133,12 +127,8 @@ def shared_execution_authorization() -> Generator[None, None, None]:
         _STATE.reset(token)
 
 
-def release_execution_authorization() -> None:
-    """为嵌套 Forget 让路：释放共享授权并标记交接。
-
-    由 `execute_phase_a_shield()` 在获取排他锁之前调用：同一个线程先持共享锁
-    再排队等排他锁会永久自锁，必须先放掉共享授权。
-    """
+def begin_forget(*, affects_history: bool) -> None:
+    """Check the cancellation gate for every mode. Only history deletion needs a handoff."""
     state = _STATE.get()
     if state is not None and state.gate is not None:
         # The gate contains only thread-safe control state, never a DB connection.
@@ -146,7 +136,7 @@ def release_execution_authorization() -> None:
             if state.gate.cancelled:
                 raise RuntimeError("forget_cancelled_before_phase_a")
             state.gate.forget_started = True
-    if state is None or state.connection is None:
+    if not affects_history or state is None or state.connection is None:
         return
     logger.debug("释放共享执行授权以进入 Forget Phase A 排他锁")
     _release_shared(state)

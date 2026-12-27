@@ -104,33 +104,12 @@ def execute_phase_a_shield(
     requested_by: str = "",
     operation_key: str | None = None,
 ) -> dict[str, Any]:
-    """执行 Phase A 立即屏蔽事务。
+    """普通遗忘同步清理记忆。涉及历史时先交接执行授权，再建立屏蔽。"""
+    from aiive.worker.outbox_execution_auth import begin_forget
 
-    必须在调用方的 session 事务边界内调用；不单独管理事务。
-
-    并发控制：本函数是 Phase A 唯一的排他锁入口。在计算 cutoff、创建
-    Operation / Shield / Tombstone 之前获取全局 Forget 排他事务锁，锁由当前
-    事务持有到 COMMIT / ROLLBACK。所有调用方（REST API → handle_forget、
-    Agent Forget Tool、MemoryWriteService.forget、内部直接调用）都经由此处，
-    不存在绕过锁协议的路径。
-
-    Returns:
-        { "operation_id": str, "operation_key": str, "status": "shielded",
-          "shielded_at": str, "target_count": int }
-    """
-
-    # 0. 执行授权交接：同线程若仍持有 Outbox 共享执行授权，必须先释放，
-    #    否则「持共享锁再排队等排他锁」会永久自锁（Agent Task / ConflictReply /
-    #    Forget Tool 都可能在执行授权内嵌套调用本函数）。
-    #    释放只影响锁，不影响本 session 的事务；Phase A 提交后由调用方
-    #    resume_execution_authorization() 重新获取。
-    from aiive.worker.outbox_execution_auth import release_execution_authorization
-
-    release_execution_authorization()
-
-    # 1. 统一排他锁入口：先与所有在途 MemoryWrite 互斥，再计算 cutoff。
-    #    等待锁期间提交的写入必然早于 cutoff，不会被本次遗忘遗漏。
-    acquire_forget_exclusive_lock(session)
+    affects_history = mode != "memory_only"
+    begin_forget(affects_history=affects_history)
+    acquire_forget_exclusive_lock(session, affects_history=affects_history)
 
     now = _utcnow()
     op_id = _new_id()

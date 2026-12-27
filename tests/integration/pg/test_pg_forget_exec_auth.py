@@ -17,6 +17,7 @@ from aiive.db.models import (
     Thread,
     TurnRecord,
 )
+from aiive.forget.concurrency import EXECUTION_LOCK_KEY, FORGET_LOCK_NAMESPACE, acquire_forget_shared_lock
 from aiive.forget.content_scope import load_scope
 from aiive.forget.content_scrub import verify_scope
 from aiive.forget.phase_a_shield import execute_phase_a_shield
@@ -87,12 +88,11 @@ def _op(s: Session, *, selector: str, payload: dict) -> str:
 
 
 def _advisory_locks(pg_engine) -> list[tuple[str, bool]]:
-    from aiive.forget.concurrency import FORGET_LOCK_KEY, FORGET_LOCK_NAMESPACE
     with pg_engine.connect() as conn:
         rows = conn.execute(sa_text(
             "SELECT mode, granted FROM pg_locks WHERE locktype='advisory' "
             "AND classid=:ns AND objid=:key AND objsubid=2"
-        ), {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY}).all()
+        ), {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY}).all()
     return [(str(r[0]), bool(r[1])) for r in rows]
 
 
@@ -140,12 +140,11 @@ def _proposal(ev: str) -> Any:
 
 
 def test_pg_shared_authorization_conflicts_with_phase_a_exclusive(pg_engine) -> None:
-    from aiive.forget.concurrency import FORGET_LOCK_KEY, FORGET_LOCK_NAMESPACE
     a = pg_engine.connect()
     b = pg_engine.connect()
     try:
         a.execute(sa_text("SELECT pg_advisory_lock_shared(:ns, :key)"),
-                  {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY})
+                  {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY})
         a.commit()
         result: list[str] = []
 
@@ -153,7 +152,7 @@ def test_pg_shared_authorization_conflicts_with_phase_a_exclusive(pg_engine) -> 
             try:
                 b.execute(sa_text("SET lock_timeout = '600ms'"))
                 b.execute(sa_text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-                          {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY})
+                          {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY})
                 result.append("acquired")
             except Exception as exc:  # noqa: BLE001
                 result.append(type(exc).__name__)
@@ -164,14 +163,14 @@ def test_pg_shared_authorization_conflicts_with_phase_a_exclusive(pg_engine) -> 
         t.join(3)
         assert result and result[0] != "acquired", "排他锁未与共享授权互斥"
         a.execute(sa_text("SELECT pg_advisory_unlock_shared(:ns, :key)"),
-                  {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY})
+                  {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY})
         a.commit()
         result2: list[str] = []
 
         def exclusive2() -> None:
             b.execute(sa_text("SET lock_timeout='2s'"))
             b.execute(sa_text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-                      {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY})
+                      {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY})
             result2.append("acquired")
             b.rollback()
 
@@ -182,12 +181,33 @@ def test_pg_shared_authorization_conflicts_with_phase_a_exclusive(pg_engine) -> 
     finally:
         try:
             a.execute(sa_text("SELECT pg_advisory_unlock_shared(:ns, :key)"),
-                      {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY})
+                      {"ns": FORGET_LOCK_NAMESPACE, "key": EXECUTION_LOCK_KEY})
             a.commit()
         except Exception:
             a.rollback()
         a.close()
         b.close()
+
+
+def test_memory_only_finishes_while_unrelated_worker_holds_authorization(
+    pg_engine, pg_sessionmaker, monkeypatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(outbox_execution_auth, "get_engine", lambda: pg_engine)
+
+    def edit_memory():
+        with outbox_execution_auth.shared_execution_authorization(), pg_sessionmaker() as db:
+            db.execute(sa_text("SET LOCAL lock_timeout = '2s'"))
+            result = execute_phase_a_shield(db, mode="memory_only", memory_ids=[_id()])
+            assert outbox_execution_auth.has_execution_authorization()
+            db.commit()
+            return result
+
+    with ThreadPoolExecutor(max_workers=1) as pool, outbox_execution_auth.shared_execution_authorization():
+        result = pool.submit(edit_memory).result(timeout=5)
+        assert result["status"] == "verified"
+        assert outbox_execution_auth.has_execution_authorization()
 
 
 def test_pg_case_a_worker_first_then_forget(
@@ -252,6 +272,12 @@ def test_pg_case_a_worker_first_then_forget(
         locks = _advisory_locks(pg_engine)
         assert any(mode == "ShareLock" and granted for mode, granted in locks)
         assert any(mode == "ExclusiveLock" and not granted for mode, granted in locks)
+
+        # The in-flight worker must still be able to commit on its separate DB connection.
+        with pg_sessionmaker() as progress:
+            progress.execute(sa_text("SET LOCAL lock_timeout = '2s'"))
+            acquire_forget_shared_lock(progress)
+            progress.commit()
 
         llm_release.set()
         tw.join(30)

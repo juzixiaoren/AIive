@@ -1,40 +1,13 @@
-"""Forget Phase A 与 MemoryWrite 的并发控制协议（PostgreSQL advisory lock）。
+"""PostgreSQL 遗忘事务的两种互斥范围。
 
-目的
-----
-Phase A Shield 与 MemoryWrite 之间必须互斥，否则会出现
-「MemoryWrite 检查 Shield 未命中 → Forget 创建 Shield 并提交 →
-  MemoryWrite 才提交」的窗口，导致遗忘目标遗漏一条已提交记忆。
+FORGET_LOCK_KEY 保护短事务。写入和可见性检查持有共享锁至事务结束，
+遗忘先取排他锁再确定 cutoff，保证在途记忆写入不会遗漏。
+EXECUTION_LOCK_KEY 保护跨事务的 Worker 执行，仅删除历史时需要排他。
 
-协议（transaction-level advisory lock，双 int4 命名空间）
----------------------------------------------------------
-  - MemoryWrite.write() / write_batch()：pg_advisory_xact_lock_shared(ns, key)
-    —— 共享锁，多个写入可并发；
-  - Forget Phase A（execute_phase_a_shield）：pg_advisory_xact_lock(ns, key)
-    —— 排他锁，与所有在途写入互斥。
-
-锁由数据库事务持有，随 COMMIT / ROLLBACK 自动释放；不能在执行完检查后立即
-释放（那等于没有互斥）。同一会话重复获取同一把 advisory lock 是安全的
-（PostgreSQL 对会话内重复获取不做阻塞），因此「同事务先排他后共享」
-（MemoryConflictService 的 forget_old 路径）不会自我阻塞，也不构成锁升级。
-
-命名空间：双 int4 形式（pg_locks.objsubid=2），与 canonical_key 的
-pg_advisory_xact_lock(bigint)（objsubid=1）属于不同锁空间，互不干扰。
-
-隔离级别
---------
-协议正确性依赖 READ COMMITTED（语句级快照）：获得锁之后的每一条查询都能看到
-前一个事务已提交的 Shield / Tombstone。若数据库被配置为 REPEATABLE READ /
-SERIALIZABLE，等待锁期间不会刷新快照，会静默丢失新提交的 Shield，故
-fail-closed 直接报错。SQLite 等非 PostgreSQL 后端为 no-op（仅用于逻辑测试）。
-
-入口约束
---------
-  - 所有写入路径必须在任何 Shield 查询之前调用 acquire_forget_shared_lock；
-  - execute_phase_a_shield 是唯一的排他锁入口，在计算 cutoff、创建 Operation /
-    Shield / Tombstone 之前调用 acquire_forget_exclusive_lock。API、Agent Tool、
-    MemoryWriteService.forget 及内部调用都经该函数，因此不会绕过锁协议。
+历史删除必须先等在途执行结束，再锁短事务。若两者共用同一把锁，
+排队的删除会挡住 Worker 在另一连接上提交进度，双方将永久等待。
 """
+
 from __future__ import annotations
 
 import logging
@@ -47,8 +20,8 @@ logger = logging.getLogger(__name__)
 
 #: 全局 Forget 锁命名空间（"AIVE"），与 Memory Key 的 bigint 锁空间隔离。
 FORGET_LOCK_NAMESPACE = 0x41495645
-#: 全局 Forget 锁 key。
 FORGET_LOCK_KEY = 1
+EXECUTION_LOCK_KEY = 2
 
 #: Session.info 中的隔离级别校验标记（同一 Session 只校验一次）。
 _READ_COMMITTED_FLAG = "aiive_forget_read_committed_checked"
@@ -97,20 +70,17 @@ def acquire_forget_shared_lock(session: Session) -> None:
     )
 
 
-def acquire_forget_exclusive_lock(session: Session) -> None:
-    """Forget Phase A：获取全局排他事务锁。
-
-    必须在计算 cutoff、创建 Operation / Shield / Tombstone 之前调用：等待期间
-    所有在途写入已经提交，因此取锁之后计算的 cutoff 能覆盖它们；锁释放发生在
-    Phase A 提交之后，之后的写入必然能看到 active Shield。
-    """
+def acquire_forget_exclusive_lock(session: Session, *, affects_history: bool = False) -> None:
+    """Lock execution first when deleting history, then serialize with database writes."""
     if _dialect_name(session) != "postgresql":
         return
     ensure_read_committed(session)
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-        {"ns": FORGET_LOCK_NAMESPACE, "key": FORGET_LOCK_KEY},
-    )
+    keys = (EXECUTION_LOCK_KEY, FORGET_LOCK_KEY) if affects_history else (FORGET_LOCK_KEY,)
+    for key in keys:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+            {"ns": FORGET_LOCK_NAMESPACE, "key": key},
+        )
 
 
 def forget_revision(session: Session) -> int:

@@ -121,7 +121,6 @@ def test_pg_nested_forget_handoff_does_not_deadlock(pg_sessionmaker, pg_engine) 
     """持共享授权时执行 Phase A：必须先释放共享锁再取排他锁，提交后重新获取。"""
     from aiive.worker.outbox_execution_auth import (
         has_execution_authorization,
-        release_execution_authorization,
         resume_execution_authorization,
         shared_execution_authorization,
     )
@@ -143,7 +142,6 @@ def test_pg_nested_forget_handoff_does_not_deadlock(pg_sessionmaker, pg_engine) 
                 assert has_execution_authorization()
                 db: Session = pg_sessionmaker()
                 try:
-                    release_execution_authorization()
                     execute_phase_a_shield(
                         db, mode="everywhere", thread_id=thread_id,
                         requested_by="v626-test",
