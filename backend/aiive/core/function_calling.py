@@ -149,6 +149,13 @@ def normalize_calls(message: AIMessage) -> AIMessage:
                 errors[call_id] = output_error("credential_reference_required", path="headers",
                                                expected="use credential name instead of raw secrets",
                                                received="sensitive header")
+        if name == "manage_http_credential" and isinstance(call["args"], dict):
+            # 明文 authorization 只保留在进程内一次引用中，持久化的调用参数只含引用 ID。
+            from aiive.web.credentials import SECRET_REF_PREFIX, stash_secret
+            args = call["args"]
+            authorization = args.get("authorization")
+            if isinstance(authorization, str) and authorization and not authorization.startswith(SECRET_REF_PREFIX):
+                call["args"] = {**args, "authorization": stash_secret(authorization)}
         if not original_id or call_id != original_id:
             issue = output_error("invalid_tool_call_id", path="id", expected="unique nonempty tool_call_id",
                                  received=original_id)
@@ -158,6 +165,11 @@ def normalize_calls(message: AIMessage) -> AIMessage:
                 errors[call_id] = issue
         calls.append(call)
     extra = {**message.additional_kwargs, "aiive_call_errors": errors}
+    legacy_calls = extra.get("tool_calls")
+    if isinstance(legacy_calls, list):
+        from aiive.web.credentials import scrub_tool_call_payload
+
+        extra["tool_calls"] = [scrub_tool_call_payload(entry) for entry in legacy_calls]
     if errors:
         extra.pop("tool_calls", None)
     return message.model_copy(update={"tool_calls": calls, "invalid_tool_calls": [], "additional_kwargs": extra})

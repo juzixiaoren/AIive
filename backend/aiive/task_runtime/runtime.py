@@ -448,9 +448,12 @@ class PersistentTaskRuntime:
         for action in reversed(actions):
             result = action.result_summary if isinstance(action.result_summary, dict) else {}
             detail = result.get("summary") or action.error_message or ""
+            from aiive.web.credentials import public_tool_arguments
+
+            safe_arguments = public_tool_arguments(action.capability_id, action.arguments or {})
             lines.append(
                 "- #" + f"{action.sequence} {action.capability_id} [{action.status}] "
-                + f"arguments={json.dumps(bounded_value(action.arguments, 600), ensure_ascii=False, default=str)} "
+                + f"arguments={json.dumps(bounded_value(safe_arguments, 600), ensure_ascii=False, default=str)} "
                 + f"result={str(detail)[:600]}"
             )
             for ref in by_action.get(action.id, []):

@@ -131,6 +131,7 @@ from aiive.tools.builtin_web import (
     HttpRequestTool,
     WebSearchTool,
 )
+from aiive.tools.builtin_credentials import ManageHttpCredentialTool
 
 
 def register_builtin_tools(registry: ToolRegistry) -> None:
@@ -458,6 +459,18 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
              "timeout_seconds": {"type": "int", "minimum": 1, "maximum": 30, "default": 15,
                                  "description": "请求超时秒数，默认 15。"},
          }, "medium", True, False),
+        ("manage_http_credential", ManageHttpCredentialTool,
+         "管理服务器侧 HTTPS 凭据（供 http_request 的 credential 名称使用）：action=add/update 绑定小写主机与 authorization，list 只返回名称、host 和是否已设置，delete 删除存储条目。环境变量 AIIVE_HTTP_CREDENTIALS 作为基础/回退；写入后立即热生效，无需重启。仅在任务允许密钥访问时可用。",
+         {
+             "action": {"type": "str", "required": True, "enum": ["list", "add", "update", "delete"],
+                        "description": "操作类型。"},
+             "name": {"type": "str", "default": "", "maxLength": 64,
+                      "description": "凭据名称（add/update/delete 必填），如 luckin。"},
+             "host": {"type": "str", "default": "", "maxLength": 253,
+                      "description": "绑定的小写精确主机名（add/update 必填），如 gwmcp.lkcoffee.com。"},
+             "authorization": {"type": "str", "default": "", "maxLength": 8192,
+                               "description": "完整 Authorization 值（add/update 必填），如 'Bearer <token>'。仅写入受控凭据存储，不回显、不进入日志或审计。"},
+         }, "medium", False, False),
         # MCP 集成
         ("search_mcp", SearchMcpTool, "搜索 Registry、npm、GitHub 和内置 MCP。可指定 npm_package（name@固定版本）。以 sources 判断完整性，partial 表示还有未检索内容或部分查询失败。",
          {"goal": {"type": "str", "maxLength": 200}, "npm_package": {"type": "str", "maxLength": 200}}, "low", False, False),
@@ -546,6 +559,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         "http_request": "non_repeatable_external",
     }
     network_capabilities = {"web_search", "fetch_web_page", "http_request", "search_mcp", "plan_capability", "manage_mcp_capability", "install_mcp_sandbox", "publish_task_pr", "get_task_pr_status"}
+    secret_capabilities = {"manage_http_credential"}
     path_parameters = {
         **dict.fromkeys(("read_file", "list_files", "search_files", "edit_file", "write_file", "apply_patch",
                          "read_text_file", "safe_delete"), ("path",)),
@@ -558,6 +572,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         safety = _build_safety(
             cap_id, risk_level=risk,
             uses_network=cap_id in network_capabilities,
+            can_access_secret=cap_id in secret_capabilities,
             requires_confirmation=(risk == "high"),
             writes_external_world=writes_ext,
             can_delete=can_del,

@@ -47,7 +47,10 @@ def _make_handler(registry: ToolRegistry, capability_id: str, run_context: RunCo
     def handler(tool_call_id: str = "", **params: object) -> str:
         import logging
         _log = logging.getLogger(__name__)
-        _log.info("[TRACE:langchain] CALL tool=%s params=%s", capability_id, params)
+        from aiive.web.credentials import public_tool_arguments
+
+        _log.info("[TRACE:langchain] CALL tool=%s params=%s", capability_id,
+                  public_tool_arguments(capability_id, params))
         result = registry.execute(
             capability_id, params, "trusted_user_command", run_context,
             tool_call_id=tool_call_id,
