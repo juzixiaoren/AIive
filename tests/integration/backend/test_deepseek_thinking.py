@@ -510,6 +510,23 @@ async def test_long_stream_preserves_tool_pairs_without_echoing_timing(db, wire,
 
 
 @pytest.mark.asyncio
+async def test_closing_stream_during_graph_records_interruption_stage(db, wire, caplog):
+    client, responses, _ = wire
+    responses.append(reply(PRIVATE + "hidden", text="unfinished reply"))
+    service = TurnExecutionService(client)
+    stream = service.execute_turn_stream("private input", get_current_thread_id(db), "close-stream")
+    started = await anext(stream)
+    assert started["type"] == "started"
+    assert (await anext(stream))["type"] == "token"
+    await stream.aclose()
+    diagnostic = next(r.message for r in caplog.records if "chat_interruption " in r.message)
+    assert started["turn_record_id"] in diagnostic
+    assert "stage=graph_execution_cancelled cause=GeneratorExit" in diagnostic
+    assert "private input" not in diagnostic and "unfinished reply" not in diagnostic and PRIVATE not in diagnostic
+    assert db.query(TurnRecord).filter_by(turn_id="close-stream").one().status == "interrupted_unknown"
+
+
+@pytest.mark.asyncio
 async def test_interrupted_stream_replays_confirmed_tools_and_reasoning(db, wire, monkeypatch, caplog):
     client, responses, requests = wire
     responses.extend([reply(PRIVATE + "interrupted", calls=[call("completed-probe")]), None,

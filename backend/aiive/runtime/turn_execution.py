@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json as _json
 import logging
+import sys
 import threading
 import uuid as _uuid
 from collections.abc import AsyncGenerator
@@ -368,10 +369,6 @@ class TurnExecutionService:
         except (asyncio.CancelledError, GeneratorExit):
             heartbeat.stop()
             self._mark_turn_interrupted_safely(turn.id, execution_id, "stream_cancelled_after_started")
-            logger.warning(
-                "started 后流式 Turn 已取消: turn_id=%s execution_id=%s thread_id=%s",
-                turn.turn_id, execution_id, turn.thread_id,
-            )
             raise
 
         def _recover_orphaned() -> None:
@@ -569,10 +566,6 @@ class TurnExecutionService:
         except (asyncio.CancelledError, GeneratorExit):
             heartbeat.stop()
             self._mark_turn_interrupted_safely(turn.id, execution_id, "stream_cancelled")
-            logger.warning(
-                "流式 Turn 已取消: turn_id=%s execution_id=%s thread_id=%s",
-                turn.turn_id, execution_id, turn.thread_id,
-            )
             raise
         except Exception:
             heartbeat.stop()
@@ -927,6 +920,11 @@ class TurnExecutionService:
         self, turn_record_id: str, execution_id: str, stage: str,
     ) -> None:
         """在独立事务中标记中断，并保留失败日志。"""
+        cause = sys.exception()
+        logger.warning(
+            "chat_interruption turn_record_id=%s execution_id=%s stage=%s cause=%s",
+            turn_record_id, execution_id, stage, type(cause).__name__ if cause else "none",
+        )
         db: Session | None = None
         try:
             db = SessionLocal()
