@@ -1049,9 +1049,19 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
     """
     now = now or utcnow()
     recovered = 0
+    # 已取消任务会保留 current_run_id 作为历史。只有运行或动作还在途时才需要恢复。
+    running = db.query(AgentRun.id).filter(
+        AgentRun.id == AgentTask.current_run_id,
+        AgentRun.status == RunStatus.RUNNING.value,
+    ).exists()
+    in_flight = db.query(AgentAction.id).filter(
+        AgentAction.task_id == AgentTask.id,
+        AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value]),
+    ).exists()
     candidates = db.query(AgentTask).filter(
         AgentTask.status == TaskStatus.CANCELLED.value,
         AgentTask.current_run_id.isnot(None),
+        running | in_flight,
     ).with_for_update(skip_locked=True).all()
     from aiive.task_runtime.read_repository import TaskReadRepository
 

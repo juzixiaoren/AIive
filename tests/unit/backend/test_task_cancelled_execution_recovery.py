@@ -101,13 +101,33 @@ def test_expired_cancelled_execution_is_recovered_without_restart(db_session) ->
     ).count() == 0
 
 
+def test_cancelled_run_is_recovered_even_when_all_actions_finished(db_session) -> None:
+    task, run, action = _cancelled_task_with_dispatched_action(db_session)
+    # 模拟取消已经落库、执行结果已返回，但 Worker 在结束 Run 之前退出。
+    TaskRepository(db_session).transition_action(action, ActionStatus.SUCCEEDED.value)
+    run.status = RunStatus.RUNNING.value
+    run.completed_at = None
+    db_session.flush()
+
+    assert recover_stale_tasks(db_session) == 1
+    assert run.status == RunStatus.INTERRUPTED.value
+    assert action.status == ActionStatus.SUCCEEDED.value
+    assert task.status == TaskStatus.CANCELLED.value
+
+
 def test_repeated_recovery_is_idempotent(db_session) -> None:
+    from unittest.mock import patch
+    from aiive.task_runtime.read_repository import TaskReadRepository
+
     task, run, action = _cancelled_task_with_dispatched_action(db_session)
 
     assert recover_stale_tasks(db_session) == 1
     first_events = _event_types(db_session, task.id)
 
-    assert recover_stale_tasks(db_session) == 0
+    # 已中断的 Run 和 UNKNOWN 动作无需再次追溯来源。
+    with patch.object(TaskReadRepository, "task_visible") as visible:
+        assert recover_stale_tasks(db_session) == 0
+        visible.assert_not_called()
 
     db_session.expire_all()
     assert _event_types(db_session, task.id) == first_events
