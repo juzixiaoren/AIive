@@ -487,3 +487,12 @@ def test_settings_rejects_invalid_llm_context_budget():
         Settings(_env_file=None, aiive_llm_context_window=100, aiive_llm_max_output_tokens=100)
     with pytest.raises(ValidationError, match="AIIVE_LLM_MAX_OUTPUT_TOKENS"):
         Settings(_env_file=None, aiive_llm_context_window=100, aiive_llm_max_output_tokens=-1)
+
+
+def test_unread_http_error_stream_preserves_original_status():
+    response = httpx.Response(503, stream=httpx.ByteStream(b"private body"))
+    failure = httpx.HTTPStatusError("unavailable", request=httpx.Request("POST", "https://example.test"), response=response)
+    normalized = normalize_llm_error(failure)
+    assert normalized.code == "llm_unavailable"
+    assert not response.is_stream_consumed
+    response.close()

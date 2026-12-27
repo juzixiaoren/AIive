@@ -22,11 +22,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 
+def _chat_failure_message(message: str, trace_id: object, partial_tools: object = None) -> str:
+    if partial_tools:
+        message += "。已保留工具记录，请先核对结果，避免重复操作"
+    return f"{message}（追踪号 {trace_id[:8]}）" if isinstance(trace_id, str) and trace_id else message
+
+
 def _llm_error_payload(error: LLMClientError) -> dict[str, object]:
     """构建同步与 SSE 共用的安全 LLM 错误结构。"""
     return {
         "code": error.code,
-        "message": str(error),
+        "message": _chat_failure_message(str(error), error.trace_id),
         "retryable": error.retryable,
         "trace_id": error.trace_id,
         "retry_after_seconds": error.retry_after_seconds,
@@ -71,6 +77,10 @@ def _chat_error_payload(result: dict[str, object]) -> dict[str, object]:
     ):
         if key in result:
             payload[key] = result.get(key)
+    if code.startswith("llm_") or code in {"agent_execution_failed", "context_budget_exceeded"}:
+        payload["message"] = _chat_failure_message(
+            str(payload["message"]), payload["trace_id"], payload.get("partial_tool_records"),
+        )
     return payload
 
 

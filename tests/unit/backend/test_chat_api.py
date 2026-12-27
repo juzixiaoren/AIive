@@ -359,7 +359,7 @@ class TestChatAPI:
         response = client.post("/api/chat", json={})
         assert response.status_code == 422
 
-    def test_post_chat_returns_structured_llm_timeout(self, client, monkeypatch):
+    def test_post_chat_returns_structured_llm_timeout(self, client, monkeypatch, caplog):
         """LangChain 超时应返回可重试且带 trace_id 的结构化错误。"""
         monkeypatch.setattr(
             "aiive.runtime.agent_graph.AgentGraph._build_langchain_llm",
@@ -374,3 +374,23 @@ class TestChatAPI:
         assert detail["retryable"] is True
         assert detail["trace_id"]
         assert "secret" not in detail["message"]
+        assert detail["trace_id"][:8] in detail["message"]
+        assert "chat_failure" in caplog.text and "stream=False stage=model" in caplog.text
+        assert "TimeoutError" in caplog.text and "upstream secret" not in caplog.text
+
+    def test_stream_reports_graph_failure_without_private_context(self, client, monkeypatch, caplog):
+        import json
+
+        def broken(*args, **kwargs):
+            raise ValueError("private context sentinel")
+
+        monkeypatch.setattr("aiive.runtime.agent_graph._tool_calls_paired", broken)
+        response = client.post("/api/chat/stream", json={"message": "Hello"})
+        lines = response.text.splitlines()
+        payload = json.loads(lines[lines.index("event: error") + 1].removeprefix("data: "))
+        assert payload["code"] == "agent_execution_failed"
+        assert payload["status"] == 500 and not payload["retryable"]
+        assert payload["trace_id"][:8] in payload["message"]
+        assert "stream=True stage=graph" in caplog.text
+        assert "ValueError" in caplog.text and "broken:" in caplog.text
+        assert "private context sentinel" not in caplog.text + response.text

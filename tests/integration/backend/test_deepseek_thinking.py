@@ -486,7 +486,7 @@ def test_unexecuted_batch_retains_metadata_without_a_public_tool_result(db, wire
 
 
 @pytest.mark.asyncio
-async def test_interrupted_stream_replays_confirmed_tools_and_reasoning(db, wire, monkeypatch):
+async def test_interrupted_stream_replays_confirmed_tools_and_reasoning(db, wire, monkeypatch, caplog):
     client, responses, requests = wire
     responses.extend([reply(PRIVATE + "interrupted", calls=[call("completed-probe")]), None,
                       reply(PRIVATE + "resumed", text="Resumed")])
@@ -498,6 +498,12 @@ async def test_interrupted_stream_replays_confirmed_tools_and_reasoning(db, wire
     thread_id = get_current_thread_id(db)
     events = [event async for event in service.execute_turn_stream("Run probe", thread_id, "interrupted")]
     assert events[-1]["type"] == "error" and len(invocations) == 1
+    assert events[-1]["partial_tool_records"] == 1
+    diagnostics = next(record.message for record in caplog.records if "chat_failure " in record.message)
+    assert events[-1]["trace_id"] in diagnostics
+    assert "stream=True stage=model" in diagnostics and "upstream_status=400" in diagnostics
+    assert "partial_tools=1" in diagnostics and "BadRequestError" in diagnostics
+    assert "mock failure" not in diagnostics and PRIVATE not in diagnostics
     assert db.query(TurnRecord).filter_by(turn_id="interrupted").one().status == "interrupted_unknown"
     resumed = await asyncio.to_thread(service.execute_turn, "Continue", thread_id, "resumed")
     assert resumed["reply"] == "Resumed" and len(invocations) == 1

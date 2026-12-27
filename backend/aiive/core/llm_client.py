@@ -101,6 +101,9 @@ def context_capacity_code(payload: Any) -> str | None:
 def _context_capacity_from_response(response: Any) -> str | None:
     if response is None:
         return None
+    # Do not consume an unread error stream or mask its original status.
+    if isinstance(response, httpx.Response) and not response.is_stream_consumed:
+        return None
     text = getattr(response, "text", "") or ""
     payload: Any = text
     try:

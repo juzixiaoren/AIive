@@ -50,9 +50,8 @@ from aiive.context.run_context import RunContext
 from aiive.core.action_planner import ActionPlanner, MemorySignalDecision
 from aiive.core.assistant_protocol import PROVIDER_METADATA, assistant_message_kwargs, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
-from aiive.core.llm_client import normalize_llm_error
+from aiive.core.llm_client import LLMClient, LLMClientError, normalize_llm_error
 from aiive.core.function_calling import build_chat_model, validate_calls, correction_allowed
-from aiive.core.llm_client import LLMClient
 from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalAction
 from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextSnapshotData, ContextSnapshotItem
 from aiive.core.message_time import message_stamp, timestamp, with_message_stamp
@@ -183,6 +182,60 @@ class TurnCancelled(Exception):
         self.partial_reply: str = partial_reply
         self.tool_records: list[ToolRecord] = list(tool_records or [])
         super().__init__("turn_cancelled")
+
+
+def _failure_path(error: BaseException) -> str:
+    """Exception chain and code locations only. Never format exception values, source lines or locals."""
+    path: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        locations = []
+        tb = current.__traceback__
+        while tb is not None:
+            module = tb.tb_frame.f_globals.get("__name__", "")
+            if module.startswith("aiive.") or tb.tb_next is None:
+                locations.append(f"{module}.{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
+            tb = tb.tb_next
+        path.append(f"{type(current).__name__}[{' > '.join(locations)}]")
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return " <- ".join(path)
+
+
+def _graph_failure(
+    error: Exception, *, trace_id: str, model: str, stream: bool, partial_tools: int,
+) -> LLMClientError:
+    """Log both chat paths consistently and keep the public error independent of private diagnostics."""
+    upstream_status = None
+    if isinstance(error, LLMClientError):
+        stage = "model"
+        source = error.__cause__ or error
+        upstream_status = getattr(source, "status_code", None) or getattr(
+            getattr(source, "response", None), "status_code", None,
+        )
+        public = error
+        public.trace_id = trace_id
+    elif isinstance(error, ContextBudgetExceededError):
+        stage = "context"
+        public = LLMClientError(
+            "上下文超过模型安全预算", status_code=413, code="context_budget_exceeded",
+            retryable=False, trace_id=trace_id,
+        )
+    else:
+        stage = "graph"
+        public = LLMClientError(
+            "对话处理过程中发生内部错误", status_code=500, code="agent_execution_failed",
+            retryable=False, trace_id=trace_id,
+        )
+    logger.error(
+        "chat_failure trace_id=%s stream=%s stage=%s model=%s code=%s status=%s upstream_status=%s "
+        "retryable=%s partial_tools=%d path=%s",
+        trace_id, stream, stage, model, public.code, public.status_code,
+        upstream_status if isinstance(upstream_status, int) else None,
+        public.retryable, partial_tools, _failure_path(error),
+    )
+    return public
 
 
 class GraphExecutionInterrupted(Exception):
@@ -747,7 +800,13 @@ class AgentGraph:
             if context_forget_revision is not None and forget_revision(self._db) != context_forget_revision:
                 return {"messages": [AIMessage(content="聊天历史已删除，本轮上下文失效。请重新发送消息。",
                                                response_metadata={"provider": "aiive"})]}
-            resp = model_decision(llm_with_tools, _model_input(msgs, injection_text, injected))
+            model_input = _model_input(msgs, injection_text, injected)
+            try:
+                resp = model_decision(llm_with_tools, model_input)
+            except LLMClientError:
+                raise
+            except Exception as error:
+                raise normalize_llm_error(error, trace_id) from error
             resp.response_metadata["aiive_estimate"] = estimate.copy()
             if resp.tool_calls:
                 resp.response_metadata[_RECORDED_AT] = datetime.now(timezone.utc)
@@ -1042,7 +1101,6 @@ class AgentGraph:
                             if call_id not in unsettled:
                                 ws_b.remove_uncommitted_side_effect(db, thread_id, call_id)
                     _ws_commit(_clean, turn_record_id)
-                logger.exception("[TRACE:graph] TOOLS(ns): invoke FAILED")
                 raise
 
             tool_messages = {m.tool_call_id: m for m in result.get("messages", []) if isinstance(m, ToolMessage)}
@@ -1428,19 +1486,17 @@ class AgentGraph:
             cancelled.tool_records = self._tool_records_from_state(_records_raw)
             raise
         except Exception as error:
-            logger.error(
-                "[TRACE:graph] compiled.invoke 异常: trace_id=%s model=%s msgs_count=%d tools_count=%d",
-                trace.trace_id,
-                self._llm_client.default_model,
-                len(initial_messages),
-                len(tools),
+            normalized = _graph_failure(
+                error, trace_id=trace.trace_id, model=self._llm_client.default_model,
+                stream=False, partial_tools=len(_records_raw),
             )
-            normalized = normalize_llm_error(error, trace.trace_id)
             if _records_raw:
                 raise GraphExecutionInterrupted(
                     error=normalized, trace_id=trace.trace_id, partial_reply="",
                     tool_records=self._tool_records_from_state(_records_raw),
                 ) from error
+            if normalized is error:
+                raise
             raise normalized from error
 
         # ── 提取回复 ──
@@ -1709,11 +1765,6 @@ class AgentGraph:
             # 取消是主动收口，不是异常：保留已确认工具事实并原样向上传递。
             raise
         except Exception as error:
-            logger.error(
-                "[TRACE:graph] astream_events 异常: trace_id=%s model=%s partial_tools=%d",
-                trace.trace_id, self._llm_client.default_model, len(_records_raw),
-            )
-            normalized = normalize_llm_error(error, trace.trace_id)
             state_records = self._tool_records_from_state(_records_raw)
             known_ids = {record.tool_call_id for record in state_records if record.tool_call_id}
             partial_records = [
@@ -1725,6 +1776,10 @@ class AgentGraph:
             ]
             for index, record in enumerate(partial_records):
                 record.order_index = index
+            normalized = _graph_failure(
+                error, trace_id=trace.trace_id, model=self._llm_client.default_model,
+                stream=True, partial_tools=len(partial_records),
+            )
             raise GraphExecutionInterrupted(
                 error=normalized,
                 trace_id=trace.trace_id,
