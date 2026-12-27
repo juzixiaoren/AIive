@@ -25,7 +25,7 @@ pytestmark = pytest.mark.pg
     "test_old_task_time_and_turn_sources",
     "test_evidence_and_mixed_working_state",
     "test_direct_vector_and_index_rebuild_blocked",
-    "test_epoch_rollover_filters_mixed_snapshot_and_blocks_unknown",
+    "test_epoch_rollover_omits_hidden_and_unresolved_items",
     "test_bad_manifest_element_is_unresolved",
     "test_maintenance_skips_are_terminal_and_cursor_advances",
     "test_real_manual_api_without_event_remains_visible",

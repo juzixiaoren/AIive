@@ -317,8 +317,7 @@ def _resolve_retrieval_refresh(_db: Session, claimed: ClaimedJob, sources: JobSo
 
 
 def epoch_rollover_sources(db: Session, thread_id: str) -> JobSources:
-    from aiive.db.models import Epoch, Segment, TurnRecord, Event, CompactionInput, WorkingState, SegmentSummary
-    from aiive.runtime.working_state import WorkingStateService
+    from aiive.db.models import Epoch, Segment, TurnRecord, Event, CompactionInput, SegmentSummary
 
     sources = JobSources()
     epoch = db.query(Epoch).filter_by(thread_id=thread_id, status="active").first()
@@ -349,12 +348,7 @@ def epoch_rollover_sources(db: Session, thread_id: str) -> JobSources:
         if _blocked_ids(db, kind, refs):
             sources.unresolved = f"forget_source_blocked:{kind}"
             return sources
-    ws = db.query(WorkingState).filter_by(thread_id=thread_id).first()
-    if ws is not None:
-        try:
-            WorkingStateService.safe_boundary_snapshot(db, ws)
-        except ValueError as error:
-            sources.unresolved = str(error)
+    # Individual working-state items are filtered when the snapshot is frozen.
     return sources
 
 
