@@ -63,7 +63,7 @@ export default function WorkFile({
           controller.signal,
           (bytes) =>
             setMessage(
-              `已下载 ${bytes.toLocaleString()} / ${file.content_size.toLocaleString()} 字节`,
+              `已下载 ${bytes.toLocaleString()} / ${file.content_size.toLocaleString()} 字节 · {new Date(file.created_at).toLocaleString()}`,
             ),
         );
         if (controller.signal.aborted) {
@@ -127,9 +127,9 @@ export default function WorkFile({
   return (
     <article className="mobile-file">
       <h3>{file.name || file.summary || file.kind}</h3>
-      <p>{file.summary}</p>
+      {file.name && file.summary && file.name !== file.summary && <p>{file.summary}</p>}
       <small>
-        {file.mime_type} · {file.content_size.toLocaleString()} 字节
+        {file.mime_type} · {file.content_size.toLocaleString()} 字节 · {new Date(file.created_at).toLocaleString()}
       </small>
       <div className="mobile-actions">
         <button disabled={busy} onClick={() => void run("save")}>

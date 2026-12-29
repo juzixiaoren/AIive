@@ -196,9 +196,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "省略 cwd 或使用相对路径时与文件工具共用工作目录。命令仅继承执行所需的环境变量，"
          + "在此之上叠加任务环境与 env 覆盖；支持完整 Bash 和后台会话。"
          + "符号导航用 python -m aiive.tools.code_navigation <definition|references> 文件 行 列，行和 UTF-16 列均从 1 开始。"
-         + "stdout/stderr 会流式写入日志，结果里只回填有限预览与总字节数（truncated 标记预览被截）；"
-         + "结果返回 stdout_log/stderr_log 与 stdout_next_offset/stderr_next_offset；落库后可用 "
-         + "output_artifacts 中的 artifact_id 与 read_task_artifact 续读。"
+         + "短输出直接返回。超长输出保留预览，truncated 为真时用 output_artifacts 中的 artifact_id "
+         + "与 read_task_artifact 分页读取完整日志。直接返回日志路径时可按 next_offset 和 next_char_offset 续读。"
          + "capture_truncated 按 stdout/stderr 分别标记日志是否达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
          {
              "strict": {

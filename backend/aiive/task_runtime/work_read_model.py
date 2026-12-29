@@ -872,7 +872,7 @@ class WorkReadModel:
     ) -> tuple[str, tuple[str, ...], list[TaskArtifact | TaskEvidence]]:
         model, owner, extras = {
             "artifacts": (TaskArtifact, "task_artifact", ("name", "artifact_type")),
-            "evidence": (TaskEvidence, "task_evidence", ("kind",)),
+            "evidence": (TaskEvidence, "task_evidence", ("kind", "action_id")),
         }[kind]
         fields = ("id", "summary", "mime_type", "content_size", "content_hash", "created_at", *extras)
         query = self.db.query(model).options(load_only(
@@ -903,7 +903,12 @@ class WorkReadModel:
             last = row
             scanned += 1
             if row.id in visible:
-                items.append({key: getattr(row, key) for key in fields})
+                item = {key: getattr(row, key) for key in fields}
+                # Tool receipts can contain entire JSON pages. The file endpoint
+                # owns that content, the work list only needs a readable label.
+                if isinstance(row, TaskEvidence) and row.action_id and row.kind in {"tool_result", "tool_error"}:
+                    item["summary"] = "执行错误" if row.kind == "tool_error" else "执行结果"
+                items.append(item)
                 if len(items) == limit:
                     break
         more = scanned < len(rows)

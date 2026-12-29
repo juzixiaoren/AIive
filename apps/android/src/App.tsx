@@ -1,5 +1,5 @@
 import { ToolSteps } from "../../../shared/chat/ToolSteps";
-import { startTool, endTool, toolItems } from "../../../shared/chat/turn";
+import { startTool, endTool, interruptTurn, toolItems } from "../../../shared/chat/turn";
 import { useLayoutEffect } from "react";
 import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
@@ -485,15 +485,10 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           statusSynced = true;
         } else {
           setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
-          setMessages((current) => current.filter(
-            (message) => message.id !== replyId || Boolean(message.content),
-          ));
+          setMessages(current => interruptTurn(current, replyId));
         }
       } else {
-        // 停止发生在首个 token 之前时，移除空白占位气泡；已有内容则保留。
-        setMessages((current) => current.filter(
-          (message) => message.id !== replyId || Boolean(message.content),
-        ));
+        setMessages(current => interruptTurn(current, replyId));
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;

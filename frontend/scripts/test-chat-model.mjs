@@ -13,7 +13,7 @@ function moduleUrl(file, replacements = {}) {
 }
 const turnUrl = moduleUrl('../../shared/chat/turn.ts');
 const modelUrl = moduleUrl('../src/features/chat/messageModel.ts', { '"../../../../shared/chat/turn"': JSON.stringify(turnUrl) });
-const { startTool, endTool, toolItems } = await import(turnUrl);
+const { startTool, endTool, interruptTurn, toolItems } = await import(turnUrl);
 const { ChatApiError, chatApiErrorFromPayload, chatApiErrorFromResponse } = await import(
   moduleUrl('../../shared/chat/errors.ts'),
 );
@@ -212,4 +212,27 @@ test('parallel calls retain their place across streaming, completion and replay'
   assert.deepEqual(restored.map(item => item.result), ['first', 'second', undefined]);
   assert.deepEqual(restored, toolItems(calls, results, turn.toolCalls));
   assert.equal(turn.content, '');
+});
+
+test('interruption preserves earlier replies and does not invent successful execution', () => {
+  const turn = startTool({ id: 't', content: 'Before' }, 'a', 'run_shell', {});
+  const [partial] = interruptTurn([turn], 't');
+  assert.equal(partial.toolCalls[0].status, 'execution_unknown');
+  assert.equal(partial.toolCalls[0].before, 'Before');
+});
+
+test('work stages and adjacent successes collapse without hiding failures or waits', async () => {
+  const labels = moduleUrl('../../shared/toolLabels.ts');
+  const { activityRows } = await import(moduleUrl('../../shared/work/activity.ts', {
+    '"../toolLabels"': JSON.stringify(labels),
+  }));
+  const actions = ['a', 'b', 'c'].map(id => ({ id, capability_id: 'run_shell' }));
+  const events = [
+    ['action_planned', 'a'], ['action_ready', 'b'], ['action_succeeded', 'b'],
+    ['action_succeeded', 'a'], ['action_failed', 'c'], ['task_watching'],
+  ].map(([event_type, action_id], sequence) => ({ id: String(sequence), sequence, action_id, event_type }));
+  const groups = activityRows(events, actions);
+  assert.deepEqual(groups.map(group => group.length), [2, 1, 1]);
+  assert.deepEqual(groups[0][0].events.map(event => event.sequence), [0, 3]);
+  assert.equal(groups[1][0].events[0].event_type, 'action_failed');
 });

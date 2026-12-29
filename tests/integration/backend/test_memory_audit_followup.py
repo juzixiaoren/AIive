@@ -176,7 +176,7 @@ def test_task_snapshot_invalidated_before_model_send(db_session, monkeypatch):
 
     def render_then_forget(engine, current, *args, **kwargs):
         result = original(engine, current, *args, **kwargs)
-        assert "INDEPENDENT_PRIVATE_CONTENT" in str(result[0])
+        assert "INDEPENDENT_PRIVATE_CONTENT" in str(store.load(result.events))
         shield(db, event)
         return result
 

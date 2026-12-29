@@ -1,3 +1,4 @@
+import { workFiles } from "../../../../shared/work/activity";
 import { WorkActivity, Usage } from "../../../../shared/work/WorkActivity";
 import { useState } from "react";
 import {
@@ -134,8 +135,7 @@ function WorkDetail({
     );
   const goal = view.goal,
     task = view.task;
-  const outputs = view.artifacts.filter(file => file.artifact_type !== "shell_log");
-  const logs = view.artifacts.filter(file => file.artifact_type === "shell_log");
+  const { outputs, logs, evidence } = workFiles(view);
   const save = (changes: PlanChanges) => {
     void controller
       .act(() =>
@@ -353,7 +353,7 @@ function WorkDetail({
                 kind="artifacts"
               />
             ))}
-            {view.evidence.map((file) => (
+            {evidence.map((file) => (
               <WorkFile
                 key={file.id}
                 task={task.task_id}

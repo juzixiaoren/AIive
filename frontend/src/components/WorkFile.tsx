@@ -75,7 +75,7 @@ export default function WorkFile({
   return (
     <article className="work-file">
       <strong>{file.name || file.summary || file.kind}</strong>
-      <p>{file.summary}</p>
+      {file.name && file.summary && file.name !== file.summary && <p>{file.summary}</p>}
       <small>
         {file.mime_type} · {file.content_size.toLocaleString()} 字节 ·{" "}
         {new Date(file.created_at).toLocaleString()}

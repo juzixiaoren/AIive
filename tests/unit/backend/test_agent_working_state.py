@@ -47,7 +47,7 @@ def test_agent_changes_optional_plan_and_resumes_after_timed_wait(db_session):
         if kwargs.get("tools") is None:
             return AIMessage(content="Finished.")
         name, args = next(model_calls)
-        prompts.append(messages[1].content)
+        prompts.append(messages[-1].content)
         return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
 
     engine = TaskAgentExecutor(db_session, chat_model=chat_model(respond))

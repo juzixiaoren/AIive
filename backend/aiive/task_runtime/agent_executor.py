@@ -88,7 +88,7 @@ class TaskAgentExecutor:
             model = build_chat_model(self.llm, http_client=trace.client) if trace.client else build_chat_model(self.llm)
         trace.metadata.update(
             prompt_refs=prompt_refs, window=budget.model_context_window, hard_input_limit=budget.hard_input_limit,
-            compression_trigger=budget.worker_compaction_trigger, history_messages=len(store.load(events)),
+            compression_trigger=budget.worker_compaction_trigger,
         )
 
         def count(current: list[BaseMessage], with_tools: bool):
@@ -144,7 +144,7 @@ class TaskAgentExecutor:
             change_model_calls(task, 1)
             if trace.client is not None:
                 trace.metadata.update(
-                    phase="decision", attempt=attempt + 1, call=(task.usage or {}).get("model_calls"),
+                    phase="decision", history_messages=len(messages) - len(prefix), attempt=attempt + 1, call=(task.usage or {}).get("model_calls"),
                     input_budget_used=input_count.safe_tokens, projected_messages=len(messages) + 1,
                     through_sequence=events[-1].sequence if events else 0,
                 )

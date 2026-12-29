@@ -1,3 +1,4 @@
+import { workFiles } from "../../../shared/work/activity";
 import { WorkActivity, Usage } from "../../../shared/work/WorkActivity";
 import { useState } from "react";
 import type {
@@ -129,8 +130,7 @@ export default function WorkDetail({
     return <p className="work-empty">{state.detailLoading ? "正在读取工作…" : "选择一项工作查看详情。"}</p>;
   const task = view.task,
     goal = view.goal;
-  const outputs = view.artifacts.filter(file => file.artifact_type !== "shell_log");
-  const logs = view.artifacts.filter(file => file.artifact_type === "shell_log");
+  const { outputs, logs, evidence } = workFiles(view);
   const save = (changes: PlanChanges) => {
     void controller
       .act(() =>
@@ -356,7 +356,7 @@ export default function WorkDetail({
                 kind="artifacts"
               />
             ))}
-            {view.evidence.map((file) => (
+            {evidence.map((file) => (
               <WorkFile
                 key={file.id}
                 api={controller.api}

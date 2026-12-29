@@ -58,6 +58,7 @@ export interface TimelineEvent {
   created_at: string;
 }
 export interface FileMetadata {
+  action_id?: string | null;
   id: string;
   name?: string;
   artifact_type?: string;

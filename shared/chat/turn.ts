@@ -56,13 +56,19 @@ export function startTool<T extends Turn>(turn: T, id: string, name: string, par
 export function endTool<T extends Turn>(turn: T, id: string, name: string, result: unknown, status?: string): T {
   const calls = turn.toolCalls ?? [];
   const index = calls.findIndex(call => id ? call.id === id : call.status === "pending" && call.name === name);
-  if (index < 0) {
-    const started = startTool(turn, id, name, {});
-    return endTool(started, id, name, result, status);
-  }
-  const next = calls.slice();
-  next[index] = { ...next[index], result: resultText(result), status: normalizeToolCallStatus(status) };
-  return { ...turn, toolCalls: next };
+  const current = index < 0 ? startTool(turn, id, name, {}) : turn;
+  const next = [...(current.toolCalls ?? [])];
+  const position = index < 0 ? calls.length : index;
+  next[position] = { ...next[position], result: resultText(result), status: normalizeToolCallStatus(status) };
+  return { ...current, toolCalls: next };
+}
+
+export function interruptTurn<T extends Turn & { id: string }>(messages: T[], id: string): T[] {
+  return messages.flatMap(message => {
+    if (message.id !== id) return [message];
+    if (!message.content && !message.toolCalls?.length) return [];
+    return [{ ...message, toolCalls: toolItems([], [], message.toolCalls) }];
+  });
 }
 
 // Final calls define presentation order. Parallel results can arrive in any order.
@@ -71,6 +77,7 @@ export function toolItems(calls: ToolExecutionDTO[] = [], results: ToolExecution
   const prior = new Map(live.map(item => [item.id, item]));
   const ordered = calls.length ? calls : results;
   if (!ordered.length) return live.map(item => item.status === "pending" ? { ...item, status: "execution_unknown" } : item);
+  const hasSegments = ordered.some(call => call.before != null);
   return ordered.map((call, index) => {
     const id = call.tool_call_id || "stream-" + index;
     const result = completed.get(id);
@@ -78,7 +85,7 @@ export function toolItems(calls: ToolExecutionDTO[] = [], results: ToolExecution
     return {
       id, name: call.name,
       params: call.params ?? previous?.params ?? {},
-      before: call.before ?? previous?.before,
+      before: hasSegments ? call.before : previous?.before,
       status: normalizeToolCallStatus(result?.status ?? call.status ?? previous?.status),
       result: resultText(result?.result ?? call.result) ?? previous?.result,
     };

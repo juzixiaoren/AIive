@@ -30,17 +30,13 @@ def _summary(
     trace_id: str = "",
     tool_call_id: str = "",
 ) -> str:
-    """Evidence 摘要复用统一回填守卫。
-
-    后台任务的工具结果只有这份摘要会再次进入 LLM 上下文，因此必须走同一个入口：
-    小结果原样保留；大结果落盘并给出总量、日志路径与续读位置，且保持 JSON 结构完整，
-    而不是在字符预算处把 JSON 从中间切断。
-    """
+    """原生分页由工具负责。其余结果只在超过单次观察预算时引用已有的证据。"""
     text = json.dumps(value, ensure_ascii=False, default=str)
     if tool_name == "search_mcp" and len(text) > SUMMARY_LIMIT:
         if summary := _mcp_search_summary(value):
             return summary
-    limit = OBSERVATION_CHARS if tool_name in FULL_OBSERVATION_TOOLS else SUMMARY_LIMIT
+    if tool_name != "run_shell" and len(text) <= OBSERVATION_CHARS:
+        return text
     # Already bounded by the file reader or shell capture. JSON escaping must
     # not turn a valid page into a second, shorter preview with a stale cursor.
     if isinstance(value, dict):
@@ -53,14 +49,21 @@ def _summary(
             or (tool_name == "run_shell" and "preview_chars" in page)
         ):
             return text
-    return guard_tool_output(
-        tool_name,
-        text,
-        thread_id=thread_id,
-        trace_id=trace_id,
-        tool_call_id=tool_call_id,
-        max_chars=limit,
-    ).content
+    if tool_name == "run_shell":
+        # Compatibility with old executors returning unpaged raw streams.
+        return guard_tool_output(
+            tool_name, text, thread_id=thread_id, trace_id=trace_id,
+            tool_call_id=tool_call_id, max_chars=SUMMARY_LIMIT,
+        ).content
+    preview: dict[str, Any] = {
+        "truncated": True, "total_chars": len(text), "preview": text[:SUMMARY_LIMIT],
+        "note": UNTRUSTED_NOTE, "instruction": "使用 read_task_evidence 从 offset=0 读取完整 JSON。",
+    }
+    if isinstance(value, dict):
+        for key in ("ok", "error_type", "exit_code", "execution_status", "operation_id"):
+            if key in value:
+                preview[key] = value[key]
+    return json.dumps(preview, ensure_ascii=False, default=str)
 
 
 def _mcp_search_summary(value: Any) -> str | None:
@@ -98,16 +101,6 @@ def _mcp_search_summary(value: Any) -> str | None:
             break
     summary["omitted_candidates"] = len(candidates) - len(preview)
     return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
-
-
-FULL_OBSERVATION_TOOLS = frozenset({
-    "read_file", "read_text_file", "list_files", "search_files", "shell_session", "run_selfdev_tests", "run_selfdev_repair",
-    "desktop_fs_read_text", "desktop_fs_list", "desktop_fs_search",
-    "read_attachment", "list_thread_attachments",
-    "read_continuation_report", "list_task_files", "read_task_artifact", "read_task_evidence", "read_experience_episode",
-    "read_document", "search_knowledge", "read_knowledge_chunk",
-    "fetch_web_page", "get_runtime_identity", "get_task_pr_status",
-})
 
 
 class EvidenceStore:

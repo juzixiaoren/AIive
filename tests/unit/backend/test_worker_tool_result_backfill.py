@@ -160,3 +160,22 @@ def test_paged_read_result_is_not_trimmed(db_session, output_dir) -> None:
     payload = json.loads(guarded.content)
     assert payload["content"] == page["content"]
     assert "inline_trimmed" not in payload
+
+
+def test_generic_evidence_only_offloads_beyond_observation_and_reuses_storage(db_session, output_dir):
+    from aiive.tools.page_limits import OBSERVATION_CHARS
+
+    task, run, action = _action(db_session, "http_request")
+    for size in (5000, OBSERVATION_CHARS + 1):
+        payload = {"ok": True, "result": {"body": "中" * size}}
+        evidence = EvidenceStore().capture_result(
+            db_session, task_id=task.id, run_id=run.id, action=action, result=payload,
+        )
+        summary = json.loads(evidence.summary)
+        if size < OBSERVATION_CHARS:
+            assert summary == payload
+        else:
+            assert summary["truncated"] and "log_path" not in summary
+            raw, more = EvidenceStore.read(db_session, evidence, 0, evidence.content_size)
+            assert not more and json.loads(raw) == payload
+    assert not list(output_dir.glob("*.log"))

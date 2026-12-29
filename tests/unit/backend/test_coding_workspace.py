@@ -166,7 +166,8 @@ def test_worker_corrects_invalid_tool_calls_without_dispatch(db_session, tmp_pat
             if self.decisions == 2 or not recovers:
                 assert db_session.query(AgentAction).filter_by(task_id=task.id).count() == 0
                 # 畸形调用有成对错误回执；没有调用时以对话内提示要求模型改用工具。
-                feedback = messages[-1]
+                assert "current_state" in json.loads(messages[-1].content)
+                feedback = messages[-2]
                 if invalid in {"malformed", "truncated"}:
                     assert isinstance(feedback, ToolMessage) and feedback.status == "error"
                     receipt = json.loads(feedback.content)

@@ -35,7 +35,7 @@ import { apiFetch, sendWsAuth } from "../api/client";
 import { workCardsFrom } from "../../../shared/work/types";
 import Markdown from "../components/Markdown";
 import { ToolSteps } from "../../../shared/chat/ToolSteps";
-import { startTool, endTool, toolItems } from "../../../shared/chat/turn";
+import { startTool, endTool, interruptTurn, toolItems } from "../../../shared/chat/turn";
 import type { Message, ToolCallItem } from "../features/chat/types";
 import { loadStored, saveStored } from "../features/chat/messageStorage";
 import { genMessageId, historyMessage } from "../features/chat/messageModel";
@@ -576,7 +576,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
         setMessages((prev) => prev.flatMap((message) => {
           if (message.id !== placeholderMsg.id) return [message];
           const calls = message.toolCalls || [];
-          if (!message.content) return [];
+          if (!message.content && !calls.length) return [];
           return [{
             ...message,
             toolCalls: calls.map((call) => (
@@ -663,8 +663,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             }
             statusSynced = true;
           } else {
-            // 已创建 Turn：保留用户消息，只移除未完成的占位气泡。
-            setMessages((prev) => prev.filter((message) => message.id !== placeholderMsg.id));
+            setMessages(prev => interruptTurn(prev, placeholderMsg.id));
           }
         }
       }
