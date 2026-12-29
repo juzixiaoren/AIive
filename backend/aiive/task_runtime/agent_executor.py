@@ -76,24 +76,24 @@ class TaskAgentExecutor:
         task_id = task.id
         revision = forget_revision(self.db)
         engine = ContextEngine(self.db)
-        messages, prompt_refs, events, experience = engine.build(
+        context = engine.build(
             task, execution=execution or ToolRegistry(), available=available or ToolRegistry(), tools=tools,
         )
         budget = ContextBudget.worker()
         store = ConversationStore(TaskRepository(self.db), task)
-        history = store.load(events)
-        prefix = messages[:-len(history)] if history else messages
+        prefix, snapshot, events = context.prefix, context.snapshot, context.events
+        prompt_refs, experience = context.prompt_refs, context.experience
         model: Any = self.chat_model
         if model is None:
             model = build_chat_model(self.llm, http_client=trace.client) if trace.client else build_chat_model(self.llm)
         trace.metadata.update(
             prompt_refs=prompt_refs, window=budget.model_context_window, hard_input_limit=budget.hard_input_limit,
-            compression_trigger=budget.worker_compaction_trigger, history_messages=len(history),
+            compression_trigger=budget.worker_compaction_trigger, history_messages=len(store.load(events)),
         )
 
         def count(current: list[BaseMessage], with_tools: bool):
             return self.counter.count_messages(
-                self.profile.full_name, self.wire_messages(current), tools if with_tools else [],
+                self.profile.full_name, self.wire_messages([*current, snapshot] if with_tools else current), tools if with_tools else [],
             )
 
         def summarize(current: list[BaseMessage], output_limit: int, estimated_input: int):
@@ -145,13 +145,13 @@ class TaskAgentExecutor:
             if trace.client is not None:
                 trace.metadata.update(
                     phase="decision", attempt=attempt + 1, call=(task.usage or {}).get("model_calls"),
-                    input_budget_used=input_count.safe_tokens, projected_messages=len(messages),
+                    input_budget_used=input_count.safe_tokens, projected_messages=len(messages) + 1,
                     through_sequence=events[-1].sequence if events else 0,
                 )
             self.db.commit()
             try:
                 response = model_decision(
-                    bound, provider_wire_messages(messages),
+                    bound, provider_wire_messages([*messages, snapshot]),
                     config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
                 )
                 break

@@ -33,6 +33,7 @@ export interface PendingOperationDTO {
 /** 历史消息中的工具调用：status 为服务端确认过的真实终态。 */
 export interface ToolExecutionDTO {
   tool_call_id: string;
+  before?: string;
   name: string;
   params?: Record<string, unknown>;
   status?: string;

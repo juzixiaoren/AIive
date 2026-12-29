@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 from sqlalchemy import func
 
+from aiive.core.message_time import AssistantPrefix
 from aiive.core.llm_client import LLMClient, LLMClientError, default_llm_client
 from aiive.db.base import SessionLocal
 from aiive.db.models import (
@@ -1219,8 +1220,10 @@ class TurnExecutionService:
                 pending_operations=ag_result.pending_operations,
                 tool_calls=[
                     {"tool_call_id": r.tool_call_id, "batch_index": r.batch_index, "order_index": r.order_index,
-                     "name": r.name, "params": r.params, "status": r.status}
-                    for r in ag_result.tool_records
+                     "name": r.name, "params": r.params, "status": r.status,
+                     **({"before": AssistantPrefix().feed(r.assistant_content, final=True)}
+                        if r.batch_position == 0 and r.assistant_content and not r.protocol_only else {})}
+                    for r in sorted(ag_result.tool_records, key=lambda item: (item.batch_index, item.batch_position))
                 ],
                 tool_results=[
                     {"tool_call_id": r.tool_call_id, "batch_index": r.batch_index, "order_index": r.order_index,

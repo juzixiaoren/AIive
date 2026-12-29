@@ -34,10 +34,11 @@ import { BASE_PATH } from "../lib/base";
 import { apiFetch, sendWsAuth } from "../api/client";
 import { workCardsFrom } from "../../../shared/work/types";
 import Markdown from "../components/Markdown";
-import ToolCallCard from "../features/chat/ToolCallCard";
+import { ToolSteps } from "../../../shared/chat/ToolSteps";
+import { startTool, endTool, toolItems } from "../../../shared/chat/turn";
 import type { Message, ToolCallItem } from "../features/chat/types";
 import { loadStored, saveStored } from "../features/chat/messageStorage";
-import { normalizeToolCallStatus, genMessageId, historyMessage } from "../features/chat/messageModel";
+import { genMessageId, historyMessage } from "../features/chat/messageModel";
 import { useConversationBootstrap } from "../../../shared/chat/useConversationBootstrap";
 
 export default function ChatPage({ onInspectTrace, onOpenWork, active = true, owner }: { owner?: string; onInspectTrace?: (tid: string) => void; onOpenWork?: (taskId: string) => void; active?: boolean }) {
@@ -301,18 +302,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
                   traceId: String(trace_id || ""),
                   threadId: String(thread_id || threadId),
                   actionCards: Array.isArray(action_cards) ? action_cards : [],
-                  // 后台提醒等推送 turn 携带的工具调用记录（如 remind_alert），映射逻辑与历史加载一致
-                  toolCalls: Array.isArray(tool_calls)
-                    ? tool_calls.map((call: { tool_call_id: string; name: string; params?: Record<string, unknown>; status?: string; result?: unknown }) => ({
-                      id: call.tool_call_id,
-                      name: call.name,
-                      params: call.params || {},
-                      status: normalizeToolCallStatus(call.status),
-                      result: call.result === undefined || call.result === null
-                        ? undefined
-                        : typeof call.result === "string" ? call.result : JSON.stringify(call.result),
-                    }))
-                    : [],
+                  toolCalls: toolItems(tool_calls, msg.data.tool_results),
                 };
                 if (atBottomRef.current) setTimeout(scrollToBottom, 100);
                 return [...prev, newMsg];
@@ -563,48 +553,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             content: message.content + token,
           }));
         },
-        // onToolCall：在当前流式 agent 消息上追加一条 pending 工具卡片（即时可见反馈）
-        (toolCallId, name, params) => {
-          updateStreamingAgent(placeholderMsg.id, (m) => {
-            const calls = m.toolCalls || [];
-            if (toolCallId && calls.some((call) => call.id === toolCallId)) {
-              return m;
-            }
-            return {
-              ...m,
-              toolCalls: [
-                ...calls,
-                {
-                  id: toolCallId,
-                  name,
-                  params,
-                  status: "pending",
-                },
-              ],
-            };
-          });
-        },
-        // onToolResult：将最近一条同名 pending 工具卡片收敛为 completed / failed
-        (toolCallId, name, result, status) => {
-          updateStreamingAgent(placeholderMsg.id, (m) => {
-            const calls = m.toolCalls || [];
-            for (let i = calls.length - 1; i >= 0; i--) {
-              if (calls[i].id === toolCallId || (!calls[i].id && calls[i].name === name && calls[i].status === "pending")) {
-                const next = [...calls];
-                next[i] = {
-                  ...next[i],
-                  id: toolCallId || next[i].id,
-                  status: status === "failed"
-                    ? "failed"
-                    : status === "execution_unknown" ? "execution_unknown" : "completed",
-                  result: typeof result === "string" ? result : JSON.stringify(result),
-                };
-                return { ...m, toolCalls: next };
-              }
-            }
-            return m;
-          });
-        },
+        (id, name, params) => updateStreamingAgent(placeholderMsg.id, m => startTool(m, id, name, params)),
+        (id, name, output, status) => updateStreamingAgent(placeholderMsg.id, m => endTool(m, id, name, output, status)),
         // onError：设置错误信息
         (msg) => { setError(msg); },
         ac.signal,
@@ -649,50 +599,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             const updated = [...prev];
             for (let i = updated.length - 1; i >= 0; i--) {
               if (updated[i].id === placeholderMsg.id) {
-                const ex = updated[i].toolCalls || [];
-                const finals = (
-                  result.tool_results && result.tool_results.length
-                    ? result.tool_results
-                    : (result.tool_calls || [])
-                ) as Array<{ tool_call_id: string; name: string; params?: Record<string, unknown>; result?: unknown; status?: string }>;
-                const formatResult = (value: unknown): string | undefined => {
-                  if (value === undefined) return undefined;
-                  if (typeof value === "string") return value;
-                  if (typeof value === "object" && value !== null && "result" in value) {
-                    return String((value as Record<string, unknown>).result);
-                  }
-                  return JSON.stringify(value);
-                };
-                const statusFromFinal = (status?: string): ToolCallItem["status"] => (
-                  normalizeToolCallStatus(status)
-                );
-                const finalById = new Map(
-                  finals.filter((item) => item.tool_call_id).map((item) => [item.tool_call_id, item]),
-                );
-                let unnamedFinalIndex = 0;
-                let toolCalls: ToolCallItem[] = ex.map((call): ToolCallItem => {
-                  const final = call.id ? finalById.get(call.id) : finals[unnamedFinalIndex++];
-                  if (!final) {
-                    return call.status === "pending" ? { ...call, status: "execution_unknown" } : call;
-                  }
-                  return {
-                    ...call,
-                    id: final.tool_call_id || call.id,
-                    name: final.name || call.name,
-                    params: final.params || call.params,
-                    status: statusFromFinal(final.status),
-                    result: formatResult(final.result) ?? call.result,
-                  };
-                });
-                if (ex.length === 0 && finals.length) {
-                  toolCalls = finals.map((item, index): ToolCallItem => ({
-                    id: item.tool_call_id || `${result.trace_id}-${index}`,
-                    name: item.name,
-                    params: item.params || {},
-                    status: statusFromFinal(item.status),
-                    result: formatResult(item.result),
-                  }));
-                }
+                const toolCalls = toolItems(result.tool_calls, result.tool_results, updated[i].toolCalls);
                 updated[i] = {
                   ...updated[i],
                   content: result.reply || updated[i].content,
@@ -858,7 +765,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             }`}>
               {/* 流式加载中时显示“正在分析”跳动省略号（即时反馈） */}
               <AttachmentCards hashBytes={sha256} attachments={msg.attachments} fetcher={attachmentFetch} />
-              {msg.role === "agent" && msg.content === "" && loading ? (
+              <ToolSteps calls={msg.toolCalls} renderText={text => <Markdown content={text} variant="surface" />} />
+              {msg.role === "agent" && !msg.toolCalls?.length && msg.content === "" && loading ? (
                 <span className="inline-flex items-center gap-1 text-faint text-xs">
                   <span className="w-1.5 h-1.5 rounded-full bg-primary animate-thinking" style={{ animationDelay: "0ms" }} />
                   <span className="w-1.5 h-1.5 rounded-full bg-primary animate-thinking" style={{ animationDelay: "150ms" }} />
@@ -878,14 +786,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
                 })()
               )}
             </div>
-            {/* 工具使用卡片：状态随时间推进由 pending 收敛为 completed/failed（可折叠） */}
-            {msg.toolCalls && msg.toolCalls.length > 0 && (
-              <div className="flex flex-col gap-1.5 mt-2 max-w-[80%]">
-                {msg.toolCalls.map((call) => (
-                  <ToolCallCard key={call.id} call={call} />
-                ))}
-              </div>
-            )}
             {/* 操作卡片：展示任务创建、记忆修改等工具执行卡片 */}
             {workCardsFrom(msg.actionCards || []).map(card => (
               <section key={card.taskId} className="rounded-xl border border-divider bg-surface p-4 my-3">

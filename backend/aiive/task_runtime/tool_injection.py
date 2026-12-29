@@ -18,8 +18,7 @@ from aiive.tools.registry import ToolRegistry
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
     "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file",
     "apply_patch", "safe_delete", "read_text_file",
-    "read_task_evidence", "read_task_artifact", "list_task_files", "read_continuation_report",
-    "read_experience_episode", "report_harness_issue",
+    "read_task_evidence", "read_task_artifact", "list_task_files",
 )
 # 仅保留最近几次搜索的精简回执，完整历史在任务事件中。
 RECENT_QUERY_RESULTS = 6

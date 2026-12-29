@@ -338,8 +338,8 @@ async def test_chat_memory_write_and_fallback_are_shared_by_sync_and_stream(db, 
 async def test_private_metadata_survives_streamed_batches_and_a_new_turn(db, wire, monkeypatch):
     client, responses, requests = wire
     responses.extend([
-        reply(PRIVATE + "parallel", calls=[call("left"), call("right")]),
-        reply(PRIVATE + "next batch", calls=[call("next")]),
+        reply(PRIVATE + "parallel", text="Checking", calls=[call("left"), call("right")]),
+        reply(PRIVATE + "next batch", text="Next", calls=[call("next")]),
         reply(PRIVATE + "final", text="Visible answer"),
         reply(PRIVATE + "second turn", text="Visible follow-up"),
     ])
@@ -361,6 +361,11 @@ async def test_private_metadata_survives_streamed_batches_and_a_new_turn(db, wir
         ws_manager.disconnect(thread_id, socket)
     assert "event: done" in sse and "event: error" not in sse
     assert PRIVATE not in sse and "reasoning_content" not in sse
+    done = json.loads(sse.split("event: done\ndata: ")[-1])
+    history = get_thread_messages(thread_id, db=db)["messages"][-1]
+    for turn in (done, history):
+        assert [item.get("before") for item in turn["tool_calls"]] == ["Checking", None, "Next"]
+    assert done["reply"] == history["content"] == "Visible answer"
     assert socket.send_text.await_args_list
     assert PRIVATE not in str(socket.send_text.await_args_list)
     assert len(invocations) == 3
@@ -584,7 +589,7 @@ def test_worker_repairs_malformed_arguments_with_original_protocol_fields(db, wi
     assert requests[1]["parallel_tool_calls"] is True
     assert assistants(requests[1])[-1]["reasoning_content"] == PRIVATE + "worker"
     assert PRIVATE not in str(repo.detail(task))
-    assert requests[1]["messages"][-1]["tool_call_id"] == "broken"
+    assert requests[1]["messages"][-2]["tool_call_id"] == "broken"
 
 
 def test_legacy_provenance_and_token_budget(db):

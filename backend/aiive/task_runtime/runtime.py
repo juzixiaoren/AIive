@@ -890,8 +890,28 @@ class PersistentTaskRuntime:
             "exit_code", "diagnostics",
             "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
         ) if key in summary})
+        if action.capability_id == "run_shell" and isinstance(payload.get("summary"), str):
+            # Store the full receipt for audit, but send one JSON object on the wire.
+            # Only inline a native shell page. Legacy summaries and guard receipts
+            # retain their own shape and continuation instructions.
+            try:
+                envelope = json.loads(payload["summary"])
+            except ValueError:
+                envelope = None
+            if isinstance(envelope, dict):
+                page = envelope.get("result", envelope.get("details", envelope))
+                if isinstance(page, dict) and "preview_chars" in page and "stdout" in page:
+                    payload.pop("summary")
+                    for key in ("cwd", "stdout", "stderr", "timed_out", "cancelled", "log_error", "error_type"):
+                        if page.get(key):
+                            payload[key] = page[key]
+                    if payload.get("truncated"):
+                        for key in ("stdout_log", "stderr_log", "stdout_next_offset", "stdout_next_char_offset",
+                                    "stderr_next_offset", "stderr_next_char_offset", "capture_truncated"):
+                            if key in page:
+                                payload[key] = page[key]
         message = ToolMessage(
-            content=json.dumps(payload, ensure_ascii=False, default=str),
+            content=json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")),
             tool_call_id=action.tool_call_id, name=worker_tool_name(action.capability_id),
             status="success" if succeeded else "error",
         )
@@ -1105,7 +1125,14 @@ class PersistentTaskRuntime:
         usage["discovery_steps"] = int(usage.get("discovery_steps", 0)) + 1
         task.usage = usage
         self.repo.append_event(task.id, event_type, payload, visibility="internal", run_id=run.id)
-        return payload
+        # The next request already contains the schemas of loaded tools. Keep
+        # full search diagnostics in the event, not in every subsequent prompt.
+        receipt = {key: value for key, value in payload.items()
+                   if key not in {"experience_classification", "uses", "matched", "matched_tools"}}
+        if "matched_tools" in payload:
+            receipt["matched_tools"] = [item for item in payload["matched_tools"]
+                                        if item["capability_id"] not in payload["loaded"]]
+        return receipt
 
     # ------------------------------------------------------------------ 报告与收尾
     def _has_new_input(self, task: AgentTask) -> bool:

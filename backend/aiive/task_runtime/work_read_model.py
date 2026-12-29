@@ -1087,7 +1087,9 @@ class WorkReadModel:
                 "goal": task.goal[:REPORT_PREVIEW_CHARS],
                 "usage": {
                     key: int((task.usage or {}).get(key, 0))
-                    for key in ("actions", "control_calls", "control_rejections")
+                    for key in ("actions", "control_calls", "control_rejections", "model_calls",
+                                "prompt_tokens", "completion_tokens", "peak_input_tokens", "cache_read_tokens")
+                    if key in (task.usage or {}) or key in ("actions", "control_calls", "control_rejections")
                 },
                 "resume": {
                     "version": task.version,

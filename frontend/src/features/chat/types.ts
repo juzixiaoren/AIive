@@ -1,14 +1,8 @@
 import type { Attachment } from "../../../../shared/chat/attachments";
 import type { ActionCard } from "../../api/chat";
 
-/** 单条工具调用的展示模型，状态随流推进并保留无法确认的真实终态 */
-export interface ToolCallItem {
-  id: string;
-  name: string;
-  params: Record<string, unknown>;
-  status: "pending" | "completed" | "failed" | "execution_unknown" | "cancelled";
-  result?: string;
-}
+import type { ToolCallItem } from "../../../../shared/chat/turn";
+export type { ToolCallItem };
 
 /** 消息数据结构 */
 export interface Message {

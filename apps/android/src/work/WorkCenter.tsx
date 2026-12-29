@@ -1,3 +1,4 @@
+import { WorkActivity, Usage } from "../../../../shared/work/WorkActivity";
 import { useState } from "react";
 import {
   buckets,
@@ -133,6 +134,8 @@ function WorkDetail({
     );
   const goal = view.goal,
     task = view.task;
+  const outputs = view.artifacts.filter(file => file.artifact_type !== "shell_log");
+  const logs = view.artifacts.filter(file => file.artifact_type === "shell_log");
   const save = (changes: PlanChanges) => {
     void controller
       .act(() =>
@@ -305,17 +308,8 @@ function WorkDetail({
         </section>
       )}
       <section>
-        <h2>执行时间线</h2>
-        {!state.timeline.length && <p>暂无可见事件。</p>}
-        <ol className="mobile-timeline">
-          {state.timeline.map((event) => (
-            <li key={event.sequence}>
-              <strong>{event.title}</strong>
-              <small>{new Date(event.created_at).toLocaleString()}</small>
-              <p>{event.summary}</p>
-            </li>
-          ))}
-        </ol>
+        <h2>工作过程</h2>
+        <WorkActivity events={state.timeline} actions={view.actions} />
         {state.historyMore && (
           <button
             disabled={state.detailLoading}
@@ -326,7 +320,7 @@ function WorkDetail({
         )}
       </section>
       <section>
-        <h2>成果与证据</h2>
+        <h2>工作成果</h2>
         {task.report && (
           <WorkReport key={`${task.task_id}:${view.visibility_revision}:${task.report.next_cursor}`}
             report={task.report} taskId={task.task_id} api={controller.api} className="mobile-file" />
@@ -334,10 +328,10 @@ function WorkDetail({
         {view.experience_id && (
           <WorkFeedback key={view.experience_id} id={view.experience_id} api={controller.api} />
         )}
-        {!task.report && !view.artifacts.length && !view.evidence.length && (
+        {!task.report && !outputs.length && (
           <p>暂时没有成果。</p>
         )}
-        {view.artifacts.map((file) => (
+        {outputs.map((file) => (
           <WorkFile
             key={file.id}
             task={task.task_id}
@@ -345,25 +339,38 @@ function WorkDetail({
             kind="artifacts"
           />
         ))}
-        {view.evidence.map((file) => (
-          <WorkFile
-            key={file.id}
-            task={task.task_id}
-            file={file}
-            kind="evidence"
-          />
-        ))}
         {view.metadata_cursors?.artifacts && (
-          <button disabled={state.detailLoading} onClick={() => void controller.olderFiles("artifacts")}>加载更早的成果</button>
+          <button disabled={state.detailLoading} onClick={() => void controller.olderFiles("artifacts")}>加载更早的文件</button>
         )}
-        {view.metadata_cursors?.evidence && (
-          <button disabled={state.detailLoading} onClick={() => void controller.olderFiles("evidence")}>加载更早的证据</button>
+        {(logs.length > 0 || view.evidence.length > 0 || view.metadata_cursors?.evidence) && (
+          <details>
+            <summary>执行记录与日志</summary>
+            {logs.map((file) => (
+              <WorkFile
+                key={file.id}
+                task={task.task_id}
+                file={file}
+                kind="artifacts"
+              />
+            ))}
+            {view.evidence.map((file) => (
+              <WorkFile
+                key={file.id}
+                task={task.task_id}
+                file={file}
+                kind="evidence"
+              />
+            ))}
+            {view.metadata_cursors?.evidence && (
+              <button disabled={state.detailLoading} onClick={() => void controller.olderFiles("evidence")}>加载更早的证据</button>
+            )}
+          </details>
         )}
         <ContinuationForm view={view} api={controller.api} onOpen={onOpenWork} />
       </section>
       <details>
         <summary>技术执行详情（{view.task.usage?.actions ?? view.actions.length} 个动作）</summary>
-        {view.task.usage && <p>控制调用 {view.task.usage.control_calls} 次，其中拒绝 {view.task.usage.control_rejections} 次</p>}
+        <Usage usage={view.task.usage} />
         <p>设备操作由设备日志核对。其他未知操作可在工作详情中确认结果。</p>
         {view.actions.map((action) => (
           <article key={action.id}>

@@ -423,8 +423,8 @@ def test_rollback_requires_supervisor_result(db_session, monkeypatch, confirmed,
     })
     agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "已交付"}), worker_call("rollback_slot"), worker_call("finish", {"summary": "已交付"}))
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert "rollback_missing:rollback_slot" in str(agent.contexts[1][-1].content)
-    assert json.loads(agent.contexts[2][-1].content)["promotion_request_id"] == "a" * 32
+    assert "rollback_missing:rollback_slot" in str(agent.contexts[1][-2].content)
+    assert json.loads(agent.contexts[2][-2].content)["promotion_request_id"] == "a" * 32
     assert result["status"] == expected
     assert result["report"]["summary"].endswith("已交付")
     if not confirmed:
@@ -1345,7 +1345,10 @@ def test_worker_sees_real_tool_results_in_its_conversation(db_session) -> None:
     calls = [call for message in conversation if isinstance(message, AIMessage) for call in message.tool_calls]
     assert [call["id"] for call in calls[:2]] == [action.tool_call_id for action in actions]
     # 第二次模型调用看到的是自己上一轮的调用与真实结果，而不是重新拼装的快照。
-    second = agent.contexts[1]
+    first, second = agent.contexts[0], agent.contexts[1]
+    assert first[:-1] == second[:len(first) - 1]
+    assert "current_time" in json.loads(second[-1].content)["current_state"]["temporal"]
+    second = second[:-1]
     assert isinstance(second[-1], ToolMessage) and second[-1].tool_call_id == calls[0]["id"]
     assert json.loads(second[-1].content)["evidence_id"]
 
@@ -1567,7 +1570,7 @@ def test_worker_can_finish_after_distinct_unproductive_attempts(db_session, tmp_
                                "summary": attempt_summary, "unresolved": unresolved}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == status
-    rejected_request = json.loads(agent.contexts[-1][-1].content)
+    rejected_request = json.loads(agent.contexts[-1][-2].content)
     assert rejected_request["error_type"] == "argument_validation_error"
     assert any("stop_reason requires" in issue["message"] for issue in rejected_request["issues"])
     assert task.report["stop_reason"] == "no_progress"

@@ -147,11 +147,11 @@ def run_bash(
     windows = sys.platform.startswith("win")
     out_capture = _Capture(
         "run_shell_stdout", max_bytes=max_log_bytes, memory_limit=memory_limit,
-        keep_bytes=0 if keep_logs else preview_chars,
+        keep_chars=0 if keep_logs else preview_chars,
     )
     err_capture = _Capture(
         "run_shell_stderr", max_bytes=max_log_bytes, memory_limit=memory_limit,
-        keep_bytes=0 if keep_logs else preview_chars,
+        keep_chars=0 if keep_logs else preview_chars,
     )
     timed_out = False
     cancelled = False
@@ -308,10 +308,10 @@ class _Capture:
     """
 
     def __init__(
-        self, tool_name: str, *, max_bytes: int, memory_limit: int, keep_bytes: int = 0,
+        self, tool_name: str, *, max_bytes: int, memory_limit: int, keep_chars: int = 0,
     ) -> None:
         self._memory_limit: int = memory_limit
-        self._keep_bytes: int = max(0, keep_bytes)
+        self._keep_chars: int = max(0, keep_chars)
         self._memory: bytearray = bytearray()
         self._log: StreamingLog | None = None
         self.log_error: str = ""
@@ -335,7 +335,7 @@ class _Capture:
         log = self._log
         if log is not None:
             log.write(chunk)
-            if self._keep_bytes == 0:
+            if self._keep_chars == 0:
                 log.flush()
             self.capture_truncated = log.capture_truncated
             return
@@ -354,16 +354,20 @@ class _Capture:
         log = self._log
         if log is None:
             return
-        if self.total_bytes <= self._keep_bytes and not log.capture_truncated:
-            # 全部内容都在预览范围内：不留日志文件，避免每条短命令产生两个小文件。
+        # The preview is measured in decoded characters. Background sessions
+        # instead keep their live logs, even if the last page fits in memory.
+        if self._keep_chars and self.total_bytes <= self._memory_limit and not log.capture_truncated:
             log.flush()
             try:
                 with open(log.tmp_path, "rb") as handle:
-                    self._memory.extend(handle.read(self._memory_limit))
+                    data = handle.read(self._memory_limit)
             except OSError:
                 pass
-            log.abort()
-            return
+            else:
+                if len(data.decode("utf-8", errors="replace")) <= self._keep_chars:
+                    self._memory.extend(data)
+                    log.abort()
+                    return
         try:
             self.path = str(log.close())
         except Exception:

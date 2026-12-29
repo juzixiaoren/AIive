@@ -49,6 +49,7 @@ export interface WorkSummary {
   created_at: string;
 }
 export interface TimelineEvent {
+  action_id?: string | null;
   id: string;
   sequence: number;
   title: string;
@@ -108,7 +109,11 @@ export interface WorkView {
   > & {
     bucket_reason?: string;
     goal: string;
-    usage?: { actions: number; control_calls: number; control_rejections: number };
+    usage?: {
+      actions: number; control_calls: number; control_rejections: number;
+      model_calls?: number; prompt_tokens?: number; completion_tokens?: number;
+      peak_input_tokens?: number; cache_read_tokens?: number;
+    };
     report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
     last_error: string | null;
     resume?: {

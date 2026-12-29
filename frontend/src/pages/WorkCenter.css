@@ -181,20 +181,14 @@
   padding: 14px;
   margin: 12px 0;
 }
-.work-timeline,
 .work-steps {
   list-style: none;
   padding-left: 16px;
   border-left: 2px solid var(--color-primary-border);
 }
-.work-timeline li,
 .work-steps > li {
   margin: 16px 0;
   padding-left: 8px;
-}
-.work-timeline time {
-  display: block;
-  margin-top: 4px;
 }
 .work-center progress {
   width: 100%;

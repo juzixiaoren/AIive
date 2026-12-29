@@ -11,6 +11,9 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+from aiive.tools.page_limits import OBSERVATION_CHARS
+
+
 class Settings(BaseSettings):
     """应用配置类：从 .env 文件和环境变量加载所有配置项，提供类型校验和默认值。"""
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
@@ -193,7 +196,7 @@ class Settings(BaseSettings):
     #   停止写盘并在结果里标记 capture_truncated=true，绝不声称已保存全部内容。
     # shell_output_preview_chars: 回填到结果里的预览字符数，完整内容留在日志中按需分页读取。
     shell_max_log_bytes: int = 8388608
-    shell_output_preview_chars: int = 8000
+    shell_output_preview_chars: int = OBSERVATION_CHARS // 2  # stdout 与 stderr 各占一半
 
     # 工具结果回填预算与落盘（防止一次性返回大内容撑爆 LLM 上下文）。
     # tool_output_dir: 本功能专用目录，清理只作用于该目录内的日志文件。

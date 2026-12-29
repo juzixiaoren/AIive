@@ -149,6 +149,19 @@ CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)
 TERMINAL_CONTROLS: frozenset[str] = frozenset({"task_finish", "task_ask_user", "task_watch"})
 
 
+def _remove_generated_titles(schema: dict[str, Any]) -> None:
+    """Only visit schema nodes, never parameter names or default values."""
+    schema.pop("title", None)
+    for group in ("properties", "$defs"):
+        for child in schema.get(group, {}).values():
+            _remove_generated_titles(child)
+    for key in ("anyOf", "allOf", "oneOf"):
+        for child in schema.get(key, []):
+            _remove_generated_titles(child)
+    if isinstance(schema.get("items"), dict):
+        _remove_generated_titles(schema["items"])
+
+
 def _input_schema(name: str, model: type[_Args]) -> dict[str, Any]:
     schema = model.model_json_schema()
     if name == "task_watch":
@@ -157,6 +170,7 @@ def _input_schema(name: str, model: type[_Args]) -> dict[str, Any]:
         schema["properties"]["watch"] = watch
         if definitions:
             schema.setdefault("$defs", {}).update(definitions)
+    _remove_generated_titles(schema)
     return schema
 
 

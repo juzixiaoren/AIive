@@ -139,6 +139,6 @@ def test_delegate_task_uses_unified_discovery_and_worker_instructions(db_session
     assert task.task_brief["skill_ids"] == []
     agent = ScriptedWorkerAgent(worker_call('load_skill', {'skill_id': "web_research"}), worker_call('ask_user', {'question': "要查哪个主题？"}))
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "blocked_user"
-    messages, _refs, _, _ = ContextEngine(db_session).build(task, execution=ToolRegistry(), available=ToolRegistry())
+    messages = ContextEngine(db_session).build(task, execution=ToolRegistry(), available=ToolRegistry()).prefix
     assert any("联网研究" in str(message.content) for message in messages)
     assert "Active Skill" not in messages[0].content

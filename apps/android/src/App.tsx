@@ -1,3 +1,5 @@
+import { ToolSteps } from "../../../shared/chat/ToolSteps";
+import { startTool, endTool, toolItems } from "../../../shared/chat/turn";
 import { useLayoutEffect } from "react";
 import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
@@ -58,7 +60,7 @@ function loadChat(owner: string): Required<StoredChat> {
     return {
       threadId: value.threadId || "",
       messages: (value.messages || []).filter(
-        (message) => (message.content || message.workCards?.length || message.approvals?.length) && (message.role === "user" || message.role === "assistant"),
+        (message) => (message.content || message.toolCalls?.length || message.workCards?.length || message.approvals?.length) && (message.role === "user" || message.role === "assistant"),
       ).slice(-200),
     };
   } catch {
@@ -114,10 +116,11 @@ function historyToMessages(messages: ThreadHistoryMessage[]): ChatMessage[] {
       role: message.role === "user" ? "user" as const : "assistant" as const,
       content: message.content,
       attachments: message.attachments,
+      toolCalls: toolItems(message.tool_calls),
       approvals: approvalsFromCards(Array.isArray(message.action_cards) ? message.action_cards : []),
       workCards: workCardsFrom(Array.isArray(message.action_cards) ? message.action_cards : []),
     }))
-    .filter((message) => message.content || (message.approvals?.length ?? 0) > 0 || (message.workCards?.length ?? 0) > 0);
+    .filter((message) => message.content || message.toolCalls?.length || (message.approvals?.length ?? 0) > 0 || (message.workCards?.length ?? 0) > 0);
 }
 
 export function ChatApp({ username, onLogout, active, onOpenWork }: { username: string; onLogout: () => void; active: boolean; onOpenWork: (id: string) => void }) {
@@ -185,7 +188,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     try {
       localStorage.setItem(
         appConfig.storageKey,
-        JSON.stringify({ owner, threadId, messages: messages.filter((message) => message.content || message.workCards?.length || message.approvals?.length).slice(-200) }),
+        JSON.stringify({ owner, threadId, messages: messages.filter((message) => message.content || message.toolCalls?.length || message.workCards?.length || message.approvals?.length).slice(-200) }),
       );
     } catch {
       // Storage exhaustion must never interrupt a conversation.
@@ -412,6 +415,10 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               message.id === replyId ? { ...message, content: message.content + token } : message
             )));
           },
+          onToolCall: (id, name, params) => setMessages(current => current.map(message =>
+            message.id === replyId ? startTool(message, id, name, params) : message)),
+          onToolResult: (id, name, output, status) => setMessages(current => current.map(message =>
+            message.id === replyId ? endTool(message, id, name, output, status) : message)),
         },
         controller.signal,
         attachments.map(file => file.id),
@@ -429,7 +436,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         setThreadId(result.threadId);
         setMessages((current) => current.map((message) => (
           message.id === replyId
-            ? { ...message, content: result.reply || message.content, approvals: result.approvals, workCards: result.workCards }
+            ? { ...message, content: result.reply || message.content, toolCalls: result.toolCalls?.length ? result.toolCalls : message.toolCalls, approvals: result.approvals, workCards: result.workCards }
             : message
         )));
       }
@@ -568,7 +575,10 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               <div className={`message-stack ${message.role}`}>
                 <div className={`message-bubble ${message.role}`}>
                   <AttachmentCards hashBytes={sha256} attachments={message.attachments} fetcher={attachmentFetch} nativeSave={saveChatAttachment} />
-                  {message.role === "assistant" && !message.content && streaming ? (
+                  <ToolSteps calls={message.toolCalls} renderText={text => (
+                    <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown></div>
+                  )} />
+                  {message.role === "assistant" && !message.toolCalls?.length && !message.content && streaming ? (
                     <span className="typing" aria-label="正在回复">
                       <i /><i /><i />
                     </span>

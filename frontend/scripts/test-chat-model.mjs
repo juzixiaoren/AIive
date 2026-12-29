@@ -11,7 +11,9 @@ function moduleUrl(file, replacements = {}) {
   for (const [from, to] of Object.entries(replacements)) source = source.replace(from, to);
   return `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 }
-const modelUrl = moduleUrl('../src/features/chat/messageModel.ts');
+const turnUrl = moduleUrl('../../shared/chat/turn.ts');
+const modelUrl = moduleUrl('../src/features/chat/messageModel.ts', { '"../../../../shared/chat/turn"': JSON.stringify(turnUrl) });
+const { startTool, endTool, toolItems } = await import(turnUrl);
 const { ChatApiError, chatApiErrorFromPayload, chatApiErrorFromResponse } = await import(
   moduleUrl('../../shared/chat/errors.ts'),
 );
@@ -195,4 +197,19 @@ test('shared SSE propagates callback errors and releases the reader', async () =
 
 test('shared SSE rejects a response without a body', async () => {
   await assert.rejects(readChatEventStream(new Response(null), () => {}), /服务器没有返回流式响应/);
+});
+
+test('parallel calls retain their place across streaming, completion and replay', () => {
+  let turn = startTool({ content: 'Checking' }, 'a', 'read_file', {});
+  turn = startTool(turn, 'b', 'read_file', {});
+  turn = endTool(turn, 'b', 'read_file', 'second', 'completed');
+  turn = endTool(turn, 'a', 'read_file', 'first', 'completed');
+  turn = startTool({ ...turn, content: 'Next' }, 'c', 'run_shell', {});
+  const calls = turn.toolCalls.map(({ id, name, before, status }) => ({ tool_call_id: id, name, before, status }));
+  const results = [{ ...calls[1], result: 'second' }, { ...calls[0], result: 'first' }];
+  const restored = toolItems(calls, results);
+  assert.deepEqual(restored.map(item => item.before), ['Checking', '', 'Next']);
+  assert.deepEqual(restored.map(item => item.result), ['first', 'second', undefined]);
+  assert.deepEqual(restored, toolItems(calls, results, turn.toolCalls));
+  assert.equal(turn.content, '');
 });

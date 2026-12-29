@@ -176,19 +176,13 @@
   border-radius: 12px;
   margin: 12px 0;
 }
-.mobile-timeline,
 .mobile-steps {
   list-style: none;
   border-left: 2px solid var(--accent);
   padding-left: 16px;
 }
-.mobile-timeline li,
 .mobile-steps > li {
   margin: 18px 0;
-}
-.mobile-timeline small {
-  display: block;
-  margin-top: 6px;
 }
 .mobile-work progress {
   width: 100%;

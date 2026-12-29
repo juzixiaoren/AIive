@@ -109,9 +109,13 @@ class ScriptedWorkerAgent:
         step = self.steps.pop(0)
         self.tools.append(tools)
         change_model_calls(task, 1)
-        self.contexts.append(ContextEngine(_object_session(task)).build(
-            task, execution=execution, available=available,
-        )[0])
+        from aiive.task_runtime.conversation import ConversationStore
+        from aiive.task_runtime.repository import TaskRepository
+
+        db = _object_session(task)
+        context = ContextEngine(db).build(task, execution=execution, available=available)
+        history = ConversationStore(TaskRepository(db), task).load(context.events)
+        self.contexts.append([*context.prefix, *history, context.snapshot])
         if hasattr(step, "tool_calls"):
             message = step
         else:

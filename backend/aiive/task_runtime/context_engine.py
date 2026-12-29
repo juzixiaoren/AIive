@@ -1,9 +1,9 @@
 """Worker 上下文引擎：稳定前缀 + 持久化对话。
 
 模型输入由三部分组成，顺序稳定：
-1. 稳定前缀（System）：Worker 行为说明 + 任务上下文（目标、约束、验收、计划、笔记）+ 已加载 Skill；
+1. 稳定前缀（System）：Worker 行为说明 + 任务上下文（目标、约束、验收）+ 已加载 Skill；
 2. 持久化对话：user_message / assistant_message / tool_message，来自 ConversationStore；
-3. 本轮绑定的工具定义，由调用方传入。
+3. 本轮实时状态（时间、用量、工作树、计划、笔记），只用于本次决策。
 
 对话内容只追加不丢弃；超限处理见 compact（上下文压缩）。
 """
@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import platform
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, get_args
 
@@ -59,6 +60,15 @@ def bounded_value(value: Any, max_chars: int) -> Any:
         "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
         "preview": raw[:max_chars],
     }
+
+
+@dataclass(frozen=True)
+class DecisionContext:
+    prefix: list[BaseMessage]
+    snapshot: SystemMessage
+    prompt_refs: list[str]
+    events: list[AgentTaskEvent]
+    experience: list[dict[str, Any]]
 
 
 class ContextEngine:
@@ -150,6 +160,24 @@ class ContextEngine:
             skill_id=skill_ids[-1] if skill_ids else None,
         )
 
+    @staticmethod
+    def split_context(context: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """把实时状态放在历史之后，避免每次决策都改写已缓存的消息前缀。"""
+        stable = dict(context)
+        live = {key: stable.pop(key) for key in (
+            "worker_handoff", "plan", "attachment_processing", "attachment_read_receipts",
+        ) if key in stable}
+        for group, keys in (
+            ("temporal", ("current_time", "task_age_seconds")),
+            ("task", ("status", "usage")),
+            ("runtime", ("development",)),
+        ):
+            if group in stable:
+                fields = dict(stable[group])
+                live[group] = {key: fields.pop(key) for key in keys if key in fields}
+                stable[group] = fields
+        return stable, live
+
     def prefix(
         self, task: AgentTask, *, experience: list[dict[str, Any]] | None = None,
         execution: ToolRegistry | None = None,
@@ -168,7 +196,7 @@ class ContextEngine:
                 os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
             )
         context["experience"] = experience or []
-        user = prompts.render("task_runtime.task_context", task_context=json.dumps(context, ensure_ascii=False, default=str))
+        user = prompts.render("task_runtime.task_context", task_context=json.dumps(self.split_context(context)[0], ensure_ascii=False, default=str))
         messages: list[BaseMessage] = [SystemMessage(content=system.content), SystemMessage(content=user.content)]
         skills = self.skill_messages(task)
         messages.extend(skills)
@@ -199,7 +227,7 @@ class ContextEngine:
     def build(
         self, task: AgentTask, *, execution: ToolRegistry, available: ToolRegistry,
         tools: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[BaseMessage], list[str], list[AgentTaskEvent], list[dict[str, Any]]]:
+    ) -> DecisionContext:
         from aiive.task_runtime.conversation import ConversationStore
         from aiive.task_runtime.repository import TaskRepository
 
@@ -209,7 +237,9 @@ class ContextEngine:
             self.record_configuration(task, tools, context=context)
         store = ConversationStore(TaskRepository(self.db), task)
         events = store.events()
-        return [*prefix, *store.load(events)], prompt_refs, events, experience
+        _, live = self.split_context(context)
+        snapshot = SystemMessage(content=json.dumps({"current_state": live}, ensure_ascii=False, default=str))
+        return DecisionContext(prefix, snapshot, prompt_refs, events, experience)
 
     def record_configuration(
         self, task: AgentTask, tools: list[dict[str, Any]], *, context: dict[str, Any] | None = None,
@@ -221,7 +251,8 @@ class ContextEngine:
             return
         if context is None:
             context = self.task_context(task)
-        configuration = {key: context[key] for key in ("runtime",)}
+        # A dirty worktree is a current observation, not a change in tool configuration.
+        configuration = {"runtime": self.split_context(context)[0]["runtime"]}
         configuration["scope"] = context["task"]["scope"]
         trust = ToolTrustPolicy.load(self.db)
         configuration["approval"] = {"mode": trust.mode, "exemptions": sorted(

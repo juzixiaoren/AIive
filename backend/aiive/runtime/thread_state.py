@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from aiive.core.message_time import AssistantPrefix
 from aiive.core.assistant_protocol import PROVIDER_METADATA
 from aiive.db.models import Event, LLMCall, Thread, TurnRecord
 from aiive.forget.visibility_service import ForgetVisibilityService
@@ -421,6 +422,8 @@ class ThreadState:
                     "status": "pending",
                     "result": None,
                 }
+                if text := payload.get("assistant_content"):
+                    call["before"] = AssistantPrefix().feed(str(text), final=True)
                 calls.append(call)
                 if call["tool_call_id"]:
                     call_by_id[str(call["tool_call_id"])] = call
@@ -431,7 +434,8 @@ class ThreadState:
                 if call is None:
                     call = next((
                         item for item in reversed(calls)
-                        if item["name"] == payload.get("name") and item["status"] == "pending"
+                        if (not call_id or not item["tool_call_id"])
+                        and item["name"] == payload.get("name") and item["status"] == "pending"
                     ), None)
                 if call is None:
                     call = {

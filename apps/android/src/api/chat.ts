@@ -1,3 +1,4 @@
+import { toolItems, type ToolCallItem } from "../../../../shared/chat/turn";
 import type { ExecutionStatus } from "../../../../shared/chat/session";
 import type { ApprovalResponse } from "../../../../shared/chat/approval";
 export type { ExecutionStatus, ApprovalResponse };
@@ -13,6 +14,7 @@ import {
   chatApiErrorFromResponse,
 } from "../../../../shared/chat/errors";
 import type {
+  ToolExecutionDTO,
   ThreadHistoryMessage,
   ThreadHistoryPage,
 } from "../../../../shared/chat/history";
@@ -21,6 +23,7 @@ export { ChatApiError };
 export type { ThreadHistoryMessage, ThreadHistoryPage };
 
 export interface ChatMessage {
+  toolCalls?: ToolCallItem[];
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -42,9 +45,12 @@ export interface ApprovalItem {
 export interface StreamCallbacks {
   onStarted: (threadId: string, turnRecordId: string) => void;
   onToken: (text: string) => void;
+  onToolCall: (id: string, name: string, params: Record<string, unknown>) => void;
+  onToolResult: (id: string, name: string, result: unknown, status?: string) => void;
 }
 
 interface StreamResult {
+  toolCalls?: ToolCallItem[];
   threadId: string;
   reply: string;
   approvals: ApprovalItem[];
@@ -178,6 +184,10 @@ export async function streamMessage(
       }
     } else if (event === "token") {
       callbacks.onToken(String(data.text || ""));
+    } else if (event === "tool_call") {
+      callbacks.onToolCall(String(data.tool_call_id || ""), String(data.name), data.params as Record<string, unknown>);
+    } else if (event === "tool_result") {
+      callbacks.onToolResult(String(data.tool_call_id || ""), String(data.name), data.result, data.status as string);
     } else if (event === "cancelled") {
       // 服务端已完成取消收口：本轮用户消息不再进入历史。
       cancelled = true;
@@ -187,6 +197,7 @@ export async function streamMessage(
       result = {
         threadId: String(data.thread_id || result.threadId),
         reply: String(data.reply || ""),
+        toolCalls: toolItems(data.tool_calls as ToolExecutionDTO[], data.tool_results as ToolExecutionDTO[]),
         approvals: approvalsFromCards(cards),
         workCards: workCardsFrom(cards),
         cancelled: false,
@@ -194,7 +205,6 @@ export async function streamMessage(
     } else if (event === "error") {
       throw chatApiErrorFromPayload(data);
     }
-    // 普通 tool_call / tool_result 暂不展示；审批卡片必须呈现，才能远程放行桌面高危操作。
   });
 
   if (cancelled) {

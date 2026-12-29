@@ -18,6 +18,7 @@ from aiive.tools.local_shell import resolve_bash, run_bash
 
 @pytest.fixture()
 def output_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "shell_output_preview_chars", 8000)
     target = tmp_path / "tool_outputs"
     target.mkdir()
     monkeypatch.setattr(settings, "tool_output_dir", str(target))
@@ -167,3 +168,12 @@ def test_small_output_stays_inline(output_dir, tmp_path) -> None:
     guarded = guard_tool_output("run_shell", json.dumps(result))
     assert guarded.offloaded is False
     assert json.loads(guarded.content)["stdout"] == "hi\n"
+
+
+def test_multibyte_output_fits_preview_without_log(output_dir):
+    text = "读取" * 3500
+    capture = local_shell._Capture("run_shell_stdout", max_bytes=65536, memory_limit=65536, keep_chars=8000)
+    capture.write(text.encode())
+    capture.close()
+    assert capture.preview(8000)[0] == text
+    assert not capture.path

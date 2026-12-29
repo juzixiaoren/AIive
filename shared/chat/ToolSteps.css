@@ -1,0 +1,28 @@
+.turn-step { min-width: 0; margin-block: 4px; }
+.turn-step:last-of-type:not(:last-child) { margin-bottom: 12px; }
+.turn-step > * + .tool-step { margin-top: 10px; }
+.tool-step { font-size: 13px; line-height: 1.5; min-width: 0; }
+.tool-step > button {
+  display: flex; align-items: center; gap: 7px; max-width: 100%; min-height: 32px;
+  color: inherit; font: inherit; font-weight: 500; text-align: start; white-space: nowrap;
+  cursor: pointer; background: transparent; border: none; padding: 4px 7px 4px 2px; border-radius: 7px;
+}
+.tool-step > button:hover, .tool-step > button[aria-expanded=true] { background: color-mix(in srgb, currentColor 6%, transparent); }
+.tool-step > button svg { flex: none; opacity: .65; }
+.tool-step > button[aria-expanded=true] svg { transform: rotate(90deg); }
+.tool-step > button :is(span,code) { text-overflow: ellipsis; overflow: hidden; }
+.tool-step > button code { font-size: 12px; opacity: .76; padding: 0; background: none; }
+.tool-step small { font-size: 11px; opacity: .69; flex: none; }
+.tool-step[data-status=failed] small { color: var(--danger, #be5242); opacity: 1; }
+.tool-step[data-status=pending] small::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; background: currentColor;
+  margin-right: 5px; vertical-align: middle; border-radius: 50%;
+}
+.tool-step-body { margin: 6px 0 10px 9px; padding: 4px 12px; border-left: 2px solid color-mix(in srgb, currentColor 16%, transparent); }
+.tool-step-body strong { font-size: 12px; font-weight: 500; opacity: .8; overflow-wrap: anywhere; }
+.tool-step .tool-step-body pre {
+  margin: 5px 0 10px; padding: 10px 12px; max-height: min(42vh, 360px); overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6;
+  background: color-mix(in srgb, currentColor 5%, transparent); color: inherit; border-radius: 8px;
+}
+@media (pointer: coarse) { .tool-step > button { min-height: 42px; } }

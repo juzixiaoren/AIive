@@ -198,6 +198,8 @@ def test_selfdev_worker_reads_supplied_files_and_retries_same_command(db_session
     assert failure["error_type"] == "shell_exit_nonzero"
     assert failure["exit_code"] == 1 and "fix-this-check" in failure["diagnostics"]["stderr"]
     assert failure["output_artifacts"]["stdout"]["artifact_id"]
+    assert "summary" not in failure and "fix-this-check" in failure["stderr"]
+    assert len(failure["stdout"]) == 2000
     assert len(_succeeded_actions(db_session, task, "run_shell")) == 1
 
 
