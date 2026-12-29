@@ -154,7 +154,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     register_attachment_tools(registry)
     from aiive.tools.page_limits import (
         ARTIFACT_PAGE_BYTES, DOCUMENT_PAGE_CHARS, MAX_BINARY_PAGE_BYTES, MAX_DOCUMENT_PAGE_CHARS,
-        MAX_FILE_PAGE_CHARS, MAX_KNOWLEDGE_CHUNK_CHARS, MAX_SHELL_PAGE_CHARS, MAX_TEXT_PAGE_LINES,
+        MAX_FILE_PAGE_CHARS, MAX_KNOWLEDGE_CHUNK_CHARS, MAX_SEARCH_CONTEXT, MAX_SHELL_PAGE_CHARS, MAX_TEXT_PAGE_LINES,
         MAX_WEB_PAGE_CHARS, TEXT_PAGE_CHARS, TEXT_PAGE_LINES, WEB_PAGE_CHARS, WHOLE_FILE_CHARS,
     )
     task_file_range = {
@@ -235,7 +235,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("read_file", ReadFileTool, f"读取服务器真实文件的正文、SHA256、字节数和 mtime_ns；整文件超过 {WHOLE_FILE_CHARS} 字符返回路径和总字符数，请指定 start_line=1, limit={WHOLE_FILE_CHARS} 分页。行号从 1 开始，字节偏移从 0 开始，按 next_start_line/next_char_offset/next_byte_offset 续读。",
          {"path": {"type": "str", "required": True, "description": "绝对路径，或相对工作目录的路径"},
           "encoding": {"type": "str", "description": "默认 UTF-8，优先识别 Unicode BOM"},
-          "start_line": {"type": "int", "minimum": 1, "description": "第一页从第 1 行开始"},
+          "symbol": {"type": "str", "minLength": 1, "description": "直接读取 Python 函数或类，含装饰器。给唯一名称或 Class.method，不与行号或偏移混用。"},
+          "start_line": {"type": "int", "minimum": 1, "description": "起始行，省略时从第 1 行开始"},
           "end_line": {"type": "int", "minimum": 1, "description": "可选的最后一行，包含该行"},
           "char_offset": {"type": "int", "minimum": 0}, "byte_offset": {"type": "int", "minimum": 0},
           "byte_length": {"type": "int", "minimum": 1, "maximum": MAX_BINARY_PAGE_BYTES},
@@ -246,9 +247,13 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "recursive": {"type": "bool", "description": "同时遍历子目录"},
           "offset": {"type": "int", "minimum": 0}, "limit": {"type": "int", "minimum": 1, "maximum": 500}},
          "low", False, False),
-        ("search_files", SearchFilesTool, "递归搜索不超过 4 MiB 的 UTF-8 文件中的字面文本。返回路径、1 基行号、片段起点 char_offset 和匹配片段。",
-         {"query": {"type": "str", "required": True, "minLength": 1, "description": "要匹配的字面文本"},
-          "path": {"type": "str", "description": "搜索目录，默认为工作目录"},
+        ("search_files", SearchFilesTool, "搜索单文件或递归搜索目录下 4 MiB 内的 UTF-8 文件。按 next_offset 续查。行号从 1 开始，char_offset 为预览在命中行的起点。",
+         {"query": {"type": "str", "required": True, "minLength": 1, "description": "字面文本。symbols 模式按名称片段查找，* 列出所有定义。"},
+          "mode": {"type": "str", "enum": ["matches", "files", "symbols"],
+                   "description": "默认 matches 显示命中片段，files 按文件汇总首行号与命中行数，symbols 列出 Python 定义的限定名和起止行。"},
+          "context_lines": {"type": "int", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT,
+                            "description": "matches 模式每侧附带的行数，重叠片段自动合并。"},
+          "path": {"type": "str", "description": "目录或单个文件，默认为工作目录"},
           "pattern": {"type": "str", "description": "文件名或相对路径通配表达式"},
           "case_sensitive": {"type": "bool", "description": "是否区分大小写"},
           "include_dependencies": {"type": "bool", "description": "默认跳过 .venv、node_modules、__pycache__、.pytest_cache 子目录。设为 true 可搜索这些目录。"},

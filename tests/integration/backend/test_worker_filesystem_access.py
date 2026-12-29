@@ -153,7 +153,7 @@ def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp
                 assert errors["path"]["code"] == "missing" and "path" in errors["filename"]["expected"]
                 call = worker_call("read_file", {"path": cwd + "/check.sh"})
             elif len(receipts) == 2:
-                source = json.loads(receipts[-1]["summary"])["result"]
+                source = receipts[-1]["result"]
                 call = worker_call("edit_file", {"path": source["path"], "old_text": source["content"],
                                                   "new_text": "exit 0\n", "expected_sha256": source["sha256"]})
             elif len(receipts) == 3:
@@ -262,3 +262,24 @@ def test_background_shell_excludes_publisher_credentials(db_session, tmp_path, m
             break
     assert state is not None and state["status"] == "finished"
     assert marker.read_text(encoding="utf-8") == ""
+
+
+def test_worker_reads_exact_symbol_and_continues_only_to_requested_end(db_session, tmp_path):
+    target = tmp_path / "handlers.py"
+    body = '    @staticmethod\n    async def serve():\n        return "done"\n'
+    target.write_text("class Handler:\n" + body + "\ndef unrelated():\n    pass\n", encoding="utf-8")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"capability_policy": "unified"}})
+    agent = ScriptedWorkerAgent(
+        worker_call("search_files", {"path": str(target), "mode": "symbols", "query": "serve"}),
+        worker_call("read_file", {"path": str(target), "symbol": "Handler.serve", "limit": 24}),
+        worker_call("finish", {"summary": "Read the declaration"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    found, read = [json.loads(msg.content) for msg in agent.contexts[-1] if msg.type == "tool"]
+    assert found["result"]["items"][0]["symbol"] == "Handler.serve"
+    assert read["result"]["content"] == body[:24] and read["truncated"]
+    assert read["continuation"]["end_line"] == 4
+    from aiive.tools.workspace_files import read_page
+    rest = read_page(target, **read["continuation"])
+    assert rest["complete"] and not rest["eof"]
+    assert read["result"]["content"] + rest["content"] == body

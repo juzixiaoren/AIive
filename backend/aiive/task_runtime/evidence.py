@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, TaskArtifact, TaskEvidence
+from aiive.task_runtime.schemas import ActionStatus
 from aiive.tools.page_limits import OBSERVATION_CHARS
 from aiive.runtime.tool_output_guard import UNTRUSTED_NOTE, guard_tool_output
 from aiive.storage.object_store import ObjectRef, get_range, import_content_addressed, put_content_addressed
@@ -103,6 +104,49 @@ def _mcp_search_summary(value: Any) -> str | None:
     return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
 
 
+def model_observation(action: AgentAction) -> dict[str, Any]:
+    """Decode the durable JSON receipt once. Never promote tool data to trusted status fields."""
+    receipt = action.result_summary if isinstance(action.result_summary, dict) else {}
+    succeeded = action.status == ActionStatus.SUCCEEDED.value
+    payload: dict[str, Any] = {"ok": succeeded, "action_id": action.id}
+    payload.update({key: receipt[key] for key in (
+        "evidence_id", "content_size", "truncated", "continuation", "instruction",
+        "github_pr", "output_artifacts", "artifacts", "promotion_request_id", "deployment_confirmation_required",
+        "exit_code", "diagnostics", "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
+    ) if key in receipt})
+    if not succeeded:
+        payload.update(status=action.status, error=action.error_message or action.status)
+        if action.evidence_refs:
+            payload.setdefault("evidence_id", action.evidence_refs[-1].get("evidence_id"))
+    if payload.get("truncated"):
+        payload.setdefault("instruction", "用 read_task_evidence 读取完整回执，有日志产物时用 read_task_artifact 续读。")
+
+    stored = receipt.get("summary")
+    if not stored:
+        return payload
+    try:
+        envelope = json.loads(stored) if isinstance(stored, str) else stored
+    except ValueError:
+        envelope = stored
+    key = "result" if succeeded else "details"
+    if isinstance(envelope, dict) and key in envelope and "ok" in envelope:
+        value = envelope[key]
+    else:
+        value = envelope
+    if action.capability_id == "run_shell" and isinstance(value, dict) and "preview_chars" in value:
+        for field in ("cwd", "stdout", "stderr", "timed_out", "cancelled", "log_error", "error_type"):
+            if value.get(field):
+                payload[field] = value[field]
+        if payload.get("truncated"):
+            for field in ("stdout_log", "stderr_log", "stdout_next_offset", "stdout_next_char_offset",
+                          "stderr_next_offset", "stderr_next_char_offset", "capture_truncated"):
+                if field in value:
+                    payload[field] = value[field]
+    else:
+        payload[key] = value
+    return payload
+
+
 class EvidenceStore:
     def capture_result(
         self,
@@ -194,13 +238,15 @@ class EvidenceStore:
             if "next_start_line" in shell_result:
                 cursor = {"start_line": shell_result["next_start_line"],
                           "char_offset": shell_result.get("next_char_offset", 0)}
+                if "end_line" in shell_result:
+                    cursor["end_line"] = shell_result["end_line"]
             elif "next_byte_offset" in shell_result:
                 cursor = {"byte_offset": shell_result["next_byte_offset"]}
             else:
                 cursor = {}
             if cursor:
                 summary.update(truncated=True, continuation=cursor,
-                               instruction="文件尚未读完。需要更多内容时，对同一路径使用 read_file 和 continuation 中的位置续读。")
+                               instruction="请求的范围尚未读完。对同一路径使用 read_file 和 continuation 中的参数续读，不再传 symbol。")
         if not summary["ok"]:
             summary.update({key: result[key] for key in (
                 "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",

@@ -44,7 +44,7 @@ from aiive.task_runtime.conversation import (
 from aiive.task_runtime.control_failures import control_error, exception_receipt
 from aiive.task_runtime.control_tools import CONTROL_NAMES, TERMINAL_CONTROLS, ControlRegistry
 from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
-from aiive.task_runtime.evidence import EvidenceStore
+from aiive.task_runtime.evidence import EvidenceStore, model_observation
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
 from aiive.runtime.tool_bindings import wire_definition
@@ -845,12 +845,11 @@ class PersistentTaskRuntime:
     def _record_tool_result(self, task: AgentTask, action: AgentAction) -> None:
         """把 Action 的终态作为 Tool 消息写回对话（幂等）。
 
-        成功结果沿用 Evidence 摘要（带 evidence_id 可续读）；没有 Evidence 的失败
+        结果由 Evidence 层投影为可直接使用的观察（带 evidence_id 可续读）；没有 Evidence 的失败
         用状态与错误说明。动作没有 tool_call_id（旧协议）时不写入对话。
         """
         if not action.tool_call_id:
             return
-        summary = action.result_summary if isinstance(action.result_summary, dict) else {}
         succeeded = action.status == ActionStatus.SUCCEEDED.value
         if succeeded and action.capability_id == "run_shell" and action.target_node_id is None:
             from aiive.project_paths import source_root
@@ -859,57 +858,7 @@ class PersistentTaskRuntime:
             root = str(source_root())
             if enters_source_root(str(action.arguments.get("command") or ""), root):
                 remember_project_paths(task, [root])
-        payload: dict[str, Any]
-        if succeeded:
-            payload = {
-                "ok": True, "summary": summary.get("summary"), "action_id": action.id,
-                "evidence_id": summary.get("evidence_id"), "content_size": summary.get("content_size"),
-                "truncated": summary.get("truncated", False),
-            }
-            if payload["truncated"]:
-                payload["instruction"] = summary.get("instruction") or "使用 evidence_id 分段续读，已有输出产物时通过其引用读取。"
-                if "continuation" in summary:
-                    payload["continuation"] = summary["continuation"]
-        else:
-            payload = {
-                "ok": False, "status": action.status, "error": action.error_message or action.status,
-                "action_id": action.id,
-            }
-            if summary.get("summary"):
-                payload["summary"] = summary["summary"]
-            if action.evidence_refs:
-                payload["evidence_id"] = action.evidence_refs[-1].get("evidence_id")
-            instruction = summary.get("instruction", "")
-            if summary.get("truncated"):
-                payload["truncated"] = True
-                instruction += "用 read_task_evidence 查看完整错误，有日志产物时用 read_task_artifact 续读。"
-            if instruction:
-                payload["instruction"] = instruction
-        payload.update({key: summary[key] for key in (
-            "github_pr", "output_artifacts", "artifacts", "promotion_request_id", "deployment_confirmation_required",
-            "exit_code", "diagnostics",
-            "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
-        ) if key in summary})
-        if action.capability_id == "run_shell" and isinstance(payload.get("summary"), str):
-            # Store the full receipt for audit, but send one JSON object on the wire.
-            # Only inline a native shell page. Legacy summaries and guard receipts
-            # retain their own shape and continuation instructions.
-            try:
-                envelope = json.loads(payload["summary"])
-            except ValueError:
-                envelope = None
-            if isinstance(envelope, dict):
-                page = envelope.get("result", envelope.get("details", envelope))
-                if isinstance(page, dict) and "preview_chars" in page and "stdout" in page:
-                    payload.pop("summary")
-                    for key in ("cwd", "stdout", "stderr", "timed_out", "cancelled", "log_error", "error_type"):
-                        if page.get(key):
-                            payload[key] = page[key]
-                    if payload.get("truncated"):
-                        for key in ("stdout_log", "stderr_log", "stdout_next_offset", "stdout_next_char_offset",
-                                    "stderr_next_offset", "stderr_next_char_offset", "capture_truncated"):
-                            if key in page:
-                                payload[key] = page[key]
+        payload = model_observation(action)
         message = ToolMessage(
             content=json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")),
             tool_call_id=action.tool_call_id, name=worker_tool_name(action.capability_id),

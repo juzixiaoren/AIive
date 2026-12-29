@@ -17,7 +17,8 @@ from typing import Any, override
 
 from aiive.project_paths import worker_subprocess_env
 from aiive.tools.base import BaseTool, ToolError, ToolExecutionContext
-from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, WHOLE_FILE_CHARS
+from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, SEARCH_FILE_BYTES, WHOLE_FILE_CHARS
+from aiive.tools.source_search import search_page, select_symbol
 
 
 def resolve_path(path: str = ".") -> Path:
@@ -49,7 +50,7 @@ def _decode(data: bytes, encoding: str | None) -> tuple[str, str, bytes]:
 def read_page(
     path: Path, *, start_line: int | None = None, end_line: int | None = None,
     char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = DEFAULT_BINARY_PAGE_BYTES,
-    limit: int | None = None, encoding: str | None = None,
+    limit: int | None = None, encoding: str | None = None, symbol: str | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"regular_file_required:{path} (use list_files on the parent directory to locate the file)")
@@ -59,6 +60,8 @@ def read_page(
             raise ValueError("regular_file_required")
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         result = {"path": str(path), "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha256": digest}
+        if symbol and (byte_offset is not None or start_line is not None or end_line is not None or char_offset is not None):
+            raise ValueError("Use symbol alone, or omit symbol to read an explicit range")
         if byte_offset is not None:
             stream.seek(byte_offset)
             chunk = stream.read(byte_length)
@@ -71,6 +74,15 @@ def read_page(
         stream.seek(len(bom))
         try:
             with io.TextIOWrapper(stream, encoding=codec, newline="") as content:
+                if symbol:
+                    if path.suffix.lower() not in (".py", ".pyi") or info.st_size > SEARCH_FILE_BYTES:
+                        raise ValueError("Use search_files and read_file line ranges for this file")
+                    selected = select_symbol(content.read(), symbol)
+                    if selected.get("ok") is False:
+                        return {**result, **selected}
+                    result.update(selected)
+                    start_line, end_line = selected["start_line"], selected["end_line"]
+                    content.seek(len(bom))
                 paged = any(value is not None for value in (start_line, end_line, char_offset, limit))
                 page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or WHOLE_FILE_CHARS)
                 if not paged and not page["complete"]:
@@ -84,6 +96,8 @@ def read_page(
                         "instruction": f"用 read_file 读取同一路径，指定 start_line=1, limit={WHOLE_FILE_CHARS}，"
                                        + "之后按 next_start_line 和 next_char_offset 续读。",
                     }
+                if end_line is not None:
+                    result["end_line"] = end_line
                 return {**result, **page, "encoding": codec}
         except (LookupError, UnicodeDecodeError):
             return {**result, "ok": False, "error": "Use byte_offset or specify the file encoding"}
@@ -176,28 +190,14 @@ class SearchFilesTool(BaseTool):
     def _run(
         self, query: str, path: str = ".", pattern: str = "*", case_sensitive: bool = False,
         offset: int = 0, limit: int = 50, include_dependencies: bool = False,
+        mode: str = "matches", context_lines: int = 0,
     ) -> dict[str, Any]:
         root = resolve_path(path)
-        needle = query if case_sensitive else query.casefold()
-
-        def matches():
-            ignored = set() if include_dependencies else {".venv", "node_modules", "__pycache__", ".pytest_cache"}
-            for item in _entries(root, pattern, recursive=True, ignored=ignored):
-                try:
-                    if not item.is_file() or item.stat().st_size > 4 * 1024 * 1024:
-                        continue
-                    with item.open(encoding="utf-8") as text:
-                        for line_no, line in enumerate(text, 1):
-                            index = (line if case_sensitive else line.casefold()).find(needle)
-                            if index >= 0:
-                                start = max(0, index - 120)
-                                yield {"path": str(item), "line": line_no, "char_offset": start,
-                                       "preview": line[start:start + 400].rstrip()}
-                except (OSError, UnicodeDecodeError):
-                    continue
-
-        window = list(islice(matches(), offset, offset + limit + 1))
-        return {"root": str(root), "items": window[:limit], "next_offset": offset + limit if len(window) > limit else None}
+        ignored = set() if include_dependencies else {".venv", "node_modules", "__pycache__", ".pytest_cache"}
+        paths = [root] if root.is_file() else _entries(root, pattern, recursive=True, ignored=ignored)
+        page = search_page(paths, query, mode=mode, case_sensitive=case_sensitive,
+                           offset=offset, limit=limit, context_lines=context_lines)
+        return {"root": str(root), **page}
 
 
 def _entries(root: Path, pattern: str, *, recursive: bool, ignored: set[str] | None = None):
