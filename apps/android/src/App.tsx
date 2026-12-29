@@ -1,5 +1,5 @@
 import { ToolSteps } from "../../../shared/chat/ToolSteps";
-import { startTool, endTool, interruptTurn, toolItems } from "../../../shared/chat/turn";
+import { startTool, endTool, preserveInterruptedSteps, toolItems } from "../../../shared/chat/turn";
 import { useLayoutEffect } from "react";
 import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
@@ -485,10 +485,10 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           statusSynced = true;
         } else {
           setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
-          setMessages(current => interruptTurn(current, replyId));
+          setMessages(current => preserveInterruptedSteps(current, replyId));
         }
       } else {
-        setMessages(current => interruptTurn(current, replyId));
+        setMessages(current => preserveInterruptedSteps(current, replyId));
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;

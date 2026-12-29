@@ -63,7 +63,7 @@ export function endTool<T extends Turn>(turn: T, id: string, name: string, resul
   return { ...current, toolCalls: next };
 }
 
-export function interruptTurn<T extends Turn & { id: string }>(messages: T[], id: string): T[] {
+export function preserveInterruptedSteps<T extends Turn & { id: string }>(messages: T[], id: string): T[] {
   return messages.flatMap(message => {
     if (message.id !== id) return [message];
     if (!message.content && !message.toolCalls?.length) return [];

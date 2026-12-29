@@ -13,7 +13,7 @@ function moduleUrl(file, replacements = {}) {
 }
 const turnUrl = moduleUrl('../../shared/chat/turn.ts');
 const modelUrl = moduleUrl('../src/features/chat/messageModel.ts', { '"../../../../shared/chat/turn"': JSON.stringify(turnUrl) });
-const { startTool, endTool, interruptTurn, toolItems } = await import(turnUrl);
+const { startTool, endTool, preserveInterruptedSteps, toolItems } = await import(turnUrl);
 const { ChatApiError, chatApiErrorFromPayload, chatApiErrorFromResponse } = await import(
   moduleUrl('../../shared/chat/errors.ts'),
 );
@@ -216,7 +216,7 @@ test('parallel calls retain their place across streaming, completion and replay'
 
 test('interruption preserves earlier replies and does not invent successful execution', () => {
   const turn = startTool({ id: 't', content: 'Before' }, 'a', 'run_shell', {});
-  const [partial] = interruptTurn([turn], 't');
+  const [partial] = preserveInterruptedSteps([turn], 't');
   assert.equal(partial.toolCalls[0].status, 'execution_unknown');
   assert.equal(partial.toolCalls[0].before, 'Before');
 });
