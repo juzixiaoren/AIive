@@ -81,6 +81,35 @@ def test_reverse_history_starts_next_to_the_current_page(db_session):
     assert "not projected" not in older["items"][-1]["summary"]
 
 
+def test_final_shell_session_stream_is_imported_once_across_pages(db_session, tmp_path, monkeypatch):
+    from aiive.runtime import tool_output_store
+    from aiive.task_runtime import evidence
+
+    monkeypatch.setattr(tool_output_store, "tool_output_root", lambda: tmp_path)
+    isolate_object_store(monkeypatch, tmp_path / "objects")
+    path = tmp_path / "final.log"
+    path.write_bytes(b"0123456789")
+    task = _task(db_session)
+    repo = TaskRepository(db_session)
+    _, run = repo.start_run(task.id, trigger="test")
+    session_id = str(uuid4())
+
+    def capture(offset):
+        action = repo.create_action(task=task, run=run, capability_id="shell_session",
+                                    arguments={"session_id": session_id, "stdout_byte_offset": offset},
+                                    descriptor_hash="test", risk_level="low", requires_approval=False)
+        result = EvidenceStore._capture_shell_logs(db_session, task.id, action, {
+            "session_id": session_id, "stdout_log": str(path), "stdout_next_byte_offset": offset,
+        })
+        return result["output_artifacts"]["stdout"]
+
+    first = capture(3)
+    monkeypatch.setattr(evidence, "import_content_addressed", lambda *a: pytest.fail("reimport"))
+    second = capture(7)
+    assert second["artifact_id"] == first["artifact_id"]
+    assert first["next_offset"] == 3 and second["next_offset"] == 7
+
+
 def test_shell_log_survives_temporary_file_and_respects_task_boundary(db_session, tmp_path, monkeypatch):
     from aiive.runtime import tool_output_store
     from aiive.tools.task_file_tools import ReadTaskArtifactTool

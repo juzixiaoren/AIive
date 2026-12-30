@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy.orm import Session
 
@@ -117,6 +118,9 @@ def model_observation(action: AgentAction) -> dict[str, Any]:
     ) if key in receipt})
     if not succeeded:
         payload.update(status=action.status, error=action.error_message or action.status)
+        if action.error_message == "superseded_by_input":
+            payload.update(instruction="收到新指令，此操作未执行。请结合新消息重新决定下一步。",
+                           side_effect_started=False, outcome_known=True)
         if action.evidence_refs:
             payload.setdefault("evidence_id", action.evidence_refs[-1].get("evidence_id"))
     if payload.get("truncated"):
@@ -319,37 +323,49 @@ class EvidenceStore:
         from pathlib import Path
 
         from aiive.runtime.tool_output_store import tool_output_root
-        from aiive.task_runtime.read_repository import inherit_sources
+        from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 
         key = "result" if isinstance(result.get("result"), dict) else "details" if isinstance(result.get("details"), dict) else None
         payload = dict(result[key] if key else result)
         artifacts = {}
+        session = payload.get("session_id") if action.capability_id == "shell_session" else None
         for stream in ("stdout", "stderr"):
             raw_path = payload.pop(f"{stream}_log", None)
             if not raw_path:
                 continue
-            try:
-                path = Path(raw_path)
-                # Only output paths issued by this built-in executor are eligible.
-                if path.is_symlink() or path.resolve().parent != tool_output_root().resolve() or path.suffix != ".log":
-                    raise ValueError("unexpected Shell log path")
-                ref, digest, size = import_content_addressed("task-artifacts", path)
-            except (ValueError, OSError, RuntimeError):
-                artifacts[stream] = {"available": False}
-                continue
-            if size == 0:
-                continue
-            artifact = TaskArtifact(
-                task_id=task_id, action_id=action.id, name=f"Shell {stream}.log",
-                artifact_type="shell_log", summary=f"Shell {stream}",
-                object_bucket=ref.bucket, object_key=ref.key, content_hash=digest,
-                mime_type="text/plain; charset=utf-8", content_size=size,
-            )
-            db.add(artifact)
-            db.flush()
-            inherit_sources(db, "task_artifact", artifact.id, [
-                ("agent_task", task_id), ("goal_plan", task_id), ("agent_action", action.id),
-            ])
+            # Final session logs are immutable. The task lock serializes receipt
+            # persistence, so every page can reuse the first import of this stream.
+            identity = str(uuid5(NAMESPACE_URL, f"aiive:log:{task_id}:{session}:{stream}")) if session else None
+            artifact = db.get(TaskArtifact, identity) if identity else None
+            if artifact is not None:
+                if artifact.task_id != task_id or not TaskReadRepository(db).visible_child("task_artifact", artifact):
+                    artifacts[stream] = {"available": False}
+                    continue
+            else:
+                try:
+                    path = Path(raw_path)
+                    if path.is_symlink() or path.resolve().parent != tool_output_root().resolve() or path.suffix != ".log":
+                        raise ValueError("unexpected Shell log path")
+                    if not path.stat().st_size:
+                        continue
+                    ref, digest, size = import_content_addressed("task-artifacts", path)
+                except (ValueError, OSError, RuntimeError):
+                    artifacts[stream] = {"available": False}
+                    continue
+                artifact = TaskArtifact(
+                    task_id=task_id, action_id=action.id, name=f"Shell {stream}.log",
+                    artifact_type="shell_log", summary=f"Shell {stream}",
+                    object_bucket=ref.bucket, object_key=ref.key, content_hash=digest,
+                    mime_type="text/plain; charset=utf-8", content_size=size,
+                )
+                if identity:
+                    artifact.id = identity
+                db.add(artifact)
+                db.flush()
+                inherit_sources(db, "task_artifact", artifact.id, [
+                    ("agent_task", task_id), ("goal_plan", task_id), ("agent_action", action.id),
+                ])
+            size = artifact.content_size
             truncated = payload.get("capture_truncated") or {}
             artifacts[stream] = {"artifact_id": artifact.id, "size": size, "truncated": bool(truncated.get(stream))}
             offset = payload.get(f"{stream}_next_byte_offset")

@@ -1539,7 +1539,10 @@ class PersistentTaskRuntime:
 
         reader = TaskReadRepository(self.db)
         evidence_ids = evidence_refs or reader.report_refs(task.id, TaskEvidence)
-        artifact_ids = artifact_refs or reader.report_refs(task.id, TaskArtifact)
+        from aiive.task_runtime.subagents import adopt_deliveries
+
+        selected = adopt_deliveries(self.repo, task, artifact_refs or [], verification or [])
+        artifact_ids = selected or reader.report_refs(task.id, TaskArtifact)
         succeeded = self.db.query(AgentAction).filter(
             AgentAction.task_id == task.id, AgentAction.status == ActionStatus.SUCCEEDED.value,
         ).count()

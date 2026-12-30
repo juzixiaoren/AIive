@@ -41,10 +41,8 @@ class WatcherService:
         parsed = WATCH_PROPOSAL.validate_python(proposal, strict=True)
         config = parsed.config.model_dump(exclude_none=True)
         next_check = _parse_time(parsed.next_check_at) or utcnow()
+        child_watch = False
         if isinstance(parsed, EventWatch) and parsed.config.task_id:
-            from aiive.task_runtime.read_repository import TaskReadRepository
-            from aiive.task_runtime.subagents import pending_question
-
             target = self.repo.get_task(parsed.config.task_id, for_update=True)
             if target is None or target.id == task.id or target.thread_id != task.thread_id:
                 raise ValueError("event_watch_target_unavailable")
@@ -52,8 +50,22 @@ class WatcherService:
                 raise ValueError("event_watch_target_unavailable")
             if target.completed_at is not None:
                 raise ValueError(f"event_watch_target_already_terminal:{target.status}")
-            if target.parent_task_id == task.id and pending_question(TaskReadRepository(self.db), target):
+            child_watch = target.parent_task_id == task.id
+        if isinstance(parsed, EventWatch) and parsed.config.event_type == "subagent_update":
+            if parsed.config.task_id or parsed.config.status:
+                raise ValueError("subagent_update_expects_no_filters")
+            child_watch = True
+        if child_watch:
+            from aiive.task_runtime.read_repository import TaskReadRepository
+            from aiive.task_runtime.subagents import subagent_progress
+
+            # Lock direct children through registration, closing the gap between
+            # observing a question and subscribing to future question events.
+            children = subagent_progress(TaskReadRepository(self.db), task, lock=True)
+            if any("question_sequence" in child for child in children):
                 raise ValueError("subagent_question_pending")
+            if not any(child["status"] not in TERMINAL_TASK_STATES for child in children):
+                raise ValueError("no_active_subagents")
         if isinstance(parsed, TimeWatch):
             next_check = parse_instant(parsed.config.at)
         if isinstance(parsed, FileWatch):
@@ -73,6 +85,8 @@ class WatcherService:
             status="active",
             next_check_at=None if isinstance(parsed, EventWatch) else next_check,
         )
+        if child_watch:
+            watch.cursor = {**(watch.cursor or {}), "direct_children": True}
         self.db.add(watch)
         self.db.flush()
         return watch
@@ -155,6 +169,8 @@ class WatcherService:
             SUBAGENT_QUESTION, TASK_CANCELLED, TASK_COMPLETED,
         }
         event_types = {event.event_type, TASK_COMPLETED} if child_update else {event.event_type}
+        if child_update:
+            event_types.add("subagent_update")
         watches = self.db.query(AgentTaskWatch).join(AgentTask).filter(
             AgentTaskWatch.watch_type == "event",
             or_(AgentTaskWatch.status == "active", (
@@ -167,10 +183,7 @@ class WatcherService:
         if event.thread_id:
             watches = watches.filter(AgentTask.thread_id == event.thread_id)
         if event.source == "subagent":
-            watches = watches.filter(
-                AgentTaskWatch.task_id == event.payload.get("parent_task_id"),
-                AgentTaskWatch.config["task_id"].as_string() == event.payload.get("task_id"),
-            )
+            watches = watches.filter(AgentTaskWatch.task_id == event.payload.get("parent_task_id"))
         delivered = 0
         identities = watches.with_entities(AgentTaskWatch.task_id, AgentTaskWatch.id).order_by(AgentTaskWatch.task_id).all()
         for task_id, watch_id in identities:
@@ -187,7 +200,14 @@ class WatcherService:
                 watch.status = "completed"
                 continue
             source = event.payload.get("task_id")
-            if watch.config.get("task_id") and watch.config["task_id"] != source:
+            if child_update:
+                # A question from B interrupts a wait for A. Completion of B
+                # only satisfies an explicit wait for B or for any child.
+                if (watch.config.get("task_id") != source
+                        and watch.config.get("event_type") != "subagent_update"
+                        and not (event.event_type == SUBAGENT_QUESTION and (watch.cursor or {}).get("direct_children"))):
+                    continue
+            elif watch.config.get("task_id") and watch.config["task_id"] != source:
                 continue
             if not child_update and watch.config.get("status") and watch.config["status"] != event.payload.get("status"):
                 continue

@@ -135,6 +135,10 @@ class ContextEngine:
                 )},
             },
         }
+        if state.get("has_subagents"):
+            from aiive.task_runtime.subagents import subagent_progress
+
+            context["subagents"] = subagent_progress(reader, task)
         if state.get("development_baseline"):
             from aiive.selfdev.development import task_changes
 
@@ -171,7 +175,7 @@ class ContextEngine:
         """把实时状态放在历史之后，避免每次决策都改写已缓存的消息前缀。"""
         stable = dict(context)
         live = {key: stable.pop(key) for key in (
-            "worker_handoff", "plan", "attachment_processing", "attachment_read_receipts",
+            "worker_handoff", "plan", "subagents", "attachment_processing", "attachment_read_receipts",
         ) if key in stable}
         if stable.get("experience"):
             # Recalled episodes can change with the last tool error. Keep stable

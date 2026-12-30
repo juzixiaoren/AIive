@@ -802,8 +802,6 @@ class TaskRepository:
             return False
         reason = "superseded_by_input"
         for action in pending:
-            action.result_summary = {"instruction": "收到新指令，此操作未执行。请结合新消息重新决定下一步。",
-                                     "side_effect_started": False, "outcome_known": True}
             self.transition_action(action, ActionStatus.INVALIDATED.value, error=reason,
                                    payload={"reason": reason, "capability_id": action.capability_id})
         for approval in self.db.query(ApprovalRequest).filter(

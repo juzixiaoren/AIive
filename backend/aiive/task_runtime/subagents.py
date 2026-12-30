@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiive.db.models import AgentTask, AgentTaskEvent
+from aiive.db.models import AgentTask, AgentTaskEvent, TaskArtifact
 from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner, visible_message
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository
@@ -61,7 +61,25 @@ def spawn_subagent(
                               "user_timezone": brief.initial_input.get("user_timezone")},
         },
     )
+    parent.task_state = {**(parent.task_state or {}), "has_subagents": True}
     return {"ok": True, **_state(child)}
+
+
+def subagent_progress(reader: TaskReadRepository, parent: AgentTask, *, lock: bool = False) -> list[dict[str, Any]]:
+    """Keep questions and status visible even when an earlier watch receipt was compacted."""
+    query = reader.db.query(AgentTask).filter_by(parent_task_id=parent.id).order_by(AgentTask.id)
+    children = query.populate_existing().with_for_update().all() if lock else query.all()
+    visible = reader.task_visible_many(children)
+    updates: list[dict[str, Any]] = []
+    for child in children:
+        if child.id not in visible:
+            continue
+        update: dict[str, Any] = {"subagent_id": child.id, "status": child.status}
+        question = pending_question(reader, child)
+        if question is not None:
+            update.update(question=question.payload["question"], question_sequence=question.sequence)
+        updates.append(update)
+    return updates
 
 
 def pending_question(reader: TaskReadRepository, child: AgentTask) -> AgentTaskEvent | None:
@@ -112,13 +130,13 @@ def subagent_result(repo: TaskRepository, parent: AgentTask, identity: str, curs
         payload["result"] = {"conclusions": page["content"], "next_cursor": page["next_cursor"]}
         return payload
     evidence = reader.recent_evidence(child.id, 12)
-    artifacts = reader.artifacts(child.id, 12)
+    artifacts = reader.delivery_artifacts(child)
     actions = [item for item in reader.actions(child.id, 12)
                if item.status == "succeeded" and isinstance(item.arguments.get("path"), str)]
     inherit_sources(repo.db, "agent_task", parent.id, [
         ("agent_task", child.id),
         *(("task_evidence", item.id) for item in evidence),
-        *(("task_artifact", item.id) for item in artifacts),
+        *(("task_artifact", item.id) for item in artifacts[:12]),
         *(("agent_action", item.id) for item in actions),
     ])
     payload["result"] = {
@@ -130,9 +148,46 @@ def subagent_result(repo: TaskRepository, parent: AgentTask, identity: str, curs
         "locations": [{"path": item.arguments["path"], "line": item.arguments.get("start_line"),
                        "action_id": item.id} for item in actions],
         "evidence": [{"id": item.id, "summary": item.summary[:800]} for item in evidence],
-        "artifacts": [{"id": item.id, "name": item.name, "summary": item.summary[:500]} for item in artifacts],
+        "artifact_count": len(artifacts),
+        "artifacts": [{"id": item.id, "name": item.name, "size": item.content_size,
+                       "deliverable": item.id in (report.get("artifact_refs") or [])} for item in artifacts[:12]],
     }
     return payload
+
+
+def adopt_deliveries(
+    repo: TaskRepository, parent: AgentTask, refs: list[str], verification: list[dict[str, Any]],
+) -> list[str]:
+    """After acceptance, give selected child outputs parent-local IDs without copying bytes."""
+    reader = TaskReadRepository(repo.db)
+    claims = [item for item in verification if item.get("method") == "artifact"]
+    selected = dict.fromkeys([*refs, *(ref for item in claims for ref in item.get("refs", []))])
+    adopted: dict[str, str] = {}
+    for identity in selected:
+        source = reader.delivery_artifact(parent.id, identity)
+        if source is None:
+            raise ValueError("unavailable_artifact_ref")
+        if source.task_id == parent.id:
+            continue
+        artifact = TaskArtifact(
+            task_id=parent.id, action_id=source.action_id, name=source.name,
+            artifact_type=source.artifact_type, summary=source.summary,
+            object_bucket=source.object_bucket, object_key=source.object_key, content_hash=source.content_hash,
+            content_size=source.content_size, mime_type=source.mime_type,
+        )
+        repo.db.add(artifact)
+        repo.db.flush()
+        inherit_sources(repo.db, "task_artifact", artifact.id, [
+            ("agent_task", parent.id), ("agent_task", source.task_id), ("task_artifact", source.id),
+        ])
+        repo.append_event(parent.id, "artifact_adopted", {
+            "artifact_id": artifact.id, "source_task_id": source.task_id, "source_artifact_id": source.id,
+            "source_action_id": source.action_id, "content_hash": source.content_hash,
+        }, visibility="internal")
+        adopted[identity] = artifact.id
+    for item in claims:
+        item["refs"] = [adopted.get(ref, ref) for ref in item.get("refs", [])]
+    return [adopted.get(ref, ref) for ref in refs]
 
 
 def _state(task: AgentTask) -> dict[str, Any]:

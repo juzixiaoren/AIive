@@ -326,8 +326,21 @@ class TaskReadRepository:
         )).filter_by(task_id=task.id).order_by(TaskArtifact.created_at.desc(), TaskArtifact.id.desc()).all()
         declared = (task.report or {}).get("artifact_refs") or []
         rank = {identity: index for index, identity in enumerate(declared)}
+        # Legacy reports defaulted to every file, including all diagnostic logs.
         return sorted(self.filter_children("task_artifact", rows),
-                      key=lambda row: rank.get(row.id, len(rank) + int(row.artifact_type == "shell_log")))
+                      key=lambda row: (row.artifact_type == "shell_log", rank.get(row.id, len(rank))))
+
+    def delivery_artifact(self, task_id: str, identity: str) -> TaskArtifact | None:
+        """In addition to owned files, accept only a completed direct child's reported output."""
+        item = self.db.get(TaskArtifact, identity)
+        if item is None:
+            return None
+        if item.task_id != task_id:
+            child = self.get_task(item.task_id)
+            if (child is None or child.parent_task_id != task_id or child.completed_at is None
+                    or identity not in ((child.report or {}).get("artifact_refs") or [])):
+                return None
+        return item if self.visible_child("task_artifact", item) else None
 
     def pending_approvals(self, task_id: str) -> list[ApprovalRequest]:
         rows = self.db.query(ApprovalRequest).filter_by(task_id=task_id, status="pending").order_by(

@@ -108,11 +108,11 @@ def _successful_action(
 def valid_verification_reference(reader: TaskReadRepository, task_id: str, criterion: VerificationCriterion, identity: str) -> bool:
     try:
         if criterion.verification == "artifact":
-            artifact = reader.get_artifact(task_id, identity)
+            artifact = reader.delivery_artifact(task_id, identity)
             if artifact is None:
                 return False
             if not _successful_action(
-                reader, task_id, artifact.action_id, criterion.capability_id,
+                reader, artifact.task_id, artifact.action_id, criterion.capability_id,
             ):
                 return False
             ArtifactStore.read(reader.db, artifact, 0, 1)
@@ -192,7 +192,7 @@ def verify_finish(
         if reader.get_evidence(task.id, ref) is None:
             issues.append(f"invalid_evidence_ref:{ref}")
     for ref in artifact_refs or []:
-        artifact = reader.get_artifact(task.id, ref)
+        artifact = reader.delivery_artifact(task.id, ref)
         if artifact is None:
             issues.append(f"invalid_artifact_ref:{ref}")
             continue

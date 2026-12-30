@@ -61,7 +61,7 @@ class NodeConfig(BaseModel):
 class EventConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     event_type: Literal[
-        "task_completed", "task_cancelled", "knowledge_maintenance_completed", "knowledge_maintenance_failed",
+        "task_completed", "task_cancelled", "subagent_update", "knowledge_maintenance_completed", "knowledge_maintenance_failed",
         "selfdev_repair_completed", "selfdev_repair_failed",
     ]
     status: Literal["succeeded", "failed", "partial", "cancelled"] | None = None

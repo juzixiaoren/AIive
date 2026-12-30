@@ -195,6 +195,64 @@ def test_subagent_runs_in_isolation_and_returns_owned_result(db_session):
     assert repo.detail(parent)["subagents"][0]["task_id"] == child.id
 
 
+def test_parent_can_deliver_reported_child_file_without_copying_bytes(db_session):
+    from aiive.db.models import TaskArtifact
+    from aiive.storage.object_store import put_content_addressed
+    from aiive.task_runtime.read_repository import inherit_sources
+    from aiive.task_runtime.subagents import spawn_subagent, subagent_result
+
+    repo, parent = task_for(db_session)
+    child = spawn_subagent(repo, parent, delegation_id="write", goal="Write",
+                           expected_result="Report", context_refs=[], read_only=False)["task_id"]
+    ref, digest = put_content_addressed("task-artifacts", b"output", {})
+    items = []
+    for index in range(13):
+        item = TaskArtifact(task_id=child, artifact_type="shell_log" if index else "file",
+                            name=f"output-{index}", object_bucket=ref.bucket, object_key=ref.key,
+                            content_hash=digest, mime_type="text/plain", content_size=6)
+        db_session.add(item)
+        db_session.flush()
+        inherit_sources(db_session, "task_artifact", item.id, [("agent_task", child)])
+        items.append(item.id)
+    script = ScriptedWorkerAgent(worker_call("finish", {"summary": "Done", "artifact_refs": items[:1]}))
+    assert PersistentTaskRuntime(db_session, agent_executor=script).run(child)["status"] == "succeeded"
+    result = subagent_result(repo, parent, child)["result"]
+    assert result["artifacts"][0]["id"] == items[0]
+    assert result["artifacts"][0]["deliverable"]
+    other = repo.create_task(thread_id=parent.thread_id, goal="Other", enqueue=False)
+    reader = TaskReadRepository(db_session)
+    assert reader.delivery_artifact(other.id, items[0]) is None
+    assert reader.delivery_artifact(parent.id, items[1]) is None
+    agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "Delivered", "artifact_refs": items[:1]}))
+    report = PersistentTaskRuntime(db_session, agent_executor=agent).run(parent.id)["report"]
+    adopted = reader.get_artifact(parent.id, report["artifact_refs"][0])
+    assert adopted is not None and adopted.id != items[0] and adopted.object_key == ref.key
+    assert reader.get_artifact(parent.id, items[0]) is None
+
+
+@pytest.mark.parametrize("any_child", [True, False])
+def test_sibling_question_wakes_parent_waiting_for_another_child(db_session, any_child):
+    from aiive.task_runtime.goal_events import DISPATCH_JOB_TYPE, event_from_job_payload
+    from aiive.task_runtime.subagents import spawn_subagent
+    from aiive.task_runtime.watchers import WatcherService
+
+    repo, parent = task_for(db_session)
+    first, second = [spawn_subagent(repo, parent, delegation_id=name, goal=name,
+                                    expected_result="Report", context_refs=[], read_only=True)["task_id"]
+                     for name in ("A", "B")]
+    config = {"event_type": "subagent_update"} if any_child else {"event_type": "task_completed", "task_id": first}
+    agent = ScriptedWorkerAgent(worker_call("watch", {"watch": {"watch_type": "event", "config": config}}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(parent.id)["status"] == "blocked_user"
+    ask = ScriptedWorkerAgent(worker_call("ask_user", {"question": "Which branch?"}))
+    PersistentTaskRuntime(db_session, agent_executor=ask).run(second)
+    job = db_session.query(OutboxJob).filter_by(job_type=DISPATCH_JOB_TYPE).one()
+    event = event_from_job_payload(job.payload)
+    watcher = WatcherService(db_session)
+    assert watcher.deliver_event(event) == 1
+    assert watcher.deliver_event(event) == 0
+    assert parent.status == "queued"
+
+
 def test_child_terminal_event_wakes_only_the_parent_watch(db_session):
     from aiive.task_runtime.goal_events import DISPATCH_JOB_TYPE, event_from_job_payload
     from aiive.task_runtime.subagents import spawn_subagent
