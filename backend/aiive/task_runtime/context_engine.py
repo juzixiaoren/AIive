@@ -164,9 +164,6 @@ class ContextEngine:
             development = context["runtime"]["development"]
             changes = task_changes(state["development_baseline"], development, path_budget=HISTORY_PREVIEW_CHARS)
             development["changes"] = {key: value for key, value in changes.items() if key != "deployed"}
-        if state.get("reopened") and task.report:
-            # 续作任务：上一次的报告是修订素材。
-            context["previous_report"] = bounded_value(task.report, 12_000)
         legacy_steps = (state.get("imported_goal") or {}).get("steps") if isinstance(state.get("imported_goal"), dict) else None
         if isinstance(legacy_steps, list) and any(isinstance(step, dict) and step.get("trigger") for step in legacy_steps):
             context["legacy_goal_trigger_status"] = "Historical rules are inactive. Use task_watch to register a new watch."
@@ -245,11 +242,15 @@ class ContextEngine:
         )
         service = SkillService(self.db)
         skills = [skill for key in reversed(selected_skill_ids(task))
-                  if (skill := service.get(key)) is not None and skill.instructions]
-        # A selected learned skill already supplies the same workflow text.
+                  if (skill := service.get(key)) is not None and skill.instructions
+                  and (skill.builtin or all(execution.get(cap) is not None for cap in skill.capabilities))]
+        # Preserve retrieval priority and reference metadata. The selected
+        # skill block already contains the workflow, including how to page it.
         loaded = {skill.skill_id for skill in skills if not skill.builtin}
-        experience = [item for item in self.experience(task, execution, available)
-                      if not (item.get("kind") == "skill" and item.get("id") in loaded)]
+        experience = self.experience(task, execution, available)
+        for item in experience:
+            if item.get("kind") == "skill" and item.get("id") in loaded:
+                item.pop("text", None)
         context["experience"] = experience
         stable, live = self.split_context(context)
         if tools is not None:

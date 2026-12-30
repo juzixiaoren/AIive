@@ -120,9 +120,10 @@ class TaskAgentExecutor:
         if task.current_run_id:
             inherit_sources(self.db, "agent_run", task.current_run_id, [("agent_task", task_id)])
         uses = context_uses(experience)
+        recalled = {item["id"] for item in uses if item["kind"] == "skill"}
         uses.extend(
             {"id": skill.skill_id, "version": skill.version, "kind": "skill", "builtin": skill.builtin}
-            for skill in context.skills
+            for skill in context.skills if skill.builtin or skill.skill_id not in recalled
         )
         if uses:
             refs = source_payload(self.db, uses)

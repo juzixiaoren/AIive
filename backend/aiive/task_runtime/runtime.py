@@ -68,7 +68,7 @@ SETTLED_ACTION_STATES = frozenset({
 INSTRUCTION_EVENTS = ("user_input_received", "parent_input_received")
 SIGNAL_EVENT_TYPES = (
     *INSTRUCTION_EVENTS, "watch_triggered", "watch_failed", "approval_denied",
-    "task_recovered", "action_invalidated", "legacy_trigger_received",
+    "task_recovered", "task_resumed", "action_invalidated", "legacy_trigger_received",
 )
 SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
 NO_TOOL_CALL_NOTE = (
@@ -348,9 +348,12 @@ class PersistentTaskRuntime:
     def _sync_conversation(self, task: AgentTask) -> bool:
         """让对话与权威状态对齐。返回 False 表示还有待执行的工具调用，暂不调用模型。"""
         store = ConversationStore(self.repo, task)
-        if not store.events():
+        rows = store.events()
+        if not rows:
             self._bootstrap(task, store)
-        pending = pending_calls(store.load())
+        # Bootstrapping adds only human messages. Reuse the visible rows instead
+        # of loading the entire active conversation twice to pair tool calls.
+        pending = pending_calls(store.load(rows))
         identities = [str(call["id"]) for call in pending]
         actions = {action.tool_call_id: action for action in self.db.query(AgentAction).filter(
             AgentAction.task_id == task.id, AgentAction.tool_call_id.in_(identities),
@@ -479,8 +482,10 @@ class PersistentTaskRuntime:
         ).order_by(AgentTaskEvent.sequence.asc()).all()
         from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 
-        for row in TaskReadRepository(self.db).filter_children("agent_task_event", rows):
+        reader = TaskReadRepository(self.db)
+        for row in reader.filter_children("agent_task_event", rows):
             payload = row.payload or {}
+            sources = [("agent_task_event", row.id)]
             if row.event_type == "action_invalidated" and payload.get("reason") == "superseded_by_input":
                 continue  # The paired tool receipt already explains the skipped action.
             if row.event_type == "user_input_received":
@@ -495,6 +500,23 @@ class PersistentTaskRuntime:
                 text = ("【用户拒绝了操作】该动作不会执行，没有产生任何效果。"
                         + json.dumps(bounded_value(payload, WORKER_EVENT_CHARS), ensure_ascii=False, default=str)
                         + " 请不要再尝试同样的操作，除非用户明确同意。")
+            elif row.event_type == "task_resumed":
+                text = "【用户已恢复任务】请在已有工作基础上继续。"
+                if payload.get("previous_status") in {"partial", "failed"}:
+                    previous = self.db.query(AgentTaskEvent).filter(
+                        AgentTaskEvent.task_id == task.id, AgentTaskEvent.event_type == "task_completed",
+                        AgentTaskEvent.sequence < row.sequence,
+                    ).order_by(AgentTaskEvent.sequence.desc()).first()
+                    if previous is not None and reader.visible_child("agent_task_event", previous):
+                        report = previous.payload or {}
+                        overview = {key: report.get(key) for key in ("status", "stop_reason", "unresolved", "risks")}
+                        summary = str(report.get("summary") or "")
+                        overview["summary"] = summary[:WORKER_CONTEXT_PAGE_CHARS]
+                        if len(summary) > WORKER_CONTEXT_PAGE_CHARS:
+                            overview["summary_chars"] = len(summary)
+                        text += (f"上次报告原文可用 task_read_history(sequence={previous.sequence}) 读取。\n"
+                                 + json.dumps(overview, ensure_ascii=False))
+                        sources.append(("agent_task_event", previous.id))
             elif row.event_type == "task_recovered":
                 text = f"【运行中断后已恢复】{payload.get('reason', '')}。此前的工具结果以对话中的实际记录为准。"
             else:
@@ -503,7 +525,7 @@ class PersistentTaskRuntime:
             # 把任务事件 ID 当作 source_event_id 会让整条消息在装载时被隐藏。
             note = store.note(text, kind="signal", dedupe_key=f"signal:{row.id}",
                               meta={"source_task_event_id": row.id, "event_type": row.event_type})
-            inherit_sources(self.db, "agent_task_event", note.id, [("agent_task_event", row.id)])
+            inherit_sources(self.db, "agent_task_event", note.id, sources)
         if rows:
             latest = self.repo.get_task(task.id, for_update=True)
             if latest is not None:

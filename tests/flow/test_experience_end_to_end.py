@@ -436,6 +436,9 @@ def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch)
     assert len(snapshot["experience"]) == 2
     assert json.loads(messages[-1].content)["current_state"]["experience"][0]["id"] == "appendix"
 
+    assert "text" not in snapshot["experience"][0]
+    assert sum(message.content.count("步骤：appendix") for message in messages) == 1
+
     def selected_ids():
         return [item["id"] for item in _worker_context(db, task)[1]["experience"]]
 
@@ -443,6 +446,7 @@ def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch)
     selected.body = {**selected.body, "required_capabilities": ["web_search"]}
     db.commit()
     assert "appendix" not in selected_ids()  # The task has no network authorization.
+    assert all("步骤：appendix" not in message.content for message in _worker_context(db, task)[0])
     selected.body = {**selected.body, "required_capabilities": []}
     selected.status = "disabled"
     db.commit()

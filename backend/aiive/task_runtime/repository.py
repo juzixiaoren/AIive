@@ -880,7 +880,8 @@ class TaskRepository:
         task.wake_at = None
         task.task_state = state
         self.transition_task(task, TaskStatus.QUEUED.value, event_type="task_resumed",
-                             event_payload={"confirmed": confirmations}, visibility="conversation")
+                             event_payload={"confirmed": confirmations, "previous_status": task.status},
+                             visibility="conversation")
         self.enqueue_run(task, trigger="user_resume")
         self.checkpoint(task.id, reason="user_resume")
         return task

@@ -74,6 +74,12 @@ def test_failed_task_resume_requires_the_current_version(db_session):
         repo.resume(task.id, task.version - 1, [])
     resumed = repo.resume(task.id, task.version, [])
     assert resumed.status == "queued"
+    db_session.commit()
+    agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "recovered"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    notes = [m.content for m in agent.contexts[0] if m.type == "human" and "【用户已恢复任务】" in m.content]
+    assert len(notes) == 1
+    assert "attempt failed" in notes[0] and "task_read_history(sequence=" in notes[0]
 
 
 @pytest.fixture

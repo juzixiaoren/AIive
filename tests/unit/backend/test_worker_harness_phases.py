@@ -27,6 +27,29 @@ def task_for(db, *, brief=None):
     return repo, repo.create_task(thread_id=thread.id, goal="Parent task", task_brief=brief, enqueue=False)
 
 
+def test_compaction_preserves_last_delivered_correction_across_checkpoints(db_session):
+    from aiive.forget.concurrency import forget_revision
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    repo.send_input(task.id, "Pause the release.")
+    source = TaskReadRepository(db_session).signals(task.id, ["user_input_received"])[0]
+    PersistentTaskRuntime(db_session)._deliver_signals(task, store)
+    for _ in range(2):
+        for index in range(13):
+            store.note(f"Observation {index} " + "detail " * 100)
+        db_session.commit()
+        fitted, _, _ = fit_conversation(
+            store, [], store.events(), budget=ContextBudget(2000, 300), revision=forget_revision(db_session),
+            count=lambda msgs, _: TokenCount(sum(len(str(m.content)) for m in msgs) // 4, 0),
+            summarize=lambda *_: (AIMessage(content="Made some edits."), {}), model_id="test",
+        )
+        assert "Pause the release." in fitted[0].content
+        assert f"sequence={source.sequence}" in fitted[0].content
+        db_session.expire_all()
+
+
 def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session):
     from aiive.forget.concurrency import forget_revision
 
