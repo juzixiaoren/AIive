@@ -50,8 +50,9 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
                 if line >= start:
                     for index, expected in enumerate(before, line):
                         if index >= len(original) or original[index] != expected:
-                            raise ValueError(f"{name}: Context starting at line {line + 1} differs at line {index + 1}. "
-                                             "Read this range and retry.")
+                            raise ValueError(
+                                f"{name}: Context starting at line {line + 1} differs at line {index + 1}. Read this range and retry."
+                            )
             raise ValueError(f"{name}: No exact match after line {start}. Refresh this file and check whitespace.")
         result.extend(original[cursor:matches[0]])
         result.extend(after)
