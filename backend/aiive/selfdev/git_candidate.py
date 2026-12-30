@@ -10,6 +10,7 @@ from typing import Any
 from aiive.project_paths import worker_subprocess_env
 from aiive.task_runtime.worktree import run_git
 
+SELFDEV_BRANCH = "aiive/selfdev"
 PATCH_FILE = "github-candidate.patch"
 MAX_PATCH_BYTES = 16 * 1024 * 1024
 
@@ -28,7 +29,10 @@ def read_frozen_patch(slot: Path, expected_digest: str) -> bytes | None:
     return None
 
 
-def build_patch(workspace: Path, frozen: Path, base: str, changed: list[str]) -> tuple[bytes, str]:
+def build_patch(
+    workspace: Path, frozen: Path, base: str, changed: list[str], *,
+    seed_tree: str | None = None, source_tree: str | None = None,
+) -> tuple[bytes, str]:
     git_dir = run_git(["rev-parse", "--absolute-git-dir"], workspace, check=True).stdout.strip()
     with tempfile.TemporaryDirectory() as temp:
         env = {**worker_subprocess_env(), "GIT_INDEX_FILE": str(Path(temp) / "index"), "GIT_LITERAL_PATHSPECS": "1"}
@@ -39,9 +43,12 @@ def build_patch(workspace: Path, frozen: Path, base: str, changed: list[str]) ->
                 cwd=frozen, env=env, input=data, capture_output=True, check=True, timeout=60,
             ).stdout
 
-        git("read-tree", base)
-        git("add", "-f", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
-            data=("\0".join(changed) + "\0").encode())
+        git("read-tree", seed_tree or base)
+        if changed:
+            command = (("restore", "--staged", f"--source={source_tree}") if source_tree
+                       else ("add", "-f", "-A"))
+            git(*command, "--pathspec-from-file=-", "--pathspec-file-nul",
+                data=("\0".join(changed) + "\0").encode())
         tree = git("write-tree").decode().strip()
         patch = git("-c", "diff.noprefix=false", "diff", "--cached", "--binary", "--full-index", "--no-renames",
                     "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base)
@@ -105,3 +112,14 @@ def build_merged_patch(root: Path, ancestor: str, remote: str, changed: list[str
         "--src-prefix=a/", "--dst-prefix=b/", remote, tree,
     ], cwd=root, env=worker_subprocess_env(), check=True, capture_output=True, timeout=60)
     return diff.stdout, tree
+
+
+def cumulative_patch(root: Path, base: str, previous: str, selected_tree: str,
+                     paths: list[str]) -> tuple[bytes, str]:
+    """Carry forward the PR, replacing only explicitly selected files from the frozen tree."""
+    previous_tree = merge_tree(root, base, previous)
+    diff = run_git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                    previous_tree, selected_tree, "--"], root, check=True)
+    changed = set(diff.stdout.split("\0"))
+    selected = [path for path in paths if path in changed]
+    return build_patch(root, root, base, selected, seed_tree=previous_tree, source_tree=selected_tree)

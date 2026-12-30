@@ -333,6 +333,48 @@ def test_publish_tool_freezes_patch_from_real_source(repo, tmp_path, monkeypatch
     assert base64.b64decode(artifacts[0]["content_base64"]) == patch
 
 
+def test_selected_publication_preserves_prior_pr_and_excludes_shared_drafts(repo, tmp_path, monkeypatch):
+    from aiive.tools.builtin_selfdev import build_publish_payload
+
+    add_origin(repo, tmp_path)
+    monkeypatch.setattr("aiive.project_paths.source_root", lambda: repo)
+    (repo / "existing.txt").write_bytes(b"first ready\n")
+    (repo / "scratch.txt").write_bytes(b"private draft\n")
+    first = build_publish_payload(paths=["existing.txt"])
+    head = git(repo, "commit-tree", first["tree"], "-p", first["source_commit"], "-m", "AIive SelfDev")
+    git(repo, "push", "origin", f"{head}:refs/heads/{SELFDEV_BRANCH}")
+    (repo / "existing.txt").write_bytes(b"later unfinished edit\n")
+    (repo / "delete.txt").unlink()
+    second = build_publish_payload(head, paths=["delete.txt"])
+    patch = base64.b64decode(second["patch_base64"])
+    assert b"first ready" in patch and b"delete.txt" in patch
+    assert b"later unfinished edit" not in patch and b"scratch.txt" not in patch
+    assert (repo / "existing.txt").read_bytes() == b"later unfinished edit\n"
+    assert not git(repo, "diff", "--cached", "--name-only")
+    assert build_publish_payload("f" * 40, paths=["delete.txt"])["error"] == "task_branch_head_changed"
+
+
+def test_publication_accepts_frozen_tree_until_this_task_changes_source(monkeypatch):
+    from aiive.db.models import AgentTask
+    from aiive.selfdev.development import publication_edits
+    from aiive.task_runtime.verification import _resource_issues
+
+    publication = {"tree": "abc", "head": "def", "number": 1, "repository": "org/repo", "ci": "passed",
+                   "action_id": "publish", "source_commit": "base", "patch_sha256": "hash"}
+    task = AgentTask(task_brief={"initial_input": {"publish_pr_requested": True}},
+                     task_state={"github_publication": publication})
+    monkeypatch.setattr("aiive.tools.builtin_selfdev.build_publish_payload",
+                        lambda **kw: pytest.fail("must not republish the live checkout"))
+    before = {"deployed": "base", "prior": {"a": "1", "unrelated": "draft"}}
+    after = {"deployed": "base", "prior": {"a": "2", "unrelated": "draft"}}
+    assert not _resource_issues(task)
+    edits = publication_edits({}, before, after)
+    publication["post_publish_edits"] = edits
+    assert edits == {"a": "1"} and "github_changes_after_publication" in _resource_issues(task)[0]
+    publication["post_publish_edits"] = publication_edits(edits, after, before)
+    assert not _resource_issues(task)
+
+
 def test_publish_tool_reports_patch_preparation_failure(tmp_path, monkeypatch):
     from aiive.context.run_context import RunContext
     from aiive.tools import builtin_selfdev

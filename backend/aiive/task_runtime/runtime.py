@@ -1354,11 +1354,24 @@ class PersistentTaskRuntime:
         action.execution_token = str(uuid.uuid4())
         self.repo.transition_action(action, ActionStatus.DISPATCHED.value)
         self.db.commit()
+        # Observe the interval of a local mutation, never the whole time spent
+        # waiting for CI. Another task can legitimately keep editing meanwhile.
+        publication = (task.task_state or {}).get("github_publication") or {}
+        observe = (publication.get("tree") and prepared.registration is not None
+                   and prepared.registration.safety.writes_external_world
+                   and not action.target_node_id and action.capability_id != "publish_task_pr")
+        before = dev_checkout.development_baseline() if observe else {}
         result = broker.dispatch(task, run, action, trust=trust)
-        return self._persist_dispatch(task, run, action, result)
+        edits = None
+        if before:
+            edits = dev_checkout.publication_edits(
+                publication.get("post_publish_edits") or {}, before, dev_checkout.development_baseline(),
+            )
+        return self._persist_dispatch(task, run, action, result, edits=edits)
 
     def _persist_dispatch(
-        self, task: AgentTask, run: AgentRun, action: AgentAction, result: dict[str, Any],
+        self, task: AgentTask, run: AgentRun, action: AgentAction, result: dict[str, Any], *,
+        edits: dict[str, str | None] | None = None,
     ) -> str:
         # Broker 会 commit/reload 边界，重新绑定实体。
         refreshed_task = self.repo.get_task(task.id, for_update=True)
@@ -1376,6 +1389,11 @@ class PersistentTaskRuntime:
             raise TaskNotRunnableError("action_dispatch_owner_changed")
         task = refreshed_task
         action = refreshed_action
+        if edits is not None:
+            state = task.task_state or {}
+            task.task_state = {**state, "github_publication": {
+                **state["github_publication"], "post_publish_edits": edits,
+            }}
         outcome = action_outcome(result)
         if outcome == "invalidated" and action.status == ActionStatus.RUNNING.value:
             outcome = "failed"
@@ -1386,12 +1404,13 @@ class PersistentTaskRuntime:
             publication = dict(state.get("github_publication") or {})
             if payload.get("head") and action.capability_id == "publish_task_pr":
                 publication = {k: payload.get(k) for k in (
-                    "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256",
+                    "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256", "tree", "paths",
                 )}
                 publication.update(action_id=action.id, published_at=utcnow().isoformat())
             elif (payload.get("head") and publication
                   and all(payload.get(k) == publication.get(k) for k in ("repository", "number"))):
                 same_head = payload["head"] == publication.get("head")
+                publication["current_head"] = payload["head"]
                 publication["ci"] = payload.get("ci") if same_head else "head_changed"
                 publication["state"] = payload.get("state")
             if publication:

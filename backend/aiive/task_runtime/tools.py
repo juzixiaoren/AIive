@@ -245,7 +245,7 @@ class GetTaskStatusTool(BaseTool):
                 result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
             publication = (task.task_state or {}).get("github_publication")
             if publication:
-                result["github_pr"] = {key: publication.get(key) for key in ("repository", "number", "head", "state", "ci")}
+                result["github_pr"] = {key: publication.get(key) for key in ("repository", "number", "head", "current_head", "state", "ci")}
             repair = reader.active_repair(task.id)
             if repair is not None:
                 from aiive.selfdev.repair_guard import RepairJournal, default_state_dir

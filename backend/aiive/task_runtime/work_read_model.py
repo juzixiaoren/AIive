@@ -1038,7 +1038,7 @@ class WorkReadModel:
         if (published and published.task_id == task.id and published.capability_id == "publish_task_pr"
                 and published.status == "succeeded" and self.reader.visible_child("agent_action", published)
                 and all(publication.get(k) for k in ("repository", "number", "head"))):
-            github_pr = {key: publication.get(key) for key in ("repository", "number", "head", "state", "ci", "source_commit")}
+            github_pr = {key: publication.get(key) for key in ("repository", "number", "head", "current_head", "state", "ci", "source_commit")}
             github_pr.update(published=True, deployed_commit=os.getenv("AIIVE_LOADED_SOURCE_COMMIT"))
         experience_id = None
         if task.report and task.completed_at:

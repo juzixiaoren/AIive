@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
 
 ReportNote = Annotated[str, Field(min_length=1, max_length=500)]
+WorkerPlan = Annotated[list[ReportNote], Field(max_length=32)]
 TaskInputKey = Literal["files", "capability_gap", "expected_result", "improvement_candidate_id",
                        "improvement_evidence", "experience_refs"]
 
@@ -213,7 +214,7 @@ class ControlDecision(BaseModel):
     ]
     capability_id: str = ""
     summary: str = Field(default="", description="task_finish 的完整交付正文。")
-    plan: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=list, max_length=32)
+    plan: WorkerPlan = Field(default_factory=list)
     # search_capabilities 的检索关键词；发现类决策只读，不产生 Action。
     query: str = Field(default="", max_length=MAX_QUERY_CHARS)
     namespace_ids: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(

@@ -338,7 +338,8 @@ def test_worker_tool_schema_matches_publish_contract() -> None:
         convert_to_openai_tool(tool)["function"]["parameters"]
         for tool in tools
     }
-    assert set(params["publish_task_pr"]["properties"]) == {"expected_head"}
+    assert set(params["publish_task_pr"]["properties"]) == {"expected_head", "paths"}
+    assert "paths" in params["publish_task_pr"]["required"]
     assert "promote" not in params["run_selfdev_tests"]["properties"]
 
 
@@ -870,6 +871,18 @@ def test_worker_context_carries_only_delegated_conversation_material(db_session)
     model_input = str(agent.contexts[0])
     assert "CONVERSATION_SECRET_MUST_NOT_ENTER_TASK" not in model_input
     assert f"【任务】{task.goal}" in model_input
+
+
+def test_valid_worker_plan_preserves_last_steps_without_echoing_plan_in_receipt(db_session):
+    task = _task(db_session, _thread(db_session))
+    plan = [f"step {index} " + "x" * 400 for index in range(24)]
+    agent = ScriptedWorkerAgent(worker_call("update_plan", {"plan": plan}),
+                                worker_call("finish", {"summary": "done"}))
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    assert json.loads(agent.contexts[-1][-1].content)["current_state"]["plan"] == plan
+    receipt = next(msg for msg in agent.contexts[-1] if isinstance(msg, ToolMessage))
+    assert json.loads(receipt.content)["step_count"] == len(plan)
+    assert plan[0] not in receipt.content
 
 
 def test_task_context_bounds_large_state_and_tools_are_bound_natively(db_session) -> None:

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, get_args
 
 from langchain_core.messages import BaseMessage, SystemMessage
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session, load_only
 
 from aiive.core.message_time import as_utc, timestamp
@@ -28,11 +29,13 @@ from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
-from aiive.task_runtime.schemas import TaskInputKey
+from aiive.task_runtime.schemas import TaskInputKey, WorkerPlan
 from aiive.tools.page_limits import HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
+LEGACY_PLAN_PREVIEW_CHARS = 6_000
+_WORKER_PLAN = TypeAdapter(WorkerPlan)
 
 
 def worker_environment(*, development: bool = False) -> dict[str, Any]:
@@ -60,6 +63,15 @@ def bounded_value(value: Any, max_chars: int) -> Any:
         "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
         "preview": raw[:max_chars],
     }
+
+
+def plan_view(value: Any) -> Any:
+    # Native plans already have per-step and total-step limits. Do not cut the
+    # last steps off a valid plan. Imported legacy state can be arbitrarily large.
+    try:
+        return _WORKER_PLAN.validate_python(value, strict=True)
+    except ValidationError:
+        return bounded_value(value, LEGACY_PLAN_PREVIEW_CHARS)
 
 
 @dataclass(frozen=True)
@@ -106,7 +118,7 @@ class ContextEngine:
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),
-            "plan": state.get("plan", []),
+            "plan": plan_view(state.get("plan", [])),
             **({"binding_update": state["binding_update"]} if state.get("binding_update") else {}),
             "attachment_processing": state.get("attachment_processing"),
             "attachment_ids": state.get("required_attachment_ids", []),

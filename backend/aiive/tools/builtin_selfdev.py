@@ -125,7 +125,9 @@ class RunSelfdevTestsTool(BaseTool):
         return result
 
 
-def build_publish_payload(expected_head: str | None = None, *, frozen_base: str = "") -> dict[str, Any]:
+def build_publish_payload(
+    expected_head: str | None = None, *, paths: list[str] | None = None, frozen_base: str = "",
+) -> dict[str, Any]:
     """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
     import base64
     import hashlib
@@ -135,7 +137,7 @@ def build_publish_payload(expected_head: str | None = None, *, frozen_base: str 
 
     from aiive.project_paths import source_root
     from aiive.selfdev.git_candidate import (
-        MAX_PATCH_BYTES, MergeConflict, build_merged_patch,
+        MAX_PATCH_BYTES, SELFDEV_BRANCH, MergeConflict, build_merged_patch, cumulative_patch,
     )
     from aiive.selfdev.development import source_changes
     from aiive.task_runtime.worktree import run_git
@@ -177,10 +179,32 @@ def build_publish_payload(expected_head: str | None = None, *, frozen_base: str 
         merge_base = ancestor.stdout.strip()
         changed = [name for name in source_changes(root, merge_base)
                    if not name.lower().startswith(".github/workflows/")]
-        if not changed:
+        previous = expected_head if paths is not None else None
+        if previous:
+            fetched = run_git(["-c", "credential.interactive=false", "fetch", "--no-tags", "origin",
+                               f"refs/heads/{SELFDEV_BRANCH}"], root, check=False)
+            if fetched.returncode or run_git(["rev-parse", "FETCH_HEAD"], root, check=True).stdout.strip() != previous:
+                return {"ok": False, "error": "task_branch_head_changed",
+                        "instruction": "先查询累计 PR 最新版本并核对差异。"}
+        if paths is not None:
+            eligible = set(changed)
+            if previous:
+                # Include deliberate reversions of files introduced in an earlier PR revision.
+                prior = run_git(["diff", "--name-only", "-z", "--no-renames", f"{previous}^", previous, "--"],
+                                root, check=True)
+                eligible.update(name for name in prior.stdout.split("\0") if name)
+            if not paths or not set(paths).issubset(eligible):
+                return {"ok": False, "error": "github_invalid_publication_paths",
+                        "paths": sorted(set(paths) - eligible),
+                        "instruction": "仅列出本次要发布的、相对仓库根目录的变更文件路径。"}
+            selected = set(paths)
+            changed = [name for name in changed if name in selected]
+        if not changed and not previous:
             return {"ok": False, "error": "github_no_git_changes"}
         try:
             patch, tree = build_merged_patch(root, merge_base, base, changed)
+            if previous and paths:
+                patch, tree = cumulative_patch(root, base, previous, tree, paths)
         except MergeConflict as conflict:
             return {"ok": False, "error": "github_publish_merge_conflict", "paths": conflict.paths[:20]}
         if not patch:
@@ -229,20 +253,24 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
 
 class PublishTaskPrTool(BaseTool):
     @override
-    def _run(self, expected_head: str | None = None, ctx: Any = None):
+    def _run(self, expected_head: str | None = None, paths: list[str] | None = None, ctx: Any = None):
         from aiive.selfdev.development import development_status, remember_pr
 
         state = development_status()
         if state and state.get("status") != "aligned":
             return {"ok": False, "error": "development_baseline_unverified", "development": state}
-        payload = build_publish_payload(expected_head)
+        if state and not paths:
+            return {"ok": False, "error": "github_publication_paths_required",
+                    "instruction": "通过 paths 明确本任务准备发布的文件。上一版 PR 的其他文件会自动保留。"}
+        payload = build_publish_payload(expected_head, paths=paths)
         if not payload.get("source_commit"):
             return payload
         result = _github_task_request(ctx, payload)
         remember_pr(result)
         if result.get("ok"):
             digest = payload["patch_sha256"]
-            result = {**result, "patch_sha256": digest, "source_commit": payload["source_commit"], "artifacts": [{
+            result = {**result, "tree": payload["tree"], "paths": paths,
+                      "patch_sha256": digest, "source_commit": payload["source_commit"], "artifacts": [{
                 "name": f"changes-{digest[:10]}.patch",
                 "content_base64": payload["patch_base64"],
                 "mime_type": "text/x-diff",

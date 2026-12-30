@@ -70,8 +70,11 @@ class ListTaskFilesTool(DatabaseTool):
         reader = TaskReadRepository(db)
         task = _task(reader, ctx)
         if task_id and task_id != task.id:
-            parent = reader.get_task(task_id) if conversation_origin(task) else None
-            if parent is None or parent.thread_id != task.thread_id:
+            owner_task = reader.get_task(task_id)
+            if (owner_task is None or owner_task.thread_id != task.thread_id
+                    or not (conversation_origin(task) or (
+                        owner_task.parent_task_id == task.id and owner_task.completed_at is not None
+                    ))):
                 raise ValueError("task_files_unavailable")
         page = WorkReadModel(db).metadata_page(task_id or task.id, kind, cursor or None, limit)
         owner = "task_evidence" if kind == "evidence" else "task_artifact"

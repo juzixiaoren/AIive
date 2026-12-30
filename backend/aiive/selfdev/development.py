@@ -305,6 +305,23 @@ def development_baseline() -> dict[str, Any]:
     return {"deployed": state["deployed"], "prior": prior}
 
 
+def publication_edits(
+    pending: dict[str, str | None], before: dict[str, Any], after: dict[str, Any],
+) -> dict[str, str | None]:
+    """Record changes during this task's local write, ignoring changes between its actions."""
+    if not before or not after or before["deployed"] != after["deployed"]:
+        return pending
+    old, new = before["prior"], after["prior"]
+    edits = dict(pending)
+    for name in old.keys() | new.keys():
+        if old.get(name) == new.get(name):
+            continue
+        edits.setdefault(name, old.get(name))
+        if edits[name] == new.get(name):
+            del edits[name]
+    return edits
+
+
 def task_changes(
     baseline: dict[str, Any], state: dict[str, Any], *, path_budget: int | None = None,
 ) -> dict[str, Any]:

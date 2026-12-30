@@ -10,6 +10,9 @@ export function WorkPullRequest({ pr }: { pr: WorkView["github_pr"] }) {
         {pr.repository} PR #{pr.number}
       </a>{" · "}{state}{" · "}<code>{pr.head.slice(0, 8)}</code>{" · "}
       {pr.ci === "passed" ? "CI 已通过" : pr.ci === "failed" ? "CI 失败" : pr.ci === "pending" ? "等待 CI 结果" : pr.ci === "head_changed" ? "远端提交已变化" : "CI 未确认"}
+      {pr.current_head && pr.current_head !== pr.head && (
+        <> · 远端当前版本 <code>{pr.current_head.slice(0, 8)}</code></>
+      )}
       {pr.published && <>
         {pr.source_commit && <> · 开发基线 <code>{pr.source_commit.slice(0, 8)}</code></>}
         {" · "}当前运行 <code>{pr.deployed_commit?.slice(0, 8) || "未知"}</code>

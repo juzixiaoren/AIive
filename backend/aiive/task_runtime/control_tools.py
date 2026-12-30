@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
 from aiive.task_runtime.schemas import (
-    ControlDecision, HandoffContext, HandoffReference, ReferenceId, ReportNote, TaskInputKey, VerificationClaim, WorkerStopReason,
+    ControlDecision, HandoffContext, HandoffReference, ReferenceId, ReportNote, TaskInputKey, VerificationClaim, WorkerPlan, WorkerStopReason,
 )
 from aiive.task_runtime.watch_contract import WATCH_PROPOSAL
 from aiive.tool_discovery import DEFAULT_LIMIT, MAX_LIMIT, MAX_QUERY_CHARS
@@ -72,8 +72,8 @@ class LoadSkillArgs(SkillArgs):
 
 
 class UpdatePlanArgs(_Args):
-    plan: list[str] = Field(
-        default_factory=list, max_length=32,
+    plan: WorkerPlan = Field(
+        default_factory=list,
         description="新的工作计划，每项一个步骤说明；传空列表清空计划。",
     )
 

@@ -163,7 +163,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     }
     recall = RecallConfig()
     tools: list[tuple[str, type[BaseTool], str, dict[str, Any], str, bool, bool]] = [
-        ("list_task_files", ListTaskFilesTool, "分页列出本任务或来源会话中可见任务的成果和证据，使用 next_cursor 续页。",
+        ("list_task_files", ListTaskFilesTool, "分页列出本任务、已完成直接子任务或来源会话中可见任务的成果和证据，使用 next_cursor 续页。",
          {"kind": {"type": "str", "enum": ["artifacts", "evidence"], "required": True},
           "task_id": {"type": "str", "maxLength": 36},
           "cursor": {"type": "str", "maxLength": 512}, "limit": {"type": "int", "minimum": 1, "maximum": 10}}, "low", False, False),
@@ -516,7 +516,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("get_promotion_status", PromotionStatusTool, "传入 promote_slot 或 rollback_slot 返回的 action_id，查询 Supervisor 的实际切换结果。",
          {"action_id": {"type": "str", "minLength": 1, "required": True}}, "low", False, False),
         ("publish_task_pr", PublishTaskPrTool, "用户明确要求 PR 时，从真实源码冻结 Git 补丁并提交草稿 PR；不依赖候选工作区。",
-         {"expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新 PR 时传上次发布的 head"}},
+         {"paths": {"type": "list", "required": True, "items": {"type": "string"},
+                    "description": "本次确认发布的完整文件清单，相对仓库根目录。未选择的文件沿用上版 PR。"},
+          "expected_head": {"type": "str", "pattern": "^[0-9a-f]{40}$", "description": "更新未合并 PR 时传当前 head"}},
          "high", True, False),
         ("get_task_pr_status", TaskPrStatusTool, "读取本任务 GitHub PR、提交 SHA、CI 检查及失败注释。", {}, "low", False, False),
         ("rollback_slot", RollbackSlotTool, "回滚到上一个活跃槽位", {}, "high", True, False),

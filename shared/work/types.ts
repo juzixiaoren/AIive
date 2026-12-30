@@ -102,7 +102,7 @@ export type CodeChanges =
 export interface WorkView {
   next_check_at?: string | null;
   experience_id?: string | null;
-  github_pr?: { published?: boolean; source_commit?: string | null; deployed_commit?: string | null; repository: string; number: number; head: string; state: string; ci: string } | null;
+  github_pr?: { current_head?: string | null; published?: boolean; source_commit?: string | null; deployed_commit?: string | null; repository: string; number: number; head: string; state: string; ci: string } | null;
   parent_task_id?: string | null;
   subagents?: { task_id: string; title: string; goal: string; status: string }[];
   task: Pick<

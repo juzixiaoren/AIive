@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiive.db.models import AgentTask, AgentTaskEvent, TaskArtifact
+from aiive.db.models import AgentTask, AgentTaskEvent, TaskArtifact, TaskEvidence
 from aiive.task_runtime.handoff import conversation_origin, declared_reference, file_owner, visible_message
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, TaskRepository
@@ -129,7 +129,16 @@ def subagent_result(repo: TaskRepository, parent: AgentTask, identity: str, curs
         inherit_sources(repo.db, "agent_task", parent.id, [("agent_task", child.id)])
         payload["result"] = {"conclusions": page["content"], "next_cursor": page["next_cursor"]}
         return payload
-    evidence = reader.recent_evidence(child.id, 12)
+    # A report may explicitly select older receipts. Lead with verification
+    # references and use list_task_files for the rest of the history.
+    cited = [ref for claim in report.get("verification") or [] for ref in claim.get("refs", [])]
+    references = list(dict.fromkeys([*cited, *(report.get("evidence_refs") or [])]))[:12]
+    if references:
+        rows = repo.db.query(TaskEvidence).filter(TaskEvidence.task_id == child.id,
+                                                TaskEvidence.id.in_(references)).all()
+        evidence = sorted(reader.filter_children("task_evidence", rows), key=lambda item: references.index(item.id))
+    else:
+        evidence = reader.recent_evidence(child.id, 12)
     artifacts = reader.delivery_artifacts(child)
     actions = [item for item in reader.actions(child.id, 12)
                if item.status == "succeeded" and isinstance(item.arguments.get("path"), str)]
@@ -147,7 +156,8 @@ def subagent_result(repo: TaskRepository, parent: AgentTask, identity: str, curs
         "verification": report.get("verification", []),
         "locations": [{"path": item.arguments["path"], "line": item.arguments.get("start_line"),
                        "action_id": item.id} for item in actions],
-        "evidence": [{"id": item.id, "summary": item.summary[:800]} for item in evidence],
+        "evidence": [{"id": item.id, "kind": item.kind, "size": item.content_size} for item in evidence],
+        "files": {"tool": "list_task_files", "task_id": child.id},
         "artifact_count": len(artifacts),
         "artifacts": [{"id": item.id, "name": item.name, "size": item.content_size,
                        "deliverable": item.id in (report.get("artifact_refs") or [])} for item in artifacts[:12]],

@@ -18,12 +18,11 @@ import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam
 from pydantic import BaseModel, Field
 
-from aiive.selfdev.git_candidate import MAX_PATCH_BYTES
+from aiive.selfdev.git_candidate import MAX_PATCH_BYTES, SELFDEV_BRANCH as SELFDEV_BRANCH
 from aiive.source_snapshot import excluded_source_path
 
 SHA = r"^[0-9a-f]{40}$"
 DIGEST = r"^[0-9a-f]{64}$"
-SELFDEV_BRANCH = "aiive/selfdev"
 TaskId = Annotated[str, PathParam(pattern=r"^[A-Za-z0-9-]{1,64}$")]
 
 
