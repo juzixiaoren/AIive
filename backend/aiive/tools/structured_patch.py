@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from aiive.tools.page_limits import EDIT_MATCH_LOCATIONS
+
 
 def _update(name: str, original: list[str], body: list[str]) -> list[str]:
     result: list[str] = []
@@ -40,8 +42,16 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
                    if (not at_end or i == last) and original[i:i + len(before)] == before]
         if len(matches) != 1:
             if matches:
-                locations = ", ".join(str(i + 1) for i in matches[:5])
+                locations = ", ".join(str(i + 1) for i in matches[:EDIT_MATCH_LOCATIONS])
                 raise ValueError(f"{name}: {len(matches)} matches at lines {locations}. Supply unique context.")
+            # A unique first line is a diagnostic anchor only. Never apply a partial match.
+            if before[0].strip() and original.count(before[0]) == 1:
+                line = original.index(before[0])
+                if line >= start:
+                    for index, expected in enumerate(before, line):
+                        if index >= len(original) or original[index] != expected:
+                            raise ValueError(f"{name}: Context starting at line {line + 1} differs at line {index + 1}. "
+                                             "Read this range and retry.")
             raise ValueError(f"{name}: No exact match after line {start}. Refresh this file and check whitespace.")
         result.extend(original[cursor:matches[0]])
         result.extend(after)

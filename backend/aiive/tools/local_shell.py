@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, final
 from collections.abc import Callable
 
 from aiive.config import settings
@@ -300,6 +300,7 @@ def _pump(stream: Any, capture: "_Capture") -> None:
             pass
 
 
+@final
 class _Capture:
     """Keep a bounded prefix for the response and a rolling tail for failures."""
 

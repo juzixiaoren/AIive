@@ -474,3 +474,56 @@ def test_structured_patch_checks_root_and_reports_ambiguous_file(tmp_path):
     with pytest.raises(ValueError, match="probe: 2 matches at lines 1, 3"):
         to_unified_diff(tmp_path, "*** Begin Patch\n*** Update File: probe\n@@\n-a\n+x\n*** End Patch")
     assert file.read_bytes() == b"a\nb\na\n"
+
+
+def test_edit_by_versioned_symbol_range_keeps_adjacent_bytes(tmp_path):
+    from aiive.tools.workspace_files import EditFileTool, read_page
+    from tests.tool_helpers import invoke_test_tool
+
+    target = tmp_path / "example.py"
+    header = b"\xef\xbb\xbfclass Handler:\r\n"
+    suffix = b"    untouched = 1"
+    target.write_bytes(header + b"    @staticmethod\r\n    def run():\r\n        pass\r\n" + suffix)
+    page = read_page(target, symbol="Handler.run")
+    selection = dict(path=str(target), start_line=page["start_line"], end_line=page["end_line"],
+                     expected_sha256=page["sha256"])
+    replacement = "    @staticmethod\n    def run():\n        return 1"
+    edited = invoke_test_tool(EditFileTool, new_text=replacement, **selection)
+    assert edited["changed"]
+    assert target.read_bytes() == header + replacement.replace("\n", "\r\n").encode() + b"\r\n" + suffix
+    stale = invoke_test_tool(EditFileTool, new_text="", **selection)
+    assert stale["error_type"] == "edit_conflict"
+    assert read_page(target)["sha256"] == edited["sha256"]
+    selection["expected_sha256"] = edited["sha256"]
+    invoke_test_tool(EditFileTool, new_text="", **selection)
+    assert target.read_bytes() == header + suffix
+
+
+def test_edit_requires_current_range_or_unique_text(tmp_path):
+    from aiive.tools.workspace_files import EditFileTool, read_page
+    from tests.tool_helpers import invoke_test_tool
+
+    target = tmp_path / "file"
+    target.write_bytes(b"x\r\ny\nx")
+    args = dict(path=str(target), new_text="replacement")
+    result = invoke_test_tool(EditFileTool, old_text="x", **args)
+    assert result["match_lines"] == [1, 3]
+    with pytest.raises(ValueError, match="expected_sha256"):
+        invoke_test_tool(EditFileTool, start_line=1, end_line=1, **args)
+    digest = read_page(target)["sha256"]
+    with pytest.raises(ValueError, match="exceed"):
+        invoke_test_tool(EditFileTool, start_line=2, end_line=5, expected_sha256=digest, **args)
+    with pytest.raises(ValueError, match="never both"):
+        invoke_test_tool(EditFileTool, start_line=2, end_line=2, old_text="y", expected_sha256=digest, **args)
+    invoke_test_tool(EditFileTool, start_line=3, end_line=3, expected_sha256=digest, **args)
+    assert target.read_bytes() == b"x\r\ny\nreplacement"
+
+
+def test_stale_patch_identifies_first_differing_line(tmp_path):
+    from aiive.tools.structured_patch import to_unified_diff
+
+    target = tmp_path / "file"
+    target.write_bytes(b"header\nanchor\nchanged\n")
+    with pytest.raises(ValueError, match="starting at line 2 differs at line 3"):
+        to_unified_diff(tmp_path, "*** Begin Patch\n*** Update File: file\n@@\n anchor\n-old\n+new\n*** End Patch")
+    assert target.read_bytes() == b"header\nanchor\nchanged\n"

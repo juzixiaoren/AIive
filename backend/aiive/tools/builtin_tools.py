@@ -260,8 +260,10 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "include_dependencies": {"type": "bool", "description": "默认跳过 .venv、node_modules、__pycache__、.pytest_cache 子目录。设为 true 可搜索这些目录。"},
           "offset": {"type": "int", "minimum": 0}, "limit": {"type": "int", "minimum": 1, "maximum": 200}},
          "low", False, False),
-        ("edit_file", EditFileTool, "精确替换一段唯一匹配的文本。可用 expected_sha256 防止覆盖并发改动。",
-         {"path": {"type": "str", "required": True}, "old_text": {"type": "str", "minLength": 1, "required": True},
+        ("edit_file", EditFileTool, "替换唯一 old_text，或用 read_file 的 start_line、end_line 和 expected_sha256 替换整行范围（含两端）。"
+         "后者省略 old_text，保留原行末换行，new_text 为空则删除。",
+         {"path": {"type": "str", "required": True}, "old_text": {"type": "str", "minLength": 1},
+          "start_line": {"type": "int", "minimum": 1}, "end_line": {"type": "int", "minimum": 1},
           "new_text": {"type": "str", "required": True}, "expected_sha256": {"type": "str"}, "encoding": {"type": "str"}},
          "medium", True, False),
         ("write_file", WriteFileTool, "在真实文件系统路径创建或完整覆盖写入文件，不映射到任务候选；expected_sha256 可防止覆盖并发改动。",

@@ -17,7 +17,7 @@ from typing import Any, override
 
 from aiive.project_paths import worker_subprocess_env
 from aiive.tools.base import BaseTool, ToolError, ToolExecutionContext
-from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, SEARCH_FILE_BYTES, WHOLE_FILE_CHARS
+from aiive.tools.page_limits import DEFAULT_BINARY_PAGE_BYTES, EDIT_MATCH_LOCATIONS, SEARCH_FILE_BYTES, WHOLE_FILE_CHARS
 from aiive.tools.source_search import search_page, select_symbol
 
 
@@ -227,12 +227,28 @@ class FileMutationTool(BaseTool, ABC):
         return super().normalize_error(error, context)
 
 
+def _line_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Use the same CR/LF line boundaries as read_page, including a final unterminated line."""
+    offset = first = 0
+    for number, line in enumerate(io.StringIO(text, newline=""), 1):
+        if number == start:
+            first = offset
+        offset += len(line)
+        if number == end:
+            return first, offset
+    raise ValueError("Requested lines exceed file length. Read the intended range again.")
+
+
 class EditFileTool(FileMutationTool):
     @override
     def _run(
-        self, path: str, old_text: str, new_text: str, expected_sha256: str = "",
-        encoding: str | None = None,
+        self, path: str, old_text: str | None = None, new_text: str | None = None, expected_sha256: str = "",
+        encoding: str | None = None, start_line: int | None = None, end_line: int | None = None,
     ) -> dict[str, Any]:
+        if new_text is None:
+            raise ValueError("Supply new_text, or an empty string for deletion")
+        if old_text is not None and (not old_text or start_line is not None or end_line is not None):
+            raise ValueError("Use non-empty old_text or a line range, never both")
         target = resolve_path(path)
         for _ in range(3):
             original = target.read_bytes()
@@ -241,19 +257,27 @@ class EditFileTool(FileMutationTool):
                 return {"ok": False, "error_type": "edit_conflict", "sha256": observed,
                         "error": "File changed after the supplied SHA256. Read it and retry."}
             text, codec, bom = _decode(original, encoding)
-            # Match line endings without normalizing untouched bytes in the file.
-            needle = _normalize(old_text)
-            pattern = r"(?:\r\n|\n|\r)".join(re.escape(line) for line in needle.split("\n"))
-            matches = list(re.finditer(pattern, text)) if needle else []
-            if len(matches) != 1:
-                return {"ok": False, "error_type": "edit_conflict",
-                        "error": "Expected one exact match in the current file. Read it and select a unique anchor.",
-                        "sha256": observed, "matches": len(matches)}
-            match = matches[0]
-            replacement = _normalize(new_text).replace("\n", _newline(match.group() or text))
-            if "\n" not in needle:
-                replacement = _normalize(new_text).replace("\n", _newline(text))
-            data = bom + (text[:match.start()] + replacement + text[match.end():]).encode(codec)
+            if old_text is None:
+                if start_line is None or end_line is None or not (1 <= start_line <= end_line) or not expected_sha256:
+                    raise ValueError("Use start_line, end_line and expected_sha256 from read_file")
+                start, end = _line_span(text, start_line, end_line)
+                # Keep a line boundary before untouched code, even if omitted by the caller.
+                if new_text and text[start:end].endswith(("\r", "\n")) and not new_text.endswith(("\r", "\n")):
+                    new_text += "\n"
+            else:
+                needle = _normalize(old_text)
+                pattern = r"(?:\r\n|\n|\r)".join(re.escape(line) for line in needle.split("\n"))
+                matches = list(re.finditer(pattern, text))
+                if len(matches) != 1:
+                    return {"ok": False, "error_type": "edit_conflict",
+                            "error": "Expected one exact match. Use unique context or a versioned line range.",
+                            "sha256": observed, "matches": len(matches),
+                            "match_lines": [_normalize(text[:m.start()]).count("\n") + 1 for m in matches[:EDIT_MATCH_LOCATIONS]]}
+                start, end = matches[0].span()
+            matched = text[start:end]
+            newline = _newline(matched if "\n" in matched or "\r" in matched else text)
+            replacement = _normalize(new_text).replace("\n", newline)
+            data = bom + (text[:start] + replacement + text[end:]).encode(codec)
             if target.read_bytes() != original:
                 continue
             if data != original:
