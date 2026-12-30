@@ -79,6 +79,18 @@ def test_search_is_deterministic_and_respects_limit() -> None:
     assert registry.search("   ") == [] and registry.search("web", limit=0) == []
 
 
+def test_discovery_prioritizes_executable_tools_before_the_page_limit():
+    from aiive.tool_discovery.service import DiscoveryService
+
+    catalog = ToolRegistry()
+    for index in range(10):
+        catalog.register(_probe_registration(key=f"probe_{index}"))
+    service = DiscoveryService()
+    last = service.search(catalog, "probe", limit=10)["tools"][-1]["capability_id"]
+    page = service.search(catalog, "probe", limit=1, executable=frozenset({last}))
+    assert [tool["capability_id"] for tool in page["tools"]] == [last]
+
+
 def test_unregister_removes_tool_from_catalog_and_search() -> None:
     registry = ToolRegistry()
     registry.register(_probe_registration())
@@ -264,6 +276,26 @@ def test_cached_search_rechecks_capacity_and_describe_reports_replacement(db_ses
     assert repeated["reason"] == "duplicate_query"
     assert repeated["loaded"] == [] and repeated["deferred"] == ["alpha_tool"]
     assert agent.tools[-1][-1]["function"]["name"] == "beta_tool"
+
+
+def test_same_batch_replacement_reports_final_binding_in_current_state(db_session, monkeypatch):
+    from aiive.config import settings
+    from aiive.task_runtime.control_tools import CONTROL_NAMES
+
+    registry = ToolRegistry()
+    for key in ("alpha_tool", "beta_tool"):
+        registry.register(_probe_registration(key=key))
+    monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
+    monkeypatch.setattr(settings, "aiive_llm_max_tools", len(CONTROL_NAMES) + 1)
+    task = _task(db_session, {"capability_policy": "unified"})
+    agent = ScriptedWorkerAgent(
+        [worker_call("search_capabilities", {"query": "alpha_tool", "limit": 1}),
+         worker_call("describe_capability", {"capability_id": "beta_tool"})],
+        worker_call("finish", {"summary": "done"}),
+    )
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    update = json.loads(agent.contexts[-1][-1].content)["current_state"]["binding_update"]
+    assert update["available"] == ["beta_tool"] and update["deferred"] == ["alpha_tool"]
 
 
 def test_explicit_load_preserves_used_tools_and_residents_under_pressure(monkeypatch):

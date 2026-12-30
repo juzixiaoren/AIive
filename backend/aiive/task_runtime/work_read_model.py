@@ -1104,9 +1104,11 @@ class WorkReadModel:
         from aiive.task_runtime.subagents import list_subagents
 
         subagents = list_subagents(self.reader, task)
+        plan = (task.task_state or {}).get("plan")
         task_info.update(
             {
                 "goal": task.goal[:REPORT_PREVIEW_CHARS],
+                **({"worker_plan": plan} if isinstance(plan, list) and plan else {}),
                 "usage": {
                     key: int((task.usage or {}).get(key, 0))
                     for key in ("actions", "control_calls", "control_rejections", "model_calls",

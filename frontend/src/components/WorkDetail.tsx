@@ -25,6 +25,7 @@ import { WorkFeedback } from "../../../shared/work/WorkFeedback";
 import { WorkPullRequest } from "../../../shared/work/WorkPullRequest";
 import { WorkResume } from "../../../shared/work/WorkResume";
 import { Subagents } from "../../../shared/work/Subagents";
+import { WorkerPlan } from "../../../shared/work/WorkerPlan";
 
 function AttentionCard({
   item,
@@ -166,6 +167,7 @@ export default function WorkDetail({
       {task.last_error && <p role="alert">{task.last_error}</p>}
       {view.next_check_at && <p>下次检查 · {new Date(view.next_check_at).toLocaleString()}</p>}
         <WorkPullRequest pr={view.github_pr} />
+        <WorkerPlan key={task.task_id} steps={task.worker_plan} />
         <WorkResume task={view.task} controller={controller} busy={state.busy} />
       <Subagents view={view} onSelect={(id) => controller.select(id)} statusLabel={statusLabel} />
       {view.attention_items.length > 0 && (

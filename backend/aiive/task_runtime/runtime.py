@@ -541,6 +541,7 @@ class PersistentTaskRuntime:
         terminal: dict[str, Any] | None = None
         first_error: dict[str, Any] | None = None
         seen: set[str] = set()
+        requested: set[str] = set()
         call_errors = message.additional_kwargs.get("aiive_call_errors", {})
         for call in message.tool_calls:
             name = str(call["name"])
@@ -562,6 +563,11 @@ class PersistentTaskRuntime:
                 arguments = validation.validated_params
                 proposal = self.controls.proposal(name, arguments)
                 receipt, terminal = self._control_call(task, run, call, proposal)
+                if proposal.decision == "search_capabilities":
+                    requested.update(receipt.get("loaded", []))
+                    requested.update(receipt.get("deferred", []))
+                elif proposal.decision == "describe_capability" and receipt.get("loaded"):
+                    requested.add(proposal.capability_id.strip())
                 self._record_control_result(task, run, store, call, receipt)
                 continue
             if error := call_errors.get(call["id"]):
@@ -588,7 +594,9 @@ class PersistentTaskRuntime:
                 continue
             # 宽松接口可能按历史名称调用。先校验范围，再让下一轮看到当前契约（含参数纠错）。
             discovery = discovery_state(task.task_state)
-            activate_tools(execution, discovery, [capability_id], mode="call")
+            changes = activate_tools(execution, discovery, [capability_id], mode="call")
+            requested.update(changes.loaded)
+            requested.update(changes.deferred)
             task.task_state = merge_state(task.task_state, discovery)
             validation = validate_tool_params(registration, arguments)
             if not validation.ok:
@@ -605,6 +613,14 @@ class PersistentTaskRuntime:
                 first_error = json.loads(str(item.content))
         state = dict(task.task_state or {})
         state["last_decision"] = audit
+        state.pop("binding_update", None)
+        if requested:
+            visible = {tool.safety.capability_id for tool in bound_capabilities(execution, discovery_state(state))}
+            if requested - visible:
+                state["binding_update"] = {
+                    "available": sorted(requested & visible), "deferred": sorted(requested - visible),
+                    "instruction": "本批操作后的最终工具清单以当前定义为准。需要 deferred 中的工具时用 task_describe_capability 加载。",
+                }
         if valid_calls == 0:
             correction_failures += 1
             if not message.tool_calls:
@@ -923,7 +939,7 @@ class PersistentTaskRuntime:
         payload: dict[str, Any] = {}
         if proposal.decision == "update_plan":
             task.task_state = {**state, "plan": proposal.plan}
-            payload = {"ok": True, "plan": proposal.plan}
+            payload = {"ok": True, "step_count": len(proposal.plan)}
         elif proposal.decision == "search_skills":
             payload = {"ok": True, "results": [skill.as_dict() for skill in SkillService(self.db).search(proposal.query, proposal.limit)]}
         elif proposal.decision in {"load_skill", "unload_skill"}:
@@ -935,9 +951,13 @@ class PersistentTaskRuntime:
                 ids = list(dict.fromkeys([*ids, skill.skill_id]))
                 if len(ids) > 6:
                     raise ValueError("loaded_skill_limit")
-                end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
-                payload = {"ok": True, "skill": {**skill.as_dict(), "instructions": skill.instructions[proposal.offset:end]},
-                           "offset": proposal.offset, "next_offset": end if end < len(skill.instructions) else None}
+                # Initial load is rendered by ContextEngine.skill_messages. Only
+                # explicit continuation requests need another copy of the text.
+                payload = {"ok": True, "skill_id": skill.skill_id, "version": skill.version}
+                if proposal.offset:
+                    end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
+                    payload.update(skill={"instructions": skill.instructions[proposal.offset:end]},
+                                   offset=proposal.offset, next_offset=end if end < len(skill.instructions) else None)
             else:
                 ids = [key for key in ids if key != proposal.skill_id]
                 payload = {"ok": True}
@@ -1042,12 +1062,14 @@ class PersistentTaskRuntime:
                     matched_namespace_ids=namespaces, mode=search["mode"], status=search["status"],
                     any_in_scope=any(item["in_scope"] for item in search["tools"]),
                 )
+                if search.get("blocked_exact_match"):
+                    payload["blocked_exact_match"] = search["blocked_exact_match"]
                 if search.get("experience_uses"):
                     payload["uses"] = search["experience_uses"]
                 if not matched:
                     payload["instruction"] = "没有匹配的工具。换一个关键词或命名空间，已知准确 ID 时用 task_describe_capability。"
                 elif not any(item["in_scope"] for item in search["tools"]):
-                    payload["instruction"] = "匹配的工具都不在本任务的授权范围内。"
+                    payload["instruction"] = "本次返回的匹配项均不在授权范围内。"
                 if search["status"] in {"ready", "disabled", "empty_catalog"}:
                     discovery["queries"][-1].update(catalog_hash=fingerprint, limit=proposal.limit, receipt={
                         key: value for key, value in payload.items() if key != "uses"

@@ -120,6 +120,7 @@ export interface WorkView {
       model_calls?: number; prompt_tokens?: number; completion_tokens?: number;
       peak_input_tokens?: number; cache_read_tokens?: number;
     };
+    worker_plan?: string[];
     report: { code_changes?: CodeChanges | null; summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
     last_error: string | null;
     resume?: {

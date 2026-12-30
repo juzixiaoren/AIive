@@ -48,6 +48,7 @@ class DiscoveryService:
         self, registry: ToolRegistry, query: str, *,
         namespace_ids: list[str] | None = None, limit: int = DEFAULT_LIMIT,
         experience_hints: list[dict[str, Any]] | None = None,
+        executable: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         snapshot = registry.snapshot()
         index = snapshot.discovery_index()
@@ -91,7 +92,14 @@ class DiscoveryService:
             for rank, key in enumerate(namespaces, start=1)
             for member in index.groups[key].members
         }
-        selected = _rank(direct, namespace_exact, tool_bm25, tool_dense, bonus)[:limit]
+        def first_page(ranked: list[str]) -> list[str]:
+            # Rank the full catalog once. Retain the order inside each group,
+            # including blocked results for explaining an unavailable capability.
+            if executable is not None:
+                ranked.sort(key=lambda key: key not in executable)
+            return ranked[:limit]
+
+        selected = first_page(_rank(direct, namespace_exact, tool_bm25, tool_dense, bonus))
         used = []
         if experience_hints:
             baseline = selected
@@ -109,10 +117,10 @@ class DiscoveryService:
                     key, SearchDocument.build(key, (*document.exact_terms, alias), [document.text, alias]), metadata,
                 )
             if augmented is not index:
-                selected = _rank(
+                selected = first_page(_rank(
                     augmented.tools.exact(exact_term, allowed), namespace_exact,
                     augmented.tools.bm25(query_tokens, allowed), tool_dense, bonus,
-                )[:limit]
+                ))
                 used = [{field: hint[field] for field in ("id", "version", "kind")}
                         for hint in experience_hints if hint["capability_id"] in selected and (
                             hint["capability_id"] not in baseline
@@ -128,6 +136,8 @@ class DiscoveryService:
         return {
             "namespaces": [index.groups[key].summary(key) for key in list(namespace_hits)[:MAX_LIMIT]],
             "tools": tools,
+            **({"blocked_exact_match": exact_term} if executable is not None and exact_term in direct
+               and exact_term not in executable and exact_term not in selected else {}),
             "mode": "hybrid" if hybrid else "exact_bm25",
             "status": status,
             **({"experience_uses": used} if used else {}),

@@ -38,6 +38,8 @@ def discover_capabilities(
     from aiive.experience.retrieval import ExperienceInsightRetriever
 
     hints = ExperienceInsightRetriever(db).tool_hints(family, query, execution)
+    if execution is not catalog:
+        options["executable"] = frozenset(tool.safety.capability_id for tool in execution.registrations())
     return get_discovery_service().search(catalog, query, experience_hints=hints, **options)
 
 

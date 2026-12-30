@@ -106,7 +106,8 @@ class ContextEngine:
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
             "verification_contract": brief.get("verification_contract"),
-            "plan": bounded_value(state.get("plan", []), 6000),
+            "plan": state.get("plan", []),
+            **({"binding_update": state["binding_update"]} if state.get("binding_update") else {}),
             "attachment_processing": state.get("attachment_processing"),
             "attachment_ids": state.get("required_attachment_ids", []),
             "full_read_attachment_ids": initial.get("full_read_attachment_ids", []),
@@ -175,7 +176,7 @@ class ContextEngine:
         """把实时状态放在历史之后，避免每次决策都改写已缓存的消息前缀。"""
         stable = dict(context)
         live = {key: stable.pop(key) for key in (
-            "worker_handoff", "plan", "subagents", "attachment_processing", "attachment_read_receipts",
+            "worker_handoff", "plan", "binding_update", "subagents", "attachment_processing", "attachment_read_receipts",
         ) if key in stable}
         if stable.get("experience"):
             # Recalled episodes can change with the last tool error. Keep stable

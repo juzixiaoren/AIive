@@ -1,0 +1,12 @@
+.worker-plan {
+  margin-block: .75rem;
+  font-size: .875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.worker-plan summary { cursor: pointer; font-weight: 500; padding-block: .4rem; }
+.worker-plan summary span { margin-inline-start: .4rem; opacity: .7; font-weight: 400; }
+.worker-plan ol { list-style: decimal; margin: .35rem 0 .7rem; padding-inline-start: 1.8rem; }
+.worker-plan li { padding-inline-start: .3rem; white-space: pre-wrap; }
+.worker-plan li + li { margin-top: .4rem; }
+.worker-plan li::marker { color: color-mix(in srgb, currentColor 65%, transparent); }
