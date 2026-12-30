@@ -162,6 +162,28 @@ def test_main_tool_returns_status_report_and_pending_approval_to_model(db_sessio
     assert next(msg["content"] for msg in replay if msg["role"] == "tool").endswith("\n" + message.content)
 
 
+def test_task_status_leads_with_delivery_even_with_many_references(db_session, monkeypatch):
+    from aiive.context.run_context import RunContext
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    task = _task(db_session, thread)
+    task.status = "partial"
+    task.report = {"evidence_refs": [str(uuid.uuid4()) for _ in range(104)],
+                   "summary": "已发布", "unresolved": ["等待 CI"]}
+    task.task_state = {"github_publication": {"number": 9, "head": "abc", "ci": "pending"}}
+    db_session.flush()
+    monkeypatch.setattr(TaskRepository, "detail", lambda *a, **kw: pytest.fail("loaded full task"))
+    tool = build_langchain_tools(build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="status"),
+                                  ["get_task_status"])[0]
+    result = json.loads(tool.invoke({"task_id": task.id}))
+    assert result["report"]["summary"] == "已发布"
+    assert result["report"]["unresolved"] == ["等待 CI"]
+    assert result["report"]["evidence_count"] == 104
+    assert result["github_pr"]["head"] == "abc"
+    assert task.report["evidence_refs"][0] not in json.dumps(result)
+
+
 def test_task_status_large_details_paginate_within_the_same_thread(db_session) -> None:
     from aiive.context.run_context import RunContext
     from aiive.tools.langchain_adapter import build_langchain_tools
@@ -183,6 +205,9 @@ def test_task_status_large_details_paginate_within_the_same_thread(db_session) -
 
     args = {"task_id": task.id}
     response = json.loads(status_tool.invoke(args))
+    first = response["report"]
+    continuation = json.loads(status_tool.invoke({**args, "report_cursor": first["next_cursor"]}))
+    assert first["summary"] + continuation["report_page"]["content"] == task.report["summary"]
     cursor = response["details_page"]["next_cursor"]
     assert cursor is not None
     assert json.loads(wrong_thread_tool.invoke({**args, "details_cursor": cursor}))["ok"] is False
@@ -388,6 +413,36 @@ def test_worker_processes_input_arriving_during_final_report(db_session):
     runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
     assert runtime.run(task.id)["status"] == "succeeded"
     assert any(msg.content == "【用户补充】补充：交付 JSON" for msg in agent.contexts[-1])
+
+
+@pytest.mark.parametrize("timing", ["model", "dispatch"])
+def test_new_instruction_preempts_only_undispatched_work(db_session, timing):
+    task = _task(db_session, _thread(db_session))
+    instruction = "先别运行，改为只说明方案"
+
+    class Agent(ScriptedWorkerAgent):
+        def decide(self, current, *args, **kwargs):
+            decision = super().decide(current, *args, **kwargs)
+            if timing == "model" and len(self.contexts) == 1:
+                TaskRepository(db_session).send_input(current.id, instruction)
+            return decision
+
+    class Runtime(PersistentTaskRuntime):
+        def _dispatch_ready(self, task, run, action, **kwargs):
+            if timing == "dispatch":
+                self.repo.send_input(task.id, instruction)
+            return super()._dispatch_ready(task, run, action, **kwargs)
+
+    agent = Agent(worker_call("get_runtime_identity"), worker_call("finish", {"summary": "已说明方案"}))
+    assert Runtime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).all()
+    assert [a.status for a in actions] == (["invalidated"] if timing == "dispatch" else [])
+    assert all(a.execution_token is None for a in actions)
+    messages = agent.contexts[-1]
+    assert [m.content for m in messages].count("【用户补充】" + instruction) == 1
+    if timing == "dispatch":
+        receipts = [json.loads(m.content) for m in messages if m.type == "tool"]
+        assert len(receipts) == 1 and receipts[0]["error"] == "superseded_by_input"
 
 
 def test_large_input_is_recoverable_from_worker_messages(db_session):

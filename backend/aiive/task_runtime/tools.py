@@ -11,6 +11,8 @@ from fastapi.encoders import jsonable_encoder
 from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.control.scope import TaskScope
 from aiive.db.base import SessionLocal
+from aiive.task_runtime.read_repository import TaskReadRepository
+from aiive.task_runtime.report_pages import REPORT_PAGE_CHARS, report_overview, report_page
 from aiive.task_runtime.repository import TaskRepository
 from aiive.tools.page_limits import ARTIFACT_PAGE_BYTES
 from aiive.tools.base import BaseTool
@@ -178,6 +180,7 @@ class GetTaskStatusTool(BaseTool):
         self,
         task_id: str,
         details_cursor: str = "",
+        report_cursor: str = "",
         evidence_id: str = "",
         evidence_offset: int = 0,
         artifact_id: str = "",
@@ -190,34 +193,37 @@ class GetTaskStatusTool(BaseTool):
         try:
             from aiive.forget.concurrency import acquire_forget_shared_lock
             acquire_forget_shared_lock(db)
-            repo = TaskRepository(db)
-            task = repo.get_task(task_id)
+            reader = TaskReadRepository(db)
+            task = reader.get_task(task_id)
             if task is None or task.thread_id != run_ctx.thread_id:
                 raise ValueError("task_not_found")
+            report = task.report or {}
+            if report_cursor:
+                return {"task_id": task.id, "report_page": report_page(
+                    task.id, report.get("summary") or "", limit=REPORT_PAGE_CHARS, cursor=report_cursor,
+                )}
             if evidence_id:
                 from aiive.task_runtime.evidence import EvidenceStore
-                from aiive.task_runtime.read_repository import TaskReadRepository
                 from aiive.tools.task_file_tools import read_text_task_file
 
-                evidence = TaskReadRepository(db).get_evidence(task.id, evidence_id)
+                evidence = reader.get_evidence(task.id, evidence_id)
                 return {"task_id": task.id, "evidence": read_text_task_file(
                     evidence, EvidenceStore.read, db, evidence_offset, TASK_DETAILS_PAGE_CHARS,
                 )}
             if artifact_id:
                 from aiive.task_runtime.evidence import ArtifactStore
-                from aiive.task_runtime.read_repository import TaskReadRepository
                 from aiive.tools.task_file_tools import read_text_task_file
 
-                artifact = TaskReadRepository(db).get_artifact(task.id, artifact_id)
+                artifact = reader.get_artifact(task.id, artifact_id)
                 return {"task_id": task.id, "artifact": read_text_task_file(
                     artifact, ArtifactStore.read, db, artifact_offset, artifact_max_bytes,
                 )}
-            detail = repo.detail(task, include_events=False)
-            # Shell 每次执行都可能产生两份日志。优先展示最近交付的文件，
-            # 其余引用随详情分页，避免日志把实际产物挤出模型上下文。
+            from aiive.task_runtime.subagents import list_subagents
+
             artifacts = [
-                {key: item[key] for key in ("id", "name", "artifact_type", "mime_type", "content_size")}
-                for item in sorted(reversed(detail["artifacts"]), key=lambda item: item["artifact_type"] == "shell_log")
+                {"id": item.id, "name": item.name, "artifact_type": item.artifact_type,
+                 "mime_type": item.mime_type, "content_size": item.content_size}
+                for item in reader.delivery_artifacts(task)
             ]
             result: dict[str, Any] = {
                 "task_id": task.id,
@@ -237,41 +243,40 @@ class GetTaskStatusTool(BaseTool):
             gap = gap_evidence(db, task)
             if gap:
                 result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
-            report = task.report or {}
-            repair = next((action for action in reversed(detail["actions"])
-                           if action["capability_id"] == "run_selfdev_repair"
-                           and action["status"] in {"dispatched", "running", "unknown"}), None)
+            publication = (task.task_state or {}).get("github_publication")
+            if publication:
+                result["github_pr"] = {key: publication.get(key) for key in ("repository", "number", "head", "state", "ci")}
+            repair = reader.active_repair(task.id)
             if repair is not None:
                 from aiive.selfdev.repair_guard import RepairJournal, default_state_dir
 
-                journal = RepairJournal(default_state_dir() / "runs").read(repair["id"])
+                journal = RepairJournal(default_state_dir() / "runs").read(repair.id)
                 result["selfdev_progress"] = {
-                    "action_id": repair["id"], "action_status": repair["status"],
+                    "action_id": repair.id, "action_status": repair.status,
                     **{key: journal[key] for key in ("phase", "status", "updated_at") if key in journal},
                 }
             if "stop_reason" in report:
                 result["stop_reason"] = report["stop_reason"]
             approvals = jsonable_encoder([
-                item for item in detail["approvals"] if item["status"] == "pending"
+                {key: getattr(item, key) for key in ("id", "action_id", "tool_name", "status", "risk_snapshot",
+                                                      "preconditions", "effects", "expires_at", "created_at")}
+                for item in reader.pending_approvals(task.id)
             ], sqlalchemy_safe=False)
-            details = {
-                "report": task.report,
-                "pending_approvals": approvals,
-            }
-            if detail["subagents"]:
+            details: dict[str, Any] = {"report": task.report, "pending_approvals": approvals}
+            children = list_subagents(reader, task)
+            if children:
                 details["subagents"] = [
-                    {key: item[key] for key in ("task_id", "title", "status")} for item in detail["subagents"]
+                    {key: item[key] for key in ("task_id", "title", "status")} for item in children
                 ]
             if len(artifacts) > 5:
                 details["remaining_artifacts"] = artifacts[5:]
             if task.status == "blocked_user":
-                from aiive.task_runtime.read_repository import TaskReadRepository
 
-                signals = TaskReadRepository(db).signals(task.id, [
+                signals = reader.signals(task.id, [
                     "task_blocked_user", "task_watching", "task_execution_paused", "user_input_received",
                 ], limit=1)
                 if signals and signals[0].event_type != "user_input_received":
-                    details["waiting_for"] = {"event": signals[0].event_type, **signals[0].payload}
+                    result["waiting_for"] = {"event": signals[0].event_type, **signals[0].payload}
             if task.last_error:
                 details["last_error"] = task.last_error
             request = {"goal": task.goal, "acceptance_criteria": (task.task_brief or {}).get("acceptance_criteria") or []}
@@ -286,18 +291,28 @@ class GetTaskStatusTool(BaseTool):
             # 页游标绑定本次详情内容，防止任务或审批更新时把两份快照拼在一起。
             serialized = json.dumps(details, ensure_ascii=False, sort_keys=True)
             version = hashlib.sha256(f"{task.id}:{serialized}".encode()).hexdigest()[:16]
-            offset = 0
-            if details_cursor:
-                cursor_version, _, cursor_offset = details_cursor.partition(":")
-                if cursor_version != version:
-                    raise ValueError("task_details_changed")
-                offset = int(cursor_offset)
-                if not 0 < offset < len(serialized):
-                    raise ValueError("invalid_task_details_cursor")
+            # A versioned entry cursor lets callers skip the whole raw envelope.
+            # Do not send a second copy of the summary or a page full of opaque IDs.
+            if not details_cursor:
+                result["report"] = {
+                    **report_overview(task),
+                    "evidence_count": len(report.get("evidence_refs") or []),
+                    "deliverable_count": len(report.get("artifact_refs") or []),
+                } if report else None
+                result["pending_approval_count"] = len(approvals)
+                result["details_page"] = {"offset": 0, "content": "", "total_chars": len(serialized),
+                                          "next_cursor": f"{version}:0"}
+                return result
+            cursor_version, _, cursor_offset = details_cursor.partition(":")
+            if cursor_version != version:
+                raise ValueError("task_details_changed")
+            offset = int(cursor_offset)
+            if not 0 <= offset < len(serialized):
+                raise ValueError("invalid_task_details_cursor")
             end = min(offset + TASK_DETAILS_PAGE_CHARS, len(serialized))
             return {
-                **result,
-                "pending_approval_count": len(approvals),
+                "task_id": task.id, "status": task.status, "usage": result["usage"],
+                **({"stop_reason": result["stop_reason"]} if "stop_reason" in result else {}),
                 "details_page": {
                     "content": serialized[offset:end],
                     "offset": offset,
@@ -504,13 +519,15 @@ def build_main_agent_registry() -> ToolRegistry:
     registry.register(_registration(
         "get_task_status",
         "查询当前对话任务的原始目标、验收标准、状态、用量、报告、子任务和待审批项。详情较长时返回 details_page，"
-        + "按顺序读取 JSON 文本 content；长目标和验收标准也可能在分页中。用同一 task_id 和 next_cursor 续读。"
+        + "报告正文按 report.next_cursor 传 report_cursor 续读，后续用 report_page.next_cursor。"
+        + "只在需要原始引用清单、长目标等时，将 details_page.next_cursor 传入 details_cursor 按页读 JSON。"
         + "如返回 task_details_changed，去掉游标重新查询。"
         + "传报告中的 evidence_id 可读取原始证据文本，按 evidence.next_offset 续读。"
         + "artifacts 列出优先交付的产物 ID，剩余项在详情 remaining_artifacts 中。传 artifact_id 可分页读取文本产物，"
         + "按 artifact.next_offset 续读，非文本产物返回工作中心下载提示。",
         {
             "task_id": {"type": "str", "required": True, "minLength": 1},
+            "report_cursor": {"type": "str", "pattern": "^[0-9a-f]{64}:[0-9]{1,10}$"},
             "details_cursor": {
                 "type": "str", "minLength": 18, "maxLength": 27,
                 "pattern": "^[0-9a-f]{16}:[0-9]{1,10}$",

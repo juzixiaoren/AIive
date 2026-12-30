@@ -65,8 +65,9 @@ SETTLED_ACTION_STATES = frozenset({
     ActionStatus.CANCELLED.value, ActionStatus.INVALIDATED.value,
 })
 # 需要进入对话的外部信号：用户补充、监听触发、审批被拒、恢复等。
+INSTRUCTION_EVENTS = ("user_input_received", "parent_input_received")
 SIGNAL_EVENT_TYPES = (
-    "user_input_received", "parent_input_received", "watch_triggered", "watch_failed", "approval_denied",
+    *INSTRUCTION_EVENTS, "watch_triggered", "watch_failed", "approval_denied",
     "task_recovered", "action_invalidated", "legacy_trigger_received",
 )
 SIGNAL_CURSOR_KEY = "delivered_signal_sequence"
@@ -295,10 +296,6 @@ class PersistentTaskRuntime:
         def dispatch(_: DurableCycleState) -> dict[str, Any]:
             if ready is None:
                 return {"next_node": "prepare"}
-            if ready.target_node_id and self._wait_for_desktop(task, run, ready.target_node_id):
-                return {"next_node": "end", "outcome": {"status": task.status, "task_id": task.id}}
-            if self._parallel_reads(task, run, ready):
-                return {"next_node": "prepare"}
             outcome = self._dispatch_ready(task, run, ready, token_usage=run_tokens, model=last_model)
             if isinstance(outcome, dict):
                 return {"next_node": "end", "outcome": outcome}
@@ -484,6 +481,8 @@ class PersistentTaskRuntime:
 
         for row in TaskReadRepository(self.db).filter_children("agent_task_event", rows):
             payload = row.payload or {}
+            if row.event_type == "action_invalidated" and payload.get("reason") == "superseded_by_input":
+                continue  # The paired tool receipt already explains the skipped action.
             if row.event_type == "user_input_received":
                 text = f"【用户补充】{payload.get('content', '')}"
             elif row.event_type == "parent_input_received":
@@ -523,6 +522,11 @@ class PersistentTaskRuntime:
         if locked is None or locked.status != TaskStatus.RUNNING.value or locked.current_run_id != run.id:
             self.db.rollback()
             raise TaskNotRunnableError("action_batch_owner_changed")
+        # The model ran outside the task lock. Its usage is real, but a decision
+        # made before an incoming instruction must never create actions or controls.
+        if self._has_new_input(locked, instructions_only=True):
+            self.db.commit()
+            return 0
         task = locked
         store = ConversationStore(self.repo, task)
         message = unique_call_ids(decision.message)
@@ -1094,10 +1098,11 @@ class PersistentTaskRuntime:
         return receipt
 
     # ------------------------------------------------------------------ 报告与收尾
-    def _has_new_input(self, task: AgentTask) -> bool:
+    def _has_new_input(self, task: AgentTask, *, instructions_only: bool = False) -> bool:
+        events = INSTRUCTION_EVENTS if instructions_only else (*INSTRUCTION_EVENTS, "watch_triggered", "watch_failed")
         return self.db.query(AgentTaskEvent.id).filter(
             AgentTaskEvent.task_id == task.id,
-            AgentTaskEvent.event_type.in_(("user_input_received", "parent_input_received", "watch_triggered", "watch_failed")),
+            AgentTaskEvent.event_type.in_(events),
             AgentTaskEvent.sequence > int((task.task_state or {}).get(SIGNAL_CURSOR_KEY) or 0),
         ).first() is not None
 
@@ -1192,12 +1197,6 @@ class PersistentTaskRuntime:
         self.db.commit()
         return {"status": task.status, "task_id": task.id, "approval_id": approval.id, "action_id": action.id}
 
-    def _parallel_reads(self, task: AgentTask, run: AgentRun, ready: AgentAction) -> bool:
-        """一批只读文件读取复用有界并发；返回 True 表示已并行处理完这一批。"""
-        if ready.requires_approval or ready.target_node_id:
-            return False
-        return self._dispatch_independent_reads(task, run) > 0
-
     def _dispatch_independent_reads(self, task: AgentTask, run: AgentRun) -> int:
         from functools import partial
 
@@ -1207,24 +1206,20 @@ class PersistentTaskRuntime:
         bind = self.db.get_bind()
         if not isinstance(bind, Engine) or bind.dialect.name != "postgresql":
             return 0
-        locked = self.repo.get_task(task.id, for_update=True)
-        if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
-            self.db.commit()
-            return 0
+        # Caller owns the task lock until the dispatch intent is committed.
         # Each reader owns an authorization connection and a dispatch session.
         # Leave overflow capacity for other jobs. The parent releases its connections before dispatch.
-        pending = self.repo.ready_actions(locked.id, limit=settings.db_pool_size // 2)
+        pending = self.repo.ready_actions(task.id, limit=settings.db_pool_size // 2)
         if len(pending) < 2:
-            self.db.commit()
             return 0
         broker = CapabilityBroker(self.db)
-        available = broker.available_registry(locked)
+        available = broker.available_registry(task)
         trust = ToolTrustPolicy.load(self.db, lock_for_dispatch=True)
         selected: list[AgentAction] = []
         for action in pending:
             if action.requires_approval or action.target_node_id:
                 break
-            prepared = broker.prepare(locked, action.capability_id, action.arguments, available=available,
+            prepared = broker.prepare(task, action.capability_id, action.arguments, available=available,
                                       trust=trust)
             registration = prepared.registration
             if (registration is None or not registration.definition.idempotent or prepared.decision.outcome != "allow"
@@ -1240,7 +1235,6 @@ class PersistentTaskRuntime:
                 break
             selected.append(action)
         if len(selected) < 2:
-            self.db.commit()
             return 0
         for action in selected:
             action.execution_run_id = run.id
@@ -1271,7 +1265,7 @@ class PersistentTaskRuntime:
 
         results = execute_parallel_reads([partial(execute, identity) for identity in identities])
         for action, result in zip(selected, results, strict=True):
-            self._persist_dispatch(locked, run, action, result)
+            self._persist_dispatch(task, run, action, result)
         return len(selected)
 
     def _dispatch_ready(
@@ -1295,6 +1289,16 @@ class PersistentTaskRuntime:
             return "terminal"
         if task.current_run_id != run.id or action.status != ActionStatus.READY.value:
             raise TaskNotRunnableError("action_dispatch_owner_changed")
+        # One decision boundary for desktop, independent reads and serial actions.
+        # send_input and parent replies use this same task lock.
+        if self._has_new_input(task, instructions_only=True):
+            self.repo.supersede_pending(task)
+            self.db.commit()
+            return "continue"
+        if action.target_node_id and self._wait_for_desktop(task, run, action.target_node_id):
+            return {"status": task.status, "task_id": task.id}
+        if not action.requires_approval and not action.target_node_id and self._dispatch_independent_reads(task, run):
+            return "continue"
         # Freeze the mode at dispatch intent. The broker still rechecks tool identity and execution constraints.
         trust = ToolTrustPolicy.load(self.db, lock_for_dispatch=True)
         prepared = broker.prepare(task, action.capability_id, action.arguments or {}, trust=trust)

@@ -318,6 +318,36 @@ class TaskReadRepository:
         ).order_by(AgentTaskEvent.sequence.desc())
         return self._recent_visible("agent_task_event", query, limit)
 
+    def delivery_artifacts(self, task: AgentTask) -> list[TaskArtifact]:
+        """Explicit deliverables first, then newest other files and finally logs."""
+        rows = self.db.query(TaskArtifact).options(load_only(
+            TaskArtifact.id, TaskArtifact.task_id, TaskArtifact.name, TaskArtifact.artifact_type,
+            TaskArtifact.mime_type, TaskArtifact.content_size,
+        )).filter_by(task_id=task.id).order_by(TaskArtifact.created_at.desc(), TaskArtifact.id.desc()).all()
+        declared = (task.report or {}).get("artifact_refs") or []
+        rank = {identity: index for index, identity in enumerate(declared)}
+        return sorted(self.filter_children("task_artifact", rows),
+                      key=lambda row: rank.get(row.id, len(rank) + int(row.artifact_type == "shell_log")))
+
+    def pending_approvals(self, task_id: str) -> list[ApprovalRequest]:
+        rows = self.db.query(ApprovalRequest).filter_by(task_id=task_id, status="pending").order_by(
+            ApprovalRequest.created_at, ApprovalRequest.id,
+        ).all()
+        if not rows:
+            return []
+        actions = self.db.query(AgentAction).filter(
+            AgentAction.task_id == task_id, AgentAction.id.in_([row.action_id for row in rows]),
+        ).all()
+        visible = self.visible_children_many("agent_action", actions)
+        return [row for row in rows if row.action_id in visible]
+
+    def active_repair(self, task_id: str) -> AgentAction | None:
+        query = select(AgentAction).filter(
+            AgentAction.task_id == task_id, AgentAction.capability_id == "run_selfdev_repair",
+            AgentAction.status.in_(("dispatched", "running", "unknown")),
+        ).order_by(AgentAction.sequence.desc())
+        return next(iter(self._recent_visible("agent_action", query, 1)), None)
+
     def recent_evidence(self, task_id: str, limit: int) -> list[TaskEvidence]:
         query = select(TaskEvidence).filter_by(task_id=task_id).order_by(
             TaskEvidence.created_at.desc(), TaskEvidence.id.desc(),

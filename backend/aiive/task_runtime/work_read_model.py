@@ -47,7 +47,7 @@ from aiive.task_runtime.read_repository import (
     TaskContentUnavailable,
     TaskReadRepository,
 )
-from aiive.task_runtime.report_pages import REPORT_PAGE_CHARS, REPORT_PREVIEW_CHARS, ReportPage, report_page
+from aiive.task_runtime.report_pages import REPORT_PAGE_CHARS, REPORT_PREVIEW_CHARS, ReportPage, report_overview, report_page
 from aiive.task_runtime.repository import TERMINAL_TASK_STATES, canonical_json
 
 @dataclass(frozen=True)
@@ -1095,13 +1095,11 @@ class WorkReadModel:
                 "updated_at",
             )
         }
-        report_summary = (task.report or {}).get("summary")
         from aiive.task_runtime.continuation import CONTINUABLE_STATUSES, visible_continuation_parent
         from aiive.task_runtime.schemas import WorkContinuation
 
         continuation = WorkContinuation.from_state(task.task_state)
         source = visible_continuation_parent(TaskReadRepository(self.db), task, continuation) if continuation else None
-        preview = report_page(task.id, report_summary if isinstance(report_summary, str) else "执行结果已记录。", limit=REPORT_PREVIEW_CHARS)
         from aiive.task_runtime.subagents import list_subagents
 
         subagents = list_subagents(self.reader, task)
@@ -1129,11 +1127,7 @@ class WorkReadModel:
                     )
                 ) else None,
                 "report": {
-                    "summary": preview["content"],
-                    "next_cursor": preview["next_cursor"],
-                    "risks": (task.report or {}).get("risks", []),
-                    "unresolved": (task.report or {}).get("unresolved", []),
-                    "stop_reason": (task.report or {}).get("stop_reason"),
+                    **report_overview(task),
                     "verification": (task.report or {}).get("verification", []),
                     **({"code_changes": task.task_state["development_result"]}
                        if (task.task_state or {}).get("development_result") else {}),

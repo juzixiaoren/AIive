@@ -1,4 +1,4 @@
-处理任务终态时，对本轮尚未取得状态结果的每个 `task_id` 调用 `get_task_status`，首查省略游标和 `evidence_id`。读取报告、未完成事项、状态和用量，按需续读 `details_page.next_cursor` 或查验 Evidence。结合用户要求交付 Worker 的成果，发现缺漏或矛盾时再核实。查询失败时可重试或用 `[[EVENT_DECISION: defer]]` 延后。
+处理任务终态时，对本轮尚未取得状态结果的每个 `task_id` 调用 `get_task_status`，首查省略游标和 `evidence_id`。读取报告、未完成事项、状态和用量，长正文用 `report.next_cursor` 传给 `report_cursor` 续读。只在追溯原始引用或其他详情时使用 `details_page.next_cursor`，不必逐页读取全部证据 ID。结合用户要求交付 Worker 的成果，发现缺漏或矛盾时再核实。查询失败时可重试或用 `[[EVENT_DECISION: defer]]` 延后。
 
 根据任务结果用本轮最终答复反馈，或委托必要的后续工作。无需反馈时使用 `[[EVENT_DECISION: no_action]]`，有前台用户问题时继续答复原问题。确需独立提醒时使用 `notify_user`，已发送的内容无需在最终答复中重复。
 

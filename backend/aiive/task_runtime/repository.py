@@ -792,6 +792,30 @@ class TaskRepository:
             preserve_lease=in_flight is not None,
         )
 
+    def supersede_pending(self, task: AgentTask) -> bool:
+        """Called under the task lock. Never touch a dispatched or uncertain operation."""
+        pending = self.db.query(AgentAction).filter(
+            AgentAction.task_id == task.id,
+            AgentAction.status.in_((ActionStatus.READY.value, ActionStatus.AWAITING_APPROVAL.value)),
+        ).order_by(AgentAction.sequence).all()
+        if not pending:
+            return False
+        reason = "superseded_by_input"
+        for action in pending:
+            action.result_summary = {"instruction": "收到新指令，此操作未执行。请结合新消息重新决定下一步。",
+                                     "side_effect_started": False, "outcome_known": True}
+            self.transition_action(action, ActionStatus.INVALIDATED.value, error=reason,
+                                   payload={"reason": reason, "capability_id": action.capability_id})
+        for approval in self.db.query(ApprovalRequest).filter(
+            ApprovalRequest.task_id == task.id, ApprovalRequest.status == "pending",
+            ApprovalRequest.action_id.in_([action.id for action in pending]),
+        ).with_for_update():
+            approval.status = "failed"
+            approval.error_message = reason
+            approval.decided_at = approval.completed_at = utcnow()
+            self.append_event(task.id, "approval_invalidated", {"approval_id": approval.id, "reason": reason})
+        return True
+
     def send_input(self, task_id: str, content: str, *, user_event_id: str = "") -> AgentTask:
         task = self.get_task(task_id, for_update=True)
         if task is None:
@@ -812,9 +836,12 @@ class TaskRepository:
         self.append_event(
             task.id, "user_input_received", {"content": content}, visibility="task",
         )
-        # 用户文本只能解除明确的 user-input 阻塞。尤其不能把 unknown Action
-        # 从 reconciling 提前改回 queued，否则可能与仍在 Node 执行的副作用并发。
-        if task.status == TaskStatus.BLOCKED_USER.value and not state.get("resume_requirements"):
+        # A superseded operation no longer needs its device or approval. Unknown
+        # outcomes still belong to reconciliation and cannot be resumed by text.
+        if task.status in {TaskStatus.BLOCKED_APPROVAL.value, TaskStatus.BLOCKED_NODE.value} and self.supersede_pending(task):
+            self.transition_task(task, TaskStatus.QUEUED.value)
+            self.enqueue_run(task, trigger="user_input")
+        elif task.status == TaskStatus.BLOCKED_USER.value and not state.get("resume_requirements"):
             from aiive.db.models import AgentTaskWatch
 
             for watch in self.db.query(AgentTaskWatch).filter_by(task_id=task.id, status="active"):

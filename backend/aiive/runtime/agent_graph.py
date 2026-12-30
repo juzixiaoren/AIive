@@ -1135,7 +1135,7 @@ class AgentGraph:
                 args = tc.get("args", {})
                 if (tool_name == "get_task_status" and tm is not None and tm.tool_call_id == tc.get("id")
                         and tm.status == "success" and record_status == "completed"
-                        and not args.get("evidence_id") and not args.get("details_cursor")):
+                        and not any(args.get(key) for key in ("evidence_id", "artifact_id", "details_cursor", "report_cursor"))):
                     try:
                         status_view = _json.loads(raw_content)
                     except ValueError:
