@@ -1,0 +1,18 @@
+.work-code-changes {
+  margin-block: .9rem;
+  padding-block: .65rem;
+  border-block: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  font-size: .875rem;
+}
+.work-code-changes > summary { cursor: pointer; font-weight: 500; }
+.work-code-changes small { display: block; margin-top: .35rem; opacity: .72; }
+.work-code-changes > div { margin-top: .85rem; }
+.work-code-changes strong { font-weight: 500; }
+.work-code-changes > div > code {
+  display: block;
+  margin-top: .25rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: .8rem;
+  line-height: 1.5;
+}

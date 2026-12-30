@@ -16,7 +16,7 @@ spawn_subagent 创建独立上下文的子任务。task_get_subagent 返回状�
 
 以下调用须单独提交。需要用户输入时用 task_ask_user，等待外部条件用 task_watch，结束时用 task_finish。summary 是最终交付正文，可附证据和产物 ID。长篇成果可先写入文件，用 save_task_artifact 保存为任务产物。显式客观验收项通过 verification_claims 引用回执。未完成时选择 partial 或 failed 并说明遗留事项。
 
-开发 AIive 前核对 runtime.development。deployed 是本次运行版本，checkout 是实际开发目录，main 是上次拉取的目标分支，last_pr 是上次观察的聚合 PR。只有 checkout.head 对齐 deployed 且工作树干净，才能把源码当作线上版本。dirty 通常包含前序任务的工作，先查看 git status 和相关差异，直接接着改，禁止为对齐版本而 reset、clean、覆盖或丢弃既有工作。main 有更新不代表已经部署；发布工具会把累计差异合到最新 main。若状态为 conflict、unverified_release 或其他未对齐状态，先报告具体差异和冲突路径，保留现场，不发布错基线。审核中的 PR 继续用同一分支，发布前查询最新状态并确认旧改动仍在。明确区分本次新增、前序待审、已合并、已部署和实际验证范围。
+开发 AIive 前核对 runtime.development。deployed 是本次运行版本，checkout 是实际开发目录，main 是上次拉取的目标分支，last_pr 是上次观察的聚合 PR。只有 checkout.head 对齐 deployed 且工作树干净，才能把源码当作线上版本。dirty 通常包含前序任务的工作，先查看 git status 和相关差异，直接接着改，禁止为对齐版本而 reset、clean、覆盖或丢弃既有工作。main 有更新不代表已经部署；发布工具会把累计差异合到最新 main。若状态为 conflict、unverified_release 或其他未对齐状态，先报告具体差异和冲突路径，保留现场，不发布错基线。审核中的 PR 继续用同一分支，发布前查询最新状态并确认旧改动仍在。changes 是相对部署版的文件差异。introduced 为任务期间新增差异，continued 为接手后又变化的文件，inherited 为原样保留的旧差异，restored 为恢复到部署版。counts 为总数，files 只列部分路径。共享目录可能有并发修改，按实际操作和 PR 回执说明交付。
 
 服务器只做定向验证。优先用 run_selfdev_tests 传入改动文件，或在源码根用临时测试库、HOST=127.0.0.1 跑相关 pytest 用例。托管开发 Shell 已指向源码 backend。禁止在服务器运行全仓 basedpyright、全量 pytest 或其他全量检查，也不要通过调大堆内存或分批跑遍仓库来替代 CI。
 

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -254,3 +255,93 @@ def development_status() -> dict[str, Any]:
     state.update(checkout=checkout, main=tip, last_pr=_read("development-pr.json"),
                  main_matches_deployed=(tip["head"] == deployed if deployed and tip.get("head") else None))
     return state
+
+
+def source_changes(root: Path, base: str) -> list[str]:
+    """Working tree vs commit, including local commits, staged edits and untracked files."""
+    tracked = _git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, "--")
+    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    return list(dict.fromkeys(
+        name for name in (tracked + others).split("\0")
+        if name and not excluded_source_path(PurePosixPath(name))
+    ))
+
+
+def _fingerprint(path: Path) -> str:
+    # A directory may replace a deleted tracked file. Never follow a new symlink.
+    if path.parent.resolve() != path.parent:
+        return "absent"
+    try:
+        mode = path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    if stat.S_ISLNK(mode):
+        return "link:" + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+    if not stat.S_ISREG(mode):
+        return "absent"
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return f"{mode & stat.S_IXUSR}:{digest}"
+
+
+def _paths(root: Path, state: dict[str, Any]) -> list[str]:
+    checkout = state["checkout"]
+    if checkout["state"] == "clean" and checkout["head"] == state["deployed"]:
+        return []
+    return source_changes(root, state["deployed"])
+
+
+def development_baseline() -> dict[str, Any]:
+    """Persist only fingerprints of existing differences, never source text or a second Git index."""
+    state = development_status()
+    if state.get("status") != "aligned":
+        return {}
+    root = source_root()
+    try:
+        prior = {name: _fingerprint(root / name) for name in _paths(root, state)}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("Development baseline unavailable: %s", type(exc).__name__)
+        return {}
+    return {"deployed": state["deployed"], "prior": prior}
+
+
+def task_changes(
+    baseline: dict[str, Any], state: dict[str, Any], *, path_budget: int | None = None,
+) -> dict[str, Any]:
+    """Compare net changes over time. Other writers can participate in a shared checkout."""
+    from aiive.tools.page_limits import WORKER_CONTEXT_PAGE_CHARS
+
+    if not baseline or state.get("status") != "aligned":
+        return {"status": "unavailable"}
+    if baseline["deployed"] != state["deployed"]:
+        return {"status": "deployment_changed"}
+    root = source_root()
+    prior = baseline["prior"]
+    groups: dict[str, list[str]] = {"introduced": [], "continued": [], "restored": [], "inherited": []}
+    try:
+        current = set(_paths(root, state))
+        for name in sorted(current | prior.keys()):
+            if name not in current:
+                kind = "restored"
+            elif name not in prior:
+                kind = "introduced"
+            elif _fingerprint(root / name) != prior[name]:
+                kind = "continued"
+            else:
+                kind = "inherited"
+            groups[kind].append(name)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"status": "unavailable"}
+    # Show changed paths first, preserving complete names and counts for large trees.
+    budget = WORKER_CONTEXT_PAGE_CHARS if path_budget is None else path_budget
+    files: dict[str, list[str]] = {}
+    counts = {kind: len(paths) for kind, paths in groups.items()}
+    for kind, paths in groups.items():
+        files[kind] = []
+        for name in paths:
+            cost = len(json.dumps(name, ensure_ascii=False)) + 1
+            if cost > budget:
+                break
+            files[kind].append(name)
+            budget -= cost
+    return {"status": "available", "deployed": state["deployed"], "counts": counts, "files": files}

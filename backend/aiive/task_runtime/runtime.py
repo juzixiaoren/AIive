@@ -31,6 +31,7 @@ from aiive.db.models import (
 from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent
 from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
 from aiive.task_runtime.context_engine import bounded_value
+from aiive.selfdev import development as dev_checkout
 from aiive.tools.page_limits import (
     HANDOFF_MESSAGE_PAGE_CHARS, HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS, WORKER_EVENT_CHARS,
 )
@@ -228,10 +229,11 @@ class PersistentTaskRuntime:
                     "selfdev", "publish_pr_requested", "promote_requested", "rollback_requested",
                 ))
                 if development or str(source_root() / "AGENTS.md") in paths:
-                    from aiive.selfdev.development import refresh_main
                     from aiive.task_runtime.project_guidance import remember_project_paths
 
-                    refresh_main()
+                    if "development_baseline" not in state:
+                        task.task_state = {**state, "development_baseline": dev_checkout.development_baseline()}
+                    dev_checkout.refresh_main()
                     remember_project_paths(task, [str(source_root())])
                     task.task_state = {**(task.task_state or {}), "development_started": True}
             _broker, available, execution = self._registries(task)
@@ -803,10 +805,20 @@ class PersistentTaskRuntime:
         key = sha256_json([capability_id, arguments, descriptor, preconditions, node])
         path_parameters = registration.definition.path_parameters if registration else ()
         if block_reason is None and node is None and prepared.workspace_arguments:
-            from aiive.task_runtime.project_guidance import remember_project_paths
+            from aiive.project_paths import source_root
+            from aiive.task_runtime.project_guidance import enters_source_root, remember_project_paths
 
-            remember_project_paths(task, [value for key, value in prepared.workspace_arguments.items()
-                                          if key in path_parameters and isinstance(value, str)])
+            paths = [value for key, value in prepared.workspace_arguments.items()
+                     if key in path_parameters and isinstance(value, str)]
+            root = source_root()
+            if capability_id == "run_shell" and enters_source_root(str(arguments.get("command") or ""), str(root)):
+                paths.append(str(root))
+            remember_project_paths(task, paths)
+            # A generic task may discover the checkout and edit it in the very first batch.
+            state = task.task_state or {}
+            if (not state.get("development_started") and "development_baseline" not in state
+                    and str(root / "AGENTS.md") in state.get("project_guidance_paths", [])):
+                task.task_state = {**state, "development_baseline": dev_checkout.development_baseline()}
         # A user denial is authoritative. Ordinary errors are observations, not policy.
         if prepared.decision.outcome == "approval" and self.db.query(AgentAction.id).filter_by(
             task_id=task.id, capability_id=capability_id, target_node_id=node,
@@ -856,19 +868,11 @@ class PersistentTaskRuntime:
         """
         if not action.tool_call_id:
             return
-        succeeded = action.status == ActionStatus.SUCCEEDED.value
-        if succeeded and action.capability_id == "run_shell" and action.target_node_id is None:
-            from aiive.project_paths import source_root
-            from aiive.task_runtime.project_guidance import enters_source_root, remember_project_paths
-
-            root = str(source_root())
-            if enters_source_root(str(action.arguments.get("command") or ""), root):
-                remember_project_paths(task, [root])
         payload = model_observation(action)
         message = ToolMessage(
             content=json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")),
             tool_call_id=action.tool_call_id, name=worker_tool_name(action.capability_id),
-            status="success" if succeeded else "error",
+            status="success" if action.status == ActionStatus.SUCCEEDED.value else "error",
         )
         ConversationStore(self.repo, task).append(
             message, action_id=action.id,
@@ -1196,8 +1200,8 @@ class PersistentTaskRuntime:
 
     def _dispatch_independent_reads(self, task: AgentTask, run: AgentRun) -> int:
         from functools import partial
-        from pathlib import Path
 
+        from aiive.config import settings
         from aiive.worker.outbox_execution_auth import execute_parallel_reads
 
         bind = self.db.get_bind()
@@ -1207,12 +1211,17 @@ class PersistentTaskRuntime:
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
             self.db.commit()
             return 0
+        # Each reader owns an authorization connection and a dispatch session.
+        # Leave overflow capacity for other jobs. The parent releases its connections before dispatch.
+        pending = self.repo.ready_actions(locked.id, limit=settings.db_pool_size // 2)
+        if len(pending) < 2:
+            self.db.commit()
+            return 0
         broker = CapabilityBroker(self.db)
         available = broker.available_registry(locked)
         trust = ToolTrustPolicy.load(self.db, lock_for_dispatch=True)
         selected: list[AgentAction] = []
-        paths: set[Path] = set()
-        for action in self.repo.ready_actions(locked.id)[:2]:
+        for action in pending:
             if action.requires_approval or action.target_node_id:
                 break
             prepared = broker.prepare(locked, action.capability_id, action.arguments, available=available,
@@ -1224,11 +1233,11 @@ class PersistentTaskRuntime:
                     or registration.safety.uses_network or registration.safety.can_access_secret
                     or not prepared.workspace_arguments):
                 break
-            operands = {Path(prepared.workspace_arguments[name]).resolve() for name in registration.definition.path_parameters
-                        if isinstance(prepared.workspace_arguments.get(name), str)}
-            if not operands or any(p.is_relative_to(other) or other.is_relative_to(p) for p in operands for other in paths):
+            # Two reads of the same file (e.g. different methods) do not conflict.
+            # Stop at the first non-file operation; never move reads across a write.
+            if not any(isinstance(prepared.workspace_arguments.get(name), str)
+                       for name in registration.definition.path_parameters):
                 break
-            paths.update(operands)
             selected.append(action)
         if len(selected) < 2:
             self.db.commit()
@@ -1530,6 +1539,11 @@ class PersistentTaskRuntime:
         succeeded = self.db.query(AgentAction).filter(
             AgentAction.task_id == task.id, AgentAction.status == ActionStatus.SUCCEEDED.value,
         ).count()
+        state = task.task_state or {}
+        if state.get("development_baseline"):
+            task.task_state = {**state, "development_result": dev_checkout.task_changes(
+                state["development_baseline"], dev_checkout.development_status(),
+            )}
         report = TaskReport(
             status=status, summary=summary, completed_actions=succeeded,
             evidence_refs=evidence_ids, artifact_refs=artifact_ids,

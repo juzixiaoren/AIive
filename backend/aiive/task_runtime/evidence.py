@@ -48,7 +48,7 @@ def _summary(
             or (tool_name in {"read_document", "read_knowledge_chunk", "fetch_web_page"}
                 and "text" in page and "next_offset" in page)
             or (tool_name == "run_shell" and "preview_chars" in page)
-            or (tool_name == "shell_session" and "session_id" in page and "stdout_next_offset" in page)
+            or (tool_name == "shell_session" and "session_id" in page and "stdout_next_byte_offset" in page)
         ):
             return text
     if tool_name == "run_shell":
@@ -276,12 +276,13 @@ class EvidenceStore:
                 shell_result.get(key) for key in ("stdout_truncated", "stderr_truncated")
             ):
                 summary["truncated"] = True
-                if action.capability_id == "shell_session":
+            if action.capability_id == "shell_session" and "stdout_next_byte_offset" in shell_result:
+                if summary["truncated"] or shell_result.get("status") in {"starting", "running"}:
                     summary.update(continuation={
                         "session_id": shell_result["session_id"],
-                        "stdout_offset": shell_result["stdout_next_offset"],
-                        "stderr_offset": shell_result["stderr_next_offset"],
-                    }, instruction="本页还有未读输出，即使进程已结束也可用 shell_session 和 continuation 续读。")
+                        "stdout_byte_offset": shell_result["stdout_next_byte_offset"],
+                        "stderr_byte_offset": shell_result["stderr_next_byte_offset"],
+                    }, instruction="用 shell_session 和 continuation 续读。进程结束后仍可能有未读输出。")
             # 统一错误封套将 stdout / stderr 放入 details。大结果引用化后，
             # 下一轮仍需要可直接判断失败原因的退出码和诊断片段。
             if "exit_code" in shell_result:

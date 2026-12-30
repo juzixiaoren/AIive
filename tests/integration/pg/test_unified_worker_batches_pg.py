@@ -14,7 +14,11 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
     for root in roots:
         root.mkdir()
         (root / "item.txt").write_text(root.name, encoding="utf-8")
-    barrier = Barrier(2, timeout=10)
+    from aiive.config import settings
+
+    monkeypatch.setattr(settings, "db_pool_size", 6)
+    (roots[0] / "item.txt").write_text("alpha\ngamma\n", encoding="utf-8")
+    barrier = Barrier(3, timeout=10)
     original = ReadFileTool.execute
 
     def synchronize(self, context, arguments):
@@ -24,8 +28,9 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
             rows = verifier.query(AgentAction).filter_by(task_id=action.task_id).order_by(AgentAction.sequence).all()
             assert [(row.arguments["path"], row.status) for row in rows] == [
                 (str(roots[0] / "item.txt"), "dispatched"), (str(roots[1] / "item.txt"), "dispatched"),
+                (str(roots[0] / "item.txt"), "dispatched"),
             ]
-            assert len({row.execution_token for row in rows}) == 2
+            assert len({row.execution_token for row in rows}) == 3
         barrier.wait()
         return original(self, context, arguments)
 
@@ -34,8 +39,9 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
     with auth.shared_execution_authorization(), pg_sessionmaker() as db:
         task = make_task(db, roots, [request(root, root.name) for root in roots])
         worker = runtime(db, *describe("read_file"), [
-            call("read_file", path=str(roots[0] / "item.txt")),
+            call("read_file", path=str(roots[0] / "item.txt"), start_line=1, end_line=1),
             call("read_file", path=str(roots[1] / "item.txt")),
+            call("read_file", path=str(roots[0] / "item.txt"), start_line=2, end_line=2),
         ], FINISH)
         result = worker.run(task.id)
         task_id = task.id
@@ -44,10 +50,11 @@ def test_parallel_workspace_reads_observe_committed_intents_before_any_execution
         rows = db.query(AgentAction).filter_by(task_id=task_id).order_by(AgentAction.sequence).all()
         assert [(row.arguments["path"], row.status) for row in rows] == [
             (str(roots[0] / "item.txt"), "succeeded"), (str(roots[1] / "item.txt"), "succeeded"),
+            (str(roots[0] / "item.txt"), "succeeded"),
         ]
         evidence = db.query(TaskEvidence).filter_by(task_id=task_id).all()
         assert {item.action_id for item in evidence} == {row.id for row in rows}
-        assert {item.inline_payload["result"]["content"].strip() for item in evidence} == {"alpha", "beta"}
+        assert {item.inline_payload["result"]["content"].strip() for item in evidence} == {"alpha", "beta", "gamma"}
 
 
 def test_postgres_redacts_derived_capability_and_its_version(pg_session):

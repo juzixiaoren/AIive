@@ -94,6 +94,11 @@ export interface Goal {
   progress: Progress;
   blocked_reason: string;
 }
+export type ChangeGroup = "introduced" | "continued" | "restored" | "inherited";
+export type CodeChanges =
+  | { status: "unavailable" | "deployment_changed" }
+  | { status: "available"; deployed: string; counts: Record<ChangeGroup, number>; files: Record<ChangeGroup, string[]> };
+
 export interface WorkView {
   next_check_at?: string | null;
   experience_id?: string | null;
@@ -115,7 +120,7 @@ export interface WorkView {
       model_calls?: number; prompt_tokens?: number; completion_tokens?: number;
       peak_input_tokens?: number; cache_read_tokens?: number;
     };
-    report: { summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
+    report: { code_changes?: CodeChanges | null; summary: string; next_cursor?: string | null; risks?: string[]; unresolved?: string[]; stop_reason?: string | null } | null;
     last_error: string | null;
     resume?: {
       version: number;

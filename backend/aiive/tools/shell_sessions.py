@@ -6,6 +6,7 @@ import codecs
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -108,39 +109,56 @@ def _run_session(task_id: str, session_id: str) -> None:
     _save(state_path, {"status": "finished", "result": result, "streams": streams})
 
 
-def _read_stream(path: str, offset: int, limit: int, *, live: bool) -> str:
-    # A background writer may be between the bytes of a UTF-8 character or CRLF.
-    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), True)
+def _read_stream(
+    path: str, offset: int, limit: int, *, live: bool, byte_offset: int | None,
+) -> tuple[str, int, bool]:
+    """Seek new cursors directly. Convert a legacy character offset once, on its next poll."""
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("surrogateescape"), False)
     pages: list[str] = []
+    position = byte_offset or 0
+    skip = offset if byte_offset is None else 0
     remaining = limit
     try:
         with open(path, "rb") as handle:
-            while remaining:
-                raw = handle.read(16384)
+            handle.seek(position)
+            while True:
+                raw = handle.read(io.DEFAULT_BUFFER_SIZE)
+                # Hold incomplete UTF-8 and a possible CRLF while a writer is still appending.
                 text = decoder.decode(raw, final=not raw and not live)
-                skipped = min(offset, len(text))
-                offset -= skipped
-                page = text[skipped:skipped + remaining]
+                normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+                start = min(skip, len(normalized))
+                skip -= start
+                end = start + remaining
+                page = normalized[start:end]
                 pages.append(page)
                 remaining -= len(page)
-                if not raw:
+                more = len(normalized) > end
+                if more:
+                    # Map the normalized page boundary back to its original byte position.
+                    if "\r\n" in text:
+                        end = next(m.start() for i, m in enumerate(re.finditer(r"\r\n|.", text, re.S)) if i == end)
+                    text = text[:end]
+                position += len(text.encode("utf-8", "surrogateescape"))
+                if more or not raw:
                     break
     except FileNotFoundError:
-        # The owner may be renaming the live log to the final artifact.
-        return ""
-    return "".join(pages)
+        # A running session may have just renamed the stream to its final path.
+        return "", byte_offset or 0, False
+    content = "".join(pages).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return content, position, more
 
 
 def read_session(
     task_id: str, session_id: str, stdout_offset: int = 0, stderr_offset: int = 0,
     limit: int = SHELL_PAGE_CHARS, cancel: bool = False, *, wait_seconds: int = 0,
+    stdout_byte_offset: int | None = None, stderr_byte_offset: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     directory = _directory(task_id, session_id)
     deadline = time.monotonic() + min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
     cancel_file = directory / "cancel"
     cancelling = cancel_file.exists()
-    observed: dict[str, tuple[str, int]] = {}
+    observed: dict[str, tuple[tuple[str, int], int]] = {}
     while True:
         if cancel_check is not None and cancel_check():
             if directory.is_dir():
@@ -160,21 +178,27 @@ def read_session(
             cancel_file.touch()
         result = state.get("result") or {}
         response = {"session_id": session_id, "status": status, "cancel_requested": cancel_file.exists()}
-        for stream, offset in (("stdout", stdout_offset), ("stderr", stderr_offset)):
+        for stream, offset, byte_offset in (
+            ("stdout", stdout_offset, stdout_byte_offset), ("stderr", stderr_offset, stderr_byte_offset),
+        ):
             path = result.get(f"{stream}_log") or (state.get("streams") or {}).get(stream)
-            content = ""
+            page, position, more = "", byte_offset or 0, False
             if path:
                 try:
                     stamp = (path, Path(path).stat().st_size)
                 except FileNotFoundError:
                     stamp = (path, -1)
-                if not live or stamp != observed.get(stream):
-                    observed[stream] = stamp
-                    content = _read_stream(path, offset, limit + 1, live=live)
-            page = content[:limit]
+                previous = observed.get(stream)
+                if live and previous and previous[0] == stamp:
+                    position = previous[1]
+                else:
+                    page, position, more = _read_stream(path, offset, limit, live=live, byte_offset=byte_offset)
+                    observed[stream] = stamp, position
             response[stream] = page
-            response[f"{stream}_truncated"] = len(content) > limit
-            response[f"{stream}_next_offset"] = offset + len(page)
+            response[f"{stream}_truncated"] = more
+            response[f"{stream}_next_byte_offset"] = position
+            if byte_offset is None:
+                response[f"{stream}_next_offset"] = offset + len(page)
         if result:
             response.update(command_ok=result.get("ok"), exit_code=result.get("exit_code"),
                             duration_ms=result.get("duration_ms"),

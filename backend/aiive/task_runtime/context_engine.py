@@ -29,7 +29,7 @@ from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
 from aiive.task_runtime.schemas import TaskInputKey
-from aiive.tools.page_limits import WORKER_CONTEXT_PAGE_CHARS
+from aiive.tools.page_limits import HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS
 from aiive.tools.registry import ToolRegistry
 
 SKILL_CHARS = 12_000
@@ -135,6 +135,12 @@ class ContextEngine:
                 )},
             },
         }
+        if state.get("development_baseline"):
+            from aiive.selfdev.development import task_changes
+
+            development = context["runtime"]["development"]
+            changes = task_changes(state["development_baseline"], development, path_budget=HISTORY_PREVIEW_CHARS)
+            development["changes"] = {key: value for key, value in changes.items() if key != "deployed"}
         if state.get("reopened") and task.report:
             # 续作任务：上一次的报告是修订素材。
             context["previous_report"] = bounded_value(task.report, 12_000)

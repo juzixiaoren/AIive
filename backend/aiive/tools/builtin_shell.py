@@ -47,13 +47,14 @@ class ShellSessionTool(BaseTool):
     def _run(
         self, session_id: str, stdout_offset: int = 0, stderr_offset: int = 0,
         limit: int = SHELL_PAGE_CHARS, cancel: bool = False, wait_seconds: int = DEFAULT_WAIT_SECONDS,
+        stdout_byte_offset: int | None = None, stderr_byte_offset: int | None = None,
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
         if not ctx or not ctx.task_id:
             raise ValueError("task_id_required")
         return read_session(
             ctx.task_id, session_id, stdout_offset, stderr_offset, limit, cancel,
-            wait_seconds=wait_seconds,
+            wait_seconds=wait_seconds, stdout_byte_offset=stdout_byte_offset, stderr_byte_offset=stderr_byte_offset,
             cancel_check=_cancel_check(_execution) if _execution else None,
         )
 

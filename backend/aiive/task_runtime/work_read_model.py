@@ -1135,6 +1135,8 @@ class WorkReadModel:
                     "unresolved": (task.report or {}).get("unresolved", []),
                     "stop_reason": (task.report or {}).get("stop_reason"),
                     "verification": (task.report or {}).get("verification", []),
+                    **({"code_changes": task.task_state["development_result"]}
+                       if (task.task_state or {}).get("development_result") else {}),
                 }
                 if task.report
                 else None,

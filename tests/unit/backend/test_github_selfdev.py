@@ -748,3 +748,64 @@ def test_publish_reopens_after_merge_with_real_git_history(repo, tmp_path, monke
     branch_head = git(remote, "rev-parse", f"refs/heads/{SELFDEV_BRANCH}")
     assert branch_head == result["head"]
     assert git(remote, "rev-parse", branch_head + "^") == merged_base
+
+
+def test_task_changes_separate_inherited_work_and_preserve_index(repo, monkeypatch):
+    from aiive.selfdev import development
+
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(repo))
+    deployed = git(repo, "rev-parse", "HEAD")
+    state = {"status": "aligned", "deployed": deployed, "checkout": {"state": "dirty", "head": deployed}}
+    monkeypatch.setattr(development, "development_status", lambda: state)
+    (repo / "existing.txt").write_bytes(b"prior work\n")
+    (repo / "delete.txt").unlink()
+    git(repo, "add", "-u")
+    git(repo, "commit", "-m", "prior task")
+    (repo / "pending.txt").write_text("prior draft", encoding="utf-8")
+    (repo / ".env").write_bytes(b"private\n")
+    baseline = development.development_baseline()
+    assert set(baseline["prior"]) == {"existing.txt", "delete.txt", "pending.txt"}
+    (repo / "pending.txt").write_text("changed", encoding="utf-8")
+    (repo / "delete.txt").write_bytes(b"original\n")
+    (repo / "new.txt").write_bytes(b"new\n")
+    git(repo, "add", "new.txt", "delete.txt")
+    staged = git(repo, "write-tree")
+    result = development.task_changes(baseline, state)
+    assert result["files"] == {
+        "inherited": ["existing.txt"], "restored": ["delete.txt"],
+        "continued": ["pending.txt"], "introduced": ["new.txt"],
+    }
+    assert git(repo, "write-tree") == staged
+    compact = development.task_changes(baseline, state, path_budget=1)
+    assert not any(compact["files"].values()) and compact["counts"] == result["counts"]
+    moved = development.task_changes(baseline, {**state, "deployed": "other"})
+    assert moved == {"status": "deployment_changed"}
+
+
+def test_task_first_write_is_included_and_report_stays_frozen(repo, db_session, monkeypatch):
+    from aiive.control.tool_trust import ToolTrustPolicy
+    from aiive.selfdev import development
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.work_read_model import WorkReadModel
+    from tests.support import ScriptedWorkerAgent, worker_call
+    from tests.unit.backend.test_worker_development_context import create_task
+
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(repo))
+    base = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(development, "development_status", lambda: {
+        "status": "aligned", "deployed": base, "checkout": {"state": "dirty", "head": base},
+    })
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    _, task = create_task(db_session)
+    target = repo / "existing.txt"
+    target.write_bytes(b"prior")
+    agent = ScriptedWorkerAgent(
+        worker_call("edit_file", {"path": str(target), "old_text": "prior", "new_text": "updated"}),
+        worker_call("finish", {"summary": "done"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    snapshot = json.loads(agent.contexts[-1][-1].content)["current_state"]
+    assert snapshot["runtime"]["development"]["changes"]["files"]["continued"] == ["existing.txt"]
+    target.write_bytes(b"prior")
+    report = WorkReadModel(db_session).work_view(task.id)["task"]["report"]
+    assert report["code_changes"]["files"]["continued"] == ["existing.txt"]

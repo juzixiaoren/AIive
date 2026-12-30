@@ -132,13 +132,12 @@ def build_publish_payload(expected_head: str | None = None, *, frozen_base: str 
     import os
     import re
     import subprocess
-    from pathlib import PurePosixPath
 
     from aiive.project_paths import source_root
     from aiive.selfdev.git_candidate import (
         MAX_PATCH_BYTES, MergeConflict, build_merged_patch,
     )
-    from aiive.source_snapshot import excluded_source_path
+    from aiive.selfdev.development import source_changes
     from aiive.task_runtime.worktree import run_git
 
     root = source_root()
@@ -176,15 +175,8 @@ def build_publish_payload(expected_head: str | None = None, *, frozen_base: str 
         if ancestor.returncode:
             return {"ok": False, "error": "github_common_ancestor_unavailable"}
         merge_base = ancestor.stdout.strip()
-        tracked = run_git(["diff", "--no-renames", "--name-only", "-z", merge_base], root, check=True).stdout
-        untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], root, check=True).stdout
-        changed: list[str] = []
-        for raw in (*tracked.split("\0"), *untracked.split("\0")):
-            if not raw or raw in changed:
-                continue
-            if excluded_source_path(PurePosixPath(raw)) or raw.lower().startswith(".github/workflows/"):
-                continue
-            changed.append(raw)
+        changed = [name for name in source_changes(root, merge_base)
+                   if not name.lower().startswith(".github/workflows/")]
         if not changed:
             return {"ok": False, "error": "github_no_git_changes"}
         try:

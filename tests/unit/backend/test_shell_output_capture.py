@@ -225,3 +225,19 @@ def test_completed_session_has_continuation_until_both_streams_end(output_dir, m
     second = shell_sessions.read_session("task", "session", stdout_offset=first["stdout_next_offset"], limit=2)
     assert first["stdout"] + second["stdout"] == "一二三四"
     assert not second["stdout_truncated"]
+
+
+def test_session_byte_cursor_handles_live_utf8_crlf_and_legacy_offset(tmp_path):
+    from aiive.tools.shell_sessions import _read_stream
+
+    log = tmp_path / "live.log"
+    head = "开始\r\n".encode()
+    log.write_bytes(head + "新".encode()[:2])
+    page, cursor, more = _read_stream(str(log), 0, 30, live=True, byte_offset=None)
+    assert page == "开始\n" and not more and cursor == len(head)
+    log.write_bytes(head + "新行\r\n后续".encode())
+    second, end, more = _read_stream(str(log), 0, 3, live=False, byte_offset=cursor)
+    assert (second, end, more) == ("新行\n", len(head + "新行\r\n".encode()), True)
+    assert _read_stream(str(log), len(page), 3, live=False, byte_offset=None) == (second, end, more)
+    last, final, more = _read_stream(str(log), 0, 10, live=False, byte_offset=end)
+    assert last == "后续" and not more and final == log.stat().st_size

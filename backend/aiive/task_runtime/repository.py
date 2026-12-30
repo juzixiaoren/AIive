@@ -723,8 +723,8 @@ class TaskRepository:
     def ready_action(self, task_id: str) -> AgentAction | None:
         return self._ready_actions(task_id).first()
 
-    def ready_actions(self, task_id: str) -> list[AgentAction]:
-        return self._ready_actions(task_id).all()
+    def ready_actions(self, task_id: str, *, limit: int | None = None) -> list[AgentAction]:
+        return self._ready_actions(task_id).limit(limit).all()
 
     def cancel_task(self, task_id: str, *, reason: str = "user_cancelled") -> AgentTask:
         task = self.get_task(task_id, for_update=True)
