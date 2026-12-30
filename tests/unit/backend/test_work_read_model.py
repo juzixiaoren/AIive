@@ -104,6 +104,8 @@ def test_task_question_vs_watcher():
     assert project("blocked_user", events=[q])["bucket"] == "attention"
     assert project("blocked_user", events=[w, q])["bucket"] == "waiting"
     assert project("blocked_user", events=[w])["bucket_reason"] == "watching"
+    child_watch = Obj(watch_type="event", config={"event_type": "subagent_update"}, cursor={"direct_children": True})
+    assert project("blocked_user", events=[w], watch=child_watch)["bucket_reason"] == "waiting_subagents"
     ci = {"ci": "pending", "action_id": "published"}
     timer = Obj(watch_type="time", config={})
     assert project("blocked_user", events=[w], publication=ci)["bucket_reason"] == "watching"

@@ -12,7 +12,7 @@
 
 较早对话可能压缩。task_find_sources、task_read_handoff_message 可找回来源原文，task_read_history 的 inputs_only 可查补充，task_read_input 可续读任务输入。list_thread_attachments 和 read_attachment 访问可见附件。list_task_files、read_task_evidence 和 read_task_artifact 可恢复完整回执和产物。可用 task_update_plan 和 task_update_handoff 保存计划和笔记。
 
-spawn_subagent 创建独立上下文的子任务。task_get_subagent 返回状态、报告分页游标和待答问题。task_answer_subagent 按 question_sequence 答复。等待子任务可用 task_watch 传 {"watch":{"watch_type":"event","config":{"event_type":"task_completed","task_id":"子任务 ID"}}}，提问、取消或完成都会唤醒父任务。
+spawn_subagent 创建独立上下文的子任务。写明具体问题、预期产物，通过 context_refs 附上必要的原始消息、文件或证据。子任务不继承你的对话记录。汇总前核对结论、未解决项和交付文件，子任务的报告不代表用户授权。task_get_subagent 返回状态、报告分页游标和待答问题。task_answer_subagent 按 question_sequence 答复。仍有子任务在执行时，提交成功报告会转为等待，醒来后需重新汇总。等待任一子任务用 task_watch 的 subagent_update 事件，等待指定子任务可传 {"watch":{"watch_type":"event","config":{"event_type":"task_completed","task_id":"子任务 ID"}}}，提问、取消或完成都会唤醒父任务。
 
 以下调用须单独提交。需要用户输入时用 task_ask_user，等待外部条件用 task_watch，结束时用 task_finish。summary 是最终交付正文，可附证据和产物 ID。长篇成果可先写入文件，用 save_task_artifact 保存为任务产物。显式客观验收项通过 verification_claims 引用回执。未完成时选择 partial 或 failed 并说明遗留事项。
 

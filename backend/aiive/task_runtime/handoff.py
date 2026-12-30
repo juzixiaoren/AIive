@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ColumnElement, and_, case, func, literal, or_
 
-from aiive.tools.page_limits import HANDOFF_MESSAGE_PAGE_CHARS
 from aiive.core.redaction import redact_credentials
 from aiive.db.models import AgentTask, Attachment, Event, TaskArtifact, TaskEvidence, TurnRecord
 from aiive.forget.durable_sources import persist_sources, references_visible
+from aiive.forget.source_policy import blocked_durable_references
 from aiive.task_runtime.read_repository import TaskReadRepository, inherit_sources
 from aiive.task_runtime.schemas import HandoffContext, HandoffReference
 
@@ -43,13 +43,19 @@ def file_owner(reader: TaskReadRepository, task: AgentTask, kind: str, identity:
     return parent.id if getter(parent.id, identity) is not None else None
 
 
+def _conversation_message() -> ColumnElement[bool]:
+    """Internal wakeups share the user_message event type with real user input."""
+    return or_(
+        Event.event_type == "llm_response",
+        and_(Event.event_type == "user_message",
+             func.coalesce(Event.payload["message_source"].as_string(), "user") == "user"),
+    )
+
+
 def visible_message(db: Session, task: AgentTask, reference: HandoffReference) -> Event | None:
-    event = db.get(Event, reference.id)
-    if (event is not None and event.thread_id == task.thread_id
-            and event.event_type in {"user_message", "llm_response"}
-            and references_visible(db, {"event": [reference.id]})):
-        return event
-    return None
+    event = db.query(Event).filter(Event.id == reference.id, Event.thread_id == task.thread_id,
+                                   _conversation_message()).one_or_none()
+    return event if event and references_visible(db, {"event": [event.id]}) else None
 
 
 def bind_references(db: Session, task: AgentTask, context: HandoffContext) -> None:
@@ -89,22 +95,6 @@ def bind_conversation_origin(db: Session, task: AgentTask) -> None:
     persist_sources(db, "agent_task", task.id, {"event_ids": [event.id]})
 
 
-def origin_context(db: Session, task: AgentTask) -> dict[str, object] | None:
-    identity = conversation_origin(task)
-    if identity is None:
-        return None
-    event = visible_message(db, task, HandoffReference(kind="message", id=identity))
-    if event is None:
-        return None
-    content = str((event.payload or {}).get("content") or "")
-    return {
-        "thread_id": task.thread_id, "turn_record_id": task.source_turn_record_id,
-        "message_id": event.id, "user_message": content[:HANDOFF_MESSAGE_PAGE_CHARS],
-        "more_message": len(content) > HANDOFF_MESSAGE_PAGE_CHARS,
-        "attachments": source_attachments(db, task, [event.id]),
-    }
-
-
 def source_attachments(db: Session, task: AgentTask, event_ids: list[str]) -> list[dict[str, Any]]:
     from aiive.runtime.attachments import visible_rows
 
@@ -127,23 +117,26 @@ def source_history(
     anchor = db.get(Event, turn.request_event_id) if turn is not None and turn.request_event_id else None
     if anchor is None or anchor.thread_id != task.thread_id:
         return []
-    rows = db.query(Event).filter(
-        Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response")),
+    rows = db.query(
+        Event.id, Event.event_type, func.substr(Event.payload["content"].as_string(), 1, max_chars + 1),
+    ).filter(
+        Event.thread_id == task.thread_id, _conversation_message(),
         or_(Event.created_at < anchor.created_at,
             and_(Event.created_at == anchor.created_at, Event.id <= anchor.id)),
     ).order_by(Event.created_at.desc(), Event.id.desc()).limit(200).all()
-    items: list[dict[str, Any]] = []
-    next_user_visible = False
-    for row in rows:
-        role = "user" if row.event_type == "user_message" else "assistant"
-        visible = references_visible(db, {"event": [row.id]})
-        if visible and (role == "user" or next_user_visible):
-            items.append({"id": row.id, "role": role, "content": str((row.payload or {}).get("content") or "")})
-        next_user_visible = role == "user" and visible
+    blocked = blocked_durable_references(db, {"event": [row.id for row in rows]})
     selected: list[dict[str, Any]] = []
     used = 0
     user_count = 0
-    for item in items:
+    next_user_visible = False
+    for identity, kind, content in rows:
+        visible = ("event", identity) not in blocked
+        user = kind == "user_message"
+        include = visible and (user or next_user_visible)
+        next_user_visible = user and visible
+        if not include:
+            continue
+        item: dict[str, Any] = {"id": identity, "role": "user" if user else "assistant", "content": str(content or "")}
         if used >= max_chars:
             break
         if item["role"] == "user":
@@ -211,7 +204,7 @@ def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset:
         more = len(rows) > size
     else:
         messages = db.query(Event).filter(
-            Event.thread_id == task.thread_id, Event.event_type.in_(("user_message", "llm_response")),
+            Event.thread_id == task.thread_id, _conversation_message(),
         )
         if terms:
             match, order = _source_match(func.lower(Event.payload["content"].as_string()), terms)
@@ -219,9 +212,10 @@ def find_sources(db: Session, task: AgentTask, *, kind: str, query: str, offset:
         events = messages.order_by(
             Event.created_at.desc(), Event.id.desc(),
         ).offset(offset).limit(size + 1).all()
+        blocked = blocked_durable_references(db, {"event": [event.id for event in events[:size]]})
         items = []
         for event in events[:size]:
-            if references_visible(db, {"event": [event.id]}):
+            if ("event", event.id) not in blocked:
                 content = str((event.payload or {}).get("content") or "")
                 items.append({"id": event.id, "role": event.event_type, "summary": _source_excerpt(content, terms)})
         persist_sources(db, "agent_task", task.id, {"event_ids": [item["id"] for item in items]})

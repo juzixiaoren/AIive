@@ -348,7 +348,6 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     from aiive.control.tool_trust import ToolTrustPolicy
     from aiive.task_runtime import tools as meta
     from aiive.task_runtime.conversation import ConversationStore
-    from aiive.task_runtime.handoff import origin_context
     from aiive.task_runtime.runtime import PersistentTaskRuntime
 
     (earlier, current), main = files
@@ -378,9 +377,7 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     ToolTrustPolicy.save(db_session, "full_trust", None)
     result = invoke_test_tool(meta.DelegateTaskTool, goal="Complete the file request", ctx=main)
     task = db_session.get(AgentTask, result["task_id"])
-    origin = origin_context(db_session, task)
-    assert origin["user_message"] == "Use B and save a one-line result."
-    assert {item["id"] for item in origin["attachments"]} == {current.id, extra.id}
+    assert task.task_state["source_message_id"] == anchor.id
     assert task.task_state["required_attachment_ids"] == []
     attachment_tools = {"list_thread_attachments", "read_attachment"}
     agent = ScriptedWorkerAgent(
@@ -399,7 +396,10 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "Result"
     messages = ConversationStore(TaskRepository(db_session), task).load()
     handoff, instruction = messages[:2]
-    assert handoff.content.index(previous.id) < handoff.content.index(question.id) < handoff.content.index(anchor.id)
+    assert handoff.content.index(previous.id) < handoff.content.index(question.id)
+    assert anchor.id not in handoff.content and anchor.id in instruction.content
+    assert "Use B and save a one-line result." in instruction.content
+    assert sum(str(m.content).count("Use B and save a one-line result.") for m in agent.contexts[0]) == 1
     assert "Use A or B?" in handoff.content
     assert all(attachment.id in instruction.content for attachment in (earlier, current, extra))
     from aiive.db.models import AgentAction, AgentTaskEvent, ApprovalRequest
@@ -411,3 +411,39 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="worker_context").all()
     assert any(item.payload.get("content") == "Keep the heading in English." for item in events)
     assert not any("private" in str(item.payload) for item in events)
+
+
+def test_delegation_keeps_user_request_after_compaction_and_filters_wakeups(files, db_session):
+    from langchain_core.messages import HumanMessage, message_to_dict
+    from aiive.task_runtime.context_engine import ContextEngine
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.handoff import find_sources, visible_message
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.schemas import HandoffReference
+    from aiive.tools.registry import ToolRegistry
+
+    (previous, current), main = files
+    turn = db_session.get(TurnRecord, current.turn_record_id)
+    turn.request_event_id = current.event_id
+    db_session.get(Event, current.event_id).payload = {"content": "Keep the original numbers.", "message_source": "user"}
+    wake = db_session.get(Event, previous.event_id)
+    wake.payload = {"content": "internal-wakeup", "message_source": "runtime_event"}
+    db_session.commit()
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=main.thread_id, source_turn_record_id=turn.id, goal="Write report", enqueue=False)
+    task, run = repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    assert "internal-wakeup" not in str(store.load())
+    assert not find_sources(db_session, task, kind="message", query="internal-wakeup", offset=0)["items"]
+    assert visible_message(db_session, task, HandoffReference(kind="message", id=wake.id)) is None
+    past = store.note("temporary note")
+    repo.append_event(task.id, "context_compacted", {
+        "from_sequence": past.sequence, "through_sequence": past.sequence,
+        "message": message_to_dict(HumanMessage("Summary omitted user wording")),
+    }, visibility="internal", run_id=run.id)
+    db_session.commit()
+    db_session.expire_all()
+    context = ContextEngine(db_session).build(task, execution=ToolRegistry(), available=ToolRegistry())
+    assert sum(str(m.content).count("Keep the original numbers.") for m in context.prefix) == 1
+    assert "temporary note" not in str(store.load(context.events))

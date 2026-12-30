@@ -33,6 +33,9 @@ def exception_receipt(error: Exception) -> dict[str, Any]:
         if reason in {"subagent_question_changed", "subagent_question_pending", "invalid_report_cursor"}:
             return control_error("subagent_state_changed", reason,
                                  "用 task_get_subagent 重新查询子任务，不传 cursor。按最新问题序号答复或读取报告。")
+        if reason == "subagent_cannot_wait_for_parent_completion":
+            return control_error("invalid_control_arguments", reason,
+                                 "父任务需要你的结果。需要父任务补充信息时用 task_ask_user。")
         if reason.startswith("event_watch_target_already_terminal:"):
             return control_error("control_reference_unavailable", reason,
                                  "该任务已结束，无需等待。直接子任务用 task_get_subagent 读取报告。")

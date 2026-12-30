@@ -231,12 +231,14 @@ def test_subagent_runs_in_isolation_and_returns_owned_result(db_session):
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(parent.id)["status"] == "blocked_user"
     child = db_session.query(AgentTask).filter_by(parent_task_id=parent.id).one()
-    assert "只读调查" not in child.goal and child.delegation_id
+    assert child.goal == "Inspect the sample" and child.delegation_id
+    assert child.task_brief["scope"]["read_only"]
     assert {task.id for task in TaskReadRepository(db_session).tasks(thread_id=parent.thread_id)} == {parent.id}
     assert not db_session.query(AgentTaskEvent).filter_by(task_id=child.id, event_type="assistant_message").count()
     child_agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "Sample inspected"}))
     assert PersistentTaskRuntime(db_session, agent_executor=child_agent).run(child.id)["status"] == "succeeded"
     assert "Waiting for parent input" not in str(child_agent.contexts)
+    assert "只读：不得修改任何文件或外部状态" in str(child_agent.contexts)
     assert not db_session.query(OutboxJob).filter(
         OutboxJob.job_type == MAIN_AGENT_TASK_TERMINAL,
         OutboxJob.payload["task_id"].as_string() == child.id,
@@ -388,7 +390,8 @@ def test_parent_receives_child_question_then_answers_and_reads_full_report(db_se
     assert len(parts) > 1 and "".join(parts) == long_report
 
 
-def test_child_question_arriving_before_watch_does_not_leave_parent_asleep(db_session):
+@pytest.mark.parametrize("operation", ["watch", "finish"])
+def test_child_question_arriving_before_watch_does_not_leave_parent_asleep(db_session, operation):
     from aiive.task_runtime.subagents import spawn_subagent
 
     repo, parent = task_for(db_session)
@@ -398,7 +401,7 @@ def test_child_question_arriving_before_watch_does_not_leave_parent_asleep(db_se
     PersistentTaskRuntime(db_session, agent_executor=ask).run(child["task_id"])
     watch = {"watch_type": "event", "config": {"event_type": "task_completed", "task_id": child["task_id"]}}
     agent = ScriptedWorkerAgent(
-        worker_call("watch", {"watch": watch}),
+        worker_call(operation, {"watch": watch} if operation == "watch" else {"summary": "premature"}),
         worker_call("task_get_subagent", {"subagent_id": child["task_id"]}),
         worker_call("ask_user", {"question": "Which project?"}),
     )
@@ -711,3 +714,35 @@ def test_checkpoint_without_from_sequence_is_ignored(db_session):
     assert malformed.id in ids  # 无有效 checkpoint 时回退返回全部事件，但不得作为摘要使用。
     assert ConversationStore.active_events(events)[0] is None
     assert [message.content for message in store.load(events)] == ["message A"]
+
+
+def test_success_waits_for_child_and_resumes_to_review_its_report(db_session):
+    from aiive.task_runtime.goal_events import DISPATCH_JOB_TYPE, event_from_job_payload
+    from aiive.task_runtime.subagents import spawn_subagent
+    from aiive.task_runtime.watchers import WatcherService
+    from aiive.worker.job_types import MAIN_AGENT_TASK_TERMINAL
+
+    repo, parent = task_for(db_session)
+    child = spawn_subagent(repo, parent, delegation_id="review", goal="Inspect the patch",
+                           expected_result="Findings", context_refs=[], read_only=True)
+    early = ScriptedWorkerAgent(worker_call("finish", {"summary": "premature"}))
+    waiting = PersistentTaskRuntime(db_session, agent_executor=early).run(parent.id)
+    assert waiting["status"] == "blocked_user" and not parent.report
+    assert not db_session.query(OutboxJob).filter_by(job_type=MAIN_AGENT_TASK_TERMINAL).count()
+
+    with pytest.raises(ValueError, match="subagent_cannot_wait_for_parent_completion"):
+        WatcherService(db_session).create_from_proposal(repo.get_task(child["task_id"]), {
+            "watch_type": "event", "config": {"event_type": "task_completed", "task_id": parent.id},
+        })
+    author = ScriptedWorkerAgent(worker_call("finish", {"summary": "Found issue A"}))
+    PersistentTaskRuntime(db_session, agent_executor=author).run(child["task_id"])
+    job = db_session.query(OutboxJob).filter_by(job_type=DISPATCH_JOB_TYPE).one()
+    assert WatcherService(db_session).deliver_event(event_from_job_payload(job.payload)) == 1
+    review = ScriptedWorkerAgent(
+        worker_call("task_get_subagent", {"subagent_id": child["task_id"]}),
+        worker_call("finish", {"summary": "Reviewed A"}),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=review).run(parent.id)
+    assert "Found issue A" in str(review.contexts[-1])
+    assert result["status"] == "succeeded" and result["report"]["summary"] == "Reviewed A"
+    assert db_session.query(OutboxJob).filter_by(job_type=MAIN_AGENT_TASK_TERMINAL).count() == 1

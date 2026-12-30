@@ -637,6 +637,8 @@ class WorkReadModel:
                 if (watch.watch_type == "time" and watch.config.get("purpose") == "github_ci"
                         and publication.get("action_id") and publication.get("ci") == "pending"):
                     reason = "waiting_ci"
+                elif watch.watch_type == "event" and (watch.cursor or {}).get("direct_children"):
+                    reason = "waiting_subagents"
             elif events[0].payload.get("watch_id"):
                 reason = "watch_ended"
         elif task.status in {

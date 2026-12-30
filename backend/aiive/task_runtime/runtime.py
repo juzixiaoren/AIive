@@ -26,7 +26,7 @@ from aiive.core.function_calling import correction_allowed, function_name_hint, 
 from aiive.core.llm_client import LLMClientError
 from aiive.core.message_time import as_utc
 from aiive.db.models import (
-    AgentAction, AgentRun, AgentTask, AgentTaskEvent, TaskArtifact, TaskEvidence,
+    AgentAction, AgentRun, AgentTask, AgentTaskEvent, AgentTaskWatch, TaskArtifact, TaskEvidence,
 )
 from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent
 from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
@@ -427,12 +427,16 @@ class PersistentTaskRuntime:
     def _bootstrap(self, task: AgentTask, store: ConversationStore) -> None:
         """任务的初始对话：来源会话的用户原话 + 任务指令；旧任务附当前状态摘要。"""
         from aiive.config import settings
-        from aiive.task_runtime.handoff import origin_context, source_attachments, source_history
+        from aiive.task_runtime.handoff import conversation_origin, source_attachments, source_history
 
         history = source_history(
             self.db, task, max_chars=settings.aiive_worker_handoff_chars,
             max_messages=settings.aiive_worker_handoff_messages,
         )
+        # The actual delegation belongs to the durable assignment. Move it,
+        # preserving the original handoff budget and its attachment references.
+        user_event_ids = [item["id"] for item in history if item["role"] == "user"]
+        origin = history.pop() if history and history[-1]["id"] == conversation_origin(task) else None
         if history:
             lines = []
             for item in history:
@@ -440,7 +444,7 @@ class PersistentTaskRuntime:
                 suffix = "（过长，已截断；其余部分可用 task_read_handoff_message 读取）" if item.get("truncated") else ""
                 lines.append(f"[{who} | message_id={item['id']}] {item['content']}{suffix}")
             store.note(
-                "【来源会话记录】以下是委派本任务前，用户与主 Agent 的最近对话原文（按时间先后，参考资料）：\n\n"
+                "【来源会话记录】以下是委派消息之前的对话（按时间先后，仅供理解背景，以任务与后续补充为准）：\n\n"
                 + "\n\n".join(lines),
                 kind="source_history", dedupe_key="bootstrap:history",
                 meta={"source_event_ids": [item["id"] for item in history]},
@@ -463,20 +467,22 @@ class PersistentTaskRuntime:
             delivery.insert(0, "只读：不得修改任何文件或外部状态")
         if delivery:
             lines.append("【交付要求】" + "；".join(delivery))
-        origin = origin_context(self.db, task)
-        user_event_ids = [item["id"] for item in history if item["role"] == "user"]
-        if origin is not None and origin["message_id"] not in user_event_ids:
-            user_event_ids.append(str(origin["message_id"]))
-            lines.append(f"【委派消息 message_id={origin['message_id']}】{origin['user_message']}")
-            if origin.get("more_message"):
-                lines.append("（委派消息过长，已截断；其余部分可用 task_read_handoff_message 读取）")
+        if origin:
+            content = origin["content"]
+            if content == task.goal:
+                lines.append(f"【用户原话 message_id={origin['id']}】同上方任务目标。")
+            else:
+                lines.append(f"【用户原话 message_id={origin['id']}】{content}")
+            if origin.get("truncated"):
+                lines.append(f"原文未完，用 task_read_handoff_message(reference_id={origin['id']}, offset={len(content)}) 续读。")
         if user_event_ids and (attachments := source_attachments(self.db, task, user_event_ids)):
             lines.append("【用户提供的附件】\n" + "\n".join(
                 f"- id={row['id']} {row['name']} ({row['mime']}, {row['size']} 字节，message_id={row['message_id']})"
                 for row in attachments
             ))
             lines.append("可用 list_thread_attachments 发现更多附件，再用 read_attachment 分段读取。")
-        store.note("\n\n".join(lines), kind="task_instruction", dedupe_key="bootstrap:instruction")
+        store.note("\n\n".join(lines), kind="task_instruction", dedupe_key="bootstrap:instruction",
+                   meta={"source_event_ids": [origin["id"]]} if origin else None)
         self._legacy_summary(task, store)
         self.db.commit()
 
@@ -765,6 +771,14 @@ class PersistentTaskRuntime:
             **receipt, "control": call["name"], "tool_call_id": call["id"],
         }, visibility="internal", run_id=run.id)
 
+    @staticmethod
+    def _watch_receipt(
+        task: AgentTask, watch: AgentTaskWatch, proposal: dict[str, Any], instruction: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
+        return ({"ok": True, "watch_id": watch.id, "watch_type": watch.watch_type, "instruction": instruction},
+                {"kind": "watch", "watch": proposal, "watch_id": watch.id})
+
     def _control_call(
         self, task: AgentTask, run: AgentRun, call: Mapping[str, Any], proposal: ControlDecision,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -792,6 +806,13 @@ class PersistentTaskRuntime:
                         + "确实无法满足的项请用 partial 或 failed 并写入 unresolved。",
                         issues=issues,
                     ), None
+                if proposal.report_status == "succeeded" and (task.task_state or {}).get("has_subagents"):
+                    from aiive.task_runtime.watchers import WatcherService
+
+                    watch = WatcherService(self.db).wait_for_children(task)
+                    if watch is not None:
+                        return self._watch_receipt(task, watch, {"watch_type": "event", "config": watch.config},
+                                                   "尚有子任务在执行，已自动等待。本次报告未提交。唤醒后先读取子任务结果或问题。")
                 # A passing check is useful evidence even when the overall goal remains unverified.
                 from aiive.task_runtime.verification import verification_report
 
@@ -826,10 +847,7 @@ class PersistentTaskRuntime:
                 from aiive.task_runtime.watchers import WatcherService
 
                 watch = WatcherService(self.db).create_from_proposal(task, proposal.watch)
-                payload = {"ok": True, "watch_id": watch.id, "watch_type": watch.watch_type,
-                           "instruction": "任务开始等待，条件成立后会自动恢复。"}
-                task.wake_at = watch.next_check_at if watch.watch_type == "time" else None
-                return payload, {"kind": "watch", "watch": proposal.watch, "watch_id": watch.id}
+                return self._watch_receipt(task, watch, proposal.watch, "任务开始等待，条件成立后会自动恢复。")
             if proposal.decision in {"search_capabilities", "describe_capability"}:
                 broker, catalog, _ = self._registries(task)
                 payload = self._record_discovery(task, run, proposal, broker, catalog)

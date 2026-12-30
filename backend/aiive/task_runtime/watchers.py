@@ -43,6 +43,8 @@ class WatcherService:
         next_check = _parse_time(parsed.next_check_at) or utcnow()
         child_watch = False
         if isinstance(parsed, EventWatch) and parsed.config.task_id:
+            if parsed.config.task_id == task.parent_task_id:
+                raise ValueError("subagent_cannot_wait_for_parent_completion")
             target = self.repo.get_task(parsed.config.task_id, for_update=True)
             if target is None or target.id == task.id or target.thread_id != task.thread_id:
                 raise ValueError("event_watch_target_unavailable")
@@ -56,16 +58,10 @@ class WatcherService:
                 raise ValueError("subagent_update_expects_no_filters")
             child_watch = True
         if child_watch:
-            from aiive.task_runtime.read_repository import TaskReadRepository
-            from aiive.task_runtime.subagents import subagent_progress
-
-            # Lock direct children through registration, closing the gap between
-            # observing a question and subscribing to future question events.
-            children = subagent_progress(TaskReadRepository(self.db), task, lock=True)
-            if any("question_sequence" in child for child in children):
-                raise ValueError("subagent_question_pending")
-            if not any(child["status"] not in TERMINAL_TASK_STATES for child in children):
+            watch = self.wait_for_children(task, config)
+            if watch is None:
                 raise ValueError("no_active_subagents")
+            return watch
         if isinstance(parsed, TimeWatch):
             next_check = parse_instant(parsed.config.at)
         if isinstance(parsed, FileWatch):
@@ -85,8 +81,24 @@ class WatcherService:
             status="active",
             next_check_at=None if isinstance(parsed, EventWatch) else next_check,
         )
-        if child_watch:
-            watch.cursor = {**(watch.cursor or {}), "direct_children": True}
+        self.db.add(watch)
+        self.db.flush()
+        return watch
+
+    def wait_for_children(self, task: AgentTask, config: dict[str, Any] | None = None) -> AgentTaskWatch | None:
+        """Check and subscribe in the same transaction for both explicit waits and finishing parents."""
+        from aiive.task_runtime.read_repository import TaskReadRepository
+        from aiive.task_runtime.subagents import subagent_progress
+
+        children = subagent_progress(TaskReadRepository(self.db), task, lock=True)
+        if any("question_sequence" in child for child in children):
+            raise ValueError("subagent_question_pending")
+        if all(child["status"] in TERMINAL_TASK_STATES for child in children):
+            return None
+        watch = AgentTaskWatch(
+            task_id=task.id, watch_type="event", config=config or {"event_type": "subagent_update"},
+            cursor={"direct_children": True}, status="active", next_check_at=None,
+        )
         self.db.add(watch)
         self.db.flush()
         return watch

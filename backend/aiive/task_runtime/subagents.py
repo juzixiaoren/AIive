@@ -49,9 +49,9 @@ def spawn_subagent(
     # Child tools may use server-managed resources granted to the parent, but
     # the parent's injected environment may contain user-scoped credentials.
     brief.scope.env = {}
-    child_goal = goal if not read_only else f"{goal}\n\n只读调查要求：不要修改任何文件。"
+    brief.scope.read_only = brief.scope.read_only or read_only
     child = repo.create_task(
-        thread_id=parent.thread_id, goal=child_goal, parent_task=parent, delegation_id=delegation_id,
+        thread_id=parent.thread_id, goal=goal, parent_task=parent, delegation_id=delegation_id,
         target_node_id=parent.target_node_id, priority=parent.priority,
         task_brief={
             "scope": brief.scope.model_dump(mode="json"),
@@ -74,7 +74,7 @@ def subagent_progress(reader: TaskReadRepository, parent: AgentTask, *, lock: bo
     for child in children:
         if child.id not in visible:
             continue
-        update: dict[str, Any] = {"subagent_id": child.id, "status": child.status}
+        update: dict[str, Any] = {"subagent_id": child.id, "title": child.title, "status": child.status}
         question = pending_question(reader, child)
         if question is not None:
             update.update(question=question.payload["question"], question_sequence=question.sequence)
