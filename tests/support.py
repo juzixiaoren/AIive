@@ -115,7 +115,7 @@ class ScriptedWorkerAgent:
         db = _object_session(task)
         context = ContextEngine(db).build(task, execution=execution, available=available)
         history = ConversationStore(TaskRepository(db), task).load(context.events)
-        self.contexts.append([*context.prefix, *history, context.snapshot])
+        self.contexts.append([*context.prefix, *history, *context.suffix])
         if hasattr(step, "tool_calls"):
             message = step
         else:

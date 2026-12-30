@@ -1,4 +1,6 @@
 """Self-development context uses the current checkout and scoped capabilities."""
+import json
+
 from aiive.db.models import Thread
 from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.project_guidance import enters_source_root
@@ -26,19 +28,21 @@ def test_development_context_only_shows_current_tools_and_no_secret(db_session, 
     monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_SECRET", "never-include-me")
     monkeypatch.setenv("AIIVE_GITHUB_PUBLISHER_URL", "https://example.invalid")
     execution = get_tool_registry().scoped({"run_selfdev_tests"})
-    messages, _, context = ContextEngine(db_session).prefix(task, execution=execution)
+    decision = ContextEngine(db_session).build(task, execution=execution, available=execution)
+    messages = decision.request(decision.prefix)
+    context = json.loads(messages[-1].content)["current_state"]
     assert context["runtime"]["development_tools"] == ["run_selfdev_tests"]
     assert context["runtime"]["publisher_configured"] is True
     assert "never-include-me" not in str(messages)
 
 
-def test_only_dynamic_experience_moves_after_history():
+def test_all_retrieved_experience_moves_after_history():
     workflow = {"kind": "skill", "id": "stable"}
     episode = {"kind": "episode", "id": "recent"}
     context = {"experience": [workflow, episode]}
     stable, live = ContextEngine.split_context(context)
-    assert stable == {"experience": [workflow]}
-    assert live == {"episodes": [episode]}
+    assert stable == {}
+    assert live == {"experience": [workflow, episode]}
     assert context["experience"] == [workflow, episode]
 
 

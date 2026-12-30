@@ -21,7 +21,6 @@ from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile
 from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.context_trace import WorkerContextTrace
-from aiive.task_runtime.conversation import provider_wire_messages
 from aiive.task_runtime.usage import change_model_calls, record_tokens
 from aiive.tools.registry import ToolRegistry
 
@@ -81,7 +80,7 @@ class TaskAgentExecutor:
         )
         budget = ContextBudget.worker()
         store = ConversationStore(TaskRepository(self.db), task)
-        prefix, snapshot, events = context.prefix, context.snapshot, context.events
+        prefix, events = context.prefix, context.events
         prompt_refs, experience = context.prompt_refs, context.experience
         model: Any = self.chat_model
         if model is None:
@@ -93,7 +92,7 @@ class TaskAgentExecutor:
 
         def count(current: list[BaseMessage], with_tools: bool):
             return self.counter.count_messages(
-                self.profile.full_name, self.wire_messages([*current, snapshot] if with_tools else current), tools if with_tools else [],
+                self.profile.full_name, self.wire_messages(context.request(current) if with_tools else current), tools if with_tools else [],
             )
 
         def summarize(current: list[BaseMessage], output_limit: int, estimated_input: int):
@@ -115,14 +114,15 @@ class TaskAgentExecutor:
         # 后续的模型决策与状态都由这次确切的输入推导而来。
         inherit_sources(
             self.db, "agent_task", task_id,
-            [("agent_task_event", row.id) for row in events] + [("goal_plan", task_id)],
+            [("agent_task_event", row.id) for row in events] + [("goal_plan", task_id)]
+            + ([("agent_task_event", context.instruction.id)] if context.instruction is not None else []),
         )
         if task.current_run_id:
             inherit_sources(self.db, "agent_run", task.current_run_id, [("agent_task", task_id)])
         uses = context_uses(experience)
         uses.extend(
-            {"id": skill["skill_id"], "version": skill["version"], "kind": "skill", "builtin": skill["builtin"]}
-            for skill in loaded_skills(self.db, task) if skill["status"] == "ready"
+            {"id": skill.skill_id, "version": skill.version, "kind": "skill", "builtin": skill.builtin}
+            for skill in context.skills
         )
         if uses:
             refs = source_payload(self.db, uses)
@@ -145,13 +145,13 @@ class TaskAgentExecutor:
             if trace.client is not None:
                 trace.metadata.update(
                     phase="decision", history_messages=len(messages) - len(prefix), attempt=attempt + 1, call=(task.usage or {}).get("model_calls"),
-                    input_budget_used=input_count.safe_tokens, projected_messages=len(messages) + 1,
+                    input_budget_used=input_count.safe_tokens, projected_messages=len(messages) + len(context.suffix),
                     through_sequence=events[-1].sequence if events else 0,
                 )
             self.db.commit()
             try:
                 response = model_decision(
-                    bound, provider_wire_messages([*messages, snapshot]),
+                    bound, context.request(messages),
                     config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
                 )
                 break
@@ -224,15 +224,3 @@ class TaskAgentExecutor:
                 self.db.commit()
                 return
             cause = cause.__cause__
-
-
-def loaded_skills(db: Session, task: AgentTask) -> list[dict[str, Any]]:
-    from aiive.skills.catalog import SkillService, selected_skill_ids
-
-    service = SkillService(db)
-    result = []
-    for skill_id in reversed(selected_skill_ids(task)):
-        definition = service.get(skill_id)
-        if definition is not None:
-            result.append(definition.as_dict())
-    return result

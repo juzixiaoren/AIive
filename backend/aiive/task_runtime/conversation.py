@@ -210,6 +210,20 @@ class ConversationStore:
         ).order_by(AgentTaskEvent.sequence.asc()).all()
         return [checkpoint, *reader.filter_children("agent_task_event", rows)]
 
+    def decision_events(self) -> tuple[AgentTaskEvent | None, list[AgentTaskEvent]]:
+        """Keep the original assignment outside the rolling summary, including on restart."""
+        rows = self.events()
+        instruction = next((row for row in rows if row.dedupe_key == "bootstrap:instruction"), None)
+        if instruction is None and rows and rows[0].event_type == "context_compacted":
+            from aiive.task_runtime.read_repository import TaskReadRepository
+
+            original = self.db.query(AgentTaskEvent).filter_by(
+                task_id=self.task.id, dedupe_key="bootstrap:instruction",
+            ).one_or_none()
+            if original is not None and TaskReadRepository(self.db).visible_child("agent_task_event", original):
+                instruction = original
+        return instruction, [row for row in rows if row is not instruction and row.event_type != "context_updated"]
+
     @staticmethod
     def _valid_checkpoint(row: AgentTaskEvent) -> bool:
         payload = row.payload or {}

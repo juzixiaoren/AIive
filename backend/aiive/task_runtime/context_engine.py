@@ -1,11 +1,9 @@
 """Worker 上下文引擎：稳定前缀 + 持久化对话。
 
 模型输入由三部分组成，顺序稳定：
-1. 稳定前缀（System）：Worker 行为说明 + 任务上下文（目标、约束、验收）+ 已加载 Skill；
-2. 持久化对话：user_message / assistant_message / tool_message，来自 ConversationStore；
-3. 本轮实时状态（时间、用量、工作树、计划、笔记），只用于本次决策。
-
-对话内容只追加不丢弃；超限处理见 compact（上下文压缩）。
+1. 稳定前缀包含行为说明、固定任务信息和原始委派指令。
+2. 持久化对话由 ConversationStore 从最近摘要和增量事件恢复。
+3. 实时状态包含技能、项目指令、经验、工作树、计划、笔记和当前时间。
 """
 from __future__ import annotations
 
@@ -27,7 +25,7 @@ from aiive.db.models import AgentAction, AgentTask, AgentTaskEvent
 from aiive.project_paths import source_root, worker_cwd
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
-from aiive.skills.catalog import SkillService, selected_skill_ids
+from aiive.skills.catalog import SkillDefinition, SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
 from aiive.task_runtime.schemas import TaskInputKey, WorkerPlan
 from aiive.tools.page_limits import HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS
@@ -77,10 +75,18 @@ def plan_view(value: Any) -> Any:
 @dataclass(frozen=True)
 class DecisionContext:
     prefix: list[BaseMessage]
-    snapshot: SystemMessage
+    suffix: list[BaseMessage]
     prompt_refs: list[str]
     events: list[AgentTaskEvent]
+    instruction: AgentTaskEvent | None
     experience: list[dict[str, Any]]
+    skills: list[SkillDefinition]
+
+    def request(self, projected: list[BaseMessage]) -> list[BaseMessage]:
+        """Count and send the same suffix and original provider tool-call IDs."""
+        from aiive.task_runtime.conversation import provider_wire_messages
+
+        return provider_wire_messages([*projected, *self.suffix])
 
 
 class ContextEngine:
@@ -188,22 +194,13 @@ class ContextEngine:
         """把实时状态放在历史之后，避免每次决策都改写已缓存的消息前缀。"""
         stable = dict(context)
         live = {key: stable.pop(key) for key in (
-            "worker_handoff", "plan", "binding_update", "subagents", "attachment_processing", "attachment_read_receipts",
+            "project_guidance", "worker_handoff", "plan", "binding_update", "subagents",
+            "attachment_processing", "attachment_read_receipts", "experience",
         ) if key in stable}
-        if stable.get("experience"):
-            # Recalled episodes can change with the last tool error. Keep stable
-            # workflows in the prefix without pinning stale recovery examples.
-            workflows: list[dict[str, Any]] = []
-            episodes: list[dict[str, Any]] = []
-            for item in stable["experience"]:
-                (episodes if item.get("kind") == "episode" else workflows).append(item)
-            stable["experience"] = workflows
-            if episodes:
-                live["episodes"] = episodes
         for group, keys in (
             ("temporal", ("current_time", "task_age_seconds")),
             ("task", ("status", "usage")),
-            ("runtime", ("development",)),
+            ("runtime", ("development", "development_tools", "publisher_configured")),
         ):
             if group in stable:
                 fields = dict(stable[group])
@@ -211,43 +208,13 @@ class ContextEngine:
                 stable[group] = fields
         return stable, live
 
-    def prefix(
-        self, task: AgentTask, *, experience: list[dict[str, Any]] | None = None,
-        execution: ToolRegistry | None = None,
-    ) -> tuple[list[BaseMessage], list[str], dict[str, Any]]:
-        """稳定前缀：行为说明 + 任务上下文 + 已加载 Skill。"""
-        prompts = get_prompt_registry()
-        system = prompts.render("task_runtime.worker_system")
-        context = self.task_context(task)
-        if execution is not None:
-            context["runtime"]["development_tools"] = [
-                name for name in ("get_runtime_identity", "create_selfdev_plan", "apply_patch_to_inactive_slot",
-                                  "run_selfdev_tests", "publish_task_pr", "get_task_pr_status")
-                if execution.get(name) is not None
-            ]
-            context["runtime"]["publisher_configured"] = bool(
-                os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
-            )
-        context["experience"] = experience or []
-        user = prompts.render("task_runtime.task_context", task_context=json.dumps(self.split_context(context)[0], ensure_ascii=False, default=str))
-        messages: list[BaseMessage] = [SystemMessage(content=system.content), SystemMessage(content=user.content)]
-        skills = self.skill_messages(task)
-        messages.extend(skills)
-        return messages, [system.audit_ref, user.audit_ref], context
-
-    def skill_messages(self, task: AgentTask) -> list[BaseMessage]:
-        skill_ids = selected_skill_ids(task)
-        if not skill_ids:
-            return []
-        service = SkillService(self.db)
+    @staticmethod
+    def skill_messages(skills: list[SkillDefinition]) -> list[BaseMessage]:
         remaining = SKILL_CHARS
         blocks: list[str] = []
-        for index, skill_id in enumerate(reversed(skill_ids)):
-            definition = service.get(skill_id)
-            if definition is None or not definition.instructions:
-                continue
-            # Reserve a share for every selected skill, including those supplied at delegation.
-            text = definition.instructions[:remaining // (len(skill_ids) - index)]
+        for index, definition in enumerate(skills):
+            skill_id = definition.skill_id
+            text = definition.instructions[:remaining // (len(skills) - index)]
             remaining -= len(text)
             if len(text) < len(definition.instructions):
                 text += f"\n【说明未完】用 task_load_skill，skill_id={skill_id}，offset={len(text)} 续读。"
@@ -264,15 +231,51 @@ class ContextEngine:
         from aiive.task_runtime.conversation import ConversationStore
         from aiive.task_runtime.repository import TaskRepository
 
-        experience = self.experience(task, execution, available)
-        prefix, prompt_refs, context = self.prefix(task, experience=experience, execution=execution)
-        if tools is not None:
-            self.record_configuration(task, tools, context=context)
         store = ConversationStore(TaskRepository(self.db), task)
-        events = store.events()
-        _, live = self.split_context(context)
+        instruction, events = store.decision_events()
+        assignment = store.decode(instruction) if instruction is not None else None
+        context = self.task_context(task)
+        context["runtime"]["development_tools"] = [
+            name for name in ("get_runtime_identity", "run_selfdev_tests", "publish_task_pr",
+                              "get_task_pr_status", "promote_slot", "rollback_slot")
+            if execution.get(name) is not None
+        ]
+        context["runtime"]["publisher_configured"] = bool(
+            os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
+        )
+        service = SkillService(self.db)
+        skills = [skill for key in reversed(selected_skill_ids(task))
+                  if (skill := service.get(key)) is not None and skill.instructions]
+        # A selected learned skill already supplies the same workflow text.
+        loaded = {skill.skill_id for skill in skills if not skill.builtin}
+        experience = [item for item in self.experience(task, execution, available)
+                      if not (item.get("kind") == "skill" and item.get("id") in loaded)]
+        context["experience"] = experience
+        stable, live = self.split_context(context)
+        if tools is not None:
+            self.record_configuration(task, tools, context=stable)
+        if assignment is not None:
+            # The bootstrap human message already renders the exact assignment.
+            for key in ("goal", "constraints", "acceptance_criteria", "delivery"):
+                stable["task"].pop(key, None)
+            if task.parent_task_id:
+                stable["task"]["inputs"] = {k: v for k, v in stable["task"]["inputs"].items()
+                                             if k != "expected_result"}
+        prompts = get_prompt_registry()
+        system = prompts.render("task_runtime.worker_system")
+        user = prompts.render("task_runtime.task_context", task_context=json.dumps(
+            stable, ensure_ascii=False, sort_keys=True, default=str,
+        ))
+        prefix: list[BaseMessage] = [SystemMessage(content=system.content), SystemMessage(content=user.content)]
+        if assignment is not None:
+            prefix.append(assignment)
+        live = {key: value for key, value in live.items() if value not in (None, [], {})}
         snapshot = SystemMessage(content=json.dumps({"current_state": live}, ensure_ascii=False, default=str))
-        return DecisionContext(prefix, snapshot, prompt_refs, events, experience)
+        return DecisionContext(
+            prefix=prefix, suffix=[*self.skill_messages(skills), snapshot], events=events,
+            instruction=instruction, experience=experience, skills=skills,
+            prompt_refs=[system.audit_ref, user.audit_ref],
+        )
 
     def record_configuration(
         self, task: AgentTask, tools: list[dict[str, Any]], *, context: dict[str, Any] | None = None,
@@ -283,9 +286,9 @@ class ContextEngine:
         if task.current_run_id is None:
             return
         if context is None:
-            context = self.task_context(task)
+            context = self.split_context(self.task_context(task))[0]
         # A dirty worktree is a current observation, not a change in tool configuration.
-        configuration = {"runtime": self.split_context(context)[0]["runtime"]}
+        configuration = {"runtime": context["runtime"]}
         configuration["scope"] = context["task"]["scope"]
         trust = ToolTrustPolicy.load(self.db)
         configuration["approval"] = {"mode": trust.mode, "exemptions": sorted(

@@ -545,6 +545,63 @@ def test_conversation_events_read_checkpoint_plus_increment_only(db_session):
     assert [message.content for message in store.load(events)] == ["summary", "new message B", "new message C"]
 
 
+def test_assignment_survives_checkpoint_reload_without_duplicate_fields(db_session):
+    from aiive.task_runtime.context_engine import ContextEngine
+    from aiive.tools.registry import ToolRegistry
+
+    repo, task = task_for(db_session, brief={"constraints": ["Do not publish"], "acceptance_criteria": ["Ship a report"]})
+    task, run = repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    old = store.note("Historical detail")
+    registry = ToolRegistry()
+    first = ContextEngine(db_session).build(task, execution=registry, available=registry)
+    repo.append_event(task.id, "context_compacted", {
+        "from_sequence": old.sequence, "through_sequence": old.sequence,
+        "message": message_to_dict(HumanMessage("Summary of previous work")),
+    }, visibility="internal", run_id=run.id)
+    db_session.commit()
+    db_session.expire_all()
+    resumed = ContextEngine(db_session).build(task, execution=registry, available=registry)
+    assert first.prefix == resumed.prefix
+    projected = resumed.request([*resumed.prefix, *store.load(resumed.events)])
+    text = "\n".join(str(message.content) for message in projected)
+    for needle in (f"【任务】{task.goal}", "Do not publish", "Ship a report", "Summary of previous work"):
+        assert text.count(needle) == 1
+    assert "Historical detail" not in text
+
+
+def test_changing_guidance_and_experience_preserves_history_prefix(db_session, tmp_path, monkeypatch):
+    from aiive.task_runtime.context_engine import ContextEngine
+    from aiive.tools.registry import ToolRegistry
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    store.note("Existing work")
+    guidance = tmp_path / "AGENTS.md"
+    task.task_state = {**task.task_state, "project_guidance_paths": [str(guidance)]}
+    guidance.write_text("First rule", encoding="utf-8")
+    engine = ContextEngine(db_session)
+    registry = ToolRegistry()
+    choices = iter([[{"kind": "skill", "id": "old"}], [{"kind": "skill", "id": "new"}]])
+    monkeypatch.setattr(engine, "experience", lambda *_: next(choices))
+
+    def request():
+        decision = engine.build(task, execution=registry, available=registry)
+        return decision.request([*decision.prefix, *store.load(decision.events)])
+
+    first = request()
+    guidance.write_text("Second rule", encoding="utf-8")
+    second = request()
+    assert first[:-1] == second[:-1] and first[-2].content == "Existing work"
+    assert "First rule" in first[-1].content and "First rule" not in second[-1].content
+    state = json.loads(second[-1].content)["current_state"]
+    assert state["project_guidance"][0]["content"] == "Second rule"
+    assert state["experience"][0]["id"] == "new"
+
+
 def test_context_updated_tracks_configuration_change_and_prefix_uses_latest(db_session):
     from copy import deepcopy
 
@@ -565,7 +622,9 @@ def test_context_updated_tracks_configuration_change_and_prefix_uses_latest(db_s
     configuration["runtime"]["os"] = "Windows"
     engine.record_configuration(task, [])
     assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_updated").count() == 2
-    messages, _refs, _context = engine.prefix(task)
+    from aiive.tools.registry import ToolRegistry
+
+    messages = engine.build(task, execution=ToolRegistry(), available=ToolRegistry()).prefix
     assert '"os": "Windows"' in messages[1].content
 
 

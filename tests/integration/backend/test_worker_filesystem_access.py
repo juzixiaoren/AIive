@@ -142,7 +142,8 @@ def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp
 
         def invoke(self, messages, **kwargs):
             context = json.loads(messages[1].content)
-            assert context["task"]["goal"] == goal
+            assert "goal" not in context["task"]
+            assert messages[2].type == "human" and messages[2].content.startswith(f"【任务】{goal}")
             assert context["tool_trust_mode"] == "full_trust" and context["task"]["scope"]["allow_secrets"]
             cwd = context["runtime"]["canonical_source_root"]
             receipts = [json.loads(m.content) for m in messages if m.type == "tool"]

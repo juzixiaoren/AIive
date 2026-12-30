@@ -89,9 +89,8 @@ def _Finish(status="succeeded"):
 
 def _worker_context(db, task):
     engine = ContextEngine(db)
-    experience = engine.experience(task, ToolRegistry(), ToolRegistry())
-    messages, _refs, context = engine.prefix(task, experience=experience)
-    return messages, context
+    decision = engine.build(task, execution=ToolRegistry(), available=ToolRegistry())
+    return decision.request(decision.prefix), {"experience": decision.experience}
 
 
 @pytest.fixture
@@ -364,7 +363,7 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
     messages, snapshot = _worker_context(db, task)
     assert snapshot["experience"][0]["version"] == 1
     assert "Check PDF coverage" not in messages[0].content
-    assert json.loads(messages[1].content)["experience"] == snapshot["experience"]
+    assert json.loads(messages[-1].content)["current_state"]["experience"] == snapshot["experience"]
     assert snapshot["experience"][0]["title"] == "Check PDF coverage"
     db.commit()
     assert api.post(f"{prefix}/disable").json()["status"] == "disabled"
@@ -378,7 +377,7 @@ def test_curate_review_inject_and_track_versions(experience_db, api):
             return self
 
         def invoke(self, messages, **kwargs):
-            assert json.loads(messages[1].content)["experience"][0]["title"] == "Check PDF coverage"
+            assert json.loads(messages[-1].content)["current_state"]["experience"][0]["title"] == "Check PDF coverage"
             return AIMessage(content="", tool_calls=[
                 {"name": "task_finish", "args": {"summary": "PDF summary complete"}, "id": "finish-call"},
             ])
@@ -435,7 +434,7 @@ def test_delegated_skill_wins_over_automatic_matches(experience_db, monkeypatch)
     messages, snapshot = _worker_context(db, task)
     assert snapshot["experience"][0]["id"] == "appendix"
     assert len(snapshot["experience"]) == 2
-    assert json.loads(messages[1].content)["experience"][0]["id"] == "appendix"
+    assert json.loads(messages[-1].content)["current_state"]["experience"][0]["id"] == "appendix"
 
     def selected_ids():
         return [item["id"] for item in _worker_context(db, task)[1]["experience"]]
