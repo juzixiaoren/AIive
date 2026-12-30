@@ -172,8 +172,56 @@ def test_small_output_stays_inline(output_dir, tmp_path) -> None:
 
 def test_multibyte_output_fits_preview_without_log(output_dir):
     text = "读取" * 3500
-    capture = local_shell._Capture("run_shell_stdout", max_bytes=65536, memory_limit=65536, keep_chars=8000)
+    capture = local_shell._Capture("run_shell_stdout", max_bytes=65536, memory_limit=65536)
     capture.write(text.encode())
-    capture.close()
-    assert capture.preview(8000)[0] == text
+    assert capture.close(capture.prefix(8000)) == text
     assert not capture.path
+
+
+def test_short_foreground_never_opens_a_log(output_dir, tmp_path, monkeypatch):
+    _require_bash()
+    monkeypatch.setattr(local_shell, "StreamingLog", lambda *a, **kw: pytest.fail("unexpected disk write"))
+    monkeypatch.setattr(settings, "shell_output_preview_chars", local_shell.OBSERVATION_CHARS)
+    result = run_bash("printf '%20000s' x; echo ok >&2", cwd=str(tmp_path))
+    assert len(result["stdout"]) == 20000 and result["stderr"] == "ok\n"
+    assert not any(result["truncated"].values())
+
+
+def test_shared_budget_preserves_short_stream_and_true_failure_tail(output_dir, tmp_path, monkeypatch):
+    _require_bash()
+    monkeypatch.setattr(settings, "shell_output_preview_chars", local_shell.OBSERVATION_CHARS)
+    monkeypatch.setattr(settings, "shell_max_log_bytes", 4096)
+    result = run_bash("printf '%80000s' x; echo final-error; echo short >&2; exit 1", cwd=str(tmp_path))
+    assert len(result["stdout"] + result["stderr"]) == local_shell.OBSERVATION_CHARS
+    assert result["stderr"] == "short\n" and not result["stderr_log"]
+    assert result["capture_truncated"]["stdout"]
+    assert result["diagnostics"]["stdout"].endswith("final-error\n")
+    assert "stderr" not in result["diagnostics"]
+
+
+def test_shell_byte_cursor_preserves_utf8_and_crlf_across_spill(output_dir):
+    first = "一\r\n".encode()
+    raw = first + "二三".encode()
+    capture = local_shell._Capture("run_shell_stdout", max_bytes=65536, memory_limit=len(first) + 1)
+    capture.write(raw[:len(first) + 1])
+    capture.write(raw[len(first) + 1:])
+    prefix = capture.close(capture.prefix(8000))
+    assert prefix.encode() == first and capture.consumed == len(first)
+    assert prefix.encode() + Path(capture.path).read_bytes()[capture.consumed:] == raw
+    assert capture.omitted_tail() == "二三"
+
+
+def test_completed_session_has_continuation_until_both_streams_end(output_dir, monkeypatch):
+    from aiive.tools import shell_sessions
+
+    monkeypatch.setattr(shell_sessions, "_directory", lambda *_: output_dir)
+    log = output_dir / "stdout.log"
+    log.write_bytes("一二三四".encode())
+    shell_sessions._save(output_dir / "state.json", {
+        "status": "finished", "result": {"ok": True, "stdout_log": str(log)},
+    })
+    first = shell_sessions.read_session("task", "session", limit=2)
+    assert first["stdout_truncated"] and not first["stderr_truncated"]
+    second = shell_sessions.read_session("task", "session", stdout_offset=first["stdout_next_offset"], limit=2)
+    assert first["stdout"] + second["stdout"] == "一二三四"
+    assert not second["stdout_truncated"]

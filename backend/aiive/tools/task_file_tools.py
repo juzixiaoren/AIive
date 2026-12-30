@@ -83,14 +83,26 @@ class ListTaskFilesTool(DatabaseTool):
         return page
 
 
-def read_text_task_file(item: Any, read: Any, db: Session, offset: int, max_bytes: int) -> dict[str, Any]:
+def read_text_task_file(
+    item: Any, read: Any, db: Session, offset: int, max_bytes: int, *, tail: bool = False,
+) -> dict[str, Any]:
     if item is None:
         return {"ok": False, "error_type": "task_file_unavailable"}
     mime = item.mime_type
     if not is_text_task_file(mime):
         return {"ok": True, "id": item.id, "mime_type": mime, "size": item.content_size,
                 "download_in_work_center": True}
+    if tail:
+        if offset:
+            raise ValueError("Use either offset or tail")
+        offset = max(0, item.content_size - max_bytes)
     data, has_more = read(db, item, offset, max_bytes)
+    if tail and offset:
+        # The range may start in a multibyte UTF-8 character.
+        skip = 0
+        while skip < len(data) and data[skip] & 0xC0 == 0x80:
+            skip += 1
+        data, offset = data[skip:], offset + skip
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     content = decoder.decode(data, final=not has_more)
     consumed = len(data) - len(decoder.getstate()[0])
@@ -146,10 +158,13 @@ class SaveTaskArtifactTool(DatabaseTool):
 
 class ReadTaskArtifactTool(DatabaseTool):
     @override
-    def _run(self, db: Session, ctx: RunContext | None, artifact_id: str, offset: int = 0, max_bytes: int = ARTIFACT_PAGE_BYTES):
+    def _run(
+        self, db: Session, ctx: RunContext | None, artifact_id: str,
+        offset: int = 0, max_bytes: int = ARTIFACT_PAGE_BYTES, tail: bool = False,
+    ):
         reader = TaskReadRepository(db)
         task = _task(reader, ctx)
         artifact = reader.get_artifact(_file_owner(reader, task, artifact_id, "artifact"), artifact_id)
         if artifact and ctx and ctx.action_id:
             inherit_sources(db, "agent_action", ctx.action_id, [("task_artifact", artifact.id)])
-        return read_text_task_file(artifact, ArtifactStore.read, db, offset, max_bytes)
+        return read_text_task_file(artifact, ArtifactStore.read, db, offset, max_bytes, tail=tail)

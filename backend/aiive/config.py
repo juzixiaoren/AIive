@@ -196,7 +196,7 @@ class Settings(BaseSettings):
     #   停止写盘并在结果里标记 capture_truncated=true，绝不声称已保存全部内容。
     # shell_output_preview_chars: 回填到结果里的预览字符数，完整内容留在日志中按需分页读取。
     shell_max_log_bytes: int = 8388608
-    shell_output_preview_chars: int = OBSERVATION_CHARS // 2  # stdout 与 stderr 各占一半
+    shell_output_preview_chars: int = OBSERVATION_CHARS  # 单路上限，两路合计不超过观察预算
 
     # 工具结果回填预算与落盘（防止一次性返回大内容撑爆 LLM 上下文）。
     # tool_output_dir: 本功能专用目录，清理只作用于该目录内的日志文件。

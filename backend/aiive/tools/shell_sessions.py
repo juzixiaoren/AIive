@@ -170,9 +170,11 @@ def read_session(
                     stamp = (path, -1)
                 if not live or stamp != observed.get(stream):
                     observed[stream] = stamp
-                    content = _read_stream(path, offset, limit, live=live)
-            response[stream] = content
-            response[f"{stream}_next_offset"] = offset + len(content)
+                    content = _read_stream(path, offset, limit + 1, live=live)
+            page = content[:limit]
+            response[stream] = page
+            response[f"{stream}_truncated"] = len(content) > limit
+            response[f"{stream}_next_offset"] = offset + len(page)
         if result:
             response.update(command_ok=result.get("ok"), exit_code=result.get("exit_code"),
                             duration_ms=result.get("duration_ms"),

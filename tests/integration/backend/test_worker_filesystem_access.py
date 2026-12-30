@@ -184,7 +184,7 @@ def test_selfdev_worker_reads_supplied_files_and_retries_same_command(db_session
     monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(tmp_path))
     monkeypatch.setattr(settings, "shell_output_preview_chars", 2000)
     check = tmp_path / "check.sh"
-    check.write_text("printf '%3000s' x\necho fix-this-check >&2\nexit 1\n", encoding="utf-8")
+    check.write_text("printf '%3000s' x\necho last-line\necho fix-this-check >&2\nexit 1\n", encoding="utf-8")
     task = enqueue_selfdev_task(db_session, "修复失败的检查", files=["check.sh"])
     run = worker_call("run_shell", {"command": "bash check.sh", "cwd": str(tmp_path)})
     agent = ScriptedWorkerAgent(run, worker_call("edit_file", {
@@ -196,7 +196,10 @@ def test_selfdev_worker_reads_supplied_files_and_retries_same_command(db_session
     assert context["runtime"]["canonical_source_root"] == str(tmp_path)
     failure = next(json.loads(msg.content) for msg in agent.contexts[1] if msg.type == "tool")
     assert failure["error_type"] == "shell_exit_nonzero"
-    assert failure["exit_code"] == 1 and "fix-this-check" in failure["diagnostics"]["stderr"]
+    assert failure["exit_code"] == 1 and failure["diagnostics"]["stdout"].endswith("last-line\n")
+    assert "stderr" not in failure["diagnostics"]
+    assert failure["output_artifacts"]["stdout"]["next_offset"] == 2000
+    assert "stdout_next_offset" not in failure
     assert failure["output_artifacts"]["stdout"]["artifact_id"]
     assert "summary" not in failure and "fix-this-check" in failure["stderr"]
     assert len(failure["stdout"]) == 2000

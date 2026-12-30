@@ -4,14 +4,13 @@
 - 只用真实 bash（PATH / 显式配置 / 常见 Git Bash 安装路径），找不到时返回
   shell_unavailable，绝不静默回退到 cmd / powershell。
 - 继承启动环境，允许任务和命令覆盖环境变量。
-- stdout / stderr 由后台线程边读边写入受控日志（tool_output_store 的同一目录），
-  内存只保留有界预览；不在内存里先截断再把截断结果当成完整日志。
-- 日志容量受 shell_max_log_bytes 限制，超出后停止写盘并标记 capture_truncated，
-  返回结果里明确给出总字节数、预览读取位置与日志路径。
+- 前台先缓存有界前缀，只有需要续读才创建日志。后台会话保留实时日志。
+- 两路共享回填预算。日志达到容量上限后继续记录真实字节数和失败尾部。
 - 超时后终止整个进程树（POSIX 进程组 / Windows taskkill /T），避免遗留子进程。
 """
 from __future__ import annotations
 
+import codecs
 import logging
 import os
 import shutil
@@ -26,6 +25,7 @@ from collections.abc import Callable
 
 from aiive.config import settings
 from aiive.runtime.tool_output_store import StreamingLog
+from aiive.tools.page_limits import ARTIFACT_PAGE_BYTES, OBSERVATION_CHARS
 
 logger = logging.getLogger(__name__)
 
@@ -138,21 +138,12 @@ def run_bash(
 
     timeout = shell_timeout(timeout_seconds, background=background)
     output_limit = max(1, int(settings.shell_max_output_bytes))
-    memory_limit = max(1024, output_limit)
-    # 预览同时受 shell_output_preview_chars 与 shell_max_output_bytes 约束：
-    # 后者是内存回填的硬上限（日志不可用时的兜底），前者是默认预览长度。
-    preview_chars = max(1, min(int(settings.shell_output_preview_chars), output_limit))
+    preview_chars = min(settings.shell_output_preview_chars, OBSERVATION_CHARS)
     max_log_bytes = max(4096, int(settings.shell_max_log_bytes))
     argv = [bash, "-c", command]
     windows = sys.platform.startswith("win")
-    out_capture = _Capture(
-        "run_shell_stdout", max_bytes=max_log_bytes, memory_limit=memory_limit,
-        keep_chars=0 if keep_logs else preview_chars,
-    )
-    err_capture = _Capture(
-        "run_shell_stderr", max_bytes=max_log_bytes, memory_limit=memory_limit,
-        keep_chars=0 if keep_logs else preview_chars,
-    )
+    out_capture = _Capture("run_shell_stdout", max_log_bytes, output_limit, keep_logs)
+    err_capture = _Capture("run_shell_stderr", max_log_bytes, output_limit, keep_logs)
     timed_out = False
     cancelled = False
     # 进程正常结束视为已确认；终止进程树后由 _terminate_tree 回填真实结论。
@@ -205,11 +196,18 @@ def run_bash(
         for pump in pumps:
             pump.join(timeout=_JOIN_TIMEOUT)
     finally:
-        out_capture.close()
-        err_capture.close()
+        # Reserve equal space under contention. A short stream gives the other
+        # its unused share without changing an explicit per-stream limit.
+        out = out_capture.prefix(preview_chars)
+        err = err_capture.prefix(preview_chars)
+        if len(out) + len(err) > OBSERVATION_CHARS:
+            split = max(OBSERVATION_CHARS - len(err), min(len(out), OBSERVATION_CHARS // 2))
+            out, err = out[:split], err[:OBSERVATION_CHARS - split]
+        out_text = out_capture.close(out)
+        err_text = err_capture.close(err)
 
-    out_text, out_next, out_next_char = out_capture.preview(preview_chars)
-    err_text, err_next, err_next_char = err_capture.preview(preview_chars)
+    out_next, out_next_char = _next_position(out_text)
+    err_next, err_next_char = _next_position(err_text)
     exit_code = None if timed_out and not keep_logs else proc.returncode
     result: dict[str, Any] = {
         "ok": (not timed_out) and exit_code == 0,
@@ -220,6 +218,8 @@ def run_bash(
         "stderr_bytes": err_capture.total_bytes,
         "stdout_log": out_capture.path,
         "stderr_log": err_capture.path,
+        "stdout_next_byte_offset": out_capture.consumed,
+        "stderr_next_byte_offset": err_capture.consumed,
         "stdout_next_offset": out_next,
         "stdout_next_char_offset": out_next_char,
         "stderr_next_offset": err_next,
@@ -230,8 +230,8 @@ def run_bash(
         "duration_ms": int((time.monotonic() - started) * 1000),
         # truncated: 预览是否被截（完整内容在日志里）；capture_truncated: 日志本身是否达到容量上限。
         "truncated": {
-            "stdout": len(out_text.encode("utf-8")) < out_capture.total_bytes,
-            "stderr": len(err_text.encode("utf-8")) < err_capture.total_bytes,
+            "stdout": out_capture.consumed < out_capture.total_bytes,
+            "stderr": err_capture.consumed < err_capture.total_bytes,
         },
         "capture_truncated": {
             "stdout": out_capture.capture_truncated,
@@ -240,6 +240,11 @@ def run_bash(
         "cwd": str(workdir),
         "shell": {"kind": "bash", "path": bash, "version": bash_version(bash)},
     }
+    if not result["ok"]:
+        result["diagnostics"] = {
+            stream: tail for stream, capture in (("stdout", out_capture), ("stderr", err_capture))
+            if (tail := capture.omitted_tail())
+        }
     if exit_code not in (None, 0):
         result.update(error_type="shell_exit_nonzero", error=f"Bash exited with code {exit_code}")
     if out_capture.log_error or err_capture.log_error:
@@ -274,12 +279,8 @@ def run_bash(
 
 def _next_position(text: str) -> tuple[int, int]:
     """把前缀文本换算成（下一行行号，行内字符偏移），供 read_text_file 续读。"""
-    if not text:
-        return 0, 0
-    if text.endswith("\n"):
-        return text.count("\n"), 0
-    line = text.count("\n")
-    return line, len(text.rsplit("\n", 1)[-1])
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return normalized.count("\n"), len(normalized.rpartition("\n")[2])
 
 
 def _pump(stream: Any, capture: "_Capture") -> None:
@@ -300,103 +301,82 @@ def _pump(stream: Any, capture: "_Capture") -> None:
 
 
 class _Capture:
-    """单路输出捕获：优先流式落盘，日志不可用时退化为有界内存。
+    """Keep a bounded prefix for the response and a rolling tail for failures."""
 
-    - 落盘：内容边读边写进 tool_output_store 的日志文件，内存不保留完整副本；
-    - 日志不可用（磁盘/权限）：退回有界内存，最多保留 memory_limit 字节；
-    - 两种情况都精确统计 total_bytes，并用 capture_truncated 标明是否丢内容。
-    """
-
-    def __init__(
-        self, tool_name: str, *, max_bytes: int, memory_limit: int, keep_chars: int = 0,
-    ) -> None:
-        self._memory_limit: int = memory_limit
-        self._keep_chars: int = max(0, keep_chars)
-        self._memory: bytearray = bytearray()
+    def __init__(self, tool_name: str, max_bytes: int, memory_limit: int, live: bool = False) -> None:
+        self._name = tool_name
+        self._max_bytes = max_bytes
+        self._memory_limit = memory_limit
+        self._live = live
+        self._memory = bytearray()
+        self._tail = bytearray()
         self._log: StreamingLog | None = None
-        self.log_error: str = ""
+        self.log_error = ""
+        self.total_bytes = 0
+        self.consumed = 0
+        self.capture_truncated = False
+        self.path = ""
+        if live:
+            self._open_log()
+
+    def _open_log(self) -> None:
         try:
-            self._log = StreamingLog(tool_name, max_bytes=max_bytes)
-        except Exception:
-            logger.warning("工具输出日志创建失败，退化为有界内存捕获: %s", tool_name, exc_info=True)
-            self.log_error = "log_write_failed"
-        self.total_bytes: int = 0
-        self.capture_truncated: bool = False
-        self.path: str = ""
+            self._log = StreamingLog(self._name, max_bytes=self._max_bytes)
+            self._log.write(bytes(self._memory))
+        except OSError:
+            self._log_failed()
+
+    def _log_failed(self) -> None:
+        logger.warning("工具输出日志写入失败: %s", self._name, exc_info=True)
+        self.log_error = "log_write_failed"
+        if self._log is not None:
+            self._log.abort()
+            self._log = None
 
     @property
     def live_path(self) -> str | None:
         return str(self._log.tmp_path) if self._log is not None else None
 
     def write(self, chunk: bytes) -> None:
-        if not chunk:
-            return
         self.total_bytes += len(chunk)
-        log = self._log
-        if log is not None:
-            log.write(chunk)
-            if self._keep_chars == 0:
-                log.flush()
-            self.capture_truncated = log.capture_truncated
-            return
-        remaining = self._memory_limit - len(self._memory)
+        self._tail.extend(chunk[-ARTIFACT_PAGE_BYTES:])
+        del self._tail[:-ARTIFACT_PAGE_BYTES]
+        if self.total_bytes > self._memory_limit and self._log is None and not self.log_error:
+            self._open_log()
+        self._memory.extend(chunk[:self._memory_limit - len(self._memory)])
+        if self._log is not None:
+            try:
+                self._log.write(chunk)
+                if self._live:
+                    self._log.flush()
+            except OSError:
+                self._log_failed()
+
+    def prefix(self, chars: int) -> str:
+        # Keep undecodable bytes reversible until we have the exact log cursor.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+        return decoder.decode(bytes(self._memory), final=len(self._memory) == self.total_bytes)[:chars]
+
+    def close(self, prefix: str) -> str:
+        data = prefix.encode("utf-8", errors="surrogateescape")
+        self.consumed = len(data)
+        if self.consumed < self.total_bytes and self._log is None and not self.log_error:
+            self._open_log()
+        if self._log is not None:
+            try:
+                self.path = str(self._log.close())
+                self.capture_truncated = self._log.capture_truncated
+            except OSError:
+                self._log_failed()
+        if self.log_error:
+            self.capture_truncated = self.consumed < self.total_bytes
+        return data.decode("utf-8", errors="replace")
+
+    def omitted_tail(self) -> str:
+        remaining = self.total_bytes - self.consumed
         if remaining <= 0:
-            self.capture_truncated = True
-            return
-        if len(chunk) > remaining:
-            self._memory.extend(chunk[:remaining])
-            self.capture_truncated = True
-            return
-        self._memory.extend(chunk)
-
-    def close(self) -> None:
-        """收尾日志；失败时把已写入的临时文件读回内存，保证预览不丢。"""
-        log = self._log
-        if log is None:
-            return
-        # The preview is measured in decoded characters. Background sessions
-        # instead keep their live logs, even if the last page fits in memory.
-        if self._keep_chars and self.total_bytes <= self._memory_limit and not log.capture_truncated:
-            log.flush()
-            try:
-                with open(log.tmp_path, "rb") as handle:
-                    data = handle.read(self._memory_limit)
-            except OSError:
-                pass
-            else:
-                if len(data.decode("utf-8", errors="replace")) <= self._keep_chars:
-                    self._memory.extend(data)
-                    log.abort()
-                    return
-        try:
-            self.path = str(log.close())
-        except Exception:
-            logger.warning("工具输出日志收尾失败: %s", log.tmp_path, exc_info=True)
-            self.log_error = "log_write_failed"
-            try:
-                with open(log.tmp_path, "rb") as handle:
-                    self._memory.extend(handle.read(self._memory_limit))
-            except OSError:
-                pass
-            log.abort()
-        self.capture_truncated = self.capture_truncated or log.capture_truncated
-
-    def preview(self, chars: int) -> tuple[str, int, int]:
-        """返回（预览文本，下一页起始行，该行内的字符偏移）。
-
-        位置与 read_text_file 的 offset / char_offset 同一语义：预览是日志的前缀，
-        因此从预览末尾继续读就等于从「行号 + 行内偏移」继续读。
-        """
-        text = ""
-        if self.path:
-            try:
-                with open(self.path, encoding="utf-8", errors="replace") as handle:
-                    text = handle.read(chars)
-            except OSError:
-                logger.warning("读取工具输出日志失败: %s", self.path, exc_info=True)
-        if not text and not self.path:
-            text = bytes(self._memory).decode("utf-8", errors="replace")[:chars]
-        return (text, *_next_position(text))
+            return ""
+        return self._tail[-remaining:].decode("utf-8", errors="ignore")
 
 
 def _failure(error_type: str, message: str, started: float) -> dict[str, Any]:

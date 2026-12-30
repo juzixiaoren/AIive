@@ -176,7 +176,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ("save_task_artifact", SaveTaskArtifactTool, "将服务器上的交付文件保存为本任务的独立产物，返回可用于 task_finish 的 artifact_id。",
          {"path": {"type": "str", "required": True, "minLength": 1}}, "low", False, False),
         ("read_task_artifact", ReadTaskArtifactTool, "按 ID 分段读取当前任务的文本产物、Shell 日志或用户选中的续作产物。",
-         {"artifact_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range}, "low", False, False),
+         {"artifact_id": {"type": "str", "minLength": 1, "required": True}, **task_file_range,
+          "tail": {"type": "bool", "description": "直接读最后 max_bytes 字节，省略 offset。"}}, "low", False, False),
         ("register_json_transform", RegisterJsonTransformTool,
          "验证示例并注册可重复发现的 JMESPath JSON 转换。调用同一转换时传 data。",
          {"name": {"type": "str", "pattern": "^[a-z][a-z0-9_]{0,39}$", "required": True},
@@ -196,8 +197,8 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
          + "省略 cwd 或使用相对路径时与文件工具共用工作目录。命令仅继承执行所需的环境变量，"
          + "在此之上叠加任务环境与 env 覆盖；支持完整 Bash 和后台会话。"
          + "符号导航用 python -m aiive.tools.code_navigation <definition|references> 文件 行 列，行和 UTF-16 列均从 1 开始。"
-         + "短输出直接返回。超长输出保留预览，truncated 为真时用 output_artifacts 中的 artifact_id "
-         + "与 read_task_artifact 分页读取完整日志。直接返回日志路径时可按 next_offset 和 next_char_offset 续读。"
+         + "短输出直接返回。长输出失败时 diagnostics 提供真实尾部。用 output_artifacts 中的 artifact_id "
+         + "和 next_offset 调 read_task_artifact 续读，或用 tail=true 看日志末尾。"
          + "capture_truncated 按 stdout/stderr 分别标记日志是否达到容量上限；无法确认超时进程终止时返回 execution_unknown。",
          {
              "strict": {

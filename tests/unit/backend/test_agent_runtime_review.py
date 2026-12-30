@@ -103,6 +103,10 @@ def test_shell_log_survives_temporary_file_and_respects_task_boundary(db_session
     first = reader(db_session, ctx, artifact_id, max_bytes=16)
     second = reader(db_session, ctx, artifact_id, offset=first["next_offset"], max_bytes=16)
     assert (first["content"] + second["content"]) == ("完整输出" * 3)[:10]
+    last = reader(db_session, ctx, artifact_id, max_bytes=16, tail=True)
+    assert last["content"] == ("完整输出" * 2)[-5:]
+    assert last["offset"] == len(("完整输出" * 100).encode()) - 15
+    assert last["next_offset"] is None
     other = _task(db_session)
     assert not reader(db_session, RunContext(other.thread_id, other.id, task_id=other.id), artifact_id)["ok"]
 

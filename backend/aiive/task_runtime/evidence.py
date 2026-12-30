@@ -48,6 +48,7 @@ def _summary(
             or (tool_name in {"read_document", "read_knowledge_chunk", "fetch_web_page"}
                 and "text" in page and "next_offset" in page)
             or (tool_name == "run_shell" and "preview_chars" in page)
+            or (tool_name == "shell_session" and "session_id" in page and "stdout_next_offset" in page)
         ):
             return text
     if tool_name == "run_shell":
@@ -138,10 +139,20 @@ def model_observation(action: AgentAction) -> dict[str, Any]:
             if value.get(field):
                 payload[field] = value[field]
         if payload.get("truncated"):
-            for field in ("stdout_log", "stderr_log", "stdout_next_offset", "stdout_next_char_offset",
-                          "stderr_next_offset", "stderr_next_char_offset", "capture_truncated"):
-                if field in value:
-                    payload[field] = value[field]
+            if payload.get("output_artifacts"):
+                payload["instruction"] = (
+                    "用 read_task_artifact(artifact_id, offset=对应日志的 next_offset) 续读，"
+                    "或传 tail=true 看已保存的末尾。日志没有 next_offset 时没有更多已保存内容。"
+                )
+            else:
+                for field in ("stdout_log", "stderr_log", "stdout_next_offset", "stdout_next_char_offset",
+                              "stderr_next_offset", "stderr_next_char_offset"):
+                    if field in value:
+                        payload[field] = value[field]
+            if any((value.get("capture_truncated") or {}).values()):
+                payload["capture_truncated"] = value["capture_truncated"]
+                if not payload.get("output_artifacts"):
+                    payload["instruction"] = "日志未能完整保存，未捕获部分无法从回执恢复。"
     else:
         payload[key] = value
     return payload
@@ -265,13 +276,23 @@ class EvidenceStore:
                 shell_result.get(key) for key in ("stdout_truncated", "stderr_truncated")
             ):
                 summary["truncated"] = True
+                if action.capability_id == "shell_session":
+                    summary.update(continuation={
+                        "session_id": shell_result["session_id"],
+                        "stdout_offset": shell_result["stdout_next_offset"],
+                        "stderr_offset": shell_result["stderr_next_offset"],
+                    }, instruction="本页还有未读输出，即使进程已结束也可用 shell_session 和 continuation 续读。")
             # 统一错误封套将 stdout / stderr 放入 details。大结果引用化后，
             # 下一轮仍需要可直接判断失败原因的退出码和诊断片段。
             if "exit_code" in shell_result:
                 summary["exit_code"] = shell_result["exit_code"]
             if not summary["ok"] and summary["truncated"]:
-                summary["diagnostics"] = {key: str(shell_result[key])[-600:]
-                                          for key in ("stdout", "stderr") if shell_result.get(key)}
+                if shell_result.get("diagnostics"):
+                    summary["diagnostics"] = shell_result["diagnostics"]
+                elif "preview_chars" not in shell_result:
+                    # Legacy executors can still return full streams here.
+                    summary["diagnostics"] = {key: str(shell_result[key])[-SUMMARY_LIMIT:]
+                                              for key in ("stdout", "stderr") if shell_result.get(key)}
         if action.capability_id in {"promote_slot", "rollback_slot", "run_selfdev_repair"} and isinstance(shell_result, dict):
             promotion = shell_result.get("promotion") if action.capability_id == "run_selfdev_repair" else shell_result
             if isinstance(promotion, dict):
@@ -330,6 +351,9 @@ class EvidenceStore:
             ])
             truncated = payload.get("capture_truncated") or {}
             artifacts[stream] = {"artifact_id": artifact.id, "size": size, "truncated": bool(truncated.get(stream))}
+            offset = payload.get(f"{stream}_next_byte_offset")
+            if isinstance(offset, int) and offset < size:
+                artifacts[stream]["next_offset"] = offset
         if artifacts:
             payload["output_artifacts"] = artifacts
         return {**result, key: payload} if key else payload
