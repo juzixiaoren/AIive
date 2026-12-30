@@ -310,7 +310,11 @@ export default function WorkDetail({
       )}
       <section>
         <h2>工作过程</h2>
-        <WorkActivity events={state.timeline} actions={view.actions} />
+        <WorkActivity events={state.timeline} view={view} api={controller.api}
+          renderFile={(kind, file) => (
+            <WorkFile key={file.id} api={controller.api} task={task.task_id} file={file} kind={kind} />
+          )}
+        />
         {state.historyMore && (
           <button
             disabled={state.detailLoading}

@@ -180,12 +180,6 @@ class TaskAgentExecutor:
             record_tokens(task, usage)
             self.db.commit()
             raise TaskContentUnavailable("task_context_source_changed")
-        if uses:
-            from aiive.task_runtime.repository import TaskRepository
-
-            TaskRepository(self.db).append_event(
-                task_id, "experience_used", {"uses": uses}, run_id=task.current_run_id, visibility="internal",
-            )
         actual_model = str(response.response_metadata.get("model_name") or self.llm.default_model)
         return AgentDecision(
             message=response, model=actual_model, token_usage=usage, prompt_refs=prompt_refs,

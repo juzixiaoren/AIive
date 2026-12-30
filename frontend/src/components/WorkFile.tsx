@@ -4,6 +4,7 @@ import {
   canPreview,
   downloadBlob,
   mimeType,
+  receiptPreview,
   safeFilename,
 } from "../../../shared/work/files";
 import { errorMessage, type FileMetadata } from "../../../shared/work/types";
@@ -25,6 +26,7 @@ export default function WorkFile({
   const [preview, setPreview] = useState<{
     url?: string;
     text?: string;
+    full?: string;
   } | null>(null);
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
@@ -54,7 +56,7 @@ export default function WorkFile({
         setPreview(
           mimeType(file).startsWith("image/")
             ? { url: URL.createObjectURL(blob) }
-            : { text: await blob.text() },
+            : receiptPreview(await blob.text(), file),
         );
       } else {
         const url = URL.createObjectURL(blob),
@@ -100,7 +102,10 @@ export default function WorkFile({
           {preview.url ? (
             <img src={preview.url} alt={file.name || "证据预览"} />
           ) : (
-            <pre>{preview.text}</pre>
+            <>
+              <pre>{preview.text}</pre>
+              {preview.full && <details><summary>完整回执</summary><pre>{preview.full}</pre></details>}
+            </>
           )}
         </div>
       )}

@@ -167,6 +167,16 @@ class ContextEngine:
         live = {key: stable.pop(key) for key in (
             "worker_handoff", "plan", "attachment_processing", "attachment_read_receipts",
         ) if key in stable}
+        if stable.get("experience"):
+            # Recalled episodes can change with the last tool error. Keep stable
+            # workflows in the prefix without pinning stale recovery examples.
+            workflows: list[dict[str, Any]] = []
+            episodes: list[dict[str, Any]] = []
+            for item in stable["experience"]:
+                (episodes if item.get("kind") == "episode" else workflows).append(item)
+            stable["experience"] = workflows
+            if episodes:
+                live["episodes"] = episodes
         for group, keys in (
             ("temporal", ("current_time", "task_age_seconds")),
             ("task", ("status", "usage")),

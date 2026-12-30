@@ -5,6 +5,7 @@ import {
   canPreview,
   downloadBlob,
   mimeType,
+  receiptPreview,
   safeFilename,
 } from "../../../../shared/work/files";
 import { errorMessage, type FileMetadata } from "../../../../shared/work/types";
@@ -26,6 +27,7 @@ export default function WorkFile({
   const [preview, setPreview] = useState<{
     url?: string;
     text?: string;
+    full?: string;
   } | null>(null);
   const abort = useRef<AbortController | null>(null),
     native = useRef<NativeFile | null>(null);
@@ -111,7 +113,7 @@ export default function WorkFile({
         setPreview(
           mimeType(file).startsWith("image/")
             ? { url: URL.createObjectURL(blob) }
-            : { text: await blob.text() },
+            : receiptPreview(await blob.text(), file),
         );
         setMessage("SHA256 校验通过");
       }
@@ -155,7 +157,10 @@ export default function WorkFile({
           {preview.url ? (
             <img src={preview.url} alt="文件预览" />
           ) : (
-            <pre>{preview.text}</pre>
+            <>
+              <pre>{preview.text}</pre>
+              {preview.full && <details><summary>完整回执</summary><pre>{preview.full}</pre></details>}
+            </>
           )}
         </div>
       )}

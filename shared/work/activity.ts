@@ -1,5 +1,6 @@
 import { toolLabel } from "../toolLabels";
-import type { TimelineEvent, WorkView } from "./types";
+import type { WorkClient } from "./client";
+import type { FileMetadata, TimelineEvent, WorkFileKind, WorkView } from "./types";
 
 interface Activity {
   name?: string;
@@ -39,4 +40,19 @@ export function workFiles(view: WorkView) {
   const outputs = view.artifacts.filter(file => file.artifact_type !== "shell_log");
   const logs = view.artifacts.filter(file => file.artifact_type === "shell_log");
   return { outputs, logs, evidence };
+}
+
+export async function actionFiles(api: WorkClient, view: WorkView, actionId: string, kind: WorkFileKind) {
+  // The work view can already include every file. Otherwise query only this action,
+  // independent of how many older pages the user has opened in the main list.
+  if (!view.metadata_cursors?.[kind]) return view[kind].filter(file => file.action_id === actionId);
+  const files: FileMetadata[] = [];
+  let cursor = "";
+  do {
+    const page = await api.files(view.task.task_id, kind, cursor, actionId);
+    if (page.visibility_revision !== view.visibility_revision) throw new Error("文件列表已变化，请刷新工作详情。");
+    files.push(...page.items.filter(file => file.action_id === actionId));
+    cursor = page.next_cursor ?? "";
+  } while (cursor);
+  return files;
 }

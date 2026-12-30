@@ -322,6 +322,29 @@ def test_rich_view_and_shared_timeline(db_session):
     assert view["target_device"]["relationship"] == "configured"
     assert view["artifacts"][0]["name"] == "result.txt"
     assert view["evidence"][0]["summary"] == "执行证明"
+    from aiive.task_runtime.read_repository import TaskContentUnavailable
+
+    for index in range(2):
+        row = TaskEvidence(id=f"receipt-{index}", task_id=task.id, action_id="action",
+                           kind="tool_error", summary="SECRET tool output", content_hash="hash")
+        db_session.add(row)
+        db_session.flush()
+        persist_sources(db_session, "task_evidence", row.id, {"source_event_id": "origin"})
+    db_session.get(TaskArtifact, "artifact").action_id = "action"
+    db_session.flush()
+    files = model.metadata_page(task.id, "artifacts", action_id="action")
+    assert [item["id"] for item in files["items"]] == ["artifact"]
+    page = model.metadata_page(task.id, "evidence", action_id="action", limit=1)
+    assert page["next_cursor"]
+    more = model.metadata_page(task.id, "evidence", page["next_cursor"], action_id="action")
+    both = page["items"] + more["items"]
+    assert {item["id"] for item in both} == {"receipt-0", "receipt-1"}
+    assert all(item["summary"] == "执行错误" for item in both)
+    assert "SECRET" not in str(both)
+    with pytest.raises(ValueError):
+        model.metadata_page(task.id, "evidence", page["next_cursor"])
+    with pytest.raises(TaskContentUnavailable):
+        model.metadata_page(task.id, "evidence", action_id="missing")
     assert len(view["timeline"]) == 7 and all(e["summary"] for e in view["timeline"])
     assert view["timeline"] == model.timeline(task.id)["items"]
     assert "SECRET" not in str(view)

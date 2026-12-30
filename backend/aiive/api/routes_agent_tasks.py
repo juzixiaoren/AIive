@@ -184,11 +184,12 @@ def list_work_files(
     request: Request,
     cursor: str | None = Query(default=None, max_length=512),
     limit: int = Query(default=50, ge=1, le=50),
+    action_id: str | None = Query(default=None, min_length=1, max_length=36),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     kind = request.url.path.rsplit("/", 1)[-1]
     with work_read_errors():
-        return WorkReadModel(db).metadata_page(task_id, kind, cursor, limit)
+        return WorkReadModel(db).metadata_page(task_id, kind, cursor, limit, action_id=action_id)
 
 
 @router.get("/{task_id}")

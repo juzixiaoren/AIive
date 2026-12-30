@@ -928,3 +928,35 @@ test("file refresh retains only a contiguous expanded range with current metadat
   assert.equal(store.state.view.visibility_revision, revision);
   assert.equal(store.state.view.evidence.length, 50);
 });
+
+test("action results reuse complete lists and retrieve only missing pages for this operation", async () => {
+  const { actionFiles } = await load("../../shared/work/activity.ts");
+  const view = {
+    task: { task_id: "task" }, visibility_revision: 2,
+    artifacts: [{ action_id: "other" }, { action_id: "op" }],
+    evidence: [], metadata_cursors: { evidence: "older" },
+  };
+  const requests = [];
+  const api = new WorkClient(async path => {
+    requests.push(path);
+    const query = new URL(path, "https://example.test").searchParams;
+    assert.equal(query.get("action_id"), "op");
+    const next = query.has("cursor");
+    return json({ visibility_revision: 2, items: [{ id: next ? "b" : "a", action_id: "op" }], next_cursor: next ? null : "older" });
+  });
+  assert.deepEqual(await actionFiles(api, view, "op", "artifacts"), [{ action_id: "op" }]);
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await actionFiles(api, view, "op", "evidence")).map(i => i.id), ["a", "b"]);
+  assert.equal(requests.length, 2);
+  await assert.rejects(actionFiles(api, { ...view, visibility_revision: 3 }, "op", "evidence"));
+});
+
+test("receipt previews surface the error and preserve nested output", async () => {
+  const { receiptPreview } = await load("../../shared/work/files.ts");
+  const file = { mime_type: "application/json; charset=utf-8" };
+  const data = { error: "build failed", details: { stderr: "missing module", exit_code: 1 } };
+  const preview = receiptPreview(JSON.stringify(data), file);
+  assert.match(preview.text, /build failed[\s\S]*missing module/);
+  assert.deepEqual(JSON.parse(preview.full), data);
+  assert.deepEqual(receiptPreview("not JSON", file), { text: "not JSON" });
+});

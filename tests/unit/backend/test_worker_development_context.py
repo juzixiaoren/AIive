@@ -30,3 +30,36 @@ def test_development_context_only_shows_current_tools_and_no_secret(db_session, 
     assert context["runtime"]["development_tools"] == ["run_selfdev_tests"]
     assert context["runtime"]["publisher_configured"] is True
     assert "never-include-me" not in str(messages)
+
+
+def test_only_dynamic_experience_moves_after_history():
+    workflow = {"kind": "skill", "id": "stable"}
+    episode = {"kind": "episode", "id": "recent"}
+    context = {"experience": [workflow, episode]}
+    stable, live = ContextEngine.split_context(context)
+    assert stable == {"experience": [workflow]}
+    assert live == {"episodes": [episode]}
+    assert context["experience"] == [workflow, episode]
+
+
+def test_experience_records_changes_including_clear(db_session):
+    from dataclasses import replace
+    from aiive.db.models import AgentTaskEvent
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from tests.support import ScriptedWorkerAgent, worker_call
+
+    _, task = create_task(db_session)
+    first = [{"id": "skill", "kind": "skill", "version": 1, "builtin": True}]
+    updated = [{**first[0], "version": 2}]
+    selections = iter([first, first, updated, [], []])
+
+    class Agent(ScriptedWorkerAgent):
+        def decide(self, *args, **kwargs):
+            decision = super().decide(*args, **kwargs)
+            return replace(decision, input_snapshot={"experience_uses": next(selections)})
+
+    agent = Agent(*(worker_call("update_plan", {"plan": [str(i)]}) for i in range(4)),
+                  worker_call("finish", {"summary": "done"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="experience_used")
+    assert [row.payload["uses"] for row in events.order_by(AgentTaskEvent.sequence)] == [first, updated, []]

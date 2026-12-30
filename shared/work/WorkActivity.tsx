@@ -1,6 +1,8 @@
 import { toolLabel } from "../toolLabels";
-import { activityRows } from "./activity";
-import type { TimelineEvent, WorkView } from "./types";
+import { useState, type ReactNode } from "react";
+import { actionFiles, activityRows } from "./activity";
+import type { WorkClient } from "./client";
+import { errorMessage, type FileMetadata, type TimelineEvent, type WorkView, type WorkFileKind } from "./types";
 import "./WorkActivity.css";
 
 function Time({ event }: { event: TimelineEvent }) {
@@ -10,8 +12,50 @@ function Time({ event }: { event: TimelineEvent }) {
   </time>;
 }
 
-export function WorkActivity({ events, actions }: { events: TimelineEvent[]; actions: WorkView["actions"] }) {
-  const groups = activityRows(events, actions);
+interface ActivityProps {
+  api: WorkClient;
+  view: WorkView;
+  renderFile: (kind: WorkFileKind, file: FileMetadata) => ReactNode;
+}
+
+function ActionResult({ view, api, renderFile, actionId }: ActivityProps & { actionId: string }) {
+  const [files, setFiles] = useState<{ evidence: FileMetadata[]; artifacts: FileMetadata[] }>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    setBusy(true);
+    setError("");
+    try {
+      const [evidence, artifacts] = await Promise.all([
+        actionFiles(api, view, actionId, "evidence"),
+        actionFiles(api, view, actionId, "artifacts"),
+      ]);
+      setFiles({ evidence, artifacts });
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="action-result">
+      {!files && <button type="button" disabled={busy} onClick={() => void load()}>
+        {busy ? "正在查找…" : "查看本次结果与文件"}
+      </button>}
+      {error && <p role="alert">{error}</p>}
+      {files && !files.evidence.length && !files.artifacts.length && <small>本次操作没有可查看的文件。</small>}
+      {files?.evidence.map(file => renderFile("evidence", file))}
+      {files?.artifacts.map(file => renderFile("artifacts", file))}
+    </div>
+  );
+}
+
+export function WorkActivity({ events, ...props }: ActivityProps & { events: TimelineEvent[] }) {
+  const { view } = props;
+  const groups = activityRows(events, view.actions);
+  const sequences = new Map(view.actions.map(action => [action.id, action.sequence]));
   if (!groups.length) return <p>尚无执行记录。</p>;
   return (
     <ol className="work-activity">
@@ -26,17 +70,29 @@ export function WorkActivity({ events, actions }: { events: TimelineEvent[]; act
         </span>;
         return (
           <li key={first.events[0].id} data-event={event.event_type}>
-            {first.name || group.length > 1 || last.length > 1 ? (
+            {event.action_id || group.length > 1 || last.length > 1 ? (
               <details>
                 <summary>{heading}</summary>
-                {group.map(({ events: steps, name }) => (
-                  <div className="activity-stages" key={steps[0].id}>
-                    {name && <code>{name}</code>}
-                    {steps.map(step => (
-                      <span key={step.id}><Time event={step} /> {step.title}</span>
-                    ))}
-                  </div>
-                ))}
+                {group.map(({ events: steps, name }) => {
+                  const latest = steps[steps.length - 1];
+                  const id = latest.action_id;
+                  const sequence = id && sequences.get(id);
+                  return (
+                    <div className="activity-stages" key={steps[0].id}>
+                      <div className="activity-meta">
+                        <code>{sequence && "#" + sequence + " · "}{name || latest.title}</code>
+                        <Time event={latest} />
+                      </div>
+                      {id && <ActionResult {...props} key={[id, view.visibility_revision, latest.sequence].join("/")} actionId={id} />}
+                      {steps.length > 1 && <details>
+                        <summary>执行阶段</summary>
+                        {steps.map(step => (
+                          <div key={step.id}><Time event={step} /> {step.title}</div>
+                        ))}
+                      </details>}
+                    </div>
+                  );
+                })}
               </details>
             ) : heading}
           </li>

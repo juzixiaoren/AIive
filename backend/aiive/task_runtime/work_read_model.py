@@ -853,35 +853,45 @@ class WorkReadModel:
 
     def metadata_page(
         self, task_id: str, kind: str, cursor: str | None = None, limit: int = METADATA_LIMIT,
+        *, action_id: str | None = None,
     ) -> dict[str, Any]:
         def read(attempt: WorkReadModel, revision: int) -> dict[str, Any]:
             task = attempt._load_task(task_id)
+            if action_id:
+                action = attempt.db.query(AgentAction).options(load_only(
+                    AgentAction.id, AgentAction.task_id, AgentAction.result_summary,
+                )).filter_by(task_id=task_id, id=action_id).one_or_none()
+                if action is None or not attempt.reader.visible_child("agent_action", action):
+                    raise TaskContentUnavailable("action_unavailable")
             try:
-                owner, fields, rows = attempt._metadata_rows(task_id, kind, cursor)
+                owner, fields, rows = attempt._metadata_rows(task_id, kind, cursor, action_id=action_id)
             except ValueError:
                 # Hidden and absent tasks have the same response even with a bad cursor.
                 attempt._require_visible(task, {})
                 raise
             attempt._require_visible(task, {owner: list(rows[:HISTORY_SCAN_LIMIT])})
-            page = attempt._project_metadata(task_id, kind, owner, fields, rows, limit)
+            scope = f"{kind}/{action_id}" if action_id else kind
+            page = attempt._project_metadata(task_id, scope, owner, fields, rows, limit)
             return {**page, "visibility_revision": revision}
         return self._stable_read(read)
 
     def _metadata_rows(
-        self, task_id: str, kind: str, cursor: str | None = None,
+        self, task_id: str, kind: str, cursor: str | None = None, *, action_id: str | None = None,
     ) -> tuple[str, tuple[str, ...], list[TaskArtifact | TaskEvidence]]:
         model, owner, extras = {
-            "artifacts": (TaskArtifact, "task_artifact", ("name", "artifact_type")),
+            "artifacts": (TaskArtifact, "task_artifact", ("name", "artifact_type", "summary", "action_id")),
             "evidence": (TaskEvidence, "task_evidence", ("kind", "action_id")),
         }[kind]
-        fields = ("id", "summary", "mime_type", "content_size", "content_hash", "created_at", *extras)
+        fields = ("id", "mime_type", "content_size", "content_hash", "created_at", *extras)
         query = self.db.query(model).options(load_only(
             model.task_id, *(getattr(model, field) for field in fields),
         )).filter(model.task_id == task_id)
+        if action_id:
+            query = query.filter(model.action_id == action_id)
         if cursor:
             try:
                 scope, table, created_at, row_id = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
-                if scope != task_id or table != kind or not isinstance(row_id, str) or not row_id:
+                if scope != task_id or table != (f"{kind}/{action_id}" if action_id else kind) or not isinstance(row_id, str) or not row_id:
                     raise ValueError("invalid scope")
                 before = datetime.fromisoformat(created_at), row_id
             except (ValueError, TypeError):
@@ -911,6 +921,14 @@ class WorkReadModel:
                 items.append(item)
                 if len(items) == limit:
                     break
+        # Only non-tool evidence has a user-facing caption. Load these together
+        # after visibility and paging, never hydrate raw tool JSON for the list.
+        captions = [item for item in items if "summary" not in item]
+        if captions:
+            by_id = {row.id: row.summary for row in self.db.query(TaskEvidence.id, TaskEvidence.summary)
+                     .filter(TaskEvidence.id.in_([item["id"] for item in captions]))}
+            for item in captions:
+                item["summary"] = by_id.get(item["id"], "")
         more = scanned < len(rows)
         token = None
         if more and last is not None:

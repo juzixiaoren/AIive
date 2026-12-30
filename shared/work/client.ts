@@ -82,8 +82,11 @@ export class WorkClient {
   olderTimeline(id: string, before: number): Promise<Timeline> {
     return this.json(`${this.path(id)}/timeline?before_sequence=${before}&limit=50`);
   }
-  files(id: string, kind: WorkFileKind, cursor: string): Promise<WorkFilePage> {
-    return this.json(`${this.path(id)}/${kind}?limit=50&cursor=${encodeURIComponent(cursor)}`);
+  files(id: string, kind: WorkFileKind, cursor = "", actionId?: string): Promise<WorkFilePage> {
+    const query = new URLSearchParams({ limit: "50" });
+    if (cursor) query.set("cursor", cursor);
+    if (actionId) query.set("action_id", actionId);
+    return this.json(this.path(id) + "/" + kind + "?" + query);
   }
   private post<T = unknown>(path: string, body: unknown = {}): Promise<T> {
     return this.json(path, {

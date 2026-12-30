@@ -28,3 +28,11 @@
 .work-usage { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(108px,1fr)); margin: 14px 0; }
 .work-usage dt { opacity: .7; font-size: 12px; }
 .work-usage dd { margin: 3px 0; font-variant-numeric: tabular-nums; font-size: 15px; }
+.work-activity .activity-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.activity-stages > details { opacity: .8; }
+.activity-stages > details summary { padding-block: 6px; list-style: disclosure-closed; }
+.activity-stages > details[open] summary { list-style: disclosure-open; }
+.activity-stages > details div { line-height: 1.9; }
+.activity-stages, .action-result { min-width: 0; }
+.action-result > button { margin-block: 5px; }
+.action-result pre { max-height: min(45vh, 400px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

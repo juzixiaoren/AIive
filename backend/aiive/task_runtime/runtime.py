@@ -262,6 +262,12 @@ class PersistentTaskRuntime:
                 return {"next_node": "end", "outcome": outcome}
             if (outcome := cancelled()) is not None:
                 return {"next_node": "end", "outcome": outcome}
+            # Each run starts a fresh record. Later decisions inherit the last
+            # selection until it changes, including a transition to no experience.
+            uses = decision.input_snapshot.get("experience_uses", [])
+            if uses != run.input_snapshot.get("experience_uses", []):
+                self.repo.append_event(task.id, "experience_used", {"uses": uses},
+                                       run_id=run.id, visibility="internal")
             recovery = {k: run.input_snapshot[k] for k in ("checkpoint_id", "after_event_sequence") if k in run.input_snapshot}
             run.input_snapshot = {**recovery, **decision.input_snapshot, "prompt_refs": decision.prompt_refs}
             self.db.commit()

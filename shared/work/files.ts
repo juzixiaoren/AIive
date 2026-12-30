@@ -18,6 +18,26 @@ export function mimeType(file: FileMetadata): string {
 export function canPreview(file: FileMetadata): boolean {
   return file.content_size <= PREVIEW_BYTES && previewTypes.has(mimeType(file));
 }
+/** Show tool errors and text streams first, while retaining the full receipt for inspection. */
+export function receiptPreview(text: string, file: FileMetadata) {
+  if (mimeType(file) !== "application/json") return { text };
+  try {
+    const data = JSON.parse(text);
+    const result = data?.details ?? data?.result ?? data;
+    const sections = [
+      [null, data?.error],
+      ["stderr", result?.stderr],
+      ["stdout", result?.stdout],
+      ["正文", result?.content],
+    ].flatMap(([name, value]) => typeof value === "string" && value
+      ? [(name ? name + "\n" : "") + value] : []);
+    const full = JSON.stringify(data, null, 2);
+    return sections.length ? { text: sections.join("\n\n"), full } : { text: full };
+  } catch {
+    return { text };
+  }
+}
+
 export function safeFilename(name: string): string {
   let result = name
     .normalize("NFKC")
