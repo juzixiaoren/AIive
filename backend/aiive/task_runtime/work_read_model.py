@@ -1095,6 +1095,7 @@ class WorkReadModel:
                 "updated_at",
             )
         }
+        report_summary = (task.report or {}).get("summary")
         from aiive.task_runtime.continuation import CONTINUABLE_STATUSES, visible_continuation_parent
         from aiive.task_runtime.schemas import WorkContinuation
 
