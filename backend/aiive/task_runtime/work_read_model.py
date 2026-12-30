@@ -626,6 +626,8 @@ class WorkReadModel:
             bucket, reason = "waiting", "goal_paused"
         elif items:
             bucket, reason = "attention", items[0]["kind"]
+        elif task.status == "queued" and (wait := (task.task_state or {}).get("development_wait")):
+            bucket, reason = "waiting", wait.partition(":")[0]
         elif task.status == "blocked_user" and events and events[0].event_type == "task_watching":
             publication = (task.task_state or {}).get("github_publication") or {}
             bucket = "waiting"

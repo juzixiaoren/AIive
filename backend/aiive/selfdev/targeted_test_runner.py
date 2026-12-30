@@ -114,7 +114,8 @@ TEST_MAPPING = {
 class TargetedTestRunner:
     """定向测试运行器，根据变更文件选择并执行相关测试。"""
 
-    def __init__(self, repo_root: Path | None = None, *, isolated_network: bool | None = None):
+    def __init__(self, repo_root: Path | None = None, *, isolated_network: bool | None = None,
+                 defer_builds: bool = False):
         """
         初始化测试运行器。
 
@@ -122,6 +123,7 @@ class TargetedTestRunner:
             repo_root: 项目根目录路径，默认使用配置的 canonical source root。
         """
         self._repo_root: Path = repo_root or source_root()
+        self._defer_builds: bool = defer_builds
         self._isolated_network: bool | None = isolated_network
         if repo_root is None and not (self._repo_root / "backend" / "aiive").is_dir():
             logger.warning(
@@ -143,8 +145,6 @@ class TargetedTestRunner:
         """
         tests = self._select_tests(changed_files)
         paths = [path.replace("\\", "/").removeprefix("./") for path in changed_files]
-        frontend = [path for path in paths if path.startswith(("frontend/", "shared/"))]
-        desktop = any(path.startswith("apps/desktop/") for path in paths)
         shell_scripts = sorted(path for path in paths if path.endswith(".sh") and (self._repo_root / path).is_file())
         yaml_files = sorted(path for path in paths if path.endswith((".yaml", ".yml")) and
                             (self._repo_root / path).is_file())
@@ -152,6 +152,17 @@ class TargetedTestRunner:
                    and path.endswith((".yaml", ".yml"))]
         dockerfiles = [path for path in paths if Path(path).name.startswith("Dockerfile")]
         checks = []
+        build_paths = paths
+        if self._defer_builds:
+            # Keep installs and builds off the deployment host. YAML, shell,
+            # Compose config and the mapped Python tests can still run here.
+            builds = [folder for folder in ("frontend", "shared", "apps/desktop", "apps/android")
+                      if any(p.startswith(folder + "/") for p in paths)]
+            checks.extend({"file": path, "result": "deferred", "capability": "github_ci",
+                           "reason": "交由 GitHub CI 构建，请查看对应提交的检查结果。"}
+                          for path in [*builds, *dockerfiles])
+            build_paths, dockerfiles = [], []
+        frontend = [path for path in build_paths if path.startswith(("frontend/", "shared/"))]
         if frontend:
             scripts = {
                 "test:chat": ("chat", "message", "composer"),
@@ -161,14 +172,14 @@ class TargetedTestRunner:
             matching = [script for script, names in scripts.items()
                         if any(name in path.casefold() for path in frontend for name in names)]
             checks.extend(self._npm_checks("frontend", [*(matching or scripts), "build"], install=True))
-        if desktop:
+        if any(path.startswith("apps/desktop/") for path in build_paths):
             checks.extend(self._npm_checks("apps/desktop", ["test:node-host"]))
         native = any(path.startswith("apps/android/android/") or path in {
             "apps/android/package.json", "apps/android/package-lock.json", "apps/android/capacitor.config.ts",
-        } for path in paths)
+        } for path in build_paths)
         if native:
             checks.extend(self._android_native_checks())
-        elif any(path.startswith(("apps/android/", "shared/")) for path in paths):
+        elif any(path.startswith(("apps/android/", "shared/")) for path in build_paths):
             checks.extend(self._npm_checks("apps/android", ["build"], install=True))
         if shell_scripts:
             from aiive.tools.local_shell import resolve_bash
@@ -353,6 +364,8 @@ class TargetedTestRunner:
             env.update(DATABASE_URL=f"sqlite:///{(Path(state) / 'tests.db').as_posix()}",
                        AIIVE_WORKER_CONTEXT_TRACE_DIR="", AIIVE_MEMORY_VECTOR_ENABLED="false",
                        AIIVE_TOOL_DISCOVERY_VECTOR_ENABLED="false")
+            if self._defer_builds:
+                env.update(PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS="-p no:cacheprovider")
             return self._run_test_processes(test_files, artifact_dir, env=env)
 
     def _run_test_processes(self, test_files: list[str], artifact_dir: Path | None, *, env: dict[str, str]) -> dict[str, Any]:

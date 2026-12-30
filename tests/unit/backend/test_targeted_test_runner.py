@@ -205,3 +205,18 @@ def test_candidate_pytest_does_not_write_cleanup_reports_into_candidate(tmp_path
     monkeypatch.setattr(runner, "_run_test_processes", run)
     assert runner._run_tests(["tests/unit/backend/test_health.py"], None) == {"results": []}
     assert not observed[0].parent.exists()
+
+
+def test_managed_checkout_defers_installs_builds_and_docker(tmp_path, monkeypatch):
+    runner = TargetedTestRunner(tmp_path, defer_builds=True)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a managed checkout launched an expensive build")
+
+    monkeypatch.setattr(runner, "_spawn", unexpected)
+    monkeypatch.setattr(runner, "_android_native_checks", unexpected)
+    monkeypatch.setattr(runner, "_npm_checks", unexpected)
+    report = runner.run_for_changed_files(["frontend/src/view.ts", "apps/android/package.json", "Dockerfile"])
+    assert report["status"] == "deferred"
+    assert report["deferred"] == 3 and report["failed"] == 0
+    assert report["missing_capabilities"] == ["github_ci"]

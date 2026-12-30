@@ -243,7 +243,12 @@ class GetTaskStatusTool(BaseTool):
             gap = gap_evidence(db, task)
             if gap:
                 result["capability_gap"] = {key: gap[key] for key in ("source_task_id", "missing", "unmatched_query")}
-            publication = (task.task_state or {}).get("github_publication")
+            state = task.task_state or {}
+            if task.status == "queued" and state.get("development_wait"):
+                result["waiting_for"] = state["development_wait"]
+            if checkout := state.get("development_workspace"):
+                result["development"] = {k: checkout[k] for k in ("base", "branch", "commit", "integrated") if k in checkout}
+            publication = state.get("github_publication")
             if publication:
                 result["github_pr"] = {key: publication.get(key) for key in ("repository", "number", "head", "current_head", "state", "ci")}
             repair = reader.active_repair(task.id)

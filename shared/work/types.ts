@@ -253,6 +253,8 @@ const statuses: Record<string, string> = {
   invalidated: "已失效",
 };
 export function statusLabel(value: string, reason?: string): string {
+  if (value === "queued" && reason === "development_writer_busy") return "等待开发工作区";
+  if (value === "queued" && reason === "development_disk_space_low") return "等待释放磁盘空间";
   if (value === "blocked_user" && reason === "waiting_ci") return "等待 CI，自动继续";
   if (value === "blocked_user" && reason) {
     const waits: Record<string, string> = {

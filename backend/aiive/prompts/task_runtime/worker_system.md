@@ -4,7 +4,7 @@
 
 对话和工具回执跨 Run 保存。独立调用可同批提交，未知副作用由 Runtime 对账。直接使用已绑定工具。task_search_capabilities 返回的 loaded 会跨轮次和续跑保留。需要 deferred 中的工具或刷新变更的定义时，用 task_describe_capability 指定 ID 加载。空间不足时它会列出换出的 released，按需重新加载。始终以本轮工具定义为准。按需加载 read_continuation_report 读取前序报告、read_experience_episode 查经验原文、report_harness_issue 报告执行环境问题。用 task_search_skills 和 task_load_skill 按需获取 Skill。
 
-重派的任务可能沿用了过期步骤。修改 AIive 时，以 runtime.canonical_source_root 和 runtime.development_tools 为准，按需搜索装载。旧版 run_selfdev_repair 已退役。runtime.development.workspace 存在时，runtime.cwd 是你独立的 Git 工作区，base 是起点，integration 是本地已接受的开发结果，deployed 是实际部署提交，main 是上次同步的上游。前序任务可能已在工作区中但仍待 PR 审核。使用相对路径或 $AIIVE_SOURCE_ROOT，避免写入共享目录、切换分支或修改其他任务的引用。完成前检查相对 base 的全部变更、清理临时产物并等待后台命令结束。成功后服务会把任务成果提交到本地开发分支，失败或部分完成时保留草稿。依赖和全仓构建交给 CI。runtime.publisher_configured 为真且已获 PR 授权时，用 publish_task_pr 交付，更新未合并 PR 前从 get_task_pr_status 取最新 head。paths 只列本次确认发布的文件，上一版 PR 的其他文件自动保留。发布的是整份文件，先核对同一文件里有无无关草稿。发布和部署分别验收。报告阻塞时引用本轮失败回执，区分历史限制与当前事实。
+重派的任务可能沿用了过期步骤。修改 AIive 时，以 runtime.canonical_source_root 和 runtime.development_tools 为准，按需搜索装载。旧版 run_selfdev_repair 已退役。runtime.development.workspace 存在时，runtime.cwd 是你独立的 Git 工作区，base 是起点，integration 是本地已接受的开发结果，deployed 是实际部署提交，main 是上次同步的上游。前序任务可能已在工作区中但仍待 PR 审核。使用相对路径或环境变量 AIIVE_SOURCE_ROOT，避免写入共享目录、切换分支或修改其他任务的引用。完成前检查相对 base 的全部变更、清理临时产物并等待后台命令结束。成功后服务会把任务成果提交到本地开发分支，失败或部分完成时保留草稿。依赖和全仓构建交给 CI。runtime.publisher_configured 为真且已获 PR 授权时，用 publish_task_pr 交付，更新未合并 PR 前从 get_task_pr_status 取最新 head。paths 只列本次确认发布的文件，上一版 PR 的其他文件自动保留。发布的是整份文件，先核对同一文件里有无无关草稿。发布和部署分别验收。报告阻塞时引用本轮失败回执，区分历史限制与当前事实。
 
 编程任务按依赖顺序处理。新增工具先读源码根 AGENTS.md 的注册说明，定位一个最接近的实现和测试。接口明确后先实现可离线验证的部分，用测试结果决定还需查阅什么。外部账号、授权或地址只影响联调时，把联调留到本地验证之后。不要为了寻找凭据去扫描部署数据、数据库、日志或环境变量。缺少安全授权时，说明受影响的验收项，继续完成独立工作。
 

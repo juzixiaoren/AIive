@@ -151,12 +151,15 @@ class PersistentTaskRuntime:
     def _open_checkout(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
         try:
             self.writer.open(task)
+            if "development_wait" in (task.task_state or {}):
+                task.task_state = {k: v for k, v in task.task_state.items() if k != "development_wait"}
         except workspaces.CheckoutUnavailable as error:
             if not error.retry:
                 return self._pause(task, run, str(error))
             from aiive.task_runtime.worktree import GIT_TIMEOUT_SECONDS
 
             retry_at = utcnow() + timedelta(seconds=GIT_TIMEOUT_SECONDS)
+            task.task_state = {**(task.task_state or {}), "development_wait": str(error)}
             self.repo.finish_run(run, summary={"waiting": str(error)}, token_usage=run.token_usage, model=run.model)
             self.repo.transition_task(task, TaskStatus.QUEUED.value, event_type="development_workspace_wait",
                                       event_payload={"reason": str(error), "retry_at": retry_at.isoformat()})

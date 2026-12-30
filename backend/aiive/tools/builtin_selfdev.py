@@ -118,13 +118,15 @@ class RunSelfdevTestsTool(BaseTool):
         from aiive.selfdev.targeted_test_runner import TargetedTestRunner
         from aiive.tools.workspace_files import resolve_path
         root = resolve_path(workspace) if workspace else Path(_workspace(ctx).get("path") or source_root())
-        report = TargetedTestRunner(repo_root=root).run_for_changed_files(list(files or []))
+        runner = TargetedTestRunner(repo_root=root, defer_builds=bool(_workspace(ctx)))
+        report = runner.run_for_changed_files(list(files or []))
         tests_ok = bool(report.get("ok") is True)
         result = {
             "ok": tests_ok,
             "changed_files": list(files or []),
             "targeted_test_report": report,
             "status": "tests_passed" if tests_ok else (
+                "tests_deferred" if report.get("status") == "deferred" else
                 "tests_skipped" if report.get("status") == "tests_skipped" else "tests_failed"
             ),
         }
