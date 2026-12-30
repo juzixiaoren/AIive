@@ -10,7 +10,7 @@ RunContext 通过 _make_handler 闭包捕获 → registry.execute() 注入 handl
 from _thread import LockType
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiive.memory.recall_models import ScopeContext
 
@@ -88,6 +88,7 @@ class RunContext:
     task_id: str = ""
     agent_run_id: str = ""
     action_id: str = ""
+    development_workspace: dict[str, Any] = field(default_factory=dict)
     task_env: dict[str, str | None] = field(default_factory=dict)
     user_timezone: str | None = None
     web_search_calls: int = field(default=0, init=False)

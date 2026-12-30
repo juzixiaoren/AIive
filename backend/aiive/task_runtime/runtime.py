@@ -32,6 +32,8 @@ from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent
 from aiive.task_runtime.agent_executor import AgentDecision, DurableCycleState, TaskAgentExecutor
 from aiive.task_runtime.context_engine import bounded_value
 from aiive.selfdev import development as dev_checkout
+from aiive.project_paths import task_checkout
+from aiive.task_runtime import development_workspace as workspaces
 from aiive.tools.page_limits import (
     HANDOFF_MESSAGE_PAGE_CHARS, HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS, WORKER_EVENT_CHARS,
 )
@@ -137,9 +139,34 @@ class PersistentTaskRuntime:
         self.evidence: EvidenceStore = evidence_store or EvidenceStore()
         self.controls: ControlRegistry = ControlRegistry()
         self.active_run_id: str | None = None
+        self.writer: workspaces.DevelopmentRun = workspaces.DevelopmentRun()
 
     # ------------------------------------------------------------------ 入口
     def run(self, task_id: str, *, trigger: str = "dispatch") -> dict[str, Any]:
+        try:
+            return self._run(task_id, trigger)
+        finally:
+            self.writer.close()
+
+    def _open_checkout(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
+        try:
+            self.writer.open(task)
+        except workspaces.CheckoutUnavailable as error:
+            if not error.retry:
+                return self._pause(task, run, str(error))
+            from aiive.task_runtime.worktree import GIT_TIMEOUT_SECONDS
+
+            retry_at = utcnow() + timedelta(seconds=GIT_TIMEOUT_SECONDS)
+            self.repo.finish_run(run, summary={"waiting": str(error)}, token_usage=run.token_usage, model=run.model)
+            self.repo.transition_task(task, TaskStatus.QUEUED.value, event_type="development_workspace_wait",
+                                      event_payload={"reason": str(error), "retry_at": retry_at.isoformat()})
+            self.repo.enqueue_run(task, trigger="development_workspace", available_at=retry_at)
+            self.repo.checkpoint(task.id, reason="development_workspace_wait")
+            self.db.commit()
+            return {"status": task.status, "task_id": task.id, "waiting": str(error)}
+        return None
+
+    def _run(self, task_id: str, trigger: str) -> dict[str, Any]:
         candidate = self.repo.get_task(task_id, for_update=True)
         pending_report = ((candidate.task_state or {}).get("pending_report")
                           if candidate is not None else None)
@@ -160,8 +187,6 @@ class PersistentTaskRuntime:
             self.repo.checkpoint(task.id, reason="migration_confirmation_required")
             self.db.commit()
             return {"task_id": task.id, "status": task.status}
-        if pending_report is not None:
-            return self._finish_report(task, run, pending_report, recovering=True)
         from aiive.worker.outbox_execution_auth import require_execution_authorization
         from aiive.worker.job_source_guard import task_sources_visible
 
@@ -176,6 +201,17 @@ class PersistentTaskRuntime:
         if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
             raise TaskNotRunnableError("run_owner_changed")
         self.db.commit()
+
+        initial = (task.task_brief or {}).get("initial_input") or {}
+        declared = (initial.get("selfdev") or initial.get("publish_pr_requested")) and not (
+            (task.task_brief or {}).get("scope") or {}
+        ).get("read_only")
+        if task_checkout(task) or (workspaces.managed(task) and (declared or (task.task_state or {}).get("checkout_requested"))):
+            if wait := self._open_checkout(task, run):
+                return wait
+            self.db.commit()
+        if pending_report is not None:
+            return self._finish_report(task, run, pending_report, recovering=True)
 
         correction_failures = int((task.task_state or {}).get("validation_failures", 0))
         cycles = 0
@@ -229,13 +265,14 @@ class PersistentTaskRuntime:
                 development = any(initial.get(key) for key in (
                     "selfdev", "publish_pr_requested", "promote_requested", "rollback_requested",
                 ))
-                if development or str(source_root() / "AGENTS.md") in paths:
+                workspace = task_checkout(task)
+                if workspace or development or str(source_root() / "AGENTS.md") in paths:
                     from aiive.task_runtime.project_guidance import remember_project_paths
 
                     if "development_baseline" not in state:
                         task.task_state = {**state, "development_baseline": dev_checkout.development_baseline()}
                     dev_checkout.refresh_main()
-                    remember_project_paths(task, [str(source_root())])
+                    remember_project_paths(task, [workspace.get("path") or str(source_root())])
                     task.task_state = {**(task.task_state or {}), "development_started": True}
             _broker, available, execution = self._registries(task)
             definitions = self._definitions(task, execution)
@@ -552,10 +589,19 @@ class PersistentTaskRuntime:
         task = locked
         store = ConversationStore(self.repo, task)
         message = unique_call_ids(decision.message)
+        broker, available, execution = self._registries(task)
+        # Allocate before persisting any part of the batch. A read and write in
+        # the same decision must resolve against the same checkout.
+        if workspaces.managed(task) and not task_checkout(task) and any(
+            workspaces.needs_checkout(execution.get(names.get(call["name"], call["name"])), call["args"])
+            for call in message.tool_calls if call["name"] not in CONTROL_NAMES
+        ):
+            task.task_state = {**(task.task_state or {}), "checkout_requested": True}
+            if wait := self._open_checkout(task, run):
+                return wait
         audit = [{"id": str(call["id"]), "name": str(call["name"])} for call in message.tool_calls]
         # Assistant 消息与其调用先落库；之后每个调用的结果各自追加一条 Tool 消息。
         assistant_event = store.append(message, meta={"tool_calls": audit})
-        broker, available, execution = self._registries(task)
         # 绑定只决定模型本轮看得到哪些定义；调用是否受理取决于授权执行视图，策略仍由 Broker 判定。
         trust = ToolTrustPolicy.load(self.db)
         rejected: list[ToolMessage] = []
@@ -1379,7 +1425,7 @@ class PersistentTaskRuntime:
         # Observe the interval of a local mutation, never the whole time spent
         # waiting for CI. Another task can legitimately keep editing meanwhile.
         publication = (task.task_state or {}).get("github_publication") or {}
-        observe = (publication.get("tree") and prepared.registration is not None
+        observe = (not task_checkout(task) and publication.get("tree") and prepared.registration is not None
                    and prepared.registration.safety.writes_external_world
                    and not action.target_node_id and action.capability_id != "publish_task_pr")
         before = dev_checkout.development_baseline() if observe else {}
@@ -1426,7 +1472,7 @@ class PersistentTaskRuntime:
             publication = dict(state.get("github_publication") or {})
             if payload.get("head") and action.capability_id == "publish_task_pr":
                 publication = {k: payload.get(k) for k in (
-                    "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256", "tree", "paths",
+                    "repository", "number", "head", "state", "ci", "source_commit", "patch_sha256", "tree", "paths", "local_tree",
                 )}
                 publication.update(action_id=action.id, published_at=utcnow().isoformat())
             elif (payload.get("head") and publication
@@ -1610,10 +1656,24 @@ class PersistentTaskRuntime:
             AgentAction.task_id == task.id, AgentAction.status == ActionStatus.SUCCEEDED.value,
         ).count()
         state = task.task_state or {}
+        workspace = task_checkout(task)
         if state.get("development_baseline"):
-            task.task_state = {**state, "development_result": dev_checkout.task_changes(
-                state["development_baseline"], dev_checkout.development_status(),
-            )}
+            development = dev_checkout.development_status(workspace) if workspace else dev_checkout.development_status()
+            state = {**state, "development_result": dev_checkout.task_changes(state["development_baseline"], development)}
+        if status == "succeeded" and workspace:
+            from aiive.selfdev.git_candidate import MergeConflict
+
+            try:
+                integrated = dev_checkout.integrate(workspace, task.id, (state.get("github_publication") or {}).get("local_tree") or "")
+                state = {**state, "development_workspace": {**workspace, **integrated}}
+                self.repo.append_event(task.id, "development_integrated", integrated, visibility="task")
+            except (MergeConflict, ValueError, OSError, subprocess.SubprocessError) as error:
+                logger.warning("Preserving development workspace for %s", task.id, exc_info=True)
+                reason = str(error) if isinstance(error, (MergeConflict, ValueError)) else type(error).__name__
+                status = "partial"
+                unresolved = [*(unresolved or []), "development_integration_pending"]
+                summary = f"开发成果尚未合入本地开发分支，已保留任务目录。{reason}\n\n{summary}"
+        task.task_state = state
         report = TaskReport(
             status=status, summary=summary, completed_actions=succeeded,
             evidence_refs=evidence_ids, artifact_refs=artifact_ids,
@@ -1663,6 +1723,8 @@ class PersistentTaskRuntime:
 
         enqueue_capture(self.db, task=task, trace_id=task.id)
         self.db.commit()
+        if workspace and status == "succeeded":
+            workspaces.release(task)
         return {"status": task.status, "task_id": task.id, "report": report}
 
     @staticmethod

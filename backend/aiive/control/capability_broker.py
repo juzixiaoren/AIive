@@ -18,7 +18,7 @@ from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.db.models import AgentAction, AgentRun, AgentTask, ApprovalRequest, Capability
 from aiive.desktop.registry_overlay import build_registry_for_thread
 from aiive.mcp.bootstrap import MCPTool, registered_tool_ids
-from aiive.project_paths import worker_cwd
+from aiive.project_paths import source_root, task_checkout, worker_cwd
 from aiive.task_runtime.resource_locks import ResourceBusyError, ResourceLockService
 from aiive.tools.base import BaseTool, outcome_is_unknown
 from aiive.tools.registry import ToolRegistry
@@ -147,7 +147,7 @@ class CapabilityBroker:
             if managed and ((managed.definition or {}).get("launch") or {}).get("env_keys") and not scope.allow_secrets:
                 return PreparedCapability(registration, ActionPolicyDecision("block", "secret_access_not_in_task_scope"))
         try:
-            resolved = self.resolve_arguments(registration, arguments)
+            resolved = self.resolve_arguments(registration, arguments, task_checkout(task).get("path", ""))
         except (ValueError, OSError, RuntimeError) as exc:
             return PreparedCapability(registration, ActionPolicyDecision("block", str(exc)))
         if lifecycle_block := self._lifecycle_block(task, capability_id):
@@ -156,18 +156,28 @@ class CapabilityBroker:
         return PreparedCapability(registration, decision, resolved)
 
     @staticmethod
-    def resolve_arguments(registration: BaseTool, arguments: dict[str, Any]) -> dict[str, Any]:
+    def resolve_arguments(registration: BaseTool, arguments: dict[str, Any], checkout: str = "") -> dict[str, Any]:
         """先解析一次，再把同一组路径交给策略、锁和执行器。远端路径交给目标节点。"""
         paths = registration.definition.path_parameters
         if registration.executor_kind == "desktop_node" or not paths:
             return arguments
-        root = worker_cwd()
+        root = worker_cwd(checkout)
         resolved = dict(arguments)
         properties = (registration.input_schema or {}).get("properties", {})
         for key in paths:
             value = arguments.get(key, properties.get(key, {}).get("default"))
             if isinstance(value, str) and value:
-                resolved[key] = str((root / Path(value).expanduser()).resolve())
+                target = root / Path(value).expanduser()
+                if checkout and target.is_relative_to(source_root()):
+                    target = root / target.relative_to(source_root())
+                resolved[key] = str(target.resolve())
+        if checkout and registration.safety.capability_id == "apply_patch":
+            # Translate only structured patch headers from a pre-allocation read.
+            import re
+            resolved["patch"] = re.sub(
+                r"(?m)^(\*\*\* (?:Update|Add|Delete) File: )" + re.escape(str(source_root())) + r"(?=[/\\])",
+                lambda m: m[1] + checkout, arguments.get("patch", ""),
+            )
         return resolved
 
     @staticmethod
@@ -342,7 +352,7 @@ class CapabilityBroker:
                 "task_runtime",
                 RunContext(thread_id=task.thread_id, trace_id=task.id, source="task_runtime",
                            task_id=task.id, agent_run_id=run.id, action_id=action.id,
-                           task_env=dict(scope.env),
+                           task_env=dict(scope.env), development_workspace=task_checkout(task),
                            user_timezone=(task.task_brief.get("initial_input") or {}).get("user_timezone")),
                 expected_descriptor_hash=action.descriptor_hash, channel="task_action",
                 on_wait=renew_execution if action.capability_id in SELFDEV_LONG_ACTIONS | {"run_shell"} else None,

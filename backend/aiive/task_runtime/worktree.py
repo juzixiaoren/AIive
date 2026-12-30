@@ -30,7 +30,7 @@ def run_git(args: list[str], cwd: Path, *, check: bool) -> subprocess.CompletedP
 
 
 class WorktreeIsolation:
-    """只在 Task Scope ``isolation_mode=git_worktree`` 时由运行时显式调用。"""
+    """管理共享对象库的任务检出，目录由任务 ID 与工作区标识确定。"""
 
     def __init__(self, repo_root: Path):
         self.repo_root: Path = repo_root.resolve()
@@ -100,7 +100,7 @@ class WorktreeIsolation:
                 output=branch_probe.stdout,
                 stderr=branch_probe.stderr,
             )
-        command = ["git", "worktree", "add"]
+        command = ["git", "-c", "core.hooksPath=/dev/null", "worktree", "add"]
         if not checkout:
             command.append("--no-checkout")
         if branch_probe.returncode == 1:

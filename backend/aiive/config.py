@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     aiive_worker_context_trace_task_id: str = ""
     aiive_task_denied_paths: list[str] | None = None
     aiive_shell_session_max_seconds: int = Field(default=3600, ge=300, le=86400)
+    # Matches the deployment cleanup threshold, in GiB on the checkout volume.
+    aiive_development_reserve_gib: int = Field(default=6, ge=0)
     aiive_coding_workspace_retention_days: int = Field(default=7, ge=1)
     # 主对话按配置密封，不能超过实际输入容量。
     aiive_segment_seal_token_threshold: int = Field(default=64000, gt=0)

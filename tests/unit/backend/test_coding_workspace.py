@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import time
@@ -382,6 +383,28 @@ def test_structured_patch_rejects_unsafe_or_stale_input_before_writes(tmp_path, 
     assert not (tmp_path / "new.txt").exists()
 
 
+def _managed_repo(source, tmp_path, monkeypatch):
+    if not shutil.which("git"):
+        pytest.skip("Git required")
+    _git(source, "init", "-b", "aiive/local-development")
+    _git(source, "config", "user.email", "test@example.org")
+    _git(source, "config", "user.name", "Test")
+    _git(source, "config", "core.autocrlf", "false")
+    _git(source, "add", ".")
+    _git(source, "commit", "-m", "base")
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "development.json").write_text(json.dumps({"status": "aligned", "deployed": base}))
+    monkeypatch.setenv("AIIVE_LOADED_SOURCE_COMMIT", base)
+    monkeypatch.setenv("AIIVE_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("AIIVE_MANAGED_SOURCE_BRANCH", "aiive/local-development")
+    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
+    monkeypatch.setattr(settings, "aiive_development_reserve_gib", 0)
+    return base
+
+
 def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, tmp_path, monkeypatch):
     from aiive.control.capability_broker import CapabilityBroker
     from aiive.task_runtime.context_engine import worker_environment
@@ -394,9 +417,7 @@ def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, t
         folder.mkdir()
         (folder / "probe.txt").write_bytes(f"{text}\n".encode())
     monkeypatch.chdir(app)
-    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
-    monkeypatch.setenv("AIIVE_MANAGED_SOURCE_BRANCH", "aiive/local-development")
-    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path / "data"))
+    base = _managed_repo(source, tmp_path, monkeypatch)
     ToolTrustPolicy.save(db_session, "full_trust", None)
     registry = get_tool_registry()
     runtime_info = worker_environment()
@@ -418,7 +439,7 @@ def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, t
         _call("read_file", path="probe.txt"),
         _call("apply_patch", patch=f"*** Begin Patch\n*** Update File: {source / 'probe.txt'}\n"
               "@@\n-development\n+updated\n*** End Patch"),
-        _call("run_shell", command="grep -Fx updated probe.txt", cwd="."),
+        _call("run_shell", command='test "$PWD" = "$AIIVE_SOURCE_ROOT" && test "$PYTHONPATH" = "$PWD/backend" && grep -Fx updated probe.txt', cwd="."),
         _call("run_shell", command="grep -Fx updated probe.txt"),
         ("task_finish", {"summary": "Checked checkout."}),
     ]
@@ -428,6 +449,10 @@ def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, t
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
     assert [row.status for row in actions] == ["succeeded"] * 4
     assert _result(db_session, actions[0])["path"] == str(source / "probe.txt")
+    workspace = task.task_state["development_workspace"]
+    assert workspace["base"] == base and workspace["integrated"] != base
+    assert not Path(workspace["path"]).exists()
+    assert Path(_result(db_session, actions[1])["paths"][0]).is_relative_to(Path(workspace["path"]))
     assert (source / "probe.txt").read_bytes() == b"updated\n"
     assert (app / "probe.txt").read_bytes() == b"deployed\n"
     monkeypatch.delenv("AIIVE_MANAGED_SOURCE_BRANCH")
@@ -527,3 +552,82 @@ def test_stale_patch_identifies_first_differing_line(tmp_path):
     with pytest.raises(ValueError, match="starting at line 2 differs at line 3"):
         to_unified_diff(tmp_path, "*** Begin Patch\n*** Update File: file\n@@\n anchor\n-old\n+new\n*** End Patch")
     assert target.read_bytes() == b"header\nanchor\nchanged\n"
+
+
+def test_managed_workspace_resume_inherit_and_conflict(db_session, tmp_path, monkeypatch):
+    from aiive.task_runtime.development_workspace import DevelopmentRun, CheckoutUnavailable
+    from aiive.selfdev.development import integrate, workspace_tree
+    from aiive.selfdev.git_candidate import MergeConflict
+
+    source = tmp_path / "checkout"
+    source.mkdir()
+    (source / "file").write_bytes(b"base\n")
+    base = _managed_repo(source, tmp_path, monkeypatch)
+    thread = Thread(title="Cumulative branch")
+    db_session.add(thread)
+    db_session.flush()
+
+    def task():
+        return TaskRepository(db_session).create_task(thread_id=thread.id, goal="Edit", enqueue=False)
+
+    first, paused, next_task = task(), task(), task()
+    writer = DevelopmentRun()
+    writer.open(paused)
+    older = paused.task_state["development_workspace"]
+    (Path(older["path"]) / "file").write_bytes(b"paused\n")
+    with pytest.raises(CheckoutUnavailable, match="writer_busy"):
+        DevelopmentRun().open(first)
+    writer.close()
+    writer.open(first)
+    current = first.task_state["development_workspace"]
+    checkout = Path(current["path"])
+    assert (checkout / "file").read_bytes() == b"base\n"
+    (checkout / "file").write_bytes(b"first\n")
+    assert (source / "file").read_bytes() == b"base\n"
+    tree = workspace_tree(current)
+    (checkout / "file").write_bytes(b"late change\n")
+    with pytest.raises(ValueError, match="changes_after_publication"):
+        integrate(current, first.id, tree)
+    (checkout / "file").write_bytes(b"first\n")
+    accepted = integrate(current, first.id, tree)
+    writer.close()
+    db_session.commit()
+    db_session.expire_all()
+
+    writer.open(next_task)
+    new = next_task.task_state["development_workspace"]
+    assert new["base"] == accepted["integrated"] != base
+    assert new["deployed"] == base
+    assert (Path(new["path"]) / "file").read_bytes() == b"first\n"
+    writer.close()
+    writer.open(paused)
+    with pytest.raises(MergeConflict):
+        integrate(older, paused.id)
+    assert (Path(older["path"]) / "file").read_bytes() == b"paused\n"
+    assert (source / "file").read_bytes() == b"first\n"
+    writer.close()
+
+
+def test_low_disk_defers_only_development_without_shared_write(db_session, tmp_path, monkeypatch):
+    from tests.support import ScriptedWorkerAgent, worker_call
+
+    source = tmp_path / "checkout"
+    source.mkdir()
+    (source / "file").write_bytes(b"base\n")
+    _managed_repo(source, tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "aiive_development_reserve_gib", 1 + shutil.disk_usage(tmp_path).total // 1024**3)
+    thread = Thread(title="Capacity")
+    db_session.add(thread)
+    db_session.flush()
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=thread.id, goal="Edit", enqueue=False,
+                            task_brief={"initial_input": {"selfdev": True}})
+    agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "Done"}))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+    result = runtime.run(task.id)
+    assert result["status"] == "queued" and "disk_space_low" in result["waiting"]
+    assert not agent.contexts and not task.task_state.get("development_workspace")
+    chat = repo.create_task(thread_id=thread.id, goal="Summarize", enqueue=False)
+    assert runtime.run(chat.id)["status"] == "succeeded"
+    assert not chat.task_state.get("development_workspace")
+    assert (source / "file").read_bytes() == b"base\n"

@@ -19,7 +19,8 @@ class RunShellTool(BaseTool):
         env: dict[str, str | None] | None = None, background: bool = False, strict: bool = True,
         ctx: RunContext | None = None, _execution: ToolExecutionContext | None = None,
     ) -> dict[str, Any]:
-        default_cwd, pythonpath = worker_shell_defaults()
+        checkout = ctx.development_workspace.get("path", "") if ctx else ""
+        default_cwd, pythonpath = worker_shell_defaults(checkout)
         workdir = str((default_cwd / Path(cwd).expanduser()).resolve()) if cwd else str(default_cwd)
         if strict:
             # Apply equally to foreground and persisted background scripts.
@@ -27,6 +28,9 @@ class RunShellTool(BaseTool):
         # shell_env applies this overlay once, in the foreground or session process.
         # Preserve None so explicit removal also works after the session bootstrap.
         environment = {"PYTHONPATH": pythonpath, **(ctx.task_env if ctx else {}), **(env or {})}
+        if checkout:
+            environment["AIIVE_SOURCE_ROOT"] = checkout
+            environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         if background:
             if not ctx or not ctx.task_id:
                 raise ValueError("task_id_required")

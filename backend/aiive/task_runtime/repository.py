@@ -222,6 +222,8 @@ class TaskRepository:
         if brief.initial_input.get("publish_pr_requested") and brief.initial_input.get("promote_requested"):
             raise ValueError("publish_pr_requires_merge_before_promotion")
 
+        from aiive.selfdev.development import managed_branch
+
         task = AgentTask(
             id=task_id,
             thread_id=thread_id,
@@ -233,7 +235,8 @@ class TaskRepository:
             status=TaskStatus.QUEUED.value,
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
-            task_state={"plan": [], "inputs": [], "last_decision": None},
+            task_state={"plan": [], "inputs": [], "last_decision": None,
+                        **({"development_mode": "worktree"} if managed_branch() else {})},
             usage={
                 "runs": 0,
                 "model_calls": 0,

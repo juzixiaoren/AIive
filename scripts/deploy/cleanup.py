@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -86,10 +87,11 @@ def main() -> None:
             elif docker("image", "inspect", "--format", "{{.Id}}", ref) == image_id:
                 docker("image", "rm", "--no-prune", ref)
 
-    if args.cache and shutil.disk_usage(root).free < 6 * 1024**3:
-        print("BuildKit: reclaim unused cache older than 24h, target 6 GB free")
+    reserve = int(os.environ.get("AIIVE_DEVELOPMENT_RESERVE_GIB", "6"))
+    if args.cache and shutil.disk_usage(root).free < reserve * 1024**3:
+        print(f"BuildKit: reclaim unused cache older than 24h, target {reserve} GiB free")
         if args.apply:
-            result = docker("buildx", "prune", "--force", "--filter", "until=24h", "--min-free-space", "6gb")
+            result = docker("buildx", "prune", "--force", "--filter", "until=24h", "--min-free-space", str(reserve * 1024**3))
             print(result.splitlines()[-1] if result else "No eligible cache")
     after = shutil.disk_usage(root).free
     print(f"Docker disk free: {before / 1024**3:.2f} -> {after / 1024**3:.2f} GiB")

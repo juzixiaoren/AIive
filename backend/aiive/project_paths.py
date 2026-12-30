@@ -37,14 +37,20 @@ def runtime_root() -> Path:
     return Path(os.environ.get("AIIVE_RUNTIME_DIR") or slots_root().parent / "runtime").expanduser().resolve()
 
 
-def worker_cwd() -> Path:
+def task_checkout(task: Any) -> dict[str, Any]:
+    return (task.task_state or {}).get("development_workspace") or {}
+
+
+def worker_cwd(checkout: str = "") -> Path:
     """Shared base for local Worker paths, including omitted directory arguments."""
+    if checkout:
+        return Path(checkout)
     return source_root() if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH") else Path.cwd()
 
 
-def worker_shell_defaults() -> tuple[Path, str | None]:
+def worker_shell_defaults(checkout: str = "") -> tuple[Path, str | None]:
     """Keep the slot on the host interpreter only. Python searches cwd before PYTHONPATH."""
-    cwd = worker_cwd()
+    cwd = worker_cwd(checkout)
     pythonpath = str(cwd / "backend") if os.environ.get("AIIVE_MANAGED_SOURCE_BRANCH") else os.environ.get("PYTHONPATH")
     return cwd, pythonpath
 
@@ -96,14 +102,14 @@ def checkout_identity(root: Path) -> dict[str, Any]:
             "branch": branch.stdout.strip() or None}
 
 
-def runtime_identity() -> dict[str, Any]:
+def runtime_identity(workspace: dict[str, Any] | None = None) -> dict[str, Any]:
     from aiive.runtime.system_contract import stable_contract_audit
     from aiive.selfdev.development import development_status
     from aiive.supervisor.slot_manager import SlotManager
 
     package = find_spec("aiive")
     module = find_spec("aiive.runtime.system_contract")
-    source = source_root()
+    source = Path(workspace["path"]) if workspace else source_root()
     package_path = Path(package.origin).resolve() if package and package.origin else None
     app_root = package_path.parents[2] if package_path and package_path.parent.parent.name == "backend" else None
     manager = SlotManager()
@@ -132,7 +138,7 @@ def runtime_identity() -> dict[str, Any]:
     return {
         "canonical_source_root": str(source),
         "source_checkout": checkout_identity(source),
-        "development": development_status(),
+        "development": development_status(workspace) if workspace else development_status(),
         "mode": "supervisor" if managed else "standalone",
         "loaded_slot": actual_slot,
         "runtime_app_root": str(app_root) if app_root else None,

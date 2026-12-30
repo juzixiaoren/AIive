@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import override, Any
 
 
+def _workspace(ctx: RunContext | None) -> dict[str, Any]:
+    return getattr(ctx, "development_workspace", {}) or {}
+
+
 def _reader(workspace: str):
     from aiive.selfdev.project_reader import ProjectReader
 
@@ -16,7 +20,7 @@ def _reader(workspace: str):
 class CreateSelfdevPlanTool(BaseTool):
     @override
     def _run(self, goal: str = "", files: list[str] | None = None, workspace: str = "", ctx: Any = None):
-        reader = _reader(workspace)
+        reader = _reader(workspace or _workspace(ctx).get("path", ""))
         context = reader.collect_context(goal, explicit_files=files)
         if ctx and ctx.task_id:
             return {"goal": goal, "workspace": str(reader.repo_root), "context": context.to_dict()}
@@ -51,7 +55,10 @@ class ApplyPatchToInactiveSlotTool(BaseTool):
             applied = []
             for operation in frozen:
                 relative = operation["target_file"]
-                target = source_root() / relative
+                root = Path(_workspace(ctx).get("path") or source_root())
+                target = (root / relative).resolve()
+                if not target.is_relative_to(root):
+                    raise ValueError("operation_outside_task_checkout")
                 action = operation.get("operation", "add_file")
                 if operation.get("not_allowed_yet"):
                     continue
@@ -110,7 +117,7 @@ class RunSelfdevTestsTool(BaseTool):
         from aiive.project_paths import source_root
         from aiive.selfdev.targeted_test_runner import TargetedTestRunner
         from aiive.tools.workspace_files import resolve_path
-        root = resolve_path(workspace) if workspace else source_root()
+        root = resolve_path(workspace) if workspace else Path(_workspace(ctx).get("path") or source_root())
         report = TargetedTestRunner(repo_root=root).run_for_changed_files(list(files or []))
         tests_ok = bool(report.get("ok") is True)
         result = {
@@ -127,6 +134,7 @@ class RunSelfdevTestsTool(BaseTool):
 
 def build_publish_payload(
     expected_head: str | None = None, *, paths: list[str] | None = None, frozen_base: str = "",
+    checkout: str = "",
 ) -> dict[str, Any]:
     """从真实源码目录冻结本次发布的 Git 补丁，不依赖候选工作区。"""
     import base64
@@ -142,7 +150,7 @@ def build_publish_payload(
     from aiive.selfdev.development import source_changes
     from aiive.task_runtime.worktree import run_git
 
-    root = source_root()
+    root = Path(checkout) if checkout else source_root()
     try:
         # 验收时只用本次发布的基线重算补丁，不依赖远端此刻的 main。
         base = frozen_base
@@ -254,22 +262,27 @@ def _github_task_request(ctx: RunContext | None, payload: dict[str, Any] | None 
 class PublishTaskPrTool(BaseTool):
     @override
     def _run(self, expected_head: str | None = None, paths: list[str] | None = None, ctx: Any = None):
-        from aiive.selfdev.development import development_status, remember_pr
+        from aiive.selfdev.development import development_status, remember_pr, workspace_tree
 
-        state = development_status()
+        workspace = _workspace(ctx)
+        state = development_status(workspace) if workspace else development_status()
         if state and state.get("status") != "aligned":
             return {"ok": False, "error": "development_baseline_unverified", "development": state}
         if state and not paths:
             return {"ok": False, "error": "github_publication_paths_required",
                     "instruction": "通过 paths 明确本任务准备发布的文件。上一版 PR 的其他文件会自动保留。"}
-        payload = build_publish_payload(expected_head, paths=paths)
+        local_tree = workspace_tree(workspace) if workspace else None
+        payload = (build_publish_payload(expected_head, paths=paths, checkout=workspace["path"])
+                   if workspace else build_publish_payload(expected_head, paths=paths))
         if not payload.get("source_commit"):
             return payload
+        if workspace and workspace_tree(workspace) != local_tree:
+            return {"ok": False, "error": "workspace_changed_during_publication"}
         result = _github_task_request(ctx, payload)
         remember_pr(result)
         if result.get("ok"):
             digest = payload["patch_sha256"]
-            result = {**result, "tree": payload["tree"], "paths": paths,
+            result = {**result, "tree": payload["tree"], "paths": paths, "local_tree": local_tree,
                       "patch_sha256": digest, "source_commit": payload["source_commit"], "artifacts": [{
                 "name": f"changes-{digest[:10]}.patch",
                 "content_base64": payload["patch_base64"],
@@ -322,7 +335,7 @@ class PromotionStatusTool(DatabaseTool):
 
 class RuntimeIdentityTool(BaseTool):
     @override
-    def _run(self):
+    def _run(self, ctx: RunContext | None = None):
         from aiive.project_paths import runtime_identity
 
-        return runtime_identity()
+        return runtime_identity(_workspace(ctx))

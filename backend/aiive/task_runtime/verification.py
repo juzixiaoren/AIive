@@ -157,7 +157,13 @@ def _resource_issues(task: AgentTask) -> list[str]:
     """仅检查用户显式请求的独立交付动作是否完成；本地开发不依赖任何工作区回执。"""
     initial = (task.task_brief or {}).get("initial_input") or {}
     state = task.task_state or {}
-    if initial.get("publish_pr_requested"):
+    workspace = state.get("development_workspace")
+    if workspace:
+        from aiive.tools.shell_sessions import task_has_live_sessions
+
+        if task_has_live_sessions(task.id):
+            return ["development_shell_running:wait_for_shell_session"]
+    if initial.get("publish_pr_requested") or (workspace and state.get("github_publication")):
         publication = state.get("github_publication") or {}
         if not all(publication.get(k) for k in ("head", "action_id", "patch_sha256", "source_commit", "number", "repository")):
             return ["github_publication_missing:publish_task_pr"]
@@ -166,6 +172,11 @@ def _resource_issues(task: AgentTask) -> list[str]:
         if publication.get("tree"):
             # The publisher verified this exact tree and the CI receipt is tied to its head.
             # Only writes observed during this task's actions can require a new revision.
+            if workspace:
+                from aiive.selfdev.development import workspace_tree
+
+                if workspace_tree(workspace) != publication.get("local_tree"):
+                    return ["github_changes_after_publication:check_diff_and_republish"]
             if edits := publication.get("post_publish_edits"):
                 return ["github_changes_after_publication:review_local_edits:" + ", ".join(sorted(edits))]
         else:

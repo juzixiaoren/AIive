@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, load_only
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
 from aiive.db.models import AgentAction, AgentTask, AgentTaskEvent
-from aiive.project_paths import source_root, worker_cwd
+from aiive.project_paths import source_root, task_checkout, worker_cwd
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillDefinition, SkillService, selected_skill_ids
@@ -36,15 +36,15 @@ LEGACY_PLAN_PREVIEW_CHARS = 6_000
 _WORKER_PLAN = TypeAdapter(WorkerPlan)
 
 
-def worker_environment(*, development: bool = False) -> dict[str, Any]:
+def worker_environment(*, development: bool = False, workspace: dict[str, Any] | None = None) -> dict[str, Any]:
     from aiive.selfdev.development import development_status
     from aiive.tools.local_shell import resolve_bash
 
-    source = source_root()
-    cwd = str(worker_cwd())
+    source = worker_cwd(workspace["path"]) if workspace else source_root()
+    cwd = str(source if workspace else worker_cwd())
     return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
             "cwd": cwd, "shell_cwd": cwd, "canonical_source_root": str(source),
-            "development": development_status() if development else {},
+            "development": development_status(workspace) if workspace else development_status() if development else {},
             "source_git_metadata": "present" if (source / ".git").exists() else "absent",
             "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
             "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None}
@@ -119,7 +119,7 @@ class ContextEngine:
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "project_guidance": project_guidance(task),
-            "runtime": worker_environment(development=bool(state.get("development_started"))),
+            "runtime": worker_environment(development=bool(state.get("development_started")), workspace=task_checkout(task)),
             "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),

@@ -267,7 +267,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
           "start_line": {"type": "int", "minimum": 1}, "end_line": {"type": "int", "minimum": 1},
           "new_text": {"type": "str", "required": True}, "expected_sha256": {"type": "str"}, "encoding": {"type": "str"}},
          "medium", True, False),
-        ("write_file", WriteFileTool, "在真实文件系统路径创建或完整覆盖写入文件，不映射到任务候选；expected_sha256 可防止覆盖并发改动。",
+        ("write_file", WriteFileTool, "在指定路径创建或完整覆盖写入文件，开发任务使用本任务的工作目录；expected_sha256 可防止覆盖并发改动。",
          {"path": {"type": "str", "required": True}, "content": {"type": "str", "required": True},
           "encoding": {"type": "str"}, "expected_sha256": {"type": "str"}}, "medium", True, False),
         ("apply_patch", ApplyPatchTool, "在指定目录应用 Unified Diff（strip 默认自动推断）或 *** Begin Patch 格式（目录内的绝对或相对路径，省略 strip）。",
@@ -576,6 +576,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         **dict.fromkeys(("read_document", "ingest_document"), ("file_path",)),
         "run_shell": ("cwd",),
         "save_task_artifact": ("path",),
+        "create_selfdev_plan": ("workspace",),
         "run_selfdev_tests": ("workspace",),
     }
     for cap_id, tool_type, desc, params, risk, writes_ext, can_del in tools:

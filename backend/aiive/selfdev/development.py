@@ -1,7 +1,7 @@
 """Reconcile a dedicated development checkout with the version actually launched.
 
-Only startup may move a managed branch. A task observes live Git state and the
-last fetched mainline, never checks out a revision over another task's work.
+Startup and successful task integration advance the managed branch under the
+same lock. Tasks edit their own Git worktrees.
 """
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ def _matches(root: Path, commit: str, deployed: dict[str, str]) -> bool:
     return bool(deployed) and files == deployed
 
 
-def _snapshot(root: Path, head: str) -> str:
+def _snapshot(root: Path, head: str, message: str = "Development before deployment update") -> str:
     tracked = _git(root, "diff", "--no-renames", "--name-only", "-z", head)
     others = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
     paths = [p for p in (tracked + others).split("\0") if p]
@@ -111,7 +111,7 @@ def _snapshot(root: Path, head: str) -> str:
         raise ValueError("excluded_local_changes")
     _, tree = build_patch(root, root, head, paths)
     snapshot = _git(root, "-c", "user.name=AIive", "-c", "user.email=aiive@localhost",
-                    "commit-tree", tree, "-p", head, "-m", "Development before deployment update")
+                    "commit-tree", tree, "-p", head, "-m", message)
     return snapshot
 
 
@@ -173,6 +173,13 @@ def _advance(root: Path, branch: str, target: str, state: dict[str, Any], previo
         state["backup"] = f"refs/aiive/backups/{snapshot}"
         _git(root, "update-ref", state["backup"], snapshot)
         merged = merge_tree(root, target, snapshot)
+    if not fast_forward and head != previous:
+        # Carry accepted commits forward, keeping old uncommitted drafts out of
+        # the new baseline. A squash merge upstream may already contain them.
+        committed = merged if snapshot == head else merge_tree(root, target, head)
+        if committed != _git(root, "rev-parse", f"{target}^{{tree}}"):
+            target = _git(root, "-c", "user.name=AIive", "-c", "user.email=aiive@localhost",
+                          "commit-tree", committed, "-p", target, "-p", head, "-m", "Carry accepted local development")
     _install(root, branch, head, target, snapshot, merged)
     state["status"] = "aligned"
 
@@ -229,7 +236,7 @@ def remember_pr(result: dict[str, Any]) -> None:
         logger.warning("Unable to record development PR metadata")
 
 
-def development_status() -> dict[str, Any]:
+def development_status(workspace: dict[str, Any] | None = None) -> dict[str, Any]:
     if not managed_branch():
         return {}
     root = source_root()
@@ -254,6 +261,14 @@ def development_status() -> dict[str, Any]:
             state["status"] = "comparison_unavailable"
     state.update(checkout=checkout, main=tip, last_pr=_read("development-pr.json"),
                  main_matches_deployed=(tip["head"] == deployed if deployed and tip.get("head") else None))
+    if workspace:
+        task_root = Path(workspace["path"])
+        task_head = checkout_identity(task_root)
+        state.update(integration=checkout, checkout=task_head, workspace=workspace)
+        if task_head.get("branch") != workspace["branch"]:
+            state["status"] = "workspace_branch_changed"
+        elif workspace["deployed"] != deployed:
+            state["deployment_changed_since_start"] = True
     return state
 
 
@@ -291,12 +306,12 @@ def _paths(root: Path, state: dict[str, Any]) -> list[str]:
     return source_changes(root, state["deployed"])
 
 
-def development_baseline() -> dict[str, Any]:
+def development_baseline(workspace: dict[str, Any] | None = None) -> dict[str, Any]:
     """Persist only fingerprints of existing differences, never source text or a second Git index."""
-    state = development_status()
+    state = development_status(workspace) if workspace else development_status()
     if state.get("status") != "aligned":
         return {}
-    root = source_root()
+    root = Path(workspace["path"]) if workspace else source_root()
     try:
         prior = {name: _fingerprint(root / name) for name in _paths(root, state)}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -332,7 +347,8 @@ def task_changes(
         return {"status": "unavailable"}
     if baseline["deployed"] != state["deployed"]:
         return {"status": "deployment_changed"}
-    root = source_root()
+    workspace = state.get("workspace")
+    root = Path(workspace["path"]) if workspace else source_root()
     prior = baseline["prior"]
     groups: dict[str, list[str]] = {"introduced": [], "continued": [], "restored": [], "inherited": []}
     try:
@@ -362,3 +378,57 @@ def task_changes(
             files[kind].append(name)
             budget -= cost
     return {"status": "available", "deployed": state["deployed"], "counts": counts, "files": files}
+
+
+def workspace_tree(workspace: dict[str, Any]) -> str:
+    root = Path(workspace["path"])
+    base = workspace["base"]
+    return build_patch(root, root, base, source_changes(root, base))[1]
+
+
+def validate_checkout(root: Path, workspace: dict[str, Any]) -> str:
+    """A worktree can outlive a process, but must still be on its task branch."""
+    if _git(root, "symbolic-ref", "HEAD") != f"refs/heads/{workspace['branch']}":
+        raise ValueError("workspace_branch_changed")
+    head = _git(root, "rev-parse", "HEAD")
+    if not _ancestor(root, workspace["base"], head):
+        raise ValueError("workspace_base_changed")
+    return head
+
+
+def integrate(workspace: dict[str, Any], task_id: str, published_tree: str = "") -> dict[str, str]:
+    """Commit the task checkout, then atomically advance the verified development branch."""
+    root = source_root()
+    path = Path(workspace["path"])
+    with FileLock(str(runtime_root() / "development.lock"), timeout=GIT_TIMEOUT_SECONDS):
+        head = validate_checkout(path, workspace)
+        state = development_status()
+        if state.get("status") != "aligned":
+            raise ValueError("development_baseline_unverified")
+        current = state["checkout"]["head"]
+        # Do not overwrite a partially staged change or an in-progress merge.
+        git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir"))
+        if any((git_dir / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-apply", "rebase-merge")):
+            raise ValueError("workspace_git_operation_pending")
+        commit = _snapshot(path, head, f"AIive task {task_id}")
+        tree = _git(path, "rev-parse", f"{commit}^{{tree}}")
+        if published_tree and tree != published_tree:
+            raise ValueError("github_changes_after_publication")
+        if commit != head:
+            if _git(path, "write-tree") not in {tree, _git(path, "rev-parse", f"{head}^{{tree}}")}:
+                raise ValueError("workspace_partially_staged")
+            _git(path, "update-ref", f"refs/heads/{workspace['branch']}", commit, head)
+            _git(path, "read-tree", commit)
+        if checkout_identity(path).get("state") != "clean":
+            raise ValueError("workspace_changed_during_integration")
+        if not _ancestor(root, commit, current):
+            if state["checkout"]["state"] != "clean":
+                raise ValueError("integration_checkout_has_local_edits")
+            target = commit
+            if current != workspace["base"]:
+                merged = merge_tree(root, current, commit)
+                target = _git(root, "-c", "user.name=AIive", "-c", "user.email=aiive@localhost",
+                              "commit-tree", merged, "-p", current, "-p", commit, "-m", f"Integrate AIive task {task_id}")
+            _install(root, managed_branch(), current, target, current, target)
+            current = target
+        return {"commit": commit, "integrated": current}

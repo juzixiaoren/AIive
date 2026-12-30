@@ -346,6 +346,9 @@ def reap_workspaces(db: Session) -> None:
     for workspace in root.iterdir() if root.is_dir() else ():
         if not workspace.is_dir() or workspace.is_symlink():
             continue
+        # Development worktrees have their own commit-aware release path.
+        if workspace.name.endswith("--development"):
+            continue
         owner, _, suffix = workspace.name.partition("--")
         task = db.get(AgentTask, workspace.name) or db.get(AgentTask, owner)
         identity = suffix if suffix and (task is None or task.id == owner) else "backend"
