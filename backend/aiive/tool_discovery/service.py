@@ -96,7 +96,7 @@ class DiscoveryService:
             # Rank the full catalog once. Retain the order inside each group,
             # including blocked results for explaining an unavailable capability.
             if executable is not None:
-                ranked.sort(key=lambda key: key not in executable)
+                ranked.sort(key=executable.__contains__, reverse=True)
             return ranked[:limit]
 
         selected = first_page(_rank(direct, namespace_exact, tool_bm25, tool_dense, bonus))

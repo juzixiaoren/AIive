@@ -40,10 +40,13 @@ def eligible_boundaries(store: ConversationStore, tail: list[AgentTaskEvent], *,
     )}
     open_calls: set[str | None] = set()
     boundaries: list[int] = []
-    # Keep the latest complete interaction even at the hard limit. Under
-    # pressure the normal recency preference must not prevent a valid summary.
     recent = 1 if capacity_pressure else settings.aiive_worker_recent_messages
-    for index, row in enumerate(tail[:-recent], 1):
+    # Normally keep the latest interaction intact. If it alone overflows, a
+    # settled tool group may itself be the checkpoint, never an open call.
+    limit = max(0, len(tail) - recent)
+    if capacity_pressure and tail and isinstance(store.decode(tail[-1]), ToolMessage):
+        limit = len(tail)
+    for index, row in enumerate(tail[:limit], 1):
         message = store.decode(row)
         if isinstance(message, AIMessage):
             calls = {call["id"] for call in message.tool_calls}
@@ -70,6 +73,67 @@ def _transcript(store: ConversationStore, rows: list[AgentTaskEvent]) -> str:
     return json.dumps(transcript, ensure_ascii=False, default=str)
 
 
+def _summarize_batch(
+    store: ConversationStore, transcript: str, *, budget: ContextBudget, revision: int,
+    count: Callable[[list[BaseMessage], bool], TokenCount],
+    summarize: Callable[[list[BaseMessage], int, int], tuple[AIMessage, dict[str, int]]],
+    initial_run: str | None, allow_segments: bool,
+) -> tuple[AIMessage, dict[str, int]] | None:
+    """Fit each summary request independently. Partial drafts never become conversation events."""
+    start, end = 0, len(transcript)
+    draft = ""
+    totals: dict[str, int] = {}
+    while start < end:
+        context = SUMMARY_SYSTEM
+        if start or end < len(transcript):
+            context += "本批资料分段传入。请将本段合并到上一段的摘要中，保留工具调用 ID、证据位置、失败原因和续读游标。"
+        fragment = transcript[start:end]
+        if start:
+            fragment = f"【上一段摘要】{draft}\n【本段资料】{fragment}"
+        prompt: list[BaseMessage] = [SystemMessage(content=context), HumanMessage(content=fragment)]
+        tokens = count(prompt, False).safe_tokens
+        if tokens <= budget.hard_input_limit:
+            if forget_revision(store.db) != revision:
+                raise TaskContentUnavailable("task_context_source_changed")
+            change_model_calls(store.task, 1)
+            store.db.commit()
+            try:
+                response, usage = summarize(prompt, budget.reserved_output_tokens, tokens)
+            except TaskContentUnavailable:
+                raise
+            except Exception as error:
+                normalized = normalize_llm_error(error, trace_id=store.task.id)
+                if normalized.code != "llm_context_window_exceeded":
+                    if isinstance(error, LLMClientError) or getattr(error, "response", None) is not None:
+                        raise normalized from error
+                    raise
+            else:
+                record_tokens(store.task, usage)
+                for key, value in usage.items():
+                    totals[key] = totals.get(key, 0) + value
+                task = store.repo.get_task(store.task.id, for_update=True)
+                if (task is None or forget_revision(store.db) != revision
+                        or task.current_run_id != initial_run or task.status != TaskStatus.RUNNING.value):
+                    store.db.rollback()
+                    raise TaskContentUnavailable("task_context_source_changed")
+                if response.response_metadata.get("finish_reason") not in {"length", "max_tokens"}:
+                    if end == len(transcript):
+                        return response, totals
+                    draft = response.text.strip()
+                    store.db.commit()
+                    if not draft:
+                        return None
+                    start, end = end, len(transcript)
+                    continue
+                store.db.commit()
+        if not allow_segments:
+            return None
+        # Only the smallest indivisible batch reaches this path. Bisect its
+        # serialized input, not the live messages and not the checkpoint.
+        end = (start + end) // 2
+    return None
+
+
 def fit_conversation(
     store: ConversationStore, prefix: list[BaseMessage], events: list[AgentTaskEvent], *,
     budget: ContextBudget, revision: int, count: Callable[[list[BaseMessage], bool], TokenCount],
@@ -86,12 +150,19 @@ def fit_conversation(
         if not force and measured.safe_tokens <= trigger:
             return projected, measured, events
         previous, tail = store.active_events(events)
-        boundaries = eligible_boundaries(
-            store, tail, capacity_pressure=force or measured.safe_tokens > budget.hard_input_limit,
-        )
-        prompt: list[BaseMessage] | None = None
+        pressure = force or measured.safe_tokens > budget.hard_input_limit
+        boundaries = eligible_boundaries(store, tail, capacity_pressure=pressure)
+        if not boundaries:
+            break
+        if len(boundaries) > 1 and boundaries[-1] == len(tail):
+            # Preserve the latest group if it would fit after summarizing history.
+            # Otherwise include it in the emergency batch, even with a short preamble.
+            if count([*prefix, *store.load(tail[boundaries[-2]:])], True).safe_tokens <= budget.hard_input_limit:
+                boundaries.pop()
+            else:
+                boundaries = [boundaries[-1]]
         max_output = budget.reserved_output_tokens
-        input_tokens = 0
+        transcript = ""
         end = 0
         rows: list[AgentTaskEvent] = []
         # Find the largest whole prefix that fits the actual serialized request.
@@ -104,59 +175,46 @@ def fit_conversation(
                 high = mid
                 continue
             batch = ([previous] if previous is not None else []) + tail[:size]
+            text = _transcript(store, batch)
             candidate: list[BaseMessage] = [
-                SystemMessage(content=SUMMARY_SYSTEM), HumanMessage(content=_transcript(store, batch)),
+                SystemMessage(content=SUMMARY_SYSTEM), HumanMessage(content=text),
             ]
             tokens = count(candidate, False).safe_tokens
             if tokens <= budget.hard_input_limit:
-                prompt, rows, input_tokens, end = candidate, batch, tokens, size
+                transcript, rows, end = text, batch, size
                 low = mid + 1
             else:
                 high = mid
-        if prompt is None:
-            break
-        if forget_revision(store.db) != revision:
-            raise TaskContentUnavailable("task_context_source_changed")
-        change_model_calls(store.task, 1)
-        store.db.commit()
-        try:
-            response, usage = summarize(prompt, max_output, input_tokens)
-        except TaskContentUnavailable:
-            raise
-        except Exception as error:
-            normalized = normalize_llm_error(error, trace_id=store.task.id)
-            if normalized.code != "llm_context_window_exceeded":
-                if isinstance(error, LLMClientError) or getattr(error, "response", None) is not None:
-                    raise normalized from error
-                raise
-            logger.warning("Worker compaction input exceeded model capacity for task %s", store.task.id)
+        if not end:
+            if not pressure:
+                break
+            end = boundaries[0]
+            rows = ([previous] if previous is not None else []) + tail[:end]
+            transcript = _transcript(store, rows)
+        result = _summarize_batch(
+            store, transcript, budget=budget, revision=revision, count=count, summarize=summarize,
+            initial_run=initial_run, allow_segments=pressure and end == boundaries[0],
+        )
+        if result is None:
             if end > boundaries[0]:
                 max_chunk = max(boundaries[0], end // 2)
                 continue
             break
+        response, usage = result
         summary = response.text.strip()
-        record_tokens(store.task, usage)
-        task = store.repo.get_task(store.task.id, for_update=True)
-        if (task is None or forget_revision(store.db) != revision
-                or task.current_run_id != initial_run or task.status != TaskStatus.RUNNING.value):
-            store.db.rollback()
-            raise TaskContentUnavailable("task_context_source_changed")
+        task = store.task
         finish = response.response_metadata.get("finish_reason")
         draft = HumanMessage(content="【此前 Worker 对话摘要】\n" + summary)
         reason = (
-            "truncated" if finish in {"length", "max_tokens"} else
             "empty" if not summary else
             "no_savings" if count([*prefix, draft, *store.load(tail[end:])], True).safe_tokens
             >= measured.safe_tokens else None
         )
         if reason:
             logger.warning("Worker summary rejected task=%s through=%s reason=%s input=%s output=%s budget=%s",
-                           task.id, tail[end - 1].sequence, reason, input_tokens,
+                           task.id, tail[end - 1].sequence, reason, usage.get("prompt_tokens"),
                            usage.get("completion_tokens"), max_output)
             store.db.commit()
-            if reason == "truncated" and end > boundaries[0]:
-                max_chunk = max(boundaries[0], end // 2)
-                continue
             break
         through = tail[end - 1].sequence
         compacted = store.repo.append_event(

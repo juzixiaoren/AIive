@@ -59,6 +59,40 @@ def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session
     assert summary.payload["through_sequence"] == events[7].sequence
 
 
+def test_oversized_latest_batch_is_summarized_in_parts_and_committed_once(db_session):
+    from aiive.forget.concurrency import forget_revision
+
+    repo, task = task_for(db_session)
+    repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    store.note("Keep the original request")
+    calls = [worker_call("read_file", {"path": name}) for name in ("a.py", "b.py")]
+    store.append(AIMessage(content="", tool_calls=calls))
+    for call in calls:
+        store.append(ToolMessage(name="read_file", tool_call_id=call["id"],
+                                 content=call["args"]["path"] + "x" * 8000 + "END"))
+    events = store.events()
+    requests = []
+    budget = ContextBudget(2000, 300)
+
+    def summarize(messages, max_output, estimated_input):
+        assert estimated_input <= budget.hard_input_limit
+        assert not any(item.event_type == "context_compacted" for item in store.events())
+        requests.append(messages[-1].content)
+        return AIMessage(content="Read files; retain original request."), {"prompt_tokens": estimated_input}
+
+    fitted, _, _ = fit_conversation(
+        store, [], events, budget=budget, revision=forget_revision(db_session),
+        count=lambda msgs, _: TokenCount(sum(len(str(m.content)) for m in msgs) // 4, 0),
+        summarize=summarize, model_id="test",
+    )
+    assert len(requests) > 1 and "".join(requests).count("END") == 2
+    assert len(fitted) == 1 and "Read files" in fitted[0].content
+    assert len(store.load(events)) == 4
+    assert store.load() == fitted
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_compacted").count() == 1
+
+
 def test_compaction_boundary_preserves_pairing(db_session):
     repo, task = task_for(db_session)
     store = ConversationStore(repo, task)
