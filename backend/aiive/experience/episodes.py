@@ -6,13 +6,16 @@ import json
 import logging
 from typing import Any, override
 
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from aiive.config import settings
 from aiive.context.run_context import RunContext
 from aiive.tools.base import DatabaseTool
-from aiive.db.models import AgentAction, AgentTask, Event, ExperienceEpisode
-from aiive.experience.capture import episode_visible, result_for, signals_by_episode, utc, visible_episodes
+from aiive.db.models import AgentAction, AgentTask, Event, ExperienceEpisode, ExperienceSignal
+from aiive.experience.capture import POSITIVE, episode_visible, result_for, signals_by_episode, utc, visible_episodes
+from aiive.experience.families import match_terms
+from aiive.experience.insights import independent_key
 from aiive.memory.embedding_provider import EmbeddingProviderError
 from aiive.memory.vector_projection import build_embedding_provider, embedding_model_identity
 from aiive.retrieval.index_tokenizer import tokenize_for_index
@@ -127,6 +130,7 @@ def episode_attempts(row: ExperienceEpisode) -> list[dict[str, Any]]:
 def search_text(row: ExperienceEpisode) -> str:
     data = row.trajectory or {}
     return " ".join([str(data.get("goal") or ""), row.outcome, str(data.get("result") or ""),
+                     *row.metrics.get("verified_tools", []), *row.metrics.get("verified_steps", []),
                      *(" ".join(str(a.get(k) or "") for k in ("tool", "result", "error_type", "error", "summary", "recovery_method"))
                        for a in episode_attempts(row))])
 
@@ -143,24 +147,76 @@ def index_fields(db: Session, row: ExperienceEpisode) -> dict[str, Any] | None:
                 tokens=tokenize_for_index(text))
 
 
-def recall(db: Session, query: str, family: str, *, exclude_task: str | None = None) -> list[dict[str, Any]]:
+def _lesson(row: ExperienceEpisode, outcome: str, recoveries: set[str]) -> dict[str, Any] | None:
+    """Expose only what the evidence supports. Detailed receipts stay available on demand."""
+    if not row.trajectory or outcome in {"corrected", "rework"}:
+        return None
+    steps = row.metrics.get("verified_steps") or []
+    positive = outcome in POSITIVE
+    attempts = episode_attempts(row)
+    pairs = {source for item in attempts if item["source"] in recoveries and item.get("recovered_from")
+             for source in (item["source"], item["recovered_from"])}
+    if not (positive or pairs or steps):
+        return None
+    lesson: dict[str, Any] = {"episode_id": row.id, "outcome": outcome}
+    if steps:
+        lesson["verified_steps"] = list(dict.fromkeys(steps))
+        if row.metrics.get("verified_tools"):
+            lesson["verified_tools"] = row.metrics["verified_tools"]
+    if positive:
+        lesson["result"] = row.trajectory["result"]
+    # A successful task does not prove a causal link between individual calls.
+    compact: list[dict[str, Any]] = []
+    for attempt in attempts:
+        paired = attempt["source"] in pairs
+        if not paired and not (positive and attempt["result"] in {"failed", "completed", "succeeded"}):
+            continue
+        fields = ("tool", "result", "error_type", "error", "recovery_method", "summary")
+        view = {key: attempt[key] for key in fields if key in attempt}
+        if view not in compact:
+            compact.append(view)
+    if compact:
+        lesson["attempts"] = compact
+    return lesson
+
+
+def recall(
+    db: Session, query: str, family: str, *, exclude_task: str | None = None,
+    covered: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    terms = match_terms(query)
+    if not terms:
+        return []
+    # Filter before both top-k limits so routine turns cannot displace a real recovery.
+    supported = select(ExperienceSignal.episode_id).where(
+        ExperienceSignal.kind.in_(("explicit_positive", "tool_recovery")),
+    )
+    eligible = select(ExperienceEpisode.id).where(
+        ExperienceEpisode.outcome != "cancelled",
+        or_(ExperienceEpisode.outcome.in_(POSITIVE), ExperienceEpisode.id.in_(supported),
+            ExperienceEpisode.metrics["verified_steps"][0].as_string().is_not(None)),
+    )
     index = RetrievalIndexManager()
     generation = index.get_active_generation(db)
     ranks: list[list[str]] = []
+    semantic: list[str] = []
     if generation:
         matches = index.query_tokens(db, generation.index_version, [t for t, _ in tokenize_for_index(query)],
-                                     24, source_types=["experience_episode"])
+                                     24, source_types=["experience_episode"], source_ids=eligible)
         entries = {e.id: e.source_id for e in index.fetch_entries_by_ids(db, generation.index_version,
                                                                          [key for key, _ in matches])}
         ranks.append([entries[key] for key, _ in matches if key in entries])
-    if query.strip() and settings.aiive_memory_vector_enabled and db.get_bind().dialect.name == "postgresql":
+    if settings.aiive_memory_vector_enabled and db.get_bind().dialect.name == "postgresql":
         model = embedding_model_identity()
-        vectors = db.query(ExperienceEpisode.id).filter_by(embedding_model=model)
+        vectors = db.query(ExperienceEpisode.id).filter_by(embedding_model=model).filter(
+            ExperienceEpisode.id.in_(eligible),
+        )
         if vectors.first():
             try:
                 vector = build_embedding_provider().embed(query, input_type="query")
                 distance = ExperienceEpisode.embedding.cosine_distance(vector)
-                ranks.append([key for (key,) in vectors.filter(distance < 0.45).order_by(distance).limit(24)])
+                semantic = [key for (key,) in vectors.filter(distance < 0.45).order_by(distance).limit(24)]
+                ranks.append(semantic)
             except (EmbeddingProviderError, ValueError):
                 logger.warning("Episode query embedding unavailable")
     scores: dict[str, float] = {}
@@ -169,23 +225,43 @@ def recall(db: Session, query: str, family: str, *, exclude_task: str | None = N
             scores[key] = scores.get(key, 0) + 1 / (12 + rank)
     if not scores:
         return []
-    rows = visible_episodes(db, db.query(ExperienceEpisode).filter(ExperienceEpisode.id.in_(scores)).all())
-    signals = signals_by_episode(db, [r.id for r in rows])
-    items: list[tuple[float, str, dict[str, Any]]] = []
+    seen: set[str] = set(covered or ())
+    candidates = db.query(ExperienceEpisode).filter(ExperienceEpisode.id.in_(scores))
+    rows = [row for row in candidates if row.trajectory and row.source_id != exclude_task
+            and independent_key(row) not in seen]
+    signals = signals_by_episode(db, [row.id for row in rows])
+    items: list[tuple[float, ExperienceEpisode, dict[str, Any]]] = []
     for row in rows:
-        trace = row.trajectory or {}
         outcome = result_for(row, signals[row.id])
-        if not trace or row.source_id == exclude_task or (not trace["attempts"] and outcome == "unknown"):
+        recoveries = {s.source_id for s in signals[row.id] if s.kind == "tool_recovery"}
+        lesson = _lesson(row, outcome, recoveries)
+        if not lesson:
             continue
+        goal = (row.trajectory or {})["goal"]
+        if row.id not in semantic and goal.strip().casefold() != query.strip().casefold():
+            relevant = match_terms(goal + " " + " ".join(lesson.get("verified_tools", [])))
+            for attempt in lesson.get("attempts", []):
+                relevant.update(match_terms(attempt.get("error_type", "")))
+            if len(relevant & terms) < 2:
+                continue
         score = scores[row.id] * (1 + 0.12 * (row.family == family) + 0.12 * (outcome == "verified_success"))
-        items.append((score, row.id, {
-            "kind": "episode", "id": row.id, "version": episode_version(row), "title": trace["goal"],
-            "text": json.dumps({"episode_id": row.id, "outcome": outcome, "attempts": episode_attempts(row),
-                                **({"verified_steps": row.metrics["verified_steps"]}
-                                   if row.metrics.get("verified_steps") else {}),
-                                "result": trace["result"]}, ensure_ascii=False),
-        }))
-    return [item for _, _, item in sorted(items, key=lambda x: (-x[0], x[1]))[:2]]
+        items.append((score, row, lesson))
+
+    # Validate provenance only for candidates that could actually enter the prompt.
+    visible = {row.id for row in visible_episodes(db, [row for _, row, _ in items])}
+    result = []
+    for _, row, lesson in sorted(items, key=lambda item: (-item[0], item[1].id)):
+        source = independent_key(row)
+        if row.id not in visible or source in seen:
+            continue
+        seen.add(source)
+        result.append({
+            "kind": "episode", "id": row.id, "version": episode_version(row), "title": (row.trajectory or {})["goal"],
+            "text": json.dumps(lesson, ensure_ascii=False, separators=(",", ":")),
+        })
+        if len(result) == 2:
+            break
+    return result
 
 
 class ReadExperienceEpisodeTool(DatabaseTool):
@@ -214,4 +290,6 @@ class ReadExperienceEpisodeTool(DatabaseTool):
         return {key: detail[key] for key in ("id", "source_id", "kind", "outcome", "result_preview", "result_truncated")} | {
             "attempts": episode_attempts(row),
             "verification_event_id": row.refs.get("verification_event_id"),
+            "verified_steps": row.metrics.get("verified_steps", []),
+            "verified_tools": row.metrics.get("verified_tools", []),
         }

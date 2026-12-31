@@ -18,7 +18,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import desc, func
+from sqlalchemy import Select, desc, func
 from sqlalchemy.orm import Session
 
 from aiive.db.models import (
@@ -298,6 +298,7 @@ class RetrievalIndexManager:
 
     def query_tokens(
         self, db: Session, index_version: int, tokens: list[str], top_k: int, *, source_types: list[str] | None = None,
+        source_ids: Select[tuple[str]] | None = None,
     ) -> list[tuple[str, int]]:
         """倒排 posting 聚合：返回 (entry_id, 命中数) 降序。"""
         if not tokens:
@@ -312,11 +313,14 @@ class RetrievalIndexManager:
                 RetrievalIndexToken.token.in_(tokens),
             )
         )
-        if source_types:
+        if source_types or source_ids is not None:
             query = query.join(RetrievalIndexEntry, RetrievalIndexEntry.id == RetrievalIndexToken.entry_id).filter(
-                RetrievalIndexEntry.source_type.in_(source_types), RetrievalIndexEntry.is_current.is_(True),
-                RetrievalIndexEntry.is_searchable.is_(True),
+                RetrievalIndexEntry.is_current.is_(True), RetrievalIndexEntry.is_searchable.is_(True),
             )
+        if source_types:
+            query = query.filter(RetrievalIndexEntry.source_type.in_(source_types))
+        if source_ids is not None:
+            query = query.filter(RetrievalIndexEntry.source_id.in_(source_ids))
         rows = (query.group_by(RetrievalIndexToken.entry_id)
             .order_by(desc("hits"))
             .limit(top_k)

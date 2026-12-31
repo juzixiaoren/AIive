@@ -76,13 +76,18 @@ class ExperienceInsightRetriever:
 
         candidates.sort(key=lambda item: (not item[0], -item[1], -item[2].support_count, item[2].insight_id))
         result = []
+        covered: set[str] = set()
+        methods: set[str] = set()
         for _, _, row in candidates:
-            if evidence_visible(self.db, row):
-                result.append({**usage_ref(row), "title": row.title, "text": workflow_text(row.body)})
+            method = workflow_text(row.body)
+            if method not in methods and evidence_visible(self.db, row):
+                methods.add(method)
+                covered.update(ref["independent_key"] for ref in row.evidence)
+                result.append({**usage_ref(row), "title": row.title, "text": method})
                 if len(result) == MAX_CONTEXT_INSIGHTS:
                     break
         from aiive.experience.episodes import recall
-        return result + recall(self.db, text, family, exclude_task=exclude_task)
+        return result + recall(self.db, text, family, exclude_task=exclude_task, covered=covered)
 
     def tool_hints(self, family: str, query: str, registry: ToolRegistry) -> list[dict[str, Any]]:
         normalized = " ".join(query.casefold().split())

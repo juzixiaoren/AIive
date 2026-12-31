@@ -291,8 +291,18 @@ def _build_task(
     resume = next((event.sequence for event in events if event.event_type == "task_resumed"), 0)
     completion = next((event for event in events if event.event_type in {"task_completed", "task_cancelled"} and event.sequence > resume), None)
     proof = next((event for event in events if event.event_type == "task_outcome_verified" and event.sequence > resume), None)
-    verified_steps = next((event.payload.get("verified_steps", []) for event in events
-                           if event.event_type == "verification_submitted" and event.sequence > resume), [])
+    submission = next((event.payload for event in events
+                       if event.event_type == "verification_submitted" and event.sequence > resume), {})
+    verified_steps = submission.get("verified_steps", [])
+    evidence = reader.evidence(task.id)
+    artifacts = reader.artifacts(task.id, limit=100_000)
+    # Follow accepted claims back to their actions, even when they precede the trajectory tail.
+    criteria = {item["id"]: item["verification"] for item in
+                ((task.task_brief or {}).get("verification_contract") or {}).get("criteria", [])}
+    refs = {ref for claim in submission.get("claims", [])
+            if criteria.get(claim["criterion_id"]) in verified_steps for ref in claim.get("refs", [])}
+    verified_actions = {item.action_id for item in [*evidence, *artifacts] if item.id in refs}
+    verified_tools = sorted({a.capability_id for a in actions if a.id in verified_actions and a.status == "succeeded"})
     if outcome == "agent_reported_success" and proof is not None:
         outcome = "verified_success"
     runs = reader.filter_children("agent_run", db.query(AgentRun).filter_by(task_id=task.id).all())
@@ -309,11 +319,12 @@ def _build_task(
         refs={"run_ids": [run.id for run in runs], "action_ids": [action.id for action in actions],
               "task_event_ids": [event.id for event in events], "verification_event_id": proof.id if proof else None,
               "completion_event_id": completion.id if completion else None,
-              "evidence_ids": [item.id for item in reader.evidence(task.id)],
-              "artifact_ids": [item.id for item in reader.artifacts(task.id, limit=100_000)]},
+              "evidence_ids": [item.id for item in evidence],
+              "artifact_ids": [item.id for item in artifacts]},
         uses=merge_uses(*(event.payload.get("uses") or [] for event in events
                           if event.event_type in {"tool_search", "experience_used"})),
         metrics={"actions": len(actual), "tool_calls": len(actual), "verified_steps": verified_steps,
+                 "verified_tools": verified_tools,
                  "tool_failures": sum(action.status == "failed" for action in actual),
                  "searches": len(searches), "search_misses": sum(not event.payload["matched"] for event in searches),
                  "tokens": token_usage or None,

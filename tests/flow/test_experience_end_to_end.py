@@ -322,6 +322,44 @@ def test_reflector_selects_independent_positive_examples(experience_db):
     assert Reflector(InspectBatch(), session_factory=db.info["session_factory"]).run()["llm_called"]
 
 
+def test_recall_selects_one_source_and_respects_revised_feedback(experience_db):
+    from aiive.experience.episodes import recall
+    from aiive.retrieval.retrieval_index import RetrievalIndexManager
+
+    db = experience_db
+    RetrievalIndexManager().create_generation(db, 1, status="active")
+    parent = _turn(db, _thread(db), 1, "Inspect heliotrope inventory")
+    _finalize(parent)
+    _poll()
+    turn = db.get(ExperienceEpisode, stable_id("turn", parent.id))
+    repo = TaskRepository(db)
+    episodes = []
+    for status in ("cancelled", "failed", "partial", "succeeded"):
+        task = repo.create_task(thread_id=parent.thread_id, source_turn_record_id=parent.id,
+                                goal="Inspect heliotrope inventory", enqueue=False)
+        task.status = status
+        task.completed_at = datetime.now(UTC)
+        task.report = {"summary": "Unverified report"}
+        db.flush()
+        episodes.append(build_episode(db, {"task_id": task.id}))
+    db.commit()
+    query = "Inspect heliotrope inventory"
+    assert recall(db, query, "general") == []
+    assert not Reflector(None, session_factory=db.info["session_factory"]).run()["llm_called"]
+    record_feedback(db, turn, "explicit_positive")
+    record_feedback(db, episodes[-1], "explicit_positive")
+    db.commit()
+    assert len(recall(db, query, "general")) == 1
+    assert recall(db, query, "general", covered={turn.id}) == []
+    assert recall(db, "Inspect unrelated deliveries", "general") == []
+    record_feedback(db, turn, "explicit_negative")
+    db.commit()
+    assert [item["id"] for item in recall(db, query, "general")] == [episodes[-1].id]
+    record_feedback(db, episodes[-1], "explicit_negative")
+    db.commit()
+    assert recall(db, query, "general") == []
+
+
 def test_curate_review_inject_and_track_versions(experience_db, api):
     db = experience_db
     for positive in (True, True, False):
@@ -697,6 +735,7 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
     key = stable_id("task", origin.id)
     assert db.get(ExperienceEpisode, key).outcome == "verified_success"
     assert db.get(ExperienceEpisode, key).metrics["verified_steps"] == ["tool_result"]
+    assert db.get(ExperienceEpisode, key).metrics["verified_tools"] == ["get_runtime_identity"]
     assert "verified_success" in {s.kind for s in visible_signals(db, key)}
     assert db.query(ExperienceInsight).count() == 0
 
@@ -707,6 +746,8 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
             return AIMessage(content="Used the earlier receipt")
         item = next(item for item in _worker_context(db, later)[1]["experience"] if item["id"] == key)
         trace = json.loads(item["text"])
+        assert trace["verified_tools"] == ["get_runtime_identity"]
+        assert not any({"source", "receipt"} & set(a) for a in trace["attempts"])
         assert any(a["tool"] == "read_file" and a["result"] == "failed" for a in trace["attempts"])
         assert any(a["tool"] == "get_runtime_identity" and a["result"] == "succeeded" for a in trace["attempts"])
         if "get_runtime_identity" not in {tool["function"]["name"] for tool in tools}:
@@ -1005,6 +1046,12 @@ def test_main_tool_recovery_teaches_both_agents_and_forget_cascades(experience_d
                 {"name": "task_finish", "args": {"summary": "Done"}, "id": "finish"}])
         assert PersistentTaskRuntime(db, agent_executor=TaskAgentExecutor(db, chat_model=chat_model(respond))).run(task.id)["status"] == "succeeded"
 
+    from aiive.experience.episodes import recall
+
+    lesson = json.loads(next(item["text"] for item in recall(db, query, "web_research") if item["id"] == key))
+    assert "result" not in lesson
+    assert len(lesson["attempts"]) == 2
+    assert recovered["source"] not in json.dumps(lesson)
     probe_main(True)
     probe_worker(True)
     for identity in ids:

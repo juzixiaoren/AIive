@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
-from typing import override, Any
+from typing import Annotated, Any, TypedDict, override
 
 from fastapi.encoders import jsonable_encoder
+from pydantic import Field
 
 from aiive.context.run_context import MAX_WEB_SEARCH_CALLS_PER_TURN, RunContext
 from aiive.control.scope import TaskScope
@@ -30,6 +31,10 @@ def _require_context(ctx: RunContext | None) -> RunContext:
     return ctx
 
 
+class ToolReceiptCriterion(TypedDict):
+    tool_result: Annotated[str, Field(min_length=1, max_length=255, pattern=r"^\S+$")]
+
+
 class DelegateTaskTool(BaseTool):
     """创建持久任务。
 
@@ -43,7 +48,7 @@ class DelegateTaskTool(BaseTool):
         goal: str,
         skill_id: str = "",
         title: str = "",
-        acceptance_criteria: list[str] | None = None,
+        acceptance_criteria: list[str | ToolReceiptCriterion] | None = None,
         constraints: list[str] | None = None,
         allowed_capabilities: list[str] | None = None,
         only_tools: list[str] | None = None,
@@ -61,13 +66,25 @@ class DelegateTaskTool(BaseTool):
         capability_gap_task_id: str = "", read_only: bool = False,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
+        acceptance: list[str] = []
+        contract = dict(verification_contract or {})
+        criteria = list(contract.get("criteria", []))
+        for index, item in enumerate(acceptance_criteria or [], start=1):
+            if isinstance(item, str):
+                acceptance.append(item)
+                continue
+            tool = item["tool_result"]
+            description = f"取得 {tool} 的成功调用回执"
+            acceptance.append(description)
+            criteria.append({"id": f"receipt_{index}", "acceptance_index": index, "description": description,
+                             "verification": "tool_result", "capability_id": tool})
         raw_brief: dict[str, Any] = {
-            "acceptance_criteria": acceptance_criteria or [],
+            "acceptance_criteria": acceptance,
             "constraints": constraints or [],
             "required_capabilities": required_capabilities or [],
             "skill_ids": list(dict.fromkeys([*([skill_id] if skill_id else []), *(skill_ids or [])])),
             "handoff_context": handoff_context or {},
-            "verification_contract": verification_contract or {},
+            "verification_contract": {**contract, "criteria": criteria},
             "scope": {
                 **({"allowed_capabilities": allowed_capabilities} if allowed_capabilities is not None else {}),
                 **({"capability_policy": "explicit", "allowed_capabilities": only_tools}
@@ -491,7 +508,7 @@ def build_main_agent_registry() -> ToolRegistry:
             },
             "acceptance_criteria": {
                 "type": "list",
-                "maxItems": 64, "description": "用户明确提出的验收标准；用户没有提出时省略，不要替用户编造。",
+                "maxItems": 64, "description": "仅写用户明确提出的验收标准。一般用文字。仅当用户要求取得指定工具的成功回执时用 tool_result 填精确工具 ID。内容、质量或执行效果仍须单独写成文字。",
             },
             "only_tools": {
                 "type": "list", "items": {"type": "string", "minLength": 1}, "maxItems": 128,

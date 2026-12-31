@@ -219,8 +219,15 @@ class Reflector:
                             break
                 reported = groups["agent_reported_success"][:3]
                 recoveries = _recovery_cohort(db, visible, observations)
-                if recoveries or len(positive) >= 2 or (bad and (positive or reported)):
-                    items = {item[0].id: item for item in [*positive, *bad, *reported, *recoveries]}
+                # A single new use may justify a vote on an existing method, never a new method.
+                votes = [item for key in sorted(POSITIVE | NEGATIVE) for item in groups[key]
+                         if item[0].reflected_at is None and any(
+                             use["kind"] in {"playbook", "skill"} and not use.get("builtin")
+                             for use in item[0].uses)]
+                sources = [*positive, *bad, *recoveries, *votes[:4]]
+                fresh = any(item[0].reflected_at is None for item in sources)
+                if fresh and (votes or recoveries or len(positive) >= 2):
+                    items = {item[0].id: item for item in [*sources, *reported]}
                     batch[family] = [_prompt_episode(db, *item) for item in items.values()]
                     updated.update({episode.id: result_for(episode, observations[episode.id])
                                     for episode in visible if episode.reflected_at is None})

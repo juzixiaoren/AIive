@@ -506,13 +506,18 @@ def test_episode_semantics_use_pgvector_and_forget_removes_projection(pg_session
     db = pg_session
     repo = TaskRepository(db)
     task = repo.create_task(thread_id=_thread(db).id, goal="手冲咖啡饮品风味比较", enqueue=False)
-    task.status = "failed"
+    task.status = "succeeded"
     task.completed_at = datetime.now(UTC)
-    task.report = {"summary": "手冲咖啡饮品风味比较，缺少足够的结论"}
+    task.report = {"summary": "手冲咖啡饮品风味比较"}
     db.flush()
     episode = build_episode(db, {"task_id": task.id})
     assert episode is not None and episode.embedding is not None
     identity = episode.id
+    from aiive.experience.feedback import record_feedback
+
+    assert recall(db, "手冲咖啡饮品风味比较", "document") == []
+    record_feedback(db, episode, "explicit_positive")
+    db.flush()
     # This fixture has no active lexical generation. The hit requires real vectors.
     assert {item["id"] for item in recall(db, "手冲咖啡饮品风味比较", "document")} == {identity}
     event = db.query(Event).filter_by(thread_id=task.thread_id, event_type="task_input").one()

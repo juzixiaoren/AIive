@@ -267,6 +267,26 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     }
 
 
+def test_delegate_task_preserves_text_and_binds_only_explicit_receipts(db_session) -> None:
+    from aiive.context.run_context import RunContext
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    thread = _thread(db_session)
+    delegate = build_langchain_tools(
+        build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="delegate-receipt"), ["delegate_task"],
+    )[0]
+    delegated = json.loads(delegate.invoke({
+        "goal": "说明版本差异并返回身份回执",
+        "acceptance_criteria": ["说明版本差异", {"tool_result": "get_runtime_identity"}],
+    }))
+    brief = db_session.get(AgentTask, delegated["task_id"]).task_brief
+    assert brief["acceptance_criteria"] == ["说明版本差异", "取得 get_runtime_identity 的成功调用回执"]
+    criterion, = brief["verification_contract"]["criteria"]
+    assert criterion["acceptance_index"] == 2
+    assert criterion["verification"] == "tool_result"
+    assert criterion["capability_id"] == "get_runtime_identity"
+
+
 def test_delegate_task_accepts_read_only_as_task_intent(db_session) -> None:
     from aiive.context.run_context import RunContext
     from aiive.tools.langchain_adapter import build_langchain_tools
