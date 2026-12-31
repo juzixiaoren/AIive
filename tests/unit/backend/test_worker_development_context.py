@@ -5,7 +5,7 @@ from aiive.db.models import Thread
 from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.project_guidance import enters_source_root
 from aiive.task_runtime.repository import TaskRepository
-from aiive.tools.registry import get_tool_registry
+from aiive.tools.registry import ToolRegistry, get_tool_registry
 
 
 def test_source_navigation_only_accepts_literal_checkout():

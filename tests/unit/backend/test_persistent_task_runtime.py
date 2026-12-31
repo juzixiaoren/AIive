@@ -500,8 +500,11 @@ def test_rollback_requires_supervisor_result(db_session, monkeypatch, confirmed,
     })
     agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "已交付"}), worker_call("rollback_slot"), worker_call("finish", {"summary": "已交付"}))
     result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
-    assert "rollback_missing:rollback_slot" in str(agent.contexts[1][-2].content)
-    assert json.loads(agent.contexts[2][-2].content)["promotion_request_id"] == "a" * 32
+    def last_receipt(index: int) -> ToolMessage:
+        return next(msg for msg in reversed(agent.contexts[index]) if isinstance(msg, ToolMessage))
+
+    assert "rollback_missing:rollback_slot" in str(last_receipt(1).content)
+    assert json.loads(str(last_receipt(2).content))["promotion_request_id"] == "a" * 32
     assert result["status"] == expected
     assert result["report"]["summary"].endswith("已交付")
     if not confirmed:
