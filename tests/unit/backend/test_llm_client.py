@@ -274,8 +274,8 @@ class TestLLMClientErrorHandling:
         return response
 
     @patch("aiive.core.llm_client.httpx.post")
-    def test_non_200_raises_with_status_and_body_preview(self, post: MagicMock):
-        post.return_value = self._response(429, text="rate limited")
+    def test_rate_limit_returns_safe_code_and_retry_after(self, post: MagicMock):
+        post.return_value = httpx.Response(429, headers={"Retry-After": "27"}, text="private error body")
         client = LLMClient("https://provider.example/v1", "k", "m")
 
         with pytest.raises(LLMClientError) as excinfo:
@@ -283,8 +283,9 @@ class TestLLMClientErrorHandling:
 
         assert excinfo.value.status_code == 429
         assert excinfo.value.trace_id == "t-429"
-        assert "429" in str(excinfo.value)
-        assert "rate limited" in str(excinfo.value)
+        assert excinfo.value.code == "llm_rate_limited"
+        assert excinfo.value.retry_after_seconds == 27
+        assert "private error body" not in str(excinfo.value)
 
     @patch("aiive.core.llm_client.httpx.post")
     def test_structured_context_overflow_is_classified_without_leaking_body(self, post: MagicMock):
@@ -367,6 +368,30 @@ class TestNormalizeLLMError:
         error = normalize_llm_error(_WithStatus())
         assert error.code == "llm_rate_limited"
         assert error.retryable is True
+
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_retry_after_date_or_invalid(self, status):
+        from datetime import UTC, datetime, timedelta
+        from email.utils import format_datetime
+
+        response = httpx.Response(status, headers={
+            "Retry-After": format_datetime(datetime.now(UTC) + timedelta(minutes=1), usegmt=True),
+        })
+        exc = httpx.HTTPStatusError("rate", request=httpx.Request("GET", "https://example.test"), response=response)
+        assert 0 < normalize_llm_error(exc).retry_after_seconds <= 60
+        response.headers["Retry-After"] = "invalid"
+        assert normalize_llm_error(exc).retry_after_seconds is None
+
+    @pytest.mark.parametrize("status", [402, 429])
+    def test_insufficient_quota_does_not_schedule_an_automatic_retry(self, status):
+        response = httpx.Response(status, headers={"Retry-After": "10"}, json={
+            "error": {"code": "insufficient_quota", "message": "private"},
+        })
+        error = normalize_llm_error(httpx.HTTPStatusError(
+            "failed", request=httpx.Request("GET", "https://example.test"), response=response,
+        ))
+        assert error.code == "llm_quota_exhausted" and not error.retryable
+        assert error.retry_after_seconds is None and "private" not in str(error)
 
     def test_timeout_name_maps_to_llm_timeout(self):
         error = normalize_llm_error(TimeoutError())

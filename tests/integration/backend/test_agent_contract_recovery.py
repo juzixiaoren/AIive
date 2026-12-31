@@ -238,6 +238,56 @@ def test_exhaustion_after_progress_is_partial(durable_db, monkeypatch):
     assert task.usage["model_calls"] == 4
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_interrupted_local_read_returns_one_retryable_receipt_after_recovery(
+    durable_db, monkeypatch, tmp_path, expired,
+):
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.task_runtime.errors import TaskNotRunnableError
+    from aiive.task_runtime.repository import recover_stale_tasks
+
+    task_id, claimed = setup_job(durable_db, seed_clock=False)
+    task = durable_db.get(AgentTask, task_id)
+    task.task_brief = {"scope": {"allowed_capabilities": ["read_file"]}}
+    durable_db.commit()
+    path = tmp_path / "source.txt"
+    path.write_text("previous result")
+    decision = json.dumps({"decision": "action", "capability_id": "read_file", "arguments": {"path": str(path)}})
+    model = wire_model(monkeypatch, [decision, '{"decision":"finish","report_status":"partial","summary":"read lost"}'])
+
+    def interrupt(self, task, run, action, **kwargs):
+        if expired:
+            recover_stale_tasks(self.db, now=utcnow() + timedelta(hours=1))
+            self.db.commit()
+            raise TaskNotRunnableError("owner_expired")
+        raise RuntimeError("worker_interrupted")
+
+    monkeypatch.setattr(CapabilityBroker, "dispatch", interrupt)
+    result = handle_agent_task_run(claimed)
+    assert result.outcome == (HandlerOutcome.COMPLETED if expired else HandlerOutcome.RETRYABLE_ERROR)
+    durable_db.expire_all()
+    assert task.status == "queued"
+    action = durable_db.query(AgentAction).filter_by(task_id=task_id).one()
+    assert action.status == "failed" and action.effects["local_read"]
+    assert handle_agent_task_run(claimed).outcome == HandlerOutcome.COMPLETED
+    receipts = [json.loads(m.content) for m in model.messages[1] if m.type == "tool"]
+    assert len(receipts) == 1 and receipts[0]["action_id"] == action.id
+    assert receipts[0]["retryable"] and not receipts[0]["side_effect_started"]
+    assert receipts[0]["error_type"] == "read_receipt_unavailable"
+    assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 1
+
+
+def test_rate_limit_without_deadline_uses_outbox_backoff(durable_db, monkeypatch):
+    from aiive.core.llm_client import LLMClientError
+
+    task_id, claimed = setup_job(durable_db)
+    wire_model(monkeypatch, [LLMClientError("rate limited", code="llm_rate_limited", status_code=429)])
+    assert handle_agent_task_run(claimed).outcome == HandlerOutcome.RETRYABLE_ERROR
+    durable_db.expire_all()
+    task = durable_db.get(AgentTask, task_id)
+    assert task.status == "queued" and "execution_pause" not in task.task_state
+
+
 def test_unknown_effect_recovery_does_not_replay(durable_db, monkeypatch):
     task_id, claimed = setup_job(durable_db)
     def interrupted_decision(self, task, tools, **kwargs):

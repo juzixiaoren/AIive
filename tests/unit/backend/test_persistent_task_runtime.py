@@ -1027,6 +1027,13 @@ def test_toctou_change_invalidates_approved_action(db_session, tmp_path, approve
     assert action.status == ActionStatus.INVALIDATED.value
     assert stored.status == TaskStatus.QUEUED.value
     assert target.read_text() == "v2"
+    from aiive.task_runtime.evidence import model_observation
+
+    receipt = model_observation(action)
+    assert receipt["error_type"] == "approval_invalidated"
+    assert receipt["outcome_known"] and not receipt["side_effect_started"]
+    assert receipt["issues"] and "instruction" in receipt
+    assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="action_invalidated").count() == 1
 
 
 def test_source_file_metadata_preconditions_are_enforced(db_session, tmp_path) -> None:

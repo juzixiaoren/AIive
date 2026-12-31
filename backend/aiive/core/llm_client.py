@@ -10,6 +10,9 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from math import ceil
 
 logger = logging.getLogger(__name__)
 from collections.abc import Sequence
@@ -122,6 +125,41 @@ def _context_capacity_error(error: Exception) -> str | None:
     )
 
 
+def _retry_after(response: Any) -> int | None:
+    """RFC 9110, section 10.2.3. Missing or invalid hints use the caller's ordinary backoff."""
+    raw = getattr(response, "headers", {}).get("retry-after")
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    now = datetime.now(timezone.utc)
+    try:
+        if raw.isascii() and raw.isdecimal():
+            seconds = int(raw)
+            return seconds if seconds < (datetime.max.replace(tzinfo=timezone.utc) - now).total_seconds() else None
+        at = parsedate_to_datetime(raw)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return max(0, ceil((at - now).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _provider_limit(response: Any, body: Any, status: int, trace_id: str | None) -> LLMClientError:
+    if body is None and isinstance(response, httpx.Response) and response.is_stream_consumed:
+        try:
+            body = response.json()
+        except ValueError:
+            pass
+    detail = body.get("error", body) if isinstance(body, dict) else None
+    if status == 402 or (isinstance(detail, dict) and any(
+        detail.get(key) == "insufficient_quota" for key in ("code", "type")
+    )):
+        return LLMClientError("模型服务额度不足，请检查账户额度", status_code=status, trace_id=trace_id,
+                              code="llm_quota_exhausted", retryable=False)
+    return LLMClientError("模型服务请求过于频繁，请稍后重试", status_code=429, trace_id=trace_id,
+                          code="llm_rate_limited", retryable=True, retry_after_seconds=_retry_after(response))
+
+
 def normalize_llm_error(error: Exception, trace_id: str | None = None) -> LLMClientError:
     """将不同 LLM SDK 的异常归一化为安全、稳定的错误契约。"""
     if isinstance(error, LLMClientError):
@@ -140,14 +178,8 @@ def normalize_llm_error(error: Exception, trace_id: str | None = None) -> LLMCli
             code="llm_context_window_exceeded",
             retryable=False,
         )
-    if status_code == 429 or "ratelimit" in error_name:
-        return LLMClientError(
-            "模型服务请求过于频繁，请稍后重试",
-            status_code=429,
-            trace_id=trace_id,
-            code="llm_rate_limited",
-            retryable=True,
-        )
+    if status_code in (402, 429) or "ratelimit" in error_name:
+        return _provider_limit(response, getattr(error, "body", None), 402 if status_code == 402 else 429, trace_id)
     if "timeout" in error_name:
         return LLMClientError(
             "模型服务响应超时，请稍后重试",
@@ -170,7 +202,7 @@ def normalize_llm_error(error: Exception, trace_id: str | None = None) -> LLMCli
             status_code=503,
             trace_id=trace_id,
             code="llm_unavailable",
-            retryable=True,
+            retryable=True, retry_after_seconds=_retry_after(response),
         )
     return LLMClientError(
         "模型调用失败，请稍后重试",
@@ -317,6 +349,8 @@ class LLMClient:
                         code=capacity_code,
                         retryable=False,
                     )
+                if response.status_code in (402, 429):
+                    raise _provider_limit(response, None, response.status_code, trace_id)
                 raise LLMClientError(
                     message=f"LLM API error: {response.status_code} - {response.text[:500]}",
                     status_code=response.status_code,

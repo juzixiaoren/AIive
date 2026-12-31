@@ -679,6 +679,35 @@ class TaskRepository:
         )
         return action
 
+    def mark_dispatched(self, action: AgentAction, run: AgentRun, *, local_read: bool) -> None:
+        action.execution_run_id = run.id
+        action.execution_token = str(uuid.uuid4())
+        if local_read:
+            action.effects = {**(action.effects or {}), "local_read": True}
+        self.transition_action(action, ActionStatus.DISPATCHED.value)
+
+    def interrupted_actions(self, task: AgentTask, reason: str) -> list[AgentAction]:
+        """Settle lost read receipts under the task lock. Never infer safety from a reloaded registry."""
+        actions = self.db.query(AgentAction).filter(
+            AgentAction.task_id == task.id,
+            AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value, ActionStatus.UNKNOWN.value]),
+        ).order_by(AgentAction.sequence).all()
+        uncertain: list[AgentAction] = []
+        for action in actions:
+            if action.status == ActionStatus.UNKNOWN.value:
+                uncertain.append(action)
+            elif (action.effects or {}).get("local_read"):
+                action.result_summary = {
+                    "ok": False, "error_type": "read_receipt_unavailable", "retryable": True,
+                    "side_effect_started": False, "outcome_known": True,
+                    "instruction": "运行中断，未收到读取结果。仍需该内容时可重新读取。",
+                }
+                self.transition_action(action, ActionStatus.FAILED.value, error=reason, payload=action.result_summary)
+            else:
+                self.transition_action(action, ActionStatus.UNKNOWN.value, error=reason)
+                uncertain.append(action)
+        return uncertain
+
     def transition_action(
         self,
         action: AgentAction,
@@ -701,6 +730,19 @@ class TaskRepository:
             action.completed_at = utcnow()
         if error:
             action.error_message = error[:8000]
+            # No executor receipt exists for a rejected request. Persist the reason
+            # with the action so both immediate delivery and restart use the same facts.
+            if not action.result_summary and (status == ActionStatus.INVALIDATED.value or (
+                action.started_at is None and status in {ActionStatus.FAILED.value, ActionStatus.CANCELLED.value}
+            )):
+                info = payload or {}
+                action.result_summary = {
+                    "ok": False, "side_effect_started": False, "outcome_known": True,
+                    "error_type": info.get("error_type") or info.get("outcome") or error.partition(":")[0],
+                    **{key: info[key] for key in ("issues", "error_code", "instruction") if key in info},
+                }
+        if status == ActionStatus.INVALIDATED.value and action.tool_call_id:
+            payload = {**(payload or {}), "tool_call_id": action.tool_call_id}
         self.db.flush()
         self.append_event(
             action.task_id,
@@ -1036,17 +1078,11 @@ def _recover_stale_active_tasks(db: Session, *, now: datetime) -> int:
             lease = lease.replace(tzinfo=timezone.utc)
         if run is not None and run.status == RunStatus.RUNNING.value and lease and lease > now:
             continue
-        uncertain = db.query(AgentAction).filter(
-            AgentAction.task_id == task.id,
-            AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value, ActionStatus.UNKNOWN.value]),
-        ).order_by(AgentAction.sequence).all()
+        uncertain = repo.interrupted_actions(task, "worker_lease_expired")
         if run is not None and run.status == RunStatus.RUNNING.value:
             repo.finish_run(run, status=RunStatus.INTERRUPTED.value, error="worker_lease_expired",
                             preserve_lease=bool(uncertain))
         if uncertain:
-            for action in uncertain:
-                if action.status != ActionStatus.UNKNOWN.value:
-                    repo.transition_action(action, ActionStatus.UNKNOWN.value, error="worker_lease_expired")
             if task.status != TaskStatus.RECONCILING.value:
                 if task.status == TaskStatus.DISPATCHING.value:
                     repo.transition_task(task, TaskStatus.RUNNING.value)
@@ -1071,8 +1107,8 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
     """取消后的 Worker 崩溃恢复：Task 保持 cancelled，只收敛 Run 与 Action。
 
     取消后 Worker 可能在工具执行期间崩溃，留下 running Run 与 dispatched /
-    running Action。这里只做状态收敛：Run -> interrupted，未完成 Action ->
-    unknown，Task 不回到 queued/reconciling，也不重新创建执行 Job、不重放
+    running Action。只读文件操作可以结算为读取失败，其余未确认操作进入
+    unknown。Task 不回到 queued/reconciling，也不重新创建执行 Job、不重放
     任何未知副作用。已有 UNKNOWN Action 保持 UNKNOWN；重复执行不会重复
     产生终态事件（Run 已收敛且没有未完成 Action 时直接跳过）。
     """
@@ -1101,39 +1137,21 @@ def recover_cancelled_execution(db: Session, *, now: datetime | None = None) -> 
             # 已遗忘的 Task 由 Forget 级联清理，恢复流程不读取隐藏内容。
             continue
         run = db.get(AgentRun, task.current_run_id) if task.current_run_id else None
-        actions = db.query(AgentAction).filter(
-            AgentAction.task_id == task.id,
-            AgentAction.status.in_([
-                ActionStatus.DISPATCHED.value,
-                ActionStatus.RUNNING.value,
-                ActionStatus.UNKNOWN.value,
-            ]),
-        ).order_by(AgentAction.sequence.asc()).all()
-        unsettled = [
-            action for action in actions if action.status != ActionStatus.UNKNOWN.value
-        ]
         active_run = (
             run if run is not None and run.status == RunStatus.RUNNING.value else None
         )
         if run is not None and run.lease_expires_at is not None and as_utc(run.lease_expires_at) > now:
             # 已取消的 Run 可处于 interrupted，但在途动作仍可在租约内回报。
             continue
-        if not unsettled and active_run is None:
-            continue
-        # 已有 UNKNOWN Action 保持 UNKNOWN，只收敛仍在执行中的那些。
-        for action in unsettled:
-            repo.transition_action(
-                action, ActionStatus.UNKNOWN.value,
-                error="cancelled_worker_lease_expired",
-            )
-        unknown_ids = [action.id for action in actions]
+        uncertain = repo.interrupted_actions(task, "cancelled_worker_lease_expired")
+        unknown_ids = [action.id for action in uncertain]
         if active_run is not None:
             repo.finish_run(
                 active_run,
                 status=RunStatus.INTERRUPTED.value,
                 summary={"cancelled_with_unconfirmed_actions": unknown_ids},
                 error="cancelled_worker_lease_expired",
-                preserve_lease=bool(unsettled),
+                preserve_lease=bool(uncertain),
             )
         repo.append_event(
             task.id,

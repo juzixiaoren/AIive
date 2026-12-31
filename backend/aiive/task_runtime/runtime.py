@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import subprocess
-import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -288,11 +287,17 @@ class PersistentTaskRuntime:
             except LLMClientError as error:
                 if error.code == "llm_context_window_exceeded":
                     return {"next_node": "end", "outcome": self._context_capacity_end(task, run, error.code)}
-                if error.code not in {"llm_rate_limited", "llm_quota_exhausted"}:
+                if error.code in {"llm_quota_exhausted", "llm_configuration_error"}:
+                    wake = None
+                elif error.retryable and error.retry_after_seconds and error.retry_after_seconds > 0:
+                    wake = utcnow() + timedelta(seconds=error.retry_after_seconds)
+                else:
+                    # A transient failure without a provider deadline follows the Outbox backoff.
                     raise
-                wake = (utcnow() + timedelta(seconds=error.retry_after_seconds)
-                        if error.retry_after_seconds is not None else None)
-                return {"next_node": "end", "outcome": self._pause(task, run, error.code, wake=wake)}
+                locked = self.repo.get_task(task.id, for_update=True)
+                if locked is None or locked.current_run_id != run.id or locked.status != TaskStatus.RUNNING.value:
+                    raise TaskNotRunnableError("model_wait_owner_changed") from error
+                return {"next_node": "end", "outcome": self._pause(locked, run, error.code, wake=wake)}
             self.repo.renew_run(run, lease_seconds=180)
             last_model = decision.model
             run_tokens = self._merge_usage(run_tokens, decision.token_usage)
@@ -532,7 +537,9 @@ class PersistentTaskRuntime:
         for row in reader.filter_children("agent_task_event", rows):
             payload = row.payload or {}
             sources = [("agent_task_event", row.id)]
-            if row.event_type == "action_invalidated" and payload.get("reason") == "superseded_by_input":
+            if row.event_type == "action_invalidated" and (
+                payload.get("reason") == "superseded_by_input" or payload.get("tool_call_id")
+            ):
                 continue  # The paired tool receipt already explains the skipped action.
             if row.event_type == "user_input_received":
                 text = f"【用户补充】{payload.get('content', '')}"
@@ -1005,9 +1012,10 @@ class PersistentTaskRuntime:
     def _pause(self, task: AgentTask, run: AgentRun | None, reason: str, *, wake: datetime | None = None) -> dict[str, Any]:
         from aiive.task_runtime.watchers import WatcherService
 
-        if wake:
-            WatcherService(self.db).create_from_proposal(task, {"watch_type": "time", "config": {"at": wake.isoformat()}})
         payload = {"reason": reason, "wake_at": wake.isoformat() if wake else None}
+        if wake:
+            watch = WatcherService(self.db).create_from_proposal(task, {"watch_type": "time", "config": {"at": wake.isoformat()}})
+            payload["watch_id"] = watch.id
         task.wake_at = wake
         task.task_state = {**(task.task_state or {}), "execution_pause": payload}
         self.repo.transition_task(task, TaskStatus.BLOCKED_USER.value, event_type="task_execution_paused",
@@ -1334,25 +1342,13 @@ class PersistentTaskRuntime:
                 break
             prepared = broker.prepare(task, action.capability_id, action.arguments, available=available,
                                       trust=trust)
-            registration = prepared.registration
-            if (registration is None or not registration.definition.idempotent or prepared.decision.outcome != "allow"
-                    or registration.safety.descriptor_hash != action.descriptor_hash
-                    or registration.safety.writes_external_world or registration.safety.can_delete
-                    or registration.safety.uses_network or registration.safety.can_access_secret
-                    or not prepared.workspace_arguments):
-                break
-            # Two reads of the same file (e.g. different methods) do not conflict.
-            # Stop at the first non-file operation; never move reads across a write.
-            if not any(isinstance(prepared.workspace_arguments.get(name), str)
-                       for name in registration.definition.path_parameters):
-                break
+            if not prepared.local_file_read(action):
+                break  # Never schedule reads across a write.
             selected.append(action)
         if len(selected) < 2:
             return 0
         for action in selected:
-            action.execution_run_id = run.id
-            action.execution_token = str(uuid.uuid4())
-            self.repo.transition_action(action, ActionStatus.DISPATCHED.value)
+            self.repo.mark_dispatched(action, run, local_read=True)
         task_id, run_id = task.id, run.id
         identities = [action.id for action in selected]
         self.db.commit()
@@ -1370,9 +1366,6 @@ class PersistentTaskRuntime:
                     result = CapabilityBroker(child).dispatch(child_task, child_run, child_action, trust=trust)
                 except Exception:
                     logger.exception("Read-only Action %s could not return a receipt", action_id)
-                    return {"ok": False, "error": "read_receipt_unavailable", "error_type": "read_receipt_unavailable"}
-                # A failed read cannot leave a mutation to reconcile.
-                if outcome_is_unknown(result):
                     return {"ok": False, "error": "read_receipt_unavailable", "error_type": "read_receipt_unavailable"}
                 return result
 
@@ -1425,7 +1418,8 @@ class PersistentTaskRuntime:
         if issues:
             self.repo.transition_action(
                 action, ActionStatus.INVALIDATED.value,
-                error=";".join(issues), payload={"issues": issues, "outcome": "precondition_failed"},
+                error=";".join(issues), payload={"issues": issues, "outcome": "precondition_failed",
+                                                "instruction": "操作未执行。请核对目标的最新状态后重新决定。"},
             )
             self._record_tool_result(task, action)
             self.db.commit()
@@ -1441,9 +1435,7 @@ class PersistentTaskRuntime:
             error = "" if (prepared.decision.outcome == "allow" and prepared.registration is not None
                            and prepared.registration.safety.descriptor_hash == action.descriptor_hash) else "approval_invalidated"
             approvals.close_at_dispatch(task, action, pending, trust=trust, error=error)
-        action.execution_run_id = run.id
-        action.execution_token = str(uuid.uuid4())
-        self.repo.transition_action(action, ActionStatus.DISPATCHED.value)
+        self.repo.mark_dispatched(action, run, local_read=prepared.local_file_read(action))
         self.db.commit()
         # Observe the interval of a local mutation, never the whole time spent
         # waiting for CI. Another task can legitimately keep editing meanwhile.
@@ -1485,6 +1477,9 @@ class PersistentTaskRuntime:
             task.task_state = {**state, "github_publication": {
                 **state["github_publication"], "post_publish_edits": edits,
             }}
+        if (action.effects or {}).get("local_read") and outcome_is_unknown(result):
+            result = {"ok": False, "error": "read_receipt_unavailable", "error_type": "read_receipt_unavailable",
+                      "side_effect_started": False, "outcome_known": True, "retryable": True}
         outcome = action_outcome(result)
         if outcome == "invalidated" and action.status == ActionStatus.RUNNING.value:
             outcome = "failed"
@@ -1569,7 +1564,8 @@ class PersistentTaskRuntime:
             self.repo.transition_action(
                 action, ActionStatus.INVALIDATED.value,
                 error=str(result.get("error", "precondition_failed")),
-                payload={"outcome": "precondition_failed", "error_type": error_type},
+                payload={"outcome": "precondition_failed", "error_type": error_type,
+                         "instruction": "操作未执行。请核对目标的最新状态后重新决定。"},
             )
         else:
             category = {

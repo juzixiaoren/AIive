@@ -258,6 +258,8 @@ export function statusLabel(value: string, reason?: string): string {
   if (value === "blocked_user" && reason === "waiting_ci") return "等待 CI，自动继续";
   if (value === "blocked_user" && reason) {
     const waits: Record<string, string> = {
+      waiting_model: "等待模型服务，自动继续", llm_quota_exhausted: "模型额度不足，补充后可恢复",
+      llm_configuration_error: "模型配置不可用，修正后可恢复",
       waiting_subagents: "等待子任务，自动继续", watching: "等待事件", waiting_time: "等待定时唤醒", waiting_file: "等待文件变化",
       waiting_node: "等待设备", waiting_event: "等待事件", watch_ended: "监听已结束",
     };

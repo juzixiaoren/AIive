@@ -62,7 +62,7 @@ Worker 执行链：Function Calling → 共享参数校验 → 控制调用生�
 
 提案生成不等于 Action 已接受或工具已成功。Runtime 继续管理授权、Approval、资源锁、Trusted Core、Forget、Lease、Action 审计、Evidence、Checkpoint、Outbox、UNKNOWN 与 Reconciliation。纠错耗尽时，无成功 Action 的 Task FAILED，有进度的 Task PARTIAL，当前 Run FAILED。
 
-异常回收只处理本次拥有的 current_run：Run FAILED；无在途 Action 时 Task QUEUED，并提交 run_failed 事件与 Checkpoint。未知副作用转 UNKNOWN/RECONCILING，不自动重放。有效 Lease 的重复投递安全去重；过期运行复用既有恢复机制。旧 Worker 不回收新 owner 的 Run。TaskContentUnavailable 继续走 Forget 安全分支。
+异常回收只处理本次拥有的 current_run：Run FAILED；无待核对的 Action 时 Task QUEUED，并提交 run_failed 事件与 Checkpoint。未知副作用转 UNKNOWN/RECONCILING，不自动重放。有效 Lease 的重复投递安全去重；过期运行复用既有恢复机制。旧 Worker 不回收新 owner 的 Run。TaskContentUnavailable 继续走 Forget 安全分支。
 
 ## 上下文与发现
 
@@ -79,3 +79,9 @@ Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯
 主对话和 Worker 复用[原生分页工具清单](../../backend/aiive/runtime/tool_output_guard.py)。分页内容和游标一起进入上下文。Worker 的普通回执在单次观察预算内完整保留，超限时从现有 evidence_id 续读。证据的数据库内联阈值只决定存储位置。旧 Shell 回执和 MCP 搜索也遵循同一预算。后台进程运行时使用临时文件支持按字节轮询，已结束进程从头一页读完的流无需再生成日志产物。多页日志仍可按 artifact_id 续读。
 
 在 Python 文件中用 search_files 的 symbols 模式和 ClassName. 查询方法签名。签名从语法树生成，省略装饰器和函数体，过长时以省略号标记。按限定名调用 read_file 可取原始定义，同名重载按返回的行号读取。
+
+## 中断与纠错
+
+- 派发前拒绝、审批失效和前置条件变化的原因随 Action 保存。模型在配对的工具回执中看到错误类型、已知的具体条件和是否产生副作用，重启后沿用同一份回执。
+- 派发时复用并行文件读取的判定条件，在现有 effects 中记录 local_read。Worker 异常或租约过期时，这类在途操作以读取失败结算，下一轮可按需重读。系统不会自动重新执行整批工具。已经进入 unknown 的操作、旧版未标记的在途操作及其他未确认副作用仍需核对。取消任务不重新入队。
+- 模型返回限流或服务不可用且指定了有效的 Retry-After 时，沿用已有时间监听，到期唤醒。没有指定时间的临时错误沿用 Outbox 退避。明确的余额不足或鉴权失败等待人工恢复。工作界面按最近一次等待原因显示，避免把之前答过的问题当成本次阻塞。

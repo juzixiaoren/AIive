@@ -332,7 +332,7 @@ class WorkReadModel:
                 )
                 .filter(
                     AgentTaskEvent.task_id.in_(blocked_tasks),
-                    AgentTaskEvent.event_type.in_(["task_blocked_user", "task_watching"]),
+                    AgentTaskEvent.event_type.in_(["task_blocked_user", "task_watching", "task_execution_paused"]),
                 )
                 .subquery()
             )
@@ -372,7 +372,7 @@ class WorkReadModel:
         events = group_by_task(self.reader.filter_children("agent_task_event", event_candidates))
         # Only the visible transition that actually suspended this task can explain a wait.
         waiting = {key: rows[0].payload.get("watch_id") for key, rows in events.items()
-                   if rows and rows[0].event_type == "task_watching" and rows[0].payload.get("watch_id")}
+                   if rows and rows[0].event_type in {"task_watching", "task_execution_paused"} and rows[0].payload.get("watch_id")}
         watches = {row.task_id: row for row in self.db.query(AgentTaskWatch).filter(
             AgentTaskWatch.id.in_(waiting.values()), AgentTaskWatch.status == "active",
         ) if waiting.get(row.task_id) == row.id} if waiting else {}
@@ -628,6 +628,11 @@ class WorkReadModel:
             bucket, reason = "attention", items[0]["kind"]
         elif task.status == "queued" and (wait := (task.task_state or {}).get("development_wait")):
             bucket, reason = "waiting", wait.partition(":")[0]
+        elif task.status == "blocked_user" and (pause := (task.task_state or {}).get("execution_pause")):
+            bucket = "waiting"
+            reason = "waiting_model" if pause.get("wake_at") else "blocked_user"
+            if pause.get("reason") in {"llm_quota_exhausted", "llm_configuration_error"}:
+                reason = pause["reason"]
         elif task.status == "blocked_user" and events and events[0].event_type == "task_watching":
             publication = (task.task_state or {}).get("github_publication") or {}
             bucket = "waiting"
@@ -1130,7 +1135,7 @@ class WorkReadModel:
                 } if task.status in {"failed", "partial"} or (
                     task.status == "blocked_user" and (
                         (task.task_state or {}).get("resume_requirements")
-                        or (task.task_state or {}).get("execution_pause")
+                        or ((task.task_state or {}).get("execution_pause") and not task.wake_at)
                     )
                 ) else None,
                 "report": {

@@ -37,6 +37,17 @@ class PreparedCapability:
     decision: ActionPolicyDecision
     workspace_arguments: dict[str, Any] | None = None
 
+    def local_file_read(self, action: AgentAction) -> bool:
+        """The same dispatch contract permits parallel reads and recovery without reconciliation."""
+        tool = self.registration
+        if (tool is None or action.target_node_id or action.requires_approval
+                or self.decision.outcome != "allow" or tool.safety.descriptor_hash != action.descriptor_hash
+                or not tool.definition.idempotent or tool.safety.writes_external_world or tool.safety.can_delete
+                or tool.safety.uses_network or tool.safety.can_access_secret):
+            return False
+        arguments = self.workspace_arguments or {}
+        return any(isinstance(arguments.get(key), str) for key in tool.definition.path_parameters)
+
 
 class CapabilityBroker:
     """Broker 强制 capability allowlist、policy、锁和定义指纹；文件路径由工具与 OS 权限决定。"""

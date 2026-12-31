@@ -163,13 +163,13 @@ class TaskApprovalService:
             approval.error_message = "approval_invalidated"
             approval.decided_at = now
             approval.completed_at = now
-            self.repo.transition_action(action, ActionStatus.INVALIDATED.value, error="approval_invalidated")
+            self.repo.transition_action(
+                action, ActionStatus.INVALIDATED.value, error="approval_invalidated",
+                payload={"approval_id": approval.id, "action_id": action.id, "issues": precondition_issues,
+                         "instruction": "审批条件已变化，原操作未执行。请核对当前状态后重新规划。"},
+            )
             self.repo.transition_task(task, TaskStatus.QUEUED.value)
             self.repo.enqueue_run(task, trigger="approval_invalidated_replan")
-            self.repo.append_event(
-                task.id, "action_invalidated",
-                {"approval_id": approval.id, "action_id": action.id, "issues": precondition_issues},
-            )
             self.repo.checkpoint(task.id, reason="approval_invalidated")
             self.db.flush()
             return self._payload(approval, idempotent=False)

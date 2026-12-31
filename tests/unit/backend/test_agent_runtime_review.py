@@ -320,3 +320,29 @@ def test_provider_quota_pause_does_not_schedule_utc_budget_reset(db_session, mon
     assert result["reason"] == "llm_quota_exhausted" and result["wake_at"] is None
     assert "budget_pause" not in task.task_state
     assert WorkReadModel(db_session).work_view(task)["task"]["resume"] is not None
+
+
+def test_provider_deadline_auto_resumes_after_a_previous_user_question(db_session, monkeypatch):
+    from aiive.core.llm_client import LLMClientError
+
+    task = _task(db_session)
+    repo = TaskRepository(db_session)
+    repo.append_event(task.id, "task_blocked_user", {"question": "Old question"})
+    agent = ScriptedWorkerAgent()
+
+    def limited(*_, **__):
+        raise LLMClientError("Limited", code="llm_rate_limited", retry_after_seconds=60)
+
+    monkeypatch.setattr(agent, "decide", limited)
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    wake = datetime.fromisoformat(result["wake_at"])
+    view = WorkReadModel(db_session).work_view(task)
+    assert view["task"]["bucket_reason"] == "waiting_model" and view["task"]["resume"] is None
+    assert view["next_check_at"] is not None
+    service = WatcherService(db_session)
+    assert service.poll_due(now=wake - timedelta(seconds=1)) == 0
+    assert service.poll_due(now=wake + timedelta(seconds=1)) == 1
+    assert task.status == "queued"
+    agent = ScriptedWorkerAgent(worker_call("finish", {"summary": "done"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert "execution_pause" not in task.task_state

@@ -30,7 +30,7 @@ def model_observation(action: AgentAction) -> dict[str, Any]:
     payload.update({key: receipt[key] for key in (
         "evidence_id", "content_size", "truncated", "continuation", "instruction",
         "github_pr", "output_artifacts", "artifacts", "promotion_request_id", "deployment_confirmation_required",
-        "exit_code", "diagnostics", "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
+        "exit_code", "diagnostics", "error_type", "error_code", "issues", "retry_hint", "retryable", "outcome_known", "side_effect_started",
     ) if key in receipt})
     if not succeeded:
         payload.update(status=action.status, error=action.error_message or action.status)
@@ -177,7 +177,7 @@ class EvidenceStore:
                                instruction="请求的范围尚未读完。对同一路径使用 read_file 和 continuation 中的参数续读，不再传 symbol。")
         if not summary["ok"]:
             summary.update({key: result[key] for key in (
-                "error_type", "retry_hint", "retryable", "outcome_known", "side_effect_started",
+                "error_type", "error_code", "retry_hint", "retryable", "outcome_known", "side_effect_started",
             ) if key in result})
             if isinstance(shell_result, dict) and shell_result.get("instruction"):
                 summary["instruction"] = str(shell_result["instruction"])[:500]

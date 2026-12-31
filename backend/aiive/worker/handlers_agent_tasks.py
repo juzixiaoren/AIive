@@ -4,12 +4,12 @@ from __future__ import annotations
 import logging
 
 from aiive.db.base import SessionLocal
-from aiive.db.models import AgentRun, AgentAction
+from aiive.db.models import AgentRun
 from aiive.task_runtime.repository import TaskRepository, recover_stale_tasks
 from aiive.task_runtime.errors import TaskNotRunnableError, TaskTerminalError, TaskNotFoundError
 from aiive.task_runtime.read_repository import TaskContentUnavailable
 from aiive.task_runtime.runtime import PersistentTaskRuntime
-from aiive.task_runtime.schemas import ActionStatus, RunStatus, TaskStatus
+from aiive.task_runtime.schemas import RunStatus, TaskStatus
 from aiive.worker.outbox_dto import ClaimedJob, HandlerOutcome, HandlerResult
 from aiive.worker.job_source_guard import BLOCKED_REASON, guard_job_sources_visible
 from aiive.worker.outbox_execution_auth import (
@@ -104,14 +104,8 @@ def handle_agent_task_run(claimed: ClaimedJob) -> HandlerResult:
                         error=str(error),
                         token_usage=run.token_usage, model=run.model,
                     )
-                uncertain = db.query(AgentAction).filter(
-                    AgentAction.task_id == task.id,
-                    AgentAction.status.in_([ActionStatus.DISPATCHED.value, ActionStatus.RUNNING.value, ActionStatus.UNKNOWN.value]),
-                ).all()
+                uncertain = repo.interrupted_actions(task, "cancelled_worker_failed" if cancelled else "run_failed")
                 if cancelled:
-                    for action in uncertain:
-                        if action.status != ActionStatus.UNKNOWN.value:
-                            repo.transition_action(action, ActionStatus.UNKNOWN.value, error="cancelled_worker_failed")
                     repo.append_event(
                         task.id, "cancelled_execution_recovered",
                         {"reason": "worker_failed_after_cancel", "action_ids": [a.id for a in uncertain]},
@@ -122,9 +116,6 @@ def handle_agent_task_run(claimed: ClaimedJob) -> HandlerResult:
                         pending_action_refs=[a.id for a in uncertain],
                     )
                 elif uncertain:
-                    for action in uncertain:
-                        if action.status != ActionStatus.UNKNOWN.value:
-                            repo.transition_action(action, ActionStatus.UNKNOWN.value, error="run_failed")
                     if task.status == TaskStatus.DISPATCHING.value:
                         repo.transition_task(task, TaskStatus.RUNNING.value)
                     repo.transition_task(task, TaskStatus.RECONCILING.value)
