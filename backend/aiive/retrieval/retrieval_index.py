@@ -298,7 +298,7 @@ class RetrievalIndexManager:
 
     def query_tokens(
         self, db: Session, index_version: int, tokens: list[str], top_k: int, *, source_types: list[str] | None = None,
-        source_ids: Select[tuple[str]] | None = None,
+        source_ids: Select[str] | None = None,
     ) -> list[tuple[str, int]]:
         """倒排 posting 聚合：返回 (entry_id, 命中数) 降序。"""
         if not tokens:

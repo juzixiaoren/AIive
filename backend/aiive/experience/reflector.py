@@ -81,8 +81,10 @@ def _prompt_episode(db: Session, episode: ExperienceEpisode, signals: list[Exper
         "source_ids": sorted({episode.source_id, *(item["id"] for item in trace)}),
         "tool_evidence": [proof for signal in signals if (proof := tool_proof(db, episode, signal)) is not None],
         "terms": sorted(match_terms(goal[:300])),
-        "capabilities": sorted({item["capability"] for item in trace if item.get("capability")
-                                and item.get("status") in {"succeeded", "completed"}}),
+        "capabilities": sorted(set(episode.metrics.get("verified_tools", [])) | {
+            item["capability"] for item in trace if item.get("capability")
+            and item.get("status") in {"succeeded", "completed"}
+        }),
     }
 
 
@@ -229,8 +231,9 @@ class Reflector:
                 if fresh and (votes or recoveries or len(positive) >= 2):
                     items = {item[0].id: item for item in [*sources, *reported]}
                     batch[family] = [_prompt_episode(db, *item) for item in items.values()]
-                    updated.update({episode.id: result_for(episode, observations[episode.id])
-                                    for episode in visible if episode.reflected_at is None})
+                    pending_votes = {item[0].id for item in votes} - items.keys()
+                    updated.update({episode.id: result_for(episode, observations[episode.id]) for episode in visible
+                                    if episode.reflected_at is None and episode.id not in pending_votes})
                     if len(batch) >= 5:
                         break
                 else:

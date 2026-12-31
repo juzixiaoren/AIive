@@ -322,6 +322,30 @@ def test_reflector_selects_independent_positive_examples(experience_db):
     assert Reflector(InspectBatch(), session_factory=db.info["session_factory"]).run()["llm_called"]
 
 
+def test_partial_delivery_reuses_only_receipted_steps(experience_db):
+    from aiive.experience.episodes import recall
+    from aiive.retrieval.retrieval_index import RetrievalIndexManager
+
+    db = experience_db
+    RetrievalIndexManager().create_generation(db, 1, status="active")
+    repo = TaskRepository(db)
+    task = repo.create_task(thread_id=_thread(db).id, goal="Check heliotrope inventory", enqueue=False)
+    _, run = repo.start_run(task.id, trigger="test")
+    repo.append_event(task.id, "verification_submitted", {
+        "status": "partial", "verified_steps": ["test"], "claims": [],
+    }, run_id=run.id, visibility="internal")
+    task.status = "partial"
+    task.completed_at = datetime.now(UTC)
+    task.report = {"summary": "Unverified report"}
+    db.flush()
+    episode = build_episode(db, {"task_id": task.id})
+    db.commit()
+    item, = recall(db, task.goal, "general")
+    assert json.loads(item["text"]) == {"episode_id": episode.id, "outcome": "partial", "verified_steps": ["test"]}
+    assert episode.trajectory["result"] == "Unverified report"
+    assert recall(db, task.goal, "general", exclude_task=task.id) == []
+
+
 def test_recall_selects_one_source_and_respects_revised_feedback(experience_db):
     from aiive.experience.episodes import recall
     from aiive.retrieval.retrieval_index import RetrievalIndexManager
