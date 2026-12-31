@@ -58,7 +58,7 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
                         actual = original[index][:SEARCH_LINE_CHARS] if index < len(original) else "<EOF>"
                         raise ValueError(
                             f"{name}: Context starting at line {line + 1} differs at line {index + 1}. "
-                            f"Current line: {actual!r}. Read this range and retry."
+                            + f"Current line: {actual!r}. Read this range and retry."
                         )
             raise ValueError(f"{name}: No exact match after line {start}. Refresh this file and check whitespace.")
         result.extend(original[cursor:matches[0]])
