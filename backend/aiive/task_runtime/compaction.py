@@ -184,7 +184,10 @@ def fit_conversation(
             recent_budget = min(budget.hard_input_limit - trigger,
                                 trigger - count(prefix, True).safe_tokens - budget.reserved_output_tokens)
             if recent_budget > 0:
-                first = bisect_left(boundaries, -recent_budget, key=lambda cut: -count(store.load(tail[cut:]), False).safe_tokens)
+                def remaining_budget(cut: int) -> int:
+                    return recent_budget - count(store.load(tail[cut:]), False).safe_tokens
+
+                first = bisect_left(boundaries, 0, key=remaining_budget)
                 # The configured message floor wins if even that suffix is larger.
                 boundaries = boundaries[:first + 1]
         if len(boundaries) > 1 and boundaries[-1] == len(tail):
