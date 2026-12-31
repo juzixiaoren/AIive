@@ -1,12 +1,13 @@
 """Worker 控制调用：以原生工具暴露给模型，由 Runtime 直接处理，不生成 AgentAction。"""
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from aiive.core.function_calling import function_definition
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
+from aiive.db.models import AgentTask
 from aiive.task_runtime.schemas import (
     ControlDecision, HandoffContext, HandoffReference, ReferenceId, ReportNote, TaskInputKey, VerificationClaim, WorkerPlan, WorkerStopReason,
 )
@@ -185,10 +186,24 @@ class ControlRegistry:
                 description=description, input_schema=_input_schema(name, model),
             ))
 
-    def definitions(self) -> list[dict[str, Any]]:
+    def definitions(self, task: AgentTask | None = None) -> list[dict[str, Any]]:
+        """Expose controls with an applicable target. Validation still covers every control."""
+        inactive: set[str] = set()
+        if task is not None:
+            from aiive.skills.catalog import selected_skill_ids
+
+            brief = task.task_brief or {}
+            if not (task.task_state or {}).get("has_subagents"):
+                inactive.update(("task_get_subagent", "task_list_subagents", "task_answer_subagent"))
+            if (brief.get("scope") or {}).get("capability_policy") == "explicit":
+                inactive.add("spawn_subagent")
+            if not selected_skill_ids(task):
+                inactive.add("task_unload_skill")
+            if not any(key in (brief.get("initial_input") or {}) for key in get_args(TaskInputKey)):
+                inactive.add("task_read_input")
         return [
             {"type": "function", "function": function_definition(spec)}
-            for spec in self._specs.registrations()
+            for spec in self._specs.registrations() if spec.safety.capability_id not in inactive
         ]
 
     def validate(self, name: str, arguments: object) -> ToolValidationResult:

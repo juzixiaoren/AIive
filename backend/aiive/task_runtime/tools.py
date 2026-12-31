@@ -62,7 +62,7 @@ class DelegateTaskTool(BaseTool):
         handoff_context: dict[str, Any] | None = None,
         verification_contract: dict[str, Any] | None = None,
         ctx: RunContext | None = None,
-        *, selfdev: bool = False, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
+        *, standalone: bool = False, selfdev: bool = False, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
         capability_gap_task_id: str = "", read_only: bool = False,
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
@@ -94,6 +94,7 @@ class DelegateTaskTool(BaseTool):
                 "read_only": read_only,
             },
             "initial_input": {
+                **({"standalone": True} if standalone else {}),
                 **({"selfdev": True} if selfdev or capability_gap_task_id else {}),
                 **({"publish_pr_requested": True} if publish_pr else {}),
                 **({"promote_requested": True} if promote else {}),
@@ -518,6 +519,7 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "list", "items": {"type": "string"}, "maxItems": 5,
                 "description": "仅在用户明确要求全文审阅时传入相应附件 ID。系统核对读取覆盖范围。",
             },
+            "standalone": {"type": "bool", "description": "本条用户消息已完整说明任务且不依赖此前对话时设为 true，只自动带入本条原话和本条附件。省略时保留近期上下文。"},
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "selfdev": {"type": "bool", "default": False,
                         "description": "审查或修改 AIive 自身源码时设为 true，首轮加载开发与部署差异。不会授予发布或部署权限。"},

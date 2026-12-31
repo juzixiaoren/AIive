@@ -263,7 +263,7 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     parameters = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]
     assert set(parameters) == {
         "goal", "constraints", "acceptance_criteria", "read_only", "selfdev", "publish_pr", "promote", "rollback",
-        "target_node_id", "capability_gap_task_id", "full_read_attachment_ids", "only_tools",
+        "target_node_id", "capability_gap_task_id", "full_read_attachment_ids", "only_tools", "standalone",
     }
 
 
@@ -276,10 +276,11 @@ def test_delegate_task_preserves_text_and_binds_only_explicit_receipts(db_sessio
         build_main_agent_registry(), RunContext(thread_id=thread.id, trace_id="delegate-receipt"), ["delegate_task"],
     )[0]
     delegated = json.loads(delegate.invoke({
-        "goal": "说明版本差异并返回身份回执",
+        "goal": "说明版本差异并返回身份回执", "standalone": True,
         "acceptance_criteria": ["说明版本差异", {"tool_result": "get_runtime_identity"}],
     }))
     brief = db_session.get(AgentTask, delegated["task_id"]).task_brief
+    assert brief["initial_input"]["standalone"] is True
     assert brief["acceptance_criteria"] == ["说明版本差异", "取得 get_runtime_identity 的成功调用回执"]
     criterion, = brief["verification_contract"]["criteria"]
     assert criterion["acceptance_index"] == 2

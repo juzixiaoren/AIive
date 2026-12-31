@@ -24,7 +24,8 @@ def search_bindings(ranked: list[str], visible: Collection[str]) -> list[str]:
 
 
 def _schema_tokens(tool: BaseTool) -> int:
-    return LiteLLMTokenCounter.count_text(json.dumps(wire_definition(tool), ensure_ascii=False))
+    # The full model request gets one safety margin, not a minimum margin per tool.
+    return LiteLLMTokenCounter.count_text(json.dumps(wire_definition(tool), ensure_ascii=False), padded=False)
 
 
 @dataclass

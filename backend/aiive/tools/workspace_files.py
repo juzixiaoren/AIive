@@ -194,9 +194,9 @@ def _newline(text: str) -> str:
     return match.group() if match else "\n"
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, *, create_only: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+    mode = stat.S_IMODE(path.stat().st_mode) if not create_only and path.exists() else None
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -204,7 +204,11 @@ def _atomic_write(path: Path, data: bytes) -> None:
             stream.close()
             if mode is not None:
                 temporary.chmod(mode)
-            os.replace(temporary, path)
+            if create_only:
+                # Publish completed bytes only if the destination is still absent.
+                os.link(temporary, path)
+            else:
+                os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -334,10 +338,12 @@ class EditFileTool(FileMutationTool):
 
 def write_file(
     path: str, content: str, encoding: str | None = None,
-    expected_sha256: str = "",
+    expected_sha256: str = "", *, create_only: bool = False,
 ) -> dict[str, Any]:
-    target = resolve_path(path)
-    exists = target.exists()
+    if create_only and expected_sha256:
+        raise ValueError("create_only and expected_sha256 are mutually exclusive")
+    target = Path(path).expanduser() if create_only else resolve_path(path)
+    exists = not create_only and target.exists()
     original = target.read_bytes() if exists else b""
     if expected_sha256 and hashlib.sha256(original).hexdigest() != expected_sha256:
         return {"ok": False, "error_type": "edit_conflict", "error": "Read the current file before overwriting it."}
@@ -345,7 +351,13 @@ def write_file(
     data = bom + _normalize(content).replace("\n", _newline(text)).encode(codec)
     changed = not exists or data != original
     if changed:
-        _atomic_write(target, data)
+        try:
+            _atomic_write(target, data, create_only=create_only)
+        except FileExistsError:
+            if not create_only:
+                raise
+            return {"ok": False, "error_type": "file_exists", "path": path, "changed": False,
+                    "error": "Destination already exists. Nothing was overwritten."}
     return {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "changed": changed}
 
 
@@ -353,9 +365,9 @@ class WriteFileTool(FileMutationTool):
     @override
     def _run(
         self, path: str, content: str, encoding: str | None = None,
-        expected_sha256: str = "",
+        expected_sha256: str = "", create_only: bool = False,
     ) -> dict[str, Any]:
-        return write_file(path, content, encoding, expected_sha256)
+        return write_file(path, content, encoding, expected_sha256, create_only=create_only)
 
 
 class ApplyPatchTool(FileMutationTool):

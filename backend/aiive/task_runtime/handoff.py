@@ -117,11 +117,15 @@ def source_history(
     anchor = db.get(Event, turn.request_event_id) if turn is not None and turn.request_event_id else None
     if anchor is None or anchor.thread_id != task.thread_id:
         return []
+    # Only an explicitly self-contained delegation with a bound user message
+    # can skip earlier turns. The original message still follows normal visibility and paging.
+    initial = (task.task_brief or {}).get("initial_input") or {}
+    standalone = initial.get("standalone") and conversation_origin(task) == anchor.id
     rows = db.query(
         Event.id, Event.event_type, func.substr(Event.payload["content"].as_string(), 1, max_chars + 1),
     ).filter(
         Event.thread_id == task.thread_id, _conversation_message(),
-        or_(Event.created_at < anchor.created_at,
+        Event.id == anchor.id if standalone else or_(Event.created_at < anchor.created_at,
             and_(Event.created_at == anchor.created_at, Event.id <= anchor.id)),
     ).order_by(Event.created_at.desc(), Event.id.desc()).limit(200).all()
     blocked = blocked_durable_references(db, {"event": [row.id for row in rows]})

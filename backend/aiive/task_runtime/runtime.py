@@ -327,8 +327,8 @@ class PersistentTaskRuntime:
     def _definitions(self, task: AgentTask, execution: ToolRegistry) -> list[dict[str, Any]]:
         """本轮绑定给模型的工具：控制调用 + 常驻能力 + 已加载定义（原生 Schema）。"""
         return [
-            *self.controls.definitions(),
-            *(wire_definition(tool) for tool in bound_capabilities(execution, discovery_state(task.task_state))),
+            *self.controls.definitions(task),
+            *(wire_definition(tool) for tool in bound_capabilities(execution, discovery_state(task.task_state), task=task)),
         ]
 
     def _sync_conversation(self, task: AgentTask) -> bool:
@@ -619,7 +619,7 @@ class PersistentTaskRuntime:
                 continue
             # 宽松接口可能按历史名称调用。先校验范围，再让下一轮看到当前契约（含参数纠错）。
             discovery = discovery_state(task.task_state)
-            changes = activate_tools(execution, discovery, [capability_id], mode="call")
+            changes = activate_tools(execution, discovery, [capability_id], task=task, mode="call")
             requested.update(changes.loaded)
             requested.update(changes.deferred)
             task.task_state = merge_state(task.task_state, discovery)
@@ -640,7 +640,7 @@ class PersistentTaskRuntime:
         state["last_decision"] = audit
         state.pop("binding_update", None)
         if requested:
-            visible = {tool.safety.capability_id for tool in bound_capabilities(execution, discovery_state(state))}
+            visible = {tool.safety.capability_id for tool in bound_capabilities(execution, discovery_state(state), task=task)}
             if requested - visible:
                 state["binding_update"] = {
                     "available": sorted(requested & visible), "deferred": sorted(requested - visible),
@@ -1118,7 +1118,7 @@ class PersistentTaskRuntime:
                         key: value for key, value in payload.items() if key != "uses"
                     })
             # 缓存仅复用检索排名，不能重放旧的加载承诺。
-            changes = activate_tools(execution, discovery, payload["matched"])
+            changes = activate_tools(execution, discovery, payload["matched"], task=task)
             payload.update(loaded=changes.loaded, deferred=changes.deferred)
             if changes.deferred:
                 payload["instruction"] = "deferred 中的工具未加载。需要时用 task_describe_capability 指定 ID 加载。"
@@ -1128,7 +1128,7 @@ class PersistentTaskRuntime:
             in_scope = bool(definition and definition.get("in_scope"))
             event_type = "tool_describe"
             if definition is not None and in_scope:
-                changes = activate_tools(execution, discovery, [capability_id], mode="describe")
+                changes = activate_tools(execution, discovery, [capability_id], task=task, mode="describe")
                 name = worker_tool_name(capability_id)
                 if changes.loaded:
                     payload = {"ok": True, "capability_id": capability_id, "function_name": name, "loaded": True,

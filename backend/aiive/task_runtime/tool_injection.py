@@ -8,6 +8,7 @@ import unicodedata
 from typing import Any, Literal
 
 from aiive.core.function_calling import model_function_name
+from aiive.db.models import AgentTask
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.tool_bindings import BindingChanges, DynamicTools, search_bindings
 from aiive.task_runtime.control_tools import CONTROL_NAMES
@@ -17,7 +18,7 @@ from aiive.tools.registry import ToolRegistry
 
 WORKER_RESIDENT_CAPABILITIES: tuple[str, ...] = (
     "run_shell", "shell_session", "read_file", "list_files", "search_files", "edit_file", "write_file",
-    "apply_patch", "safe_delete", "read_text_file",
+    "apply_patch", "safe_delete",
     "read_task_evidence", "read_task_artifact", "list_task_files",
 )
 # 仅保留最近几次搜索的精简回执，完整历史在任务事件中。
@@ -32,17 +33,20 @@ def normalize_query(query: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", query).casefold().split())[:MAX_QUERY_CHARS]
 
 
-def resident_definitions(
-    registry: ToolRegistry,
-    capability_ids: tuple[str, ...] = WORKER_RESIDENT_CAPABILITIES,
-) -> list[dict[str, Any]]:
-    """从给定（授权）视图中取出实际存在的常驻能力完整定义。"""
-    definitions: list[dict[str, Any]] = []
-    for capability_id in capability_ids:
-        definition = registry.definition(capability_id)
-        if definition is not None:
-            definitions.append(definition)
-    return definitions
+def _resident(execution: ToolRegistry, task: AgentTask | None) -> dict[str, BaseTool]:
+    """Initial bindings only. A deferred tool can still be loaded through normal discovery."""
+    brief = task.task_brief if task is not None else None
+    scope = (brief or {}).get("scope") or {}
+    tools = {key: tool for key in WORKER_RESIDENT_CAPABILITIES if (tool := execution.get(key)) is not None}
+    if scope.get("read_only") and scope.get("capability_policy") != "explicit":
+        tools = {key: tool for key, tool in tools.items() if not tool.safety.writes_external_world}
+    if "read_file" not in tools and (legacy := execution.get("read_text_file")) is not None:
+        tools["read_text_file"] = legacy
+    return tools
+
+
+def resident_definitions(registry: ToolRegistry) -> list[dict[str, Any]]:
+    return [definition for key in _resident(registry, None) if (definition := registry.definition(key)) is not None]
 
 
 def discovery_state(task_state: dict[str, Any] | None) -> dict[str, Any]:
@@ -87,12 +91,12 @@ def merge_state(task_state: dict[str, Any] | None, discovery: dict[str, Any]) ->
     return merged
 
 
-def _active(execution: ToolRegistry, discovery: dict[str, Any]) -> dict[str, BaseTool]:
+def _active(execution: ToolRegistry, discovery: dict[str, Any], resident: dict[str, BaseTool]) -> dict[str, BaseTool]:
     """任务只持久化引用。权限、在线状态和契约指纹以本轮快照为准。"""
     active = {}
     for item in discovery.get("loaded", []):
         key = item.get("capability_id")
-        if not key or key in WORKER_RESIDENT_CAPABILITIES:
+        if not key or key in resident:
             continue
         tool = execution.get(key)
         if tool is not None and tool.safety.descriptor_hash == item.get("descriptor_hash"):
@@ -100,23 +104,27 @@ def _active(execution: ToolRegistry, discovery: dict[str, Any]) -> dict[str, Bas
     return active
 
 
-def bound_capabilities(execution: ToolRegistry, discovery: dict[str, Any]) -> list[BaseTool]:
+def bound_capabilities(
+    execution: ToolRegistry, discovery: dict[str, Any], *, task: AgentTask | None = None,
+) -> list[BaseTool]:
     """绑定只投影当前有效的清单，保持顺序，不在发送前再次裁剪。"""
-    resident = [tool for key in WORKER_RESIDENT_CAPABILITIES if (tool := execution.get(key)) is not None]
-    return [*resident, *_active(execution, discovery).values()]
+    resident = _resident(execution, task)
+    return [*resident.values(), *_active(execution, discovery, resident).values()]
 
 
 def activate_tools(
     execution: ToolRegistry, discovery: dict[str, Any], requested: list[str], *,
-    mode: Literal["search", "describe", "call"] = "search",
+    mode: Literal["search", "describe", "call"] = "search", task: AgentTask | None = None,
 ) -> BindingChanges:
     """搜索、缓存命中、显式加载和直接调用共用同一份任务清单。
 
     搜索和直接调用只增不减。只有按 ID 显式加载才可换出旧定义，
     先换出未使用的搜索结果，再按实际调用或显式加载时间从早到晚换出。
     """
-    resident = {k for k in WORKER_RESIDENT_CAPABILITIES if execution.get(k) is not None}
-    active = _active(execution, discovery)
+    fixed = _resident(execution, task)
+    resident = set(fixed)
+    active = _active(execution, discovery, fixed)
+    # Reserve the complete control set so activating a child or skill cannot evict previously loaded tools.
     bindings = DynamicTools(
         len(CONTROL_NAMES) + len(resident), ContextBudget.worker().hard_input_limit,
         active=active, used=[k for k in discovery.get("used", []) if k in active],

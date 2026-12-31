@@ -413,6 +413,30 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert not any("private" in str(item.payload) for item in events)
 
 
+def test_standalone_delegation_keeps_current_message_and_attachment_and_can_recall_prior_turn(files, db_session):
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.handoff import find_sources
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+
+    (previous, current), main = files
+    turn = db_session.get(TurnRecord, current.turn_record_id)
+    turn.request_event_id = current.event_id
+    db_session.get(Event, previous.event_id).payload = {"content": "Unrelated earlier report"}
+    db_session.get(Event, current.event_id).payload = {"content": "Review the attached note"}
+    db_session.commit()
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=main.thread_id, source_turn_record_id=turn.id, goal="Check note",
+                            task_brief={"initial_input": {"standalone": True}}, enqueue=False)
+    repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    initial = str(store.load())
+    assert "Review the attached note" in initial and current.id in initial
+    assert "Unrelated earlier report" not in initial and previous.id not in initial
+    match, = find_sources(db_session, task, kind="message", query="Unrelated", offset=0)["items"]
+    assert match["id"] == previous.event_id
+
+
 def test_delegation_keeps_user_request_after_compaction_and_filters_wakeups(files, db_session):
     from langchain_core.messages import HumanMessage, message_to_dict
     from aiive.task_runtime.context_engine import ContextEngine

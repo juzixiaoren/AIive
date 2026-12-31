@@ -501,6 +501,37 @@ def test_structured_patch_checks_root_and_reports_ambiguous_file(tmp_path):
     assert file.read_bytes() == b"a\nb\na\n"
 
 
+def test_write_file_create_only_never_replaces_existing_entry(tmp_path):
+    from aiive.tools.workspace_files import WriteFileTool
+    from tests.tool_helpers import invoke_test_tool
+
+    target = tmp_path / "new" / "example.txt"
+    args = {"path": str(target), "create_only": True}
+    created = invoke_test_tool(WriteFileTool, content="first", **args)
+    assert created["changed"] and target.read_text() == "first"
+    conflict = invoke_test_tool(WriteFileTool, content="second", **args)
+    assert conflict["error_type"] == "file_exists" and not conflict["changed"]
+    assert target.read_text() == "first" and list(target.parent.iterdir()) == [target]
+
+
+def test_exclusive_creation_preserves_dangling_link(tmp_path):
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.tools.registry import get_tool_registry
+    from aiive.tools.workspace_files import write_file
+
+    link = tmp_path / "entry"
+    destination = tmp_path / "absent"
+    try:
+        link.symlink_to(destination)
+    except OSError:
+        pytest.skip("Symlink creation unavailable")
+    tool = get_tool_registry().get("write_file")
+    assert tool is not None
+    args = CapabilityBroker.resolve_arguments(tool, {"path": str(link), "content": "text", "create_only": True})
+    assert write_file(**args)["error_type"] == "file_exists"
+    assert link.is_symlink() and not destination.exists()
+
+
 def test_edit_by_versioned_symbol_range_keeps_adjacent_bytes(tmp_path):
     from aiive.tools.workspace_files import EditFileTool, read_page
     from tests.tool_helpers import invoke_test_tool

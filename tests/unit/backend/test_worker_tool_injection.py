@@ -172,6 +172,37 @@ def test_worker_prompt_exposes_native_control_tools_not_capability_schemas(db_se
     assert "safe_delete" not in str(agent.contexts[0][1].content)
 
 
+def test_worker_control_definitions_follow_available_targets(db_session):
+    task = _task(db_session, {"capability_policy": "unified"})
+    controls = ControlRegistry()
+
+    def names():
+        return {item["function"]["name"] for item in controls.definitions(task)}
+
+    dependent = {"task_list_subagents", "task_get_subagent", "task_answer_subagent", "task_unload_skill", "task_read_input"}
+    initial = names()
+    assert dependent.isdisjoint(initial)
+    assert {"spawn_subagent", "task_load_skill", "task_watch", "task_finish", "task_search_capabilities"} <= initial
+    task.task_state = {**task.task_state, "has_subagents": True, "loaded_skill_ids": ["document_processing"]}
+    task.task_brief = {**task.task_brief, "initial_input": {"files": ["README.md"]}}
+    assert names() == initial | dependent
+
+
+def test_read_only_worker_can_load_deferred_tools_and_keep_them(db_session):
+    task = _task(db_session, {"read_only": True})
+    agent = ScriptedWorkerAgent(
+        [worker_call("describe_capability", {"capability_id": name}) for name in ("run_shell", "read_text_file")],
+        worker_call("update_plan", {"plan": ["Check files"]}),
+        worker_call("finish", {"summary": "Checked definitions"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    first, second, third = [{item["function"]["name"] for item in batch} for batch in agent.tools]
+    assert {"search_files", "read_file", "task_describe_capability"} <= first
+    assert {"write_file", "edit_file", "apply_patch", "read_text_file", "run_shell"}.isdisjoint(first)
+    assert second == third == first | {"run_shell", "read_text_file"}
+    assert not db_session.query(AgentAction).filter_by(task_id=task.id).count()
+
+
 def test_runtime_discovery_creates_no_action_and_records_state(db_session, monkeypatch) -> None:
     registry = ToolRegistry()
     registry.register(_probe_registration())
@@ -424,7 +455,11 @@ def test_auto_load_budget_and_explicit_oversized_definition(monkeypatch) -> None
             discovery=DiscoveryMetadata(aliases=("find budget test",)),
         )))
     # 固定计数器，让是否超预算不依赖本机 tokenizer 或 fallback。
-    monkeypatch.setattr(LiteLLMTokenCounter, "count_text", staticmethod(len))
+    def definition_size(text, *, padded):
+        assert padded is False
+        return len(text)
+
+    monkeypatch.setattr(LiteLLMTokenCounter, "count_text", staticmethod(definition_size))
     monkeypatch.setattr(settings, "aiive_llm_context_window", 300_000)
     monkeypatch.setattr(settings, "aiive_tool_budget_ratio", 0.10)
     candidates = DiscoveryService().search(registry, "find budget test", limit=8)["tools"]

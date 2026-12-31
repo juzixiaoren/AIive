@@ -262,6 +262,13 @@ class ContextEngine:
             if task.parent_task_id:
                 stable["task"]["inputs"] = {k: v for k, v in stable["task"]["inputs"].items()
                                              if k != "expected_result"}
+        # Keep the assignment and tool receipts intact. Only omit unused metadata
+        # from the model view; task usage is accounted for by the runtime.
+        if not any((stable.get("handoff") or {}).values()):
+            stable.pop("handoff", None)
+        if not (stable.get("verification_contract") or {}).get("criteria"):
+            stable.pop("verification_contract", None)
+        live["task"].pop("usage", None)
         prompts = get_prompt_registry()
         system = prompts.render("task_runtime.worker_system")
         user = prompts.render("task_runtime.task_context", task_context=json.dumps(
@@ -272,10 +279,17 @@ class ContextEngine:
             prefix.append(assignment)
         live = {key: value for key, value in live.items() if value not in (None, [], {})}
         snapshot = SystemMessage(content=json.dumps({"current_state": live}, ensure_ascii=False, default=str))
+        refs = [system.audit_ref, user.audit_ref]
+        suffix = self.skill_messages(skills)
+        if (task.task_state or {}).get("development_started") or task_checkout(task):
+            development = prompts.render("task_runtime.development")
+            suffix.append(SystemMessage(content=development.content))
+            refs.append(development.audit_ref)
+        suffix.append(snapshot)
         return DecisionContext(
-            prefix=prefix, suffix=[*self.skill_messages(skills), snapshot], events=events,
+            prefix=prefix, suffix=suffix, events=events,
             instruction=instruction, experience=experience, skills=skills,
-            prompt_refs=[system.audit_ref, user.audit_ref],
+            prompt_refs=refs,
         )
 
     def record_configuration(

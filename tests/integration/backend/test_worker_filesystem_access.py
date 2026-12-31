@@ -223,8 +223,8 @@ def test_restricted_scope_keeps_worker_local_capabilities(db_session, tmp_path):
 
     execution = CapabilityBroker(db_session).registry_for(task)
     assert all(execution.get(name) is not None for name in base)
-    assert {"safe_delete", "read_text_file"} <= set(WORKER_RESIDENT_CAPABILITIES)
-    assert {"safe_delete", "read_text_file"} <= {
+    assert {"safe_delete", "read_file"} <= set(WORKER_RESIDENT_CAPABILITIES)
+    assert {"safe_delete", "read_file"} <= {
         item["capability_id"] for item in resident_definitions(execution)
     }
 

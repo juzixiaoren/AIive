@@ -191,7 +191,11 @@ class CapabilityBroker:
                 target = root / Path(value).expanduser()
                 if checkout and target.is_relative_to(source_root()):
                     target = root / target.relative_to(source_root())
-                resolved[key] = str(target.resolve())
+                # Exclusive creation must test the named entry, including a dangling symlink.
+                if registration.safety.capability_id == "write_file" and arguments.get("create_only"):
+                    resolved[key] = str(target.parent.resolve() / target.name)
+                else:
+                    resolved[key] = str(target.resolve())
         if checkout and registration.safety.capability_id == "apply_patch":
             # Translate only structured patch headers from a pre-allocation read.
             import re

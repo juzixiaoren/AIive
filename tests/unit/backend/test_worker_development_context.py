@@ -36,6 +36,24 @@ def test_development_context_only_shows_current_tools_and_no_secret(db_session, 
     assert "never-include-me" not in str(messages)
 
 
+def test_development_guidance_is_loaded_on_entry_without_rewriting_the_prefix(db_session, monkeypatch):
+    from aiive.selfdev import development
+
+    _, task = create_task(db_session)
+    monkeypatch.setattr(development, "development_status", lambda: {"status": "aligned"})
+    engine = ContextEngine(db_session)
+    registry = ToolRegistry()
+    before = engine.build(task, execution=registry, available=registry)
+    task.task_state = {**task.task_state, "development_started": True}
+    after = engine.build(task, execution=registry, available=registry)
+    assert before.prefix == after.prefix
+    assert "全仓 basedpyright" in before.prefix[0].content
+    assert "runtime.canonical_source_root" not in str(before.suffix)
+    assert "runtime.canonical_source_root" in str(after.suffix)
+    assert any(ref.startswith("task_runtime.development@") for ref in after.prompt_refs)
+    assert not any(ref.startswith("task_runtime.development@") for ref in before.prompt_refs)
+
+
 def test_all_retrieved_experience_moves_after_history():
     workflow = {"kind": "skill", "id": "stable"}
     episode = {"kind": "episode", "id": "recent"}
