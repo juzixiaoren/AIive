@@ -269,9 +269,10 @@ def test_interrupted_local_read_returns_one_retryable_receipt_after_recovery(
     assert task.status == "queued"
     action = durable_db.query(AgentAction).filter_by(task_id=task_id).one()
     assert action.status == "failed" and action.effects["local_read"]
+    action_id = action.id  # The next delivery closes the previous handler session.
     assert handle_agent_task_run(claimed).outcome == HandlerOutcome.COMPLETED
     receipts = [json.loads(m.content) for m in model.messages[1] if m.type == "tool"]
-    assert len(receipts) == 1 and receipts[0]["action_id"] == action.id
+    assert len(receipts) == 1 and receipts[0]["action_id"] == action_id
     assert receipts[0]["retryable"] and not receipts[0]["side_effect_started"]
     assert receipts[0]["error_type"] == "read_receipt_unavailable"
     assert durable_db.query(AgentAction).filter_by(task_id=task_id).count() == 1
