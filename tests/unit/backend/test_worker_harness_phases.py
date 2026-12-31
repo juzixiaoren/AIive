@@ -116,6 +116,79 @@ def test_oversized_latest_batch_is_summarized_in_parts_and_committed_once(db_ses
     assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_compacted").count() == 1
 
 
+def test_compaction_uses_assignment_and_plan_and_can_reopen_a_cited_receipt(db_session):
+    from aiive.forget.concurrency import forget_revision
+    from aiive.task_runtime.schemas import ControlDecision
+
+    repo, task = task_for(db_session)
+    task, run = repo.start_run(task.id, trigger="test")
+    task.task_state = {**(task.task_state or {}), "plan": ["Compare the serializers"]}
+    store = ConversationStore(repo, task)
+    call = worker_call("read_file", {"path": "codec.py"})
+    store.append(AIMessage(content="", tool_calls=[call]))
+    raw = "source line\n" * 360 + "return encoded"
+    receipt = store.append(ToolMessage(name="read_file", tool_call_id=call["id"], content=raw))
+    for index in range(80):
+        store.note(f"Observation {index} " + "x" * 250)
+    db_session.commit()
+    prefix = [HumanMessage("Do not edit generated files.")]
+    original = store.load()
+
+    def count(messages, _):
+        return TokenCount(sum(len(m.text) for m in messages), 0)
+
+    def summarize(messages, _, estimated_input):
+        assert count(messages, False).safe_tokens == estimated_input
+        assert prefix[0].text in messages[-1].text
+        assert "Compare the serializers" in messages[-1].text
+        assert f'"sequence":{receipt.sequence},' in messages[-1].text
+        assert "return encoded" in messages[-1].text
+        return AIMessage(content=f"See task_read_history(sequence={receipt.sequence})"), {}
+
+    budget = ContextBudget(30000, 1000)
+    fitted, _, active = fit_conversation(
+        store, prefix, store.events(), budget=budget, revision=forget_revision(db_session),
+        count=count, summarize=summarize, model_id="test",
+    )
+    assert fitted[0] == prefix[0] and "task_read_history" in fitted[1].text
+    assert len(fitted[2:]) > 6
+    assert fitted[2:] == original[-len(fitted[2:]):]
+    assert count(fitted[2:], False).safe_tokens <= budget.hard_input_limit - budget.worker_compaction_trigger
+    assert store.load(active) == store.load() == fitted[1:]
+    assert receipt.id not in {row.id for row in active}
+    runtime = PersistentTaskRuntime(db_session)
+
+    def retrieve(**kwargs):
+        return runtime._context_decision(task, run, ControlDecision(
+            decision="read_history", sequence=receipt.sequence, **kwargs,
+        ))
+
+    first = retrieve()
+    assert first["tool"] == "read_file" and first["next_offset"]
+    second = retrieve(offset=first["next_offset"])
+    assert first["content"] + second["content"] == raw
+    assert second["next_offset"] is None
+    assert retrieve(inputs_only=True)["error_type"] == "history_event_unavailable"
+
+
+def test_pending_calls_only_consider_the_latest_decision_batch(db_session, monkeypatch):
+    repo, task = task_for(db_session)
+    store = ConversationStore(repo, task)
+    first, left, right = [worker_call("read_file", {"path": path}) for path in ("a", "b", "c")]
+    store.append(AIMessage(content="", tool_calls=[first]))
+    store.append(ToolMessage(tool_call_id=first["id"], content="old"))
+    latest = store.append(AIMessage(content="", tool_calls=[left, right]))
+    store.note("New user input while reads are running")
+    result = store.append(ToolMessage(tool_call_id=right["id"], content="done"))
+    db_session.commit()
+    monkeypatch.setattr(store, "events", lambda: pytest.fail("replayed entire conversation"))
+    assert [row.id for row in store.latest_batch()] == [latest.id, result.id]
+    assert [call["id"] for call in store.pending_calls()] == [left["id"]]
+    store.append(ToolMessage(tool_call_id=left["id"], content="done"))
+    db_session.commit()
+    assert store.pending_calls() == []
+
+
 def test_compaction_boundary_preserves_pairing(db_session):
     repo, task = task_for(db_session)
     store = ConversationStore(repo, task)
@@ -569,6 +642,24 @@ def test_conversation_events_read_checkpoint_plus_increment_only(db_session):
     assert ids.count(checkpoint.id) == 1
     assert during.id in ids and after.id in ids
     assert [message.content for message in store.load(events)] == ["summary", "new message B", "new message C"]
+
+
+def test_two_checkpoints_covering_the_same_original_tail_reload_the_newest(db_session):
+    repo, task = task_for(db_session)
+    task, run = repo.start_run(task.id, trigger="test")
+    store = ConversationStore(repo, task)
+    first = store.note("First observation")
+    second = store.note("Second observation")
+    store.note("Recent observation")
+    for through, text in ((first, "Only first"), (second, "Both observations")):
+        repo.append_event(task.id, "context_compacted", {
+            "from_sequence": first.sequence, "through_sequence": through.sequence,
+            "message": message_to_dict(HumanMessage(text)),
+        }, run_id=run.id, visibility="internal")
+    db_session.commit()
+    db_session.expire_all()
+    assert [message.text for message in store.load()] == ["Both observations", "Recent observation"]
+    assert len(store.events()) == 2
 
 
 def test_assignment_survives_checkpoint_reload_without_duplicate_fields(db_session):

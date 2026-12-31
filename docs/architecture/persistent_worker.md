@@ -37,7 +37,9 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - `usage` 累计模型调用、Token、AgentAction、控制调用和控制拒绝，供任务详情和工作中心读取。校验拒绝也有回执，恢复时读取历史回执不会增加计数。
 - 决策请求按稳定任务说明、原始任务、增量历史、技能与当前状态组装。原始任务独立于滚动摘要。摘要保留最近一次已覆盖补充的回读入口，恢复任务时通过事件带回上次报告。详见 [Worker 上下文与独立开发目录评估](../reviews/2026-12-30-worker-context-and-storage.md)。
 - Context Engine 每轮用真实 OpenAI 载荷和工具定义估算输入容量，按 AIIVE_WORKER_COMPACTION_RATIO（默认 0.85）乘以扣除输出预留后的输入容量触发摘要，切点保留完整调用批次，未被已提交摘要覆盖的工具消息保持原文。摘要持久化在 `context_compacted` 事件中，原始事件不删除。
-- Worker 决策和摘要使用同一输出预留，优先使用 AIIVE_WORKER_MAX_OUTPUT_TOKENS，未设置时继承 AIIVE_LLM_MAX_OUTPUT_TOKENS。压缩按实际序列化后的输入选择前缀，通常保留最近 AIIVE_WORKER_RECENT_MESSAGES 条消息（默认 6），硬上限下优先保留最近的完整交互。仅 DeepSeek 摘要请求关闭思考。输出截断时缩小待摘要前缀，空白、截断或未节省输入的摘要不会覆盖历史。
+- Worker 决策和摘要使用同一输出预留，优先使用 AIIVE_WORKER_MAX_OUTPUT_TOKENS，未设置时继承 AIIVE_LLM_MAX_OUTPUT_TOKENS。压缩按实际序列化后的输入选择前缀，常规压缩至少保留 AIIVE_WORKER_RECENT_MESSAGES 条消息（默认 6）。短消息较多时，按压缩阈值与输入硬上限之差为近期原文留空间，同时预留固定输入和摘要输出。切点始终位于完整交互之间。硬上限下优先保留最近的完整交互。仅 DeepSeek 摘要请求关闭思考。输出截断时缩小待摘要前缀，空白、截断或未节省输入的摘要不会覆盖历史。
+- 摘要参考原始委派和当前计划，记录关键工具回执的 sequence。Worker 可以用 `task_read_history(sequence=...)` 分页查看当时的工具返回内容。普通事件列表不包含内部会话，按序号也不能读取内部配置、推理或其他任务的消息。历史回执只能证明当时的状态。
+- 重载时只使用最新有效摘要和覆盖范围之后的原始消息。较早摘要即使写入时间晚于本次覆盖范围，也不会再次进入对话。每轮检查待结算调用只读取最近一批决策和回应，模型决策继续读取完整的有效上下文。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
 - Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，可用 `evidence_refs` 和 `artifact_refs` 选择证据和产物。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。

@@ -38,7 +38,6 @@ from aiive.tools.page_limits import (
 )
 from aiive.task_runtime.conversation import (
     ConversationStore,
-    pending_calls,
     tool_error,
     tool_result,
     unique_call_ids,
@@ -333,7 +332,7 @@ class PersistentTaskRuntime:
         def validate(_: DurableCycleState) -> dict[str, Any]:
             nonlocal ready
             ready = self.repo.ready_action(task.id)
-            if ready is None and pending_calls(ConversationStore(self.repo, task).load()):
+            if ready is None and ConversationStore(self.repo, task).pending_calls():
                 # 有调用没有结果也没有可执行的 Action：交给恢复流程收敛。
                 raise TaskNotRunnableError("tool_calls_pending_without_action")
             return {"next_node": "tools" if ready is not None else "assistant"}
@@ -393,12 +392,10 @@ class PersistentTaskRuntime:
     def _sync_conversation(self, task: AgentTask) -> bool:
         """让对话与权威状态对齐。返回 False 表示还有待执行的工具调用，暂不调用模型。"""
         store = ConversationStore(self.repo, task)
-        rows = store.events()
+        rows = store.latest_batch()
         if not rows:
             self._bootstrap(task, store)
-        # Bootstrapping adds only human messages. Reuse the visible rows instead
-        # of loading the entire active conversation twice to pair tool calls.
-        pending = pending_calls(store.load(rows))
+        pending = store.pending_calls(rows)
         identities = [str(call["id"]) for call in pending]
         actions = {action.tool_call_id: action for action in self.db.query(AgentAction).filter(
             AgentAction.task_id == task.id, AgentAction.tool_call_id.in_(identities),
@@ -1076,16 +1073,24 @@ class PersistentTaskRuntime:
             rows = TaskReadRepository(self.db).events(task.id, proposal.after_sequence, limit=7,
                                                       inputs_only=proposal.inputs_only, sequence=proposal.sequence)
             page = rows[:6]
-            inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id) for row in page])
             if proposal.sequence is not None:
-                if not page:
-                    return control_error("history_event_unavailable", "history_event_unavailable",
-                                         "省略 sequence 和 offset 查找当前可见的事件序号。")
-                row = page[0]
-                raw = json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)
+                if page:
+                    row = page[0]
+                    raw = json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)
+                else:
+                    receipt = None if proposal.inputs_only else ConversationStore(self.repo, task).receipt(proposal.sequence)
+                    if receipt is None:
+                        return control_error("history_event_unavailable", "history_event_unavailable",
+                                             "省略 sequence 和 offset 查找当前可见的事件序号。")
+                    row, message = receipt
+                    raw = message.text
+                    payload["tool"] = message.name
+                inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id)])
                 end = proposal.offset + WORKER_CONTEXT_PAGE_CHARS
-                return {"ok": True, "sequence": row.sequence, "event_type": row.event_type, "offset": proposal.offset,
-                        "content": raw[proposal.offset:end], "next_offset": end if end < len(raw) else None}
+                return {**payload, "ok": True, "sequence": row.sequence, "event_type": row.event_type,
+                        "offset": proposal.offset, "content": raw[proposal.offset:end],
+                        "next_offset": end if end < len(raw) else None}
+            inherit_sources(self.db, "agent_task", task.id, [("agent_task_event", row.id) for row in page])
             payload = {"ok": True, "events": [
                 {"sequence": row.sequence, "event_type": row.event_type,
                  "preview": json.dumps(row.payload or {}, ensure_ascii=False, sort_keys=True, default=str)[:HISTORY_PREVIEW_CHARS]}

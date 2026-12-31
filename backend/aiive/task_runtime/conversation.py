@@ -106,17 +106,6 @@ def provider_wire_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
     return result
 
 
-def pending_calls(messages: list[BaseMessage]) -> list[dict[str, Any]]:
-    """尚无 Tool 结果的调用，按对话中的出现顺序。"""
-    answered = {item.tool_call_id for item in messages if isinstance(item, ToolMessage)}
-    return [
-        dict(call)
-        for item in messages if isinstance(item, AIMessage)
-        for call in item.tool_calls
-        if str(call["id"]) not in answered
-    ]
-
-
 def paired_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
     """按调用顺序紧接 Assistant 消息返回结果，避免补充输入打断工具消息组。"""
     answers = {item.tool_call_id: item for item in messages if isinstance(item, ToolMessage)}
@@ -173,6 +162,43 @@ class ConversationStore:
             HumanMessage(content=content), dedupe_key=dedupe_key, meta={"kind": kind, **(meta or {})},
         )
 
+    def latest_batch(self) -> list[AgentTaskEvent]:
+        """A decision cannot start until all calls from the previous decision have settled."""
+        from aiive.task_runtime.read_repository import TaskReadRepository
+
+        latest = self.db.query(AgentTaskEvent.sequence).filter_by(
+            task_id=self.task.id, event_type="assistant_message",
+        ).order_by(AgentTaskEvent.sequence.desc()).limit(1).scalar_subquery()
+        batch = self.db.query(AgentTaskEvent).filter(
+            AgentTaskEvent.task_id == self.task.id, AgentTaskEvent.sequence >= latest,
+            AgentTaskEvent.event_type.in_(("assistant_message", "tool_message")),
+        ).order_by(AgentTaskEvent.sequence).all()
+        if not batch:
+            # A new task may already have received its assignment before a restart.
+            return self.events()
+        return TaskReadRepository(self.db).filter_children("agent_task_event", batch)
+
+    def pending_calls(self, rows: list[AgentTaskEvent] | None = None) -> list[dict[str, Any]]:
+        batch = self.latest_batch() if rows is None else rows
+        answered = {row.payload.get("tool_call_id") or row.payload["message"]["data"]["tool_call_id"]
+                    for row in batch if row.event_type == "tool_message"}
+        return [dict(call) for row in batch if row.event_type == "assistant_message"
+                and isinstance(message := self.decode(row), AIMessage)
+                for call in message.tool_calls if call["id"] not in answered]
+
+    def receipt(self, sequence: int) -> tuple[AgentTaskEvent, ToolMessage] | None:
+        """Resolve one cited observation without exposing the internal conversation log."""
+        from aiive.task_runtime.read_repository import TaskReadRepository
+
+        row = self.db.query(AgentTaskEvent).filter_by(
+            task_id=self.task.id, sequence=sequence, event_type="tool_message",
+        ).one_or_none()
+        if row is not None and TaskReadRepository(self.db).visible_child("agent_task_event", row):
+            message = self.decode(row)
+            if isinstance(message, ToolMessage):
+                return row, message
+        return None
+
     def events(self) -> list[AgentTaskEvent]:
         """只返回最新有效 Compaction Checkpoint 及其之后的增量事件。"""
         from aiive.task_runtime.read_repository import TaskReadRepository
@@ -200,13 +226,15 @@ class ConversationStore:
             rows = self.db.query(AgentTaskEvent).filter(
                 AgentTaskEvent.task_id == self.task.id,
                 AgentTaskEvent.event_type.in_(CONVERSATION_EVENT_TYPES),
+                AgentTaskEvent.event_type != "context_updated",
             ).order_by(AgentTaskEvent.sequence.asc()).all()
             return list(reader.filter_children("agent_task_event", rows))
         rows = self.db.query(AgentTaskEvent).filter(
             AgentTaskEvent.task_id == self.task.id,
-            AgentTaskEvent.event_type.in_(CONVERSATION_EVENT_TYPES),
+            # Older checkpoints may have been appended *after* this one's covered range.
+            # Replaying one in the tail would replace the latest summary on the next load.
+            AgentTaskEvent.event_type.in_(("user_message", "assistant_message", "tool_message")),
             AgentTaskEvent.sequence > checkpoint.payload["through_sequence"],
-            AgentTaskEvent.id != checkpoint.id,
         ).order_by(AgentTaskEvent.sequence.asc()).all()
         return [checkpoint, *reader.filter_children("agent_task_event", rows)]
 

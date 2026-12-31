@@ -136,7 +136,7 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_update_plan": ("update_plan", UpdatePlanArgs, "替换或清空工作计划。"),
     "task_update_handoff": ("update_handoff", UpdateHandoffArgs, "保存或替换 Worker 的工作笔记，引用可见的来源 ID。"),
     "task_find_sources": ("find_sources", FindSourcesArgs, "在来源会话或先前任务中查找相关材料。"),
-    "task_read_history": ("read_history", ReadHistoryArgs, "按 after_sequence 分页查任务事件。传 sequence 和 offset 读取该事件原文。"),
+    "task_read_history": ("read_history", ReadHistoryArgs, "按 after_sequence 分页查任务事件。传 sequence 和 offset 读取事件原文或摘要引用的工具回执，不重新执行。"),
     "task_read_input": ("read_input", ReadInputArgs, "分页读取 task.inputs 中被截断的原始输入。"),
     "task_read_handoff_message": ("read_handoff_message", ReadHandoffMessageArgs, "按 ID 续读一条可见的会话消息。"),
     "spawn_subagent": ("spawn_subagent", SpawnSubagentArgs, "委派独立子任务。子 Agent 使用独立对话和继承的权限，返回 ID 后父任务可以继续工作。"),
