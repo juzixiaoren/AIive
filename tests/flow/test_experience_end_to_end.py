@@ -141,7 +141,9 @@ def test_atomic_turn_and_task_capture_and_cancel(experience_db, api):
     child = db.query(ExperienceEpisode).filter_by(kind="task").one()
     assert child.parent_id == stable_id("turn", turn.id)
     assert child.outcome == "agent_reported_success"
-    assert child.metrics["tokens"] >= 25
+    # One scripted decision. The task and its episode must each count it exactly once.
+    assert task.usage["prompt_tokens"] == 10 and task.usage["completion_tokens"] == 5
+    assert child.metrics["tokens"] == 15
     assert api.get("/api/experience").json()["episodes"][0]["title"] == task.title
     detail = api.get(f"/api/experience/episodes/{child.id}").json()
     assert detail["result_preview"] == task.report["summary"]

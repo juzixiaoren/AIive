@@ -1646,7 +1646,10 @@ def test_worker_resumes_remaining_actions_before_next_decision(db_session, tmp_p
     assert len(agent.contexts) == 1
     assert runtime.run(task.id)["status"] == "succeeded"
     receipts = [m.tool_call_id for m in agent.contexts[1] if isinstance(m, ToolMessage)]
-    assert receipts == [call["id"] for call in calls]
+    recorded = [action.tool_call_id for action in actions]
+    assert len(set(recorded)) == len(calls)
+    assert receipts == recorded
+    assert [action.status for action in actions] == ["succeeded", "succeeded"]
     runs = db_session.query(AgentRun).filter_by(task_id=task.id).order_by(AgentRun.run_index).all()
     assert [run.token_usage["total_tokens"] for run in runs] == [15, 15]
     assert task.usage["prompt_tokens"] == 20 and task.usage["peak_input_tokens"] == 10
