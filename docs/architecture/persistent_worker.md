@@ -1,17 +1,22 @@
 # 持久任务 Agent
 
-前台对话、持久任务、长期目标和代码维护使用同一个认知图。对话延续单线程流式 Turn。需要后台执行、审批或外部唤醒的工作可以创建 Task。
+前台对话与持久任务共享模型调用、工具定义、能力发现和经验检索。前台按 Turn 流式输出。需要后台执行、审批或外部唤醒的工作可以创建 Task。
 
 ```text
-TurnExecutionService → ContextAssembler → AgentGraph
-TaskRepository → Outbox → PersistentTaskRuntime → TaskContextAssembler
-  → compile_agent → 模型决策 → 原生工具参数校验 → 授权与工具执行
-                     ↑                           ↓
-                     └── 可见结果、发现的定义和相关经验 ─┘
-  → 前台输出、审批、等待用户或事件、提交任务结果
+TurnExecutionService → ContextAssembler → AgentGraph → 流式输出或确认
+TaskRepository → Outbox → PersistentTaskRuntime
+  → 先执行已就绪的 Action → 对齐调用与回执 → 接收补充指令
+  → ContextEngine → 模型决策 → 校验并保存本批调用
+  → 执行、等待外部事件或提交结果
 ```
 
-`agent_core.py` 构建实际执行图，统一模型调用归一化、结果反馈后的重入和修复分支。Main 适配器负责 Turn、流式输出、中断和对话历史。Worker 适配器在节点边界校验租约和来源，读取已授权的 Action，再经 Capability Broker 产生真实回执。可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。命令和写入操作由持久任务的资源边界记录；文件与 Shell 直接使用真实服务器环境。
+主对话的执行图由 `agent_graph.py` 构建。Worker 以数据库里的 Task、Run 和 Action 为准。每次唤醒优先处理待执行操作，工具回执齐全后才再次调用模型。达到单次运行的轮次上限时保存检查点，下一次运行接着处理剩余操作。
+
+`agent_core.py` 统一模型调用、能力发现和经验检索。Worker 在请求模型前保存本轮工具契约，在模型返回后重新获取目录。同一批搜索、描述和参数校验共用这份目录和任务授权视图。实际派发时再次核对工具定义和权限。
+
+模型用量按请求累计，峰值取单次最大输入。摘要请求计入任务和当前运行。运行结束或中断时保留已写入的模型名和用量。
+
+可执行工具来自同一个发现目录，前台可以按需绑定已验证的 JSON 转换。命令和写入操作由持久任务的资源边界记录；文件与 Shell 直接使用真实服务器环境。
 
 ## Harness 与持久对象
 

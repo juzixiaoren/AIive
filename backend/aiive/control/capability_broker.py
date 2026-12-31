@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy.orm import Session
 
@@ -49,6 +49,13 @@ class PreparedCapability:
         return any(isinstance(arguments.get(key), str) for key in tool.definition.path_parameters)
 
 
+class CapabilityViews(NamedTuple):
+    """同一时刻的发现目录和任务授权视图，仅在单次决策或同批调用内使用。"""
+
+    available: ToolRegistry
+    execution: ToolRegistry
+
+
 class CapabilityBroker:
     """Broker 强制 capability allowlist、policy、锁和定义指纹；文件路径由工具与 OS 权限决定。"""
 
@@ -79,14 +86,17 @@ class CapabilityBroker:
         """
         return build_registry_for_thread(self.db, task.thread_id, task.target_node_id)
 
+    def snapshot(self, task: AgentTask) -> CapabilityViews:
+        available = self.available_registry(task).snapshot()
+        return CapabilityViews(available, self.registry_for(task, available=available))
+
     def search_capabilities(
         self, task: AgentTask, query: str, *, namespace_ids: list[str] | None = None,
         limit: int = DEFAULT_LIMIT,
-        available: ToolRegistry | None = None,
+        views: CapabilityViews | None = None,
     ) -> dict[str, Any]:
         """只返回目录匹配和当前授权。绑定由任务按已有清单决定。"""
-        available = (available if available is not None else self.available_registry(task)).snapshot()
-        execution = self.registry_for(task, available=available)
+        available, execution = views or self.snapshot(task)
         from aiive.experience.families import family_for
         result = discover_capabilities(
             self.db, available, execution, query, family_for(task.goal), namespace_ids=namespace_ids, limit=limit,
@@ -112,11 +122,11 @@ class CapabilityBroker:
         return result
 
     def describe_capability(
-        self, task: AgentTask, capability_id: str, *, available: ToolRegistry | None = None,
+        self, task: AgentTask, capability_id: str, *, views: CapabilityViews | None = None,
     ) -> dict[str, Any] | None:
         """从执行视图读取定义，授权范围外仅返回目录摘要。"""
-        available = (available if available is not None else self.available_registry(task)).snapshot()
-        definition = self.registry_for(task, available=available).definition(capability_id)
+        available, execution = views or self.snapshot(task)
+        definition = execution.definition(capability_id)
         summary = available.summary(capability_id)
         if definition is not None or summary is not None:
             from aiive.task_runtime.read_repository import inherit_sources

@@ -26,6 +26,7 @@ import hashlib
 import json as _json
 import logging
 import operator
+import sys
 import time
 import uuid as _uuid
 from collections.abc import AsyncGenerator, Callable
@@ -37,10 +38,11 @@ logger = logging.getLogger(__name__)
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages import convert_to_openai_messages
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
-from aiive.runtime.agent_core import AGENT_GRAPH_CONFIG, compile_agent, model_decision
+from aiive.runtime.agent_core import model_decision
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from sqlalchemy.orm import Session
@@ -51,7 +53,7 @@ from aiive.core.action_planner import ActionPlanner, MemorySignalDecision
 from aiive.core.assistant_protocol import PROVIDER_METADATA, assistant_message_kwargs, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
 from aiive.core.llm_client import LLMClient, LLMClientError, normalize_llm_error
-from aiive.core.function_calling import build_chat_model, validate_calls, correction_allowed
+from aiive.core.function_calling import build_chat_model, correction_allowed, response_usage, validate_calls
 from aiive.memory.extraction_policy import MemoryExtractionPolicy, MemorySignalAction
 from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextSnapshotData, ContextSnapshotItem
 from aiive.core.message_time import message_stamp, timestamp, tool_timing, with_message_stamp
@@ -146,6 +148,10 @@ def _ws_commit(mutate: "Callable[[Session], None]", turn_record_id: str, operati
         logger.exception("[TRACE:graph] WorkingState 写入失败（已回滚）")
     finally:
         db.close()
+
+
+# astream_events 默认只允许 25 步。流式和非流式对话都由 Agent 自身控制结束。
+AGENT_GRAPH_CONFIG: RunnableConfig = {"recursion_limit": sys.maxsize}
 
 
 # 模块级 AgentState，必须定义在模块层级，以便 get_type_hints()
@@ -391,69 +397,28 @@ class AgentGraph:
 
     @staticmethod
     def _collect_llm_usage(messages: list[Any]) -> LLMUsageStats:
-        """从最终图状态聚合各次 AIMessage 的 usage 与提示缓存命中。
-
-        LangChain 将 OpenAI/Qwen 的 cached_tokens 归一化到
-        input_token_details.cache_read；若兼容端点只保留原始 usage
-        （如部分 DeepSeek 版本），再从 response_metadata 补读缓存字段。
-        """
+        """只聚合有用量回执的响应，缺少回执的请求仍记录延迟。"""
         stats = LLMUsageStats()
         for message in messages:
             if not isinstance(message, AIMessage):
                 continue
-            usage = getattr(message, "usage_metadata", None)
-            response_metadata = getattr(message, "response_metadata", None)
-            raw_usage: Any = {}
-            if isinstance(response_metadata, dict):
-                candidate = response_metadata.get("token_usage", response_metadata.get("usage", {}))
-                if isinstance(candidate, dict):
-                    raw_usage = candidate
-
-            previous = stats.input_tokens, stats.output_tokens, stats.calls_reported
-            if isinstance(usage, dict):
+            usage = response_usage(message)
+            if usage:
                 stats.calls_reported += 1
-                stats.input_tokens += int(usage.get("input_tokens", 0) or 0)
-                stats.output_tokens += int(usage.get("output_tokens", 0) or 0)
-                stats.total_tokens += int(usage.get("total_tokens", 0) or 0)
-                details = usage.get("input_token_details", {})
-                if isinstance(details, dict):
-                    stats.cache_read_tokens += int(
-                        details.get("cache_read", details.get("cached_tokens", 0)) or 0
-                    )
-                    stats.cache_write_tokens += int(
-                        details.get("cache_creation", details.get("cache_write", 0)) or 0
-                    )
-            elif raw_usage:
-                normalized = LLMClient._normalize_usage(raw_usage)  # pyright: ignore[reportPrivateUsage]
-                stats.calls_reported += 1
-                stats.input_tokens += normalized["prompt_tokens"]
-                stats.output_tokens += normalized["completion_tokens"]
-                stats.total_tokens += normalized["total_tokens"]
+                stats.input_tokens += usage["prompt_tokens"]
+                stats.output_tokens += usage["completion_tokens"]
+                stats.total_tokens += usage["total_tokens"]
+                stats.cache_read_tokens += usage.get("cache_read_tokens", 0)
+                stats.cache_write_tokens += usage.get("cache_write_tokens", 0)
 
-            if isinstance(response_metadata, dict) and "aiive_latency_ms" in response_metadata:
-                reported = stats.calls_reported > previous[2]
+            metadata = message.response_metadata
+            if "aiive_latency_ms" in metadata:
                 stats.requests.append({
-                    "latency_ms": response_metadata["aiive_latency_ms"],
-                    "actual_prompt_tokens": stats.input_tokens - previous[0] if reported else None,
-                    "actual_completion_tokens": stats.output_tokens - previous[1] if reported else None,
-                    **response_metadata.get("aiive_estimate", {}),
+                    **metadata.get("aiive_estimate", {}),
+                    "latency_ms": metadata["aiive_latency_ms"],
+                    "actual_prompt_tokens": usage.get("prompt_tokens"),
+                    "actual_completion_tokens": usage.get("completion_tokens"),
                 })
-
-            # raw usage 仅用于补足 LangChain 尚未映射的缓存字段，避免重复累计。
-            if raw_usage:
-                normalized = LLMClient._normalize_usage(raw_usage)  # pyright: ignore[reportPrivateUsage]
-                if isinstance(usage, dict):
-                    details = usage.get("input_token_details", {})
-                    has_cache_read = isinstance(details, dict) and (
-                        "cache_read" in details or "cached_tokens" in details
-                    )
-                    has_cache_write = isinstance(details, dict) and (
-                        "cache_creation" in details or "cache_write" in details
-                    )
-                    if not has_cache_read:
-                        stats.cache_read_tokens += normalized.get("cache_read_tokens", 0)
-                    if not has_cache_write:
-                        stats.cache_write_tokens += normalized.get("cache_write_tokens", 0)
 
         if stats.calls_reported:
             logger.info(
@@ -1231,10 +1196,24 @@ class AgentGraph:
                 "tool_records": tool_records[-len(tc_list):] if tc_list else [],
             }
 
-        compiled = compile_agent(
-            _AgentState, assistant=_assistant, authorize=_policy_check, validate=_validate_tools,
-            after_validation=_route_after_validation, tools=_tools_node, confirm=_confirm_node, abort=_validation_abort,
-        )
+        graph = StateGraph(_AgentState)
+        graph.add_node("assistant", _assistant)
+        graph.add_node("tools", _tools_node)
+        graph.add_node("validate_tools", _validate_tools)
+        graph.add_node("confirm", _confirm_node)
+        graph.add_node("validation_abort", _validation_abort)
+        graph.add_edge(START, "assistant")
+        graph.add_conditional_edges("assistant", _policy_check, {
+            "continue": "validate_tools", "confirm": "confirm", "finalize": END, "retry": "assistant",
+        })
+        graph.add_conditional_edges("validate_tools", _route_after_validation, {
+            "tools": "tools", "assistant": "assistant", "validation_abort": "validation_abort",
+            "confirm": "confirm", "finalize": END,
+        })
+        graph.add_edge("tools", "assistant")
+        graph.add_edge("confirm", END)
+        graph.add_edge("validation_abort", END)
+        compiled = graph.compile()
         return compiled, tool_records, _pending_approval_list
 
     # ------------------------------------------------------------------

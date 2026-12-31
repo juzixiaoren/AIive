@@ -363,7 +363,7 @@ class LLMClient:
             content = message.get("content", "") or ""
             finish_reason = str(choice.get("finish_reason", "") or "")
 
-            usage = self._normalize_usage(data.get("usage", {}))
+            usage = self.normalize_usage(data.get("usage", {}))
             if usage.get("cache_read_tokens") is not None:
                 logger.info(
                     "LLM prompt cache usage: model=%s prompt_tokens=%d "
@@ -417,7 +417,7 @@ class LLMClient:
         return self._timeout_seconds
 
     @staticmethod
-    def _normalize_usage(raw_usage: Any) -> dict[str, int]:
+    def normalize_usage(raw_usage: Any) -> dict[str, int]:
         """归一化 OpenAI-compatible 提供商的 token 与缓存统计。
 
         OpenAI/Qwen 通常把缓存命中放在

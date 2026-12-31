@@ -243,13 +243,23 @@ def validate_calls(message: AIMessage, registry: ToolRegistry | FunctionSpecs, *
 
 
 def response_usage(message: AIMessage) -> dict[str, int]:
+    """优先使用 LangChain 的计数，逐项补入供应商独有的缓存信息。"""
     usage = message.usage_metadata
+    raw = message.response_metadata.get("token_usage") or message.response_metadata.get("usage")
+    if not usage and not (isinstance(raw, dict) and raw):
+        return {}
+
+    counts = LLMClient.normalize_usage(raw)
     if usage:
-        details = usage.get("input_token_details") or {}
-        return {**({"cache_read_tokens": int(details["cache_read"])} if "cache_read" in details else {}),
-                **({"cache_write_tokens": int(details["cache_creation"])} if "cache_creation" in details else {}),
-                "prompt_tokens": int(usage.get("input_tokens", 0)),
-                "completion_tokens": int(usage.get("output_tokens", 0)),
-                "total_tokens": int(usage.get("total_tokens", 0))}
-    raw = message.response_metadata.get("token_usage", message.response_metadata.get("usage", {}))
-    return LLMClient._normalize_usage(raw) if isinstance(raw, dict) else {}  # pyright: ignore[reportPrivateUsage]
+        counts.update(prompt_tokens=usage["input_tokens"], completion_tokens=usage["output_tokens"],
+                      total_tokens=usage["total_tokens"])
+        details: dict[str, Any] = dict(usage.get("input_token_details") or {})
+        read = details.get("cache_read", details.get("cached_tokens"))
+        write = details.get("cache_creation", details.get("cache_write"))
+        if read is not None:
+            counts["cache_read_tokens"] = int(read)
+        if write is not None:
+            counts["cache_write_tokens"] = int(write)
+    if not counts["total_tokens"]:
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts

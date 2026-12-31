@@ -1141,13 +1141,17 @@ def test_server_restart_recovers_run_without_replaying_unknown_action(db_session
     task = _task(db_session, _thread(db_session))
     repo = TaskRepository(db_session)
     _, run = repo.start_run(task.id, trigger="dispatch")
+    run.model = "before-restart"
+    run.token_usage = {"prompt_tokens": 32, "completion_tokens": 12, "total_tokens": 44}
     run.lease_expires_at = utcnow() - timedelta(seconds=1)
     db_session.flush()
 
     recovered = recover_stale_tasks(db_session)
 
     assert recovered == 1
+    db_session.refresh(run)
     assert run.status == "interrupted"
+    assert run.model == "before-restart" and run.token_usage["total_tokens"] == 44
     assert task.status == TaskStatus.QUEUED.value
     assert db_session.query(AgentRun).filter(AgentRun.task_id == task.id).count() == 1
 
@@ -1604,6 +1608,48 @@ def test_known_shell_exit_can_be_retried_across_runs(db_session, tmp_path, monke
     assert runtime.run(task.id)["status"] == "succeeded"
     assert [action.status for action in db_session.query(AgentAction).filter_by(task_id=task.id)
             .order_by(AgentAction.sequence)] == ["failed", "failed", "succeeded"]
+
+
+def test_discovery_uses_one_catalog_per_batch_and_refreshes_between_decisions(db_session, monkeypatch):
+    task = _task(db_session, _thread(db_session))
+    describe = CapabilityBroker.describe_capability
+    catalogs = []
+
+    def observe(broker, task, capability_id, *, views):
+        catalogs.append(views.available)
+        return describe(broker, task, capability_id, views=views)
+
+    monkeypatch.setattr(CapabilityBroker, "describe_capability", observe)
+    agent = ScriptedWorkerAgent(
+        [worker_call("describe_capability", {"capability_id": key})
+         for key in ("get_runtime_identity", "read_text_file")],
+        worker_call("describe_capability", {"capability_id": "get_runtime_identity"}),
+        worker_call("finish", {"summary": "Checked available tools"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert len(catalogs) == 3
+    assert catalogs[0] is catalogs[1] and catalogs[1] is not catalogs[2]
+
+
+def test_worker_resumes_remaining_actions_before_next_decision(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr("aiive.task_runtime.runtime.MAX_RUN_WORK_CYCLES", 1)
+    path = tmp_path / "note.txt"
+    path.write_text("ready", encoding="utf8")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {}})
+    calls = [worker_call("get_runtime_identity"), worker_call("read_text_file", {"path": str(path)})]
+    agent = ScriptedWorkerAgent(calls, worker_call("finish", {"summary": "Read note"}))
+    runtime = PersistentTaskRuntime(db_session, agent_executor=agent)
+
+    assert runtime.run(task.id)["continued"] is True
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [action.status for action in actions] == ["succeeded", "ready"]
+    assert len(agent.contexts) == 1
+    assert runtime.run(task.id)["status"] == "succeeded"
+    receipts = [m.tool_call_id for m in agent.contexts[1] if isinstance(m, ToolMessage)]
+    assert receipts == [call["id"] for call in calls]
+    runs = db_session.query(AgentRun).filter_by(task_id=task.id).order_by(AgentRun.run_index).all()
+    assert [run.token_usage["total_tokens"] for run in runs] == [15, 15]
+    assert task.usage["prompt_tokens"] == 20 and task.usage["peak_input_tokens"] == 10
 
 
 def test_worker_requeues_after_run_cycle_limit_without_losing_conversation(db_session):

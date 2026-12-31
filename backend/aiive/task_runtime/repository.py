@@ -589,8 +589,6 @@ class TaskRepository:
         status: str = RunStatus.COMPLETED.value,
         summary: dict[str, Any] | None = None,
         error: str | None = None,
-        token_usage: dict[str, Any] | None = None,
-        model: str | None = None,
         preserve_lease: bool = False,
     ) -> None:
         from aiive.forget.concurrency import acquire_forget_shared_lock
@@ -603,8 +601,6 @@ class TaskRepository:
         inherit_sources(self.db, "agent_run", run.id, parents)
         run.output_summary = summary
         run.error_message = error[:8000] if error else None
-        run.token_usage = token_usage or {}
-        run.model = model
         run.completed_at = utcnow()
         if not preserve_lease:
             run.lease_expires_at = None
@@ -833,7 +829,7 @@ class TaskRepository:
         ).first()
         self.finish_run(
             run, status=RunStatus.INTERRUPTED.value, error="task_cancelled",
-            summary={"cancelled": reason}, token_usage=run.token_usage, model=run.model,
+            summary={"cancelled": reason},
             preserve_lease=in_flight is not None,
         )
 

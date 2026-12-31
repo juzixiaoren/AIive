@@ -54,7 +54,7 @@ def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session
     from aiive.forget.concurrency import forget_revision
 
     repo, task = task_for(db_session)
-    repo.start_run(task.id, trigger="test")
+    _, run = repo.start_run(task.id, trigger="test")
     store = ConversationStore(repo, task)
     for index in range(13):
         store.note(f"Observation {index} " + "detail " * 100)
@@ -77,6 +77,9 @@ def test_compaction_persists_incremental_summary_and_keeps_raw_events(db_session
     assert "Observations 0 through 6" in fitted[0].content and "Observation 12" in fitted[-1].content
     assert db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="user_message").count() == 13
     summary = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="context_compacted").one()
+    db_session.refresh(run)
+    assert run.token_usage["prompt_tokens"] == task.usage["prompt_tokens"] > 0
+    assert run.token_usage["prompt_tokens"] == summary.payload["token_usage"]["prompt_tokens"]
     # Under capacity pressure the recency window shrinks to one message, so
     # the largest fitting prefix includes the first eight notes.
     assert summary.payload["through_sequence"] == events[7].sequence

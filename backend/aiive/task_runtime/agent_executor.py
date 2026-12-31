@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
-from typing_extensions import TypedDict
 
 import httpx
 from langchain_core.messages import AIMessage, BaseMessage, convert_to_openai_messages
@@ -23,11 +22,6 @@ from aiive.task_runtime.context_engine import ContextEngine
 from aiive.task_runtime.context_trace import WorkerContextTrace
 from aiive.task_runtime.usage import change_model_calls, record_tokens
 from aiive.tools.registry import ToolRegistry
-
-
-class DurableCycleState(TypedDict, total=False):
-    next_node: str
-    outcome: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -176,7 +170,6 @@ class TaskAgentExecutor:
             }})
         usage = self._response_usage(response, input_count.estimated_tokens)
         usage["model_latency_ms"] = round(response.response_metadata.get("aiive_latency_ms", 0))
-        usage["peak_input_tokens"] = usage["prompt_tokens"]
         if forget_revision(self.db) != revision or not TaskReadRepository(self.db).task_visible(task):
             record_tokens(task, usage)
             self.db.commit()
@@ -207,8 +200,7 @@ class TaskAgentExecutor:
 
     def _response_usage(self, response: AIMessage, estimated_input: int) -> dict[str, int]:
         usage = response_usage(response)
-        if usage.get("total_tokens") or usage.get("prompt_tokens") or usage.get("completion_tokens"):
-            usage["total_tokens"] = usage.get("total_tokens") or usage["prompt_tokens"] + usage["completion_tokens"]
+        if usage.get("total_tokens"):
             return usage
         output = convert_to_openai_messages([response])[0]
         output[PROVIDER_METADATA] = assistant_metadata(response)

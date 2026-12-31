@@ -103,7 +103,7 @@ class ScriptedWorkerAgent:
 
         from aiive.task_runtime.agent_executor import AgentDecision
         from aiive.task_runtime.context_engine import ContextEngine
-        from aiive.task_runtime.usage import change_model_calls, record_tokens
+        from aiive.task_runtime.usage import change_model_calls
 
         assert self.steps, "脚本已用完：模型又被调用了一次"
         step = self.steps.pop(0)
@@ -125,7 +125,6 @@ class ScriptedWorkerAgent:
                 tool_calls=[dict(call) for call in calls],
             )
         usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-        record_tokens(task, usage)
         _object_session(task).commit()
         return AgentDecision(
             message=message, model="fake-task-model", token_usage=usage,

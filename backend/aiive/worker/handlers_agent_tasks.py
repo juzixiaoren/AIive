@@ -102,7 +102,6 @@ def handle_agent_task_run(claimed: ClaimedJob) -> HandlerResult:
                         run,
                         status=RunStatus.INTERRUPTED.value if cancelled else RunStatus.FAILED.value,
                         error=str(error),
-                        token_usage=run.token_usage, model=run.model,
                     )
                 uncertain = repo.interrupted_actions(task, "cancelled_worker_failed" if cancelled else "run_failed")
                 if cancelled:

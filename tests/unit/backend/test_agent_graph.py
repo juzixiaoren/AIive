@@ -625,6 +625,34 @@ def test_collect_llm_usage_aggregates_prompt_cache_details():
     assert usage.cache_hit_ratio == 0.4571
 
 
+def test_usage_combines_provider_cache_fields_without_double_counting():
+    from aiive.core.function_calling import response_usage
+    from aiive.runtime.agent_graph import AgentGraph
+
+    raw = AIMessage(content="", response_metadata={
+        "aiive_latency_ms": 20,
+        "usage": {"prompt_tokens": 80, "completion_tokens": 4, "prompt_cache_hit_tokens": 65},
+    })
+    mixed = AIMessage(content="", response_metadata={
+        "aiive_latency_ms": 30,
+        "token_usage": {"prompt_cache_hit_tokens": 13, "cache_creation_input_tokens": 6},
+    }, usage_metadata={
+        "input_tokens": 20, "output_tokens": 1, "total_tokens": 21, "input_token_details": {"cache_read": 0},
+    })
+    missing = AIMessage(content="", response_metadata={"aiive_latency_ms": 10})
+    assert response_usage(raw)["total_tokens"] == 84
+    assert response_usage(mixed)["cache_read_tokens"] == 0
+    assert response_usage(mixed)["cache_write_tokens"] == 6
+    assert response_usage(missing) == {}
+
+    stats = AgentGraph._collect_llm_usage([raw, mixed, missing])  # pyright: ignore[reportPrivateUsage]
+    assert stats.calls_reported == 2
+    assert stats.total_tokens == 105
+    assert stats.cache_hit_ratio == 0.65 and stats.cache_write_tokens == 6
+    assert [r["actual_prompt_tokens"] for r in stats.requests] == [80, 20, None]
+    assert stats.as_dict()["model_latency_ms"] == 60
+
+
 class TestNoKeywordClassification:
     """验证不存在基于关键词的分类逻辑。"""
 

@@ -10,7 +10,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage, message_to_dict
 
 from aiive.config import settings
-from aiive.db.models import AgentAction, AgentTaskEvent
+from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent
 from aiive.forget.concurrency import forget_revision
 from aiive.core.llm_client import LLMClientError, normalize_llm_error
 from aiive.runtime.context_budget import ContextBudget
@@ -19,7 +19,7 @@ from aiive.task_runtime.conversation import CONVERSATION_VISIBILITY, MESSAGE_SCH
 from aiive.task_runtime.errors import ContextCapacityError
 from aiive.task_runtime.read_repository import TaskContentUnavailable, TaskReadRepository, inherit_sources
 from aiive.task_runtime.schemas import ActionStatus, TaskStatus
-from aiive.task_runtime.usage import change_model_calls, record_tokens
+from aiive.task_runtime.usage import change_model_calls, merge_tokens, record_tokens
 from aiive.tools.page_limits import WORKER_CONTEXT_PAGE_CHARS
 
 logger = logging.getLogger(__name__)
@@ -132,14 +132,14 @@ def _summarize_batch(
                         raise normalized from error
                     raise
             else:
-                record_tokens(store.task, usage)
-                for key, value in usage.items():
-                    totals[key] = totals.get(key, 0) + value
                 task = store.repo.get_task(store.task.id, for_update=True)
                 if (task is None or forget_revision(store.db) != revision
                         or task.current_run_id != initial_run or task.status != TaskStatus.RUNNING.value):
                     store.db.rollback()
                     raise TaskContentUnavailable("task_context_source_changed")
+                run = store.db.get(AgentRun, initial_run) if initial_run else None
+                record_tokens(task, usage, run=run)
+                totals = merge_tokens(totals, usage)
                 if response.response_metadata.get("finish_reason") not in {"length", "max_tokens"}:
                     if end == len(transcript):
                         return response, totals

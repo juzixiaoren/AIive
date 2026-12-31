@@ -145,7 +145,7 @@ class TestRealLLMClientJsonMode:
         assert "response_format" not in post.call_args_list[1].kwargs["json"]
 
     def test_normalizes_openai_and_deepseek_prompt_cache_usage(self):
-        openai_usage = LLMClient._normalize_usage({  # pyright: ignore[reportPrivateUsage]
+        openai_usage = LLMClient.normalize_usage({
             "prompt_tokens": 120,
             "completion_tokens": 8,
             "total_tokens": 128,
@@ -153,7 +153,7 @@ class TestRealLLMClientJsonMode:
         })
         assert openai_usage["cache_read_tokens"] == 96
 
-        deepseek_usage = LLMClient._normalize_usage({  # pyright: ignore[reportPrivateUsage]
+        deepseek_usage = LLMClient.normalize_usage({
             "prompt_tokens": 120,
             "completion_tokens": 8,
             "total_tokens": 128,
@@ -169,13 +169,13 @@ class TestRealLLMClientJsonMode:
         }
 
     def test_usage_without_cache_fields_keeps_three_field_contract(self):
-        usage = LLMClient._normalize_usage({  # pyright: ignore[reportPrivateUsage]
+        usage = LLMClient.normalize_usage({
             "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
         })
         assert usage == {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
 
     def test_usage_tolerates_missing_and_malformed_values(self):
-        usage = LLMClient._normalize_usage({  # pyright: ignore[reportPrivateUsage]
+        usage = LLMClient.normalize_usage({
             "prompt_tokens": "12", "completion_tokens": None, "total_tokens": "bad",
         })
         assert usage == {"prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 0}
