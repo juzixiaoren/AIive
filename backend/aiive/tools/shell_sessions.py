@@ -177,7 +177,7 @@ def read_session(
         if cancel and live:
             cancel_file.touch()
         result = state.get("result") or {}
-        response = {"session_id": session_id, "status": status, "cancel_requested": cancel_file.exists()}
+        response: dict[str, Any] = {"session_id": session_id, "status": status, "cancel_requested": cancel_file.exists()}
         for stream, offset, byte_offset in (
             ("stdout", stdout_offset, stdout_byte_offset), ("stderr", stderr_offset, stderr_byte_offset),
         ):
@@ -200,7 +200,7 @@ def read_session(
             if byte_offset is None:
                 response[f"{stream}_next_offset"] = offset + len(page)
             start = byte_offset if byte_offset is not None else offset
-            if result and (more or start or (result.get("capture_truncated") or {}).get(stream)):
+            if result and (more or (start and page) or (result.get("capture_truncated") or {}).get(stream)):
                 # Live streams need temporary files. Only persist logs that span pages.
                 response[f"{stream}_log"] = result.get(f"{stream}_log")
             if not start and more and (tail := (result.get("diagnostics") or {}).get(stream)):

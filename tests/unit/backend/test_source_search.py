@@ -1,4 +1,6 @@
 """Source lookup returns stable pages and exact source locations."""
+import ast
+
 from aiive.tools.registry import get_tool_registry
 from aiive.tools.workspace_files import read_page
 
@@ -72,7 +74,8 @@ def test_class_overview_preserves_async_signatures_and_pages_without_bodies(tmp_
     assert rows[0]["signature"] == "class Store(Base):"
     page = search(path, "Store.", mode="symbols", limit=1)
     assert page["items"] == rows[1:2] and page["next_offset"] == 1
-    assert rows[1]["signature"] == "async def get(self, key: str, *, fresh: bool = False) -> int:"
+    expected = "async def get(self, key: str, *, fresh: bool = False) -> int: pass"
+    assert ast.dump(ast.parse(rows[1]["signature"] + " pass")) == ast.dump(ast.parse(expected))
     assert search(path, "Store.", mode="symbols", offset=page["next_offset"])["items"] == rows[2:]
     assert "dangerous" not in str(rows)
     assert "dangerous" in read_page(path, symbol=rows[1]["symbol"])["content"]

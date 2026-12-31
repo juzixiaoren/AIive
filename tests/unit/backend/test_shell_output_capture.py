@@ -224,8 +224,9 @@ def test_failed_session_returns_diagnostic_once_and_only_persists_long_stream(ou
     assert first["diagnostics"] == {"stdout": "789"} and first["exit_code"] == 1
     assert first["stderr"] == "bad" and "stderr_log" not in first
     assert first["stdout_log"] == str(out)
-    second = shell_sessions.read_session("task", "session", stdout_byte_offset=3, limit=3)
+    second = shell_sessions.read_session("task", "session", stdout_byte_offset=3, stderr_byte_offset=3, limit=3)
     assert second["stdout"] == "345" and "diagnostics" not in second
+    assert not second["stderr"] and "stderr_log" not in second
 
 
 def test_session_byte_cursor_handles_live_utf8_crlf_and_legacy_offset(tmp_path):

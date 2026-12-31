@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from aiive.core.function_calling import model_function_name
 from aiive.runtime.context_budget import ContextBudget
-from aiive.runtime.tool_bindings import BindingChanges, DynamicTools
+from aiive.runtime.tool_bindings import BindingChanges, DynamicTools, search_bindings
 from aiive.task_runtime.control_tools import CONTROL_NAMES
 from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
@@ -121,8 +121,9 @@ def activate_tools(
         len(CONTROL_NAMES) + len(resident), ContextBudget.worker().hard_input_limit,
         active=active, used=[k for k in discovery.get("used", []) if k in active],
     )
-    candidates = {key: tool for key in requested if key not in resident and (tool := execution.get(key)) is not None}
-    changes = bindings.activate(candidates, mode=mode)
+    authorized = {key: tool for key in requested if (tool := execution.get(key)) is not None}
+    selected = search_bindings(list(authorized), resident.union(active)) if mode == "search" else list(authorized)
+    changes = bindings.activate({key: authorized[key] for key in selected if key not in resident}, mode=mode)
     visible = resident.union(changes.loaded)
     changes.loaded = [key for key in dict.fromkeys(requested) if key in visible]
     discovery["used"] = bindings.used

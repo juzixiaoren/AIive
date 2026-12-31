@@ -311,7 +311,9 @@ def test_explicit_load_preserves_used_tools_and_residents_under_pressure(monkeyp
         registry.register(_probe_registration(key=key))
     monkeypatch.setattr(settings, "aiive_llm_max_tools", len(CONTROL_NAMES) + 3)
     state = discovery_state({})
-    activate_tools(registry, state, ["used_tool", "unused_tool"])
+    assert activate_tools(registry, state, ["read_file", "used_tool"]).loaded == ["read_file"]
+    assert activate_tools(registry, state, ["denied", "used_tool", "unused_tool"]).loaded == ["used_tool"]
+    assert activate_tools(registry, state, ["unused_tool", "used_tool"]).loaded == ["unused_tool", "used_tool"]
     activate_tools(registry, state, ["used_tool"], mode="call")
     assert activate_tools(registry, state, ["new_tool"]).deferred == ["new_tool"]
     assert activate_tools(registry, state, ["new_tool"], mode="describe").released == ["unused_tool"]
@@ -427,13 +429,14 @@ def test_auto_load_budget_and_explicit_oversized_definition(monkeypatch) -> None
     monkeypatch.setattr(settings, "aiive_tool_budget_ratio", 0.10)
     candidates = DiscoveryService().search(registry, "find budget test", limit=8)["tools"]
     discovery = discovery_state({})
-    selected = activate_tools(registry, discovery, [item["capability_id"] for item in candidates])
-    assert len(selected.loaded) == 7
-    assert selected.deferred == ["budget_0"]
+    choices = [activate_tools(registry, discovery, [item["capability_id"]]) for item in candidates]
+    loaded = [key for choice in choices for key in choice.loaded]
+    assert len(loaded) == 7
+    assert [key for choice in choices for key in choice.deferred] == ["budget_0"]
 
     oversized = registry.definition("budget_0")
     described = activate_tools(registry, discovery, ["budget_0"], mode="describe")
-    assert described.released == selected.loaded
+    assert described.released == loaded
     assert described.loaded == ["budget_0"]
     state = merge_state({}, discovery)
     assert "budget_0" in _bound_ids(registry, state)  # 最近显式加载的定义不截断
