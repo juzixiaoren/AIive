@@ -54,7 +54,12 @@ def test_symbol_navigation_does_not_execute_file_and_keeps_exact_bytes(tmp_path)
     assert page["skipped"]["SyntaxError"] == 1
     assert [row["symbol"] for row in page["items"]] == ["A.open", "B.open"]
     assert [row["symbol"] for row in search(target, "*", mode="symbols")["items"]] == ["A", "A.open", "B", "B.open"]
-    assert read_page(target, symbol="open")["error_type"] == "symbol_ambiguous"
+    ambiguous = read_page(target, symbol="open")
+    assert ambiguous["error_type"] == "symbol_ambiguous"
+    assert [item["symbol"] for item in ambiguous["candidates"]] == ["A.open", "B.open"]
+    assert [row["symbol"] for row in search(target, ["A.open", "B.open", "open"], mode="symbols")["items"]] == [
+        "A.open", "B.open",
+    ]
     selected = read_page(target, symbol="A.open")
     assert selected["content"] == method and selected["start_line"] == 3 and selected["end_line"] == 5
     assert "content" not in read_page(target, symbol="absent")
@@ -79,3 +84,40 @@ def test_class_overview_preserves_async_signatures_and_pages_without_bodies(tmp_
     assert search(path, "Store.", mode="symbols", offset=page["next_offset"])["items"] == rows[2:]
     assert "dangerous" not in str(rows)
     assert "dangerous" in read_page(path, symbol=rows[1]["symbol"])["content"]
+
+
+def test_alternatives_are_literal_and_paginate_by_matching_line(tmp_path):
+    source = tmp_path / "one.py"
+    source.write_text("value[a] = STRASSE\nignored\nvaluea\nStraße\nvalue[a]", encoding="utf-8")
+    terms = ["straße", "value[a]", "STRASSE"]
+    hits = search(source, terms, limit=2)
+    assert [row["line"] for row in hits["items"]] == [1, 4]
+    assert hits["next_offset"] == 2
+    last = search(source, terms, offset=hits["next_offset"])
+    assert [row["line"] for row in last["items"]] == [5] and last["next_offset"] is None
+    assert search(source, terms, mode="files")["items"][0]["matching_lines"] == 3
+    assert search(source, terms, context_lines=1)["items"][0]["match_lines"] == [1, 4, 5]
+    assert [row["line"] for row in search(source, terms, case_sensitive=True)["items"]] == [1, 5]
+
+
+def test_disjoint_ranges_share_one_cursor_with_no_gaps_or_repeated_lines(tmp_path):
+    target = tmp_path / "excerpt.txt"
+    lines = ["头\r\n", "never return\r\n", "three\r\n", "four\r\n", "five\r\n", "skip\r\n", "末"]
+    target.write_bytes("".join(lines).encode())
+    wanted = [[7, 7], [4, 5], [1, 1], [3, 4]]
+    expected = lines[0] + "".join(lines[2:5]) + lines[-1]
+    page = read_page(target, ranges=wanted)
+    assert [(s["start_line"], s["end_line"]) for s in page["sections"]] == [(1, 1), (3, 5), (7, 7)]
+    for limit in (1, len(lines[0]), len(lines[0] + lines[2]), len(expected)):
+        page = read_page(target, ranges=wanted, limit=limit)
+        received = ""
+        while True:
+            piece = "".join(section["content"] for section in page["sections"])
+            assert 0 < len(piece) <= limit
+            received += piece
+            if page["complete"]:
+                assert page["eof"] and "continuation" not in page
+                break
+            assert len(received) < len(expected)
+            page = read_page(target, **page["continuation"])
+        assert received == expected

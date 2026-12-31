@@ -287,3 +287,23 @@ def test_worker_reads_exact_symbol_and_continues_only_to_requested_end(db_sessio
     rest = read_page(target, **read["continuation"])
     assert rest["complete"] and not rest["eof"]
     assert read["result"]["content"] + rest["content"] == body
+
+
+def test_worker_searches_multiple_literals_then_reads_only_selected_ranges(db_session, tmp_path):
+    from aiive.tools.workspace_files import read_page
+
+    target = tmp_path / "index.txt"
+    target.write_bytes(b"alpha\nskip\nbeta\n")
+    task = _task(db_session, _thread(db_session), task_brief={"scope": {"capability_policy": "unified"}})
+    agent = ScriptedWorkerAgent(
+        worker_call("search_files", {"path": str(target), "query": ["alpha", "beta"]}),
+        worker_call("read_file", {"path": str(target), "ranges": [[1, 1], [3, 3]], "limit": 8}),
+        worker_call("finish", {"summary": "Located both entries"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    found, read = [json.loads(msg.content) for msg in agent.contexts[-1] if msg.type == "tool"]
+    assert [row["line"] for row in found["result"]["items"]] == [1, 3]
+    assert [row["content"] for row in read["result"]["sections"]] == ["alpha\n", "be"]
+    assert read["truncated"] and "continuation" not in read["result"]
+    rest = read_page(target, **read["continuation"])
+    assert rest["complete"] and rest["sections"][0]["content"] == "ta\n"

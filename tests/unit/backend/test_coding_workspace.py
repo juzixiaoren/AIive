@@ -544,6 +544,38 @@ def test_edit_requires_current_range_or_unique_text(tmp_path):
     assert target.read_bytes() == b"x\r\ny\nreplacement"
 
 
+def test_overlapping_text_is_not_a_unique_edit(tmp_path):
+    from aiive.tools.workspace_files import EditFileTool
+    from tests.tool_helpers import invoke_test_tool
+
+    target = tmp_path / "example"
+    target.write_bytes(b"aaa\r\n")
+    conflict = invoke_test_tool(EditFileTool, path=str(target), old_text="aa", new_text="b")
+    assert conflict["matches"] == 2 and not conflict["ok"]
+    assert target.read_bytes() == b"aaa\r\n"
+    assert invoke_test_tool(EditFileTool, path=str(target), old_text="\n", new_text="!")["changed"]
+    assert target.read_bytes() == b"aaa!"
+
+
+def test_patch_accepts_ordered_class_and_method_anchors(tmp_path):
+    from aiive.tools.workspace_files import ApplyPatchTool
+    from tests.tool_helpers import invoke_test_tool
+
+    target = tmp_path / "example.py"
+    block = "    def run(self):\n        return 1\n"
+    target.write_text("class A:\n" + block + "class B:\n" + block, encoding="utf-8")
+    patch = """*** Begin Patch
+*** Update File: example.py
+@@ class B:
+@@ def run(self):
+-        return 1
++        return 2
+*** End Patch"""
+    result = invoke_test_tool(ApplyPatchTool, patch=patch, path=str(tmp_path))
+    assert result["ok"] and result["changed"]
+    assert target.read_text(encoding="utf-8") == "class A:\n" + block + "class B:\n" + block.replace("1", "2")
+
+
 def test_stale_patch_identifies_first_differing_line(tmp_path):
     from aiive.tools.structured_patch import to_unified_diff
 

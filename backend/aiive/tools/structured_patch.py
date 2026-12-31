@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from aiive.tools.page_limits import EDIT_MATCH_LOCATIONS
+from aiive.tools.page_limits import EDIT_MATCH_LOCATIONS, SEARCH_LINE_CHARS
 
 
 def _update(name: str, original: list[str], body: list[str]) -> list[str]:
@@ -12,10 +12,16 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
     cursor = 0
     pos = 0
     while pos < len(body):
-        anchor = ""
-        if body[pos] == "@@" or body[pos].startswith("@@ "):
+        # Consecutive anchors narrow the search in order, e.g. class then method.
+        start = cursor
+        while pos < len(body) and (body[pos] == "@@" or body[pos].startswith("@@ ")):
             anchor = body[pos][2:].strip()
             pos += 1
+            if anchor:
+                location = next((i for i in range(start, len(original)) if original[i].strip() == anchor), None)
+                if location is None:
+                    raise ValueError(f"{name}: Missing @@ anchor after line {start}: {anchor}")
+                start = location
         before: list[str] = []
         after: list[str] = []
         while pos < len(body) and not body[pos].startswith(("@@", "***")):
@@ -32,11 +38,6 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
             pos += 1
         if not before:
             raise ValueError("Update File requires existing context or removed lines")
-        start = cursor
-        if anchor:
-            start = next((i for i in range(cursor, len(original)) if original[i].strip() == anchor), -1)
-            if start < 0:
-                raise ValueError(f"{name}: Missing @@ anchor after line {cursor}: {anchor}")
         last = len(original) - len(before)
         matches = [i for i in range(start, last + 1)
                    if (not at_end or i == last) and original[i:i + len(before)] == before]
@@ -44,15 +45,21 @@ def _update(name: str, original: list[str], body: list[str]) -> list[str]:
             if matches:
                 locations = ", ".join(str(i + 1) for i in matches[:EDIT_MATCH_LOCATIONS])
                 raise ValueError(f"{name}: {len(matches)} matches at lines {locations}. Supply unique context.")
-            # A unique first line is a diagnostic anchor only. Never apply a partial match.
-            if before[0].strip() and original.count(before[0]) == 1:
-                line = original.index(before[0])
-                if line >= start:
-                    for index, expected in enumerate(before, line):
-                        if index >= len(original) or original[index] != expected:
-                            raise ValueError(
-                                f"{name}: Context starting at line {line + 1} differs at line {index + 1}. Read this range and retry."
-                            )
+            # Locate stale context for diagnostics only, never for a fuzzy write.
+            for offset in dict.fromkeys((0, len(before) - 1)):
+                marker = before[offset]
+                if not marker.strip() or original.count(marker) != 1:
+                    continue
+                line = original.index(marker) - offset
+                if line < start:
+                    continue
+                for index, expected in enumerate(before, line):
+                    if index >= len(original) or original[index] != expected:
+                        actual = original[index][:SEARCH_LINE_CHARS] if index < len(original) else "<EOF>"
+                        raise ValueError(
+                            f"{name}: Context starting at line {line + 1} differs at line {index + 1}. "
+                            f"Current line: {actual!r}. Read this range and retry."
+                        )
             raise ValueError(f"{name}: No exact match after line {start}. Refresh this file and check whitespace.")
         result.extend(original[cursor:matches[0]])
         result.extend(after)

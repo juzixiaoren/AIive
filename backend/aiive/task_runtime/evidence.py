@@ -74,8 +74,9 @@ def model_observation(action: AgentAction) -> dict[str, Any]:
                 if not payload.get("output_artifacts"):
                     payload["instruction"] = "日志未能完整保存，未捕获部分无法从回执恢复。"
     else:
-        if action.capability_id == "shell_session" and isinstance(value, dict):
-            value = {k: v for k, v in value.items() if k not in ("output_artifacts", "exit_code") or k not in payload}
+        if action.capability_id in {"read_file", "shell_session"} and isinstance(value, dict):
+            value = {k: v for k, v in value.items()
+                     if k not in ("output_artifacts", "exit_code", "continuation") or k not in payload}
         payload[key] = value
     return payload
 
@@ -163,7 +164,9 @@ class EvidenceStore:
         shell_result = result.get("result", result.get("details", result))
         if action.capability_id == "read_file" and isinstance(shell_result, dict) and shell_result.get("complete") is False:
             # A complete JSON envelope may itself be just one page of the file.
-            if "next_start_line" in shell_result:
+            if "continuation" in shell_result:
+                cursor = dict(shell_result["continuation"])
+            elif "next_start_line" in shell_result:
                 cursor = {"start_line": shell_result["next_start_line"],
                           "char_offset": shell_result.get("next_char_offset", 0)}
                 if "end_line" in shell_result:
@@ -173,6 +176,8 @@ class EvidenceStore:
             else:
                 cursor = {}
             if cursor:
+                if action.arguments.get("encoding") and "byte_offset" not in cursor:
+                    cursor["encoding"] = action.arguments["encoding"]
                 summary.update(truncated=True, continuation=cursor,
                                instruction="请求的范围尚未读完。对同一路径使用 read_file 和 continuation 中的参数续读，不再传 symbol。")
         if not summary["ok"]:

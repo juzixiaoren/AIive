@@ -78,7 +78,11 @@ Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供�
 
 `read_file` 和 `read_text_file` 未指定范围时请求整文件。超过 8000 个解码字符时返回 `file_pagination_required`、路径、总字符数和首页参数，不返回正文。`read_file` 从 `start_line=1, limit=8000` 开始，`read_text_file` 从 `offset=0, limit=50` 开始。显式请求页面后按返回的游标续读，行内偏移也要传回。`read_file` 的二进制读取仍按字节分页。
 
-`apply_patch` 接受标准 Unified Diff，也可提交以 `*** Begin Patch` 和 `*** End Patch` 包裹的 Add File、Update File、Delete File。后者使用相对路径和唯一匹配的上下文，先转换整批补丁，再交给 Git 应用。重命名请使用 Unified Diff。
+`search_files(query=["load", "save"])` 一次查找任一字面词，按命中行去重、分页，`files` 和 `symbols` 也支持数组。需要正则时可在 Shell 使用 `rg`。按 Python 同名方法读取发生歧义时，回执提供候选限定名和行号。
+
+同文件分散的片段可用 `read_file(path="service.py", ranges=[[1,8],[35,60]])` 一次读取。范围含两端，按源码顺序合并相邻或重叠部分。`sections` 共享同一个文件版本和字符预算。续读时在原路径上传回 `continuation`，其中包含余下范围和首行偏移。只在读完整段后才用版本号和行号替换。
+
+`edit_file` 要求唯一匹配，包括重叠的同一文本。`apply_patch` 接受标准 Unified Diff，也可提交以 `*** Begin Patch` 和 `*** End Patch` 包裹的 Add File、Update File、Delete File。结构化补丁支持相对路径和补丁目录内的绝对路径。Update File 可连续写 `@@ class Handler:`、`@@ def run(self):` 等锚点，按顺序向后定位，再要求上下文唯一精确匹配。整批转换后交给 Git 应用。重命名请使用 Unified Diff。交付前按本次涉及的路径审查差异，单独核对未跟踪文件。
 
 Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对 runtime.cwd 的路径。Shell 与文件工具的默认目录一致，托管开发时从开发仓库启动，非托管时使用进程工作目录，仍可显式指定其他目录；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 

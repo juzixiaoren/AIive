@@ -51,6 +51,7 @@ def read_page(
     path: Path, *, start_line: int | None = None, end_line: int | None = None,
     char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = DEFAULT_BINARY_PAGE_BYTES,
     limit: int | None = None, encoding: str | None = None, symbol: str | None = None,
+    ranges: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"regular_file_required:{path} (use list_files on the parent directory to locate the file)")
@@ -60,6 +61,10 @@ def read_page(
             raise ValueError("regular_file_required")
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         result = {"path": str(path), "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha256": digest}
+        if ranges is not None:
+            if symbol or any(value is not None for value in (byte_offset, start_line, end_line)):
+                raise ValueError("Use ranges alone, without symbol, byte_offset, start_line or end_line")
+            ranges = _merge_ranges(ranges)
         if symbol and (byte_offset is not None or start_line is not None or end_line is not None or char_offset is not None):
             raise ValueError("Use symbol alone, or omit symbol to read an explicit range")
         if byte_offset is not None:
@@ -83,8 +88,8 @@ def read_page(
                     result.update(selected)
                     start_line, end_line = selected["start_line"], selected["end_line"]
                     content.seek(len(bom))
-                paged = any(value is not None for value in (start_line, end_line, char_offset, limit))
-                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or WHOLE_FILE_CHARS)
+                paged = any(value is not None for value in (start_line, end_line, char_offset, limit, ranges))
+                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or WHOLE_FILE_CHARS, ranges)
                 if not paged and not page["complete"]:
                     total = page["total_chars"]
                     return {
@@ -103,11 +108,33 @@ def read_page(
             return {**result, "ok": False, "error": "Use byte_offset or specify the file encoding"}
 
 
-def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: int, limit: int) -> dict[str, Any]:
+def _merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
+    if not ranges:
+        raise ValueError("Supply at least one [start_line, end_line] pair")
+    merged: list[list[int]] = []
+    for first, last in sorted(ranges):
+        if first < 1 or last < first:
+            raise ValueError("Ranges require 1 <= start_line <= end_line")
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    return merged
+
+
+def _text_page(
+    content: io.TextIOWrapper, start: int, end: int | None, offset: int, limit: int,
+    ranges: list[list[int]] | None = None,
+) -> dict[str, Any]:
     if end is not None and end < start:
         raise ValueError("end_line_before_start_line")
     line, column, next_line, next_column = 1, 0, start, offset
     parts: list[str] = []
+    sections: list[dict[str, Any]] = []
+    continuation: dict[str, Any] = {}
+    index = last_taken = 0
+    if ranges:
+        start, end = ranges[0]
     total_chars = 0
     remaining = limit
     complete = True
@@ -120,15 +147,25 @@ def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: i
                 content.seek(position)
         total_chars += len(chunk)
         ends_line = chunk.endswith(("\n", "\r"))
-        in_range = line >= start and (end is None or line <= end)
-        if in_range:
+        if ranges and end is not None and line > end and index + 1 < len(ranges):
+            if parts:
+                sections.append({"start_line": start, "end_line": last_taken, "content": "".join(parts)})
+                parts.clear()
+            index += 1
+            start, end = ranges[index]
+            offset = 0
+        if complete and line >= start and (end is None or line <= end):
             skip = max(0, offset - column) if line == start else 0
             piece = chunk[skip:]
             if len(piece) > remaining:
                 complete = False
+                if ranges:
+                    continuation = {"ranges": [[line, end], *ranges[index + 1:]],
+                                    "char_offset": column + skip + remaining, "limit": limit}
             if piece and remaining > 0:
                 taken = piece[:remaining]
                 parts.append(taken)
+                last_taken = line
                 remaining -= len(taken)
                 next_line = line + int(ends_line and len(taken) == len(piece))
                 next_column = 0 if next_line > line else column + skip + len(taken)
@@ -137,6 +174,12 @@ def _text_page(content: io.TextIOWrapper, start: int, end: int | None, offset: i
         else:
             column += len(chunk)
     line_count = line - int(column == 0)
+    if ranges:
+        if parts:
+            sections.append({"start_line": start, "end_line": last_taken, "content": "".join(parts)})
+        return {"sections": sections, "line_count": line_count, "total_chars": total_chars,
+                "complete": complete, "eof": complete and ranges[-1][1] >= line_count,
+                **({"continuation": continuation} if continuation else {})}
     return {"content": "".join(parts), "start_line": start, "line_count": line_count, "total_chars": total_chars,
             "complete": complete, "eof": complete and (end is None or end >= line_count),
             "next_start_line": next_line, "next_char_offset": next_column}
@@ -188,7 +231,7 @@ class ListFilesTool(BaseTool):
 class SearchFilesTool(BaseTool):
     @override
     def _run(
-        self, query: str, path: str = ".", pattern: str = "*", case_sensitive: bool = False,
+        self, query: str | list[str], path: str = ".", pattern: str = "*", case_sensitive: bool = False,
         offset: int = 0, limit: int = 50, include_dependencies: bool = False,
         mode: str = "matches", context_lines: int = 0,
     ) -> dict[str, Any]:
@@ -266,14 +309,16 @@ class EditFileTool(FileMutationTool):
                     new_text += "\n"
             else:
                 needle = _normalize(old_text)
-                pattern = r"(?:\r\n|\n|\r)".join(re.escape(line) for line in needle.split("\n"))
-                matches = list(re.finditer(pattern, text))
-                if len(matches) != 1:
+                # A lookahead also sees overlapping occurrences. Treat CRLF as a single boundary.
+                pattern = r"(?:\r\n|(?<!\r)\n|\r(?!\n))".join(re.escape(line) for line in needle.split("\n"))
+                matches = re.finditer(f"(?=({pattern}))", text)
+                sample = list(islice(matches, EDIT_MATCH_LOCATIONS))
+                if len(sample) != 1:
                     return {"ok": False, "error_type": "edit_conflict",
                             "error": "Expected one exact match. Use unique context or a versioned line range.",
-                            "sha256": observed, "matches": len(matches),
-                            "match_lines": [_normalize(text[:m.start()]).count("\n") + 1 for m in matches[:EDIT_MATCH_LOCATIONS]]}
-                start, end = matches[0].span()
+                            "sha256": observed, "matches": len(sample) + sum(1 for _ in matches),
+                            "match_lines": [_normalize(text[:m.start()]).count("\n") + 1 for m in sample]}
+                start, end = sample[0].span(1)
             matched = text[start:end]
             newline = _newline(matched if "\n" in matched or "\r" in matched else text)
             replacement = _normalize(new_text).replace("\n", newline)
@@ -341,9 +386,12 @@ class ApplyPatchTool(FileMutationTool):
             for name in names:
                 target = (cwd / name).resolve()
                 targets.append(str(target))
+        if not targets:
+            return {"ok": False, "changed": False, "error_type": "patch_no_targets",
+                    "error": "Git found no target files. Check the patch directory, paths and strip count."}
         proc = subprocess.run(
             [*argv, "-"], input=diff, cwd=cwd, env=environment, capture_output=True, timeout=30,
         )
-        return {"ok": proc.returncode == 0, "changed": proc.returncode == 0 and bool(targets),
+        return {"ok": proc.returncode == 0, "changed": proc.returncode == 0,
                 "paths": list(dict.fromkeys(targets)) if proc.returncode == 0 else [],
                 "exit_code": proc.returncode, "error": proc.stderr.decode("utf-8", errors="replace")}

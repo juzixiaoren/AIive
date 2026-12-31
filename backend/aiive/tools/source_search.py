@@ -4,12 +4,13 @@ from __future__ import annotations
 import ast
 import io
 import json
+import re
 from collections.abc import Iterable, Iterator
 from copy import copy
 from pathlib import Path
 from typing import Any
 
-from aiive.tools.page_limits import SEARCH_FILE_BYTES, SEARCH_LINE_CHARS, SEARCH_PAGE_CHARS
+from aiive.tools.page_limits import EDIT_MATCH_LOCATIONS, SEARCH_FILE_BYTES, SEARCH_LINE_CHARS, SEARCH_PAGE_CHARS
 
 
 _Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
@@ -53,7 +54,8 @@ def select_symbol(text: str, symbol: str) -> dict[str, Any]:
     if len(entries) != 1:
         return {"ok": False, "error_type": "symbol_ambiguous" if entries else "symbol_not_found",
                 "error": f"{symbol} 匹配到 {len(entries)} 个定义。", "retry_hint": "correct_arguments",
-                "instruction": "用 search_files 的 symbols 模式查找，再按限定名或起止行读取。"}
+                "candidates": entries[:EDIT_MATCH_LOCATIONS], "matches": len(entries),
+                "instruction": "按候选限定名或起止行读取。更多定义用 search_files 的 symbols 模式查找。"}
     return entries[0]
 
 
@@ -62,28 +64,34 @@ def _snippet(line: str, index: int) -> tuple[int, str]:
     return start, line[start:start + SEARCH_LINE_CHARS].rstrip("\r\n")
 
 
-def _rows(path: Path, text: str, query: str, sensitive: bool, mode: str) -> Iterator[dict[str, Any]]:
-    needle = query if sensitive else query.casefold()
+def _rows(path: Path, text: str, needles: tuple[str, ...], sensitive: bool, mode: str,
+          matcher: re.Pattern[str] | None) -> Iterator[dict[str, Any]]:
+    source = text if sensitive else text.casefold()
     if mode == "symbols":
-        # Avoid parsing unrelated modules when looking for a known symbol.
-        if needle != "*" and needle.split(".")[-1] not in (text if sensitive else text.casefold()):
+        if not any(term == "*" or term.rsplit(".", 1)[-1] in source for term in needles):
             return
         for entry, node in python_symbols(text):
             name = str(entry["symbol"])
-            if "." not in needle:
-                name = name.rsplit(".", 1)[-1]
-            if needle == "*" or needle in (name if sensitive else name.casefold()):
+            name = name if sensitive else name.casefold()
+            leaf = name.rsplit(".", 1)[-1]
+            if any(term == "*" or term in (name if "." in term else leaf) for term in needles):
                 yield {"path": str(path), **entry, "signature": _signature(node)}
         return
 
-    if needle not in (text if sensitive else text.casefold()):
+    if not any(term in source for term in needles):
         return
     first = count = 0
     for number, line in enumerate(io.StringIO(text), 1):
         normalized = line if sensitive else line.casefold()
-        column = normalized.find(needle)
-        if column < 0:
-            continue
+        if matcher is None:
+            column = normalized.find(needles[0])
+            if column < 0:
+                continue
+        else:
+            match = matcher.search(normalized)
+            if match is None:
+                continue
+            column = match.start()
         if mode == "files":
             first = first or number
             count += 1
@@ -119,10 +127,16 @@ def _with_context(row: dict[str, Any], lines: list[str], radius: int,
 
 
 def search_page(
-    paths: Iterable[Path], query: str, *, mode: str, case_sensitive: bool,
+    paths: Iterable[Path], query: str | list[str], *, mode: str, case_sensitive: bool,
     offset: int, limit: int, context_lines: int,
 ) -> dict[str, Any]:
     """Page by hits before merging context, so the cursor never skips adjacent matches."""
+    terms = [query] if isinstance(query, str) else query
+    if not terms or not all(terms):
+        raise ValueError("Supply a non-empty search string or list of non-empty strings")
+    needles = tuple(dict.fromkeys(term if case_sensitive else term.casefold() for term in terms))
+    # Only literal alternatives. Match each source line once, at its leftmost hit.
+    matcher = re.compile("|".join(map(re.escape, needles))) if len(needles) > 1 and mode != "symbols" else None
     items: list[dict[str, Any]] = []
     seen = consumed = chars = last_size = 0
     skipped: dict[str, int] = {}
@@ -146,7 +160,7 @@ def search_page(
             if "\0" in text:
                 continue
             lines: list[str] = []
-            for row in _rows(path, text, query, case_sensitive, mode):
+            for row in _rows(path, text, needles, case_sensitive, mode, matcher):
                 seen += 1
                 if seen <= offset:
                     continue
