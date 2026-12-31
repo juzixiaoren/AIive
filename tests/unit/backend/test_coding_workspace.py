@@ -328,7 +328,7 @@ def test_worker_whole_file_rejection_and_explicit_pages(db_session, tmp_path, mo
 
 
 def test_exact_boundary_and_escaped_page_are_not_shortened(tmp_path):
-    from aiive.task_runtime.evidence import _summary
+    from aiive.runtime.tool_output_guard import guard_tool_output
     from aiive.tools.workspace_files import read_page
 
     target = tmp_path / "boundary.txt"
@@ -337,7 +337,7 @@ def test_exact_boundary_and_escaped_page_are_not_shortened(tmp_path):
     assert page["total_chars"] == 8000 and page["content"].endswith("\r\n")
     target.write_bytes(b"\x01" * 16000)
     page = read_page(target, start_line=1, limit=16000)
-    assert json.loads(_summary("read_file", {"result": page}))["result"] == page
+    assert json.loads(guard_tool_output("read_file", {"result": page}).content)["result"] == page
 
 
 def test_structured_patch_multi_file_and_exact_updates(tmp_path):

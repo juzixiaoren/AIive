@@ -50,7 +50,7 @@ from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore, model_observation
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
 from aiive.task_runtime.schemas import ControlDecision, ActionStatus, RunStatus, TaskReport, TaskStatus
-from aiive.runtime.tool_bindings import wire_definition
+from aiive.runtime.tool_bindings import search_bindings, wire_definition
 from aiive.task_runtime.tool_injection import (
     activate_tools, bound_capabilities, discovery_state, merge_state, normalize_query, record_search,
     worker_tool_name,
@@ -1164,7 +1164,9 @@ class PersistentTaskRuntime:
                         key: value for key, value in payload.items() if key != "uses"
                     })
             # 缓存仅复用检索排名，不能重放旧的加载承诺。
-            changes = activate_tools(execution, discovery, payload["matched"])
+            ranked = [key for key in payload["matched"] if execution.get(key) is not None]
+            visible = {tool.safety.capability_id for tool in bound_capabilities(execution, discovery)}
+            changes = activate_tools(execution, discovery, search_bindings(ranked, visible))
             payload.update(loaded=changes.loaded, deferred=changes.deferred)
             if changes.deferred:
                 payload["instruction"] = "deferred 中的工具未加载。需要时用 task_describe_capability 指定 ID 加载。"
@@ -1204,8 +1206,10 @@ class PersistentTaskRuntime:
         receipt = {key: value for key, value in payload.items()
                    if key not in {"experience_classification", "uses", "matched", "matched_tools"}}
         if "matched_tools" in payload:
-            receipt["matched_tools"] = [item for item in payload["matched_tools"]
-                                        if item["capability_id"] not in payload["loaded"]]
+            receipt["matched_tools"] = [
+                {key: item[key] for key in ("capability_id", "description", "in_scope")}
+                for item in payload["matched_tools"] if item["capability_id"] not in payload["loaded"]
+            ]
         return receipt
 
     # ------------------------------------------------------------------ 报告与收尾

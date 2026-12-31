@@ -125,36 +125,15 @@ def test_timeout_keeps_partial_output(output_dir, tmp_path) -> None:
     assert result["truncated"]["stdout"] is False
 
 
-# 7. 守卫复用流式日志：不二次落盘，回填预览 + 总字节数 + 续读位置
-def test_guard_reuses_streamed_log_without_second_write(output_dir, tmp_path) -> None:
+def test_guard_preserves_native_streamed_page_without_second_write(output_dir, tmp_path) -> None:
     _require_bash()
     result = run_bash("seq 1 4000", cwd=str(tmp_path), timeout_seconds=60)
     before = {item.name for item in output_dir.iterdir()}
-    guarded = guard_tool_output("run_shell", json.dumps(result))
-    after = {item.name for item in output_dir.iterdir()}
-    assert after == before
-    assert guarded.reason == "bash_streamed_log"
-    payload = json.loads(guarded.content)
-    meta = payload["stdout_meta"]
-    assert meta["log_path"] == result["stdout_log"]
-    assert meta["total_bytes"] == result["stdout_bytes"]
-    assert meta["capture_truncated"] is False
-    assert meta["next_offset"] == result["stdout_next_offset"]
-    assert meta["next_char_offset"] == result["stdout_next_char_offset"]
-    assert "read_text_file" in payload["hint"]
-    assert payload["exit_code"] == 0
-
-
-# 8. 后台任务的更紧预算：结构完整且不超预算，日志路径仍然可用
-def test_guard_budget_fits_worker_summary(output_dir, tmp_path) -> None:
-    _require_bash()
-    result = run_bash("seq 1 4000", cwd=str(tmp_path), timeout_seconds=60)
-    guarded = guard_tool_output("run_shell", json.dumps(result), max_chars=1200)
-    assert len(guarded.content) <= 1200
-    payload = json.loads(guarded.content)
-    assert payload["log_path"]
-    assert payload["stdout_meta"]["capture_truncated"] is False
-    assert payload["inline_trimmed"] is True
+    guarded = guard_tool_output("run_shell", result)
+    assert {item.name for item in output_dir.iterdir()} == before
+    assert json.loads(guarded.content) == result and not guarded.truncated
+    assert result["stdout_log"] and result["truncated"]["stdout"]
+    assert result["stdout_next_byte_offset"] == len(result["stdout"].encode())
 
 
 # 9. 小输出不留日志文件，也不改变回填行为
@@ -165,8 +144,8 @@ def test_small_output_stays_inline(output_dir, tmp_path) -> None:
     assert result["truncated"]["stdout"] is False
     assert result["stdout_log"] == ""
     assert list(output_dir.iterdir()) == []
-    guarded = guard_tool_output("run_shell", json.dumps(result))
-    assert guarded.offloaded is False
+    guarded = guard_tool_output("run_shell", result)
+    assert guarded.truncated is False
     assert json.loads(guarded.content)["stdout"] == "hi\n"
 
 
@@ -225,6 +204,28 @@ def test_completed_session_has_continuation_until_both_streams_end(output_dir, m
     second = shell_sessions.read_session("task", "session", stdout_offset=first["stdout_next_offset"], limit=2)
     assert first["stdout"] + second["stdout"] == "一二三四"
     assert not second["stdout_truncated"]
+    assert first["stdout_log"] == second["stdout_log"] == str(log)
+    whole = shell_sessions.read_session("task", "session", limit=4)
+    assert whole["stdout"] == "一二三四" and "stdout_log" not in whole
+
+
+def test_failed_session_returns_diagnostic_once_and_only_persists_long_stream(output_dir, monkeypatch):
+    from aiive.tools import shell_sessions
+
+    monkeypatch.setattr(shell_sessions, "_directory", lambda *_: output_dir)
+    out, err = output_dir / "out.log", output_dir / "err.log"
+    out.write_bytes(b"0123456789")
+    err.write_bytes(b"bad")
+    shell_sessions._save(output_dir / "state.json", {"status": "finished", "result": {
+        "ok": False, "exit_code": 1, "stdout_log": str(out), "stderr_log": str(err),
+        "diagnostics": {"stdout": "789"},
+    }})
+    first = shell_sessions.read_session("task", "session", limit=3)
+    assert first["diagnostics"] == {"stdout": "789"} and first["exit_code"] == 1
+    assert first["stderr"] == "bad" and "stderr_log" not in first
+    assert first["stdout_log"] == str(out)
+    second = shell_sessions.read_session("task", "session", stdout_byte_offset=3, limit=3)
+    assert second["stdout"] == "345" and "diagnostics" not in second
 
 
 def test_session_byte_cursor_handles_live_utf8_crlf_and_legacy_offset(tmp_path):

@@ -224,7 +224,7 @@ def test_discovery_continues_across_runs_after_more_than_eight_misses(db_session
     assert task.usage["discovery_queries"] == 10 and task.usage["model_calls"] == 11
 
 
-def test_worker_retains_eight_plus_ten_definitions_across_runs(db_session, monkeypatch):
+def test_worker_binds_best_match_and_retains_candidates_across_runs(db_session, monkeypatch):
     registry = ToolRegistry()
     first = ["get_task_pr_status", *(f"alpha_{i}" for i in range(7))]
     second = [f"beta_{i}" for i in range(10)]
@@ -250,8 +250,12 @@ def test_worker_retains_eight_plus_ten_definitions_across_runs(db_session, monke
     assert runtime.run(task.id)["status"] == "succeeded"
     assert task.usage["discovery_queries"] == 2
     names = [[t["function"]["name"] for t in tools] for tools in agent.tools]
-    assert names[1] == names[0] + first
-    assert all(items == names[1] + second for items in names[2:])
+    assert names[1] == names[0] + first[:1]
+    assert all(items == names[1] + second[:1] for items in names[2:])
+    receipt = json.loads(next(m.content for m in agent.contexts[1] if m.type == "tool"))
+    assert receipt["loaded"] == ["get_task_pr_status"] and not receipt["deferred"]
+    assert [row["capability_id"] for row in receipt["matched_tools"]] == first[1:]
+    assert "binding_update" not in task.task_state
 
 
 def test_cached_search_rechecks_capacity_and_describe_reports_replacement(db_session, monkeypatch):

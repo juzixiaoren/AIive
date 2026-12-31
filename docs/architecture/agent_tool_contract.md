@@ -66,10 +66,16 @@ Worker 执行链：Function Calling → 共享参数校验 → 控制调用生�
 
 ## 上下文与发现
 
-Worker 的工具搜索接受 query、可选 namespace_ids 和 limit（默认 8，最大 16）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名。Broker 返回目录匹配与授权标识。Runtime 在当前任务的有效清单上追加有空间的定义。查询缓存只复用匹配结果，回执的 loaded 与 deferred 依据本次可用容量生成。
+Worker 的工具搜索接受 query、可选 namespace_ids 和 limit（默认 8，最大 16）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名。Broker 返回目录匹配与授权标识。每次搜索只尝试自动加载排名第一的可用工具。再次搜索时，首项已经可见就复用它，后面的候选不会逐个进入上下文。查询缓存只保留检索结果。回执的 loaded 列出本次匹配中可见的定义，matched_tools 提供其余候选的 ID、简述和授权状态。deferred 只表示因容量未能加载的定义。已知 ID 可直接用 task_describe_capability，同一批可指定多个工具。
 
-主对话与 Worker 共用 [动态绑定规则](../../backend/aiive/runtime/tool_bindings.py)。主对话只在当前回合绑定已通过校验的 JSON 转换工具，其他类型仍走委派。Worker 只绑定执行视图内的工具。动态定义预算按 AIIVE_TOOL_BUDGET_RATIO（默认 10%）乘以可输入窗口计算，按发送的函数定义估算 token。AIIVE_LLM_MAX_TOOLS 默认为 128，含控制和常驻。普通搜索不换出已有工具。显式 task_describe_capability 在必要时先换出未使用的候选，再换出最久未使用的定义，并报告 released。单个大定义可超出自动预算，不裁剪 Schema。历史名称直接调用沿用授权策略，有空间时补入清单。记录使用顺序不改变模型端声明顺序。查询历史滚动、上下文压缩与续跑均不清空清单。
+主对话与 Worker 共用 [动态绑定规则](../../backend/aiive/runtime/tool_bindings.py)。主对话只在当前回合绑定已通过校验的 JSON 转换工具，按 capability_id 选择其他转换。加载成功后直接使用原生定义，回执提供调用名。其他类型仍走委派。Worker 只绑定执行视图内的工具。动态定义预算按 AIIVE_TOOL_BUDGET_RATIO（默认 10%）乘以可输入窗口计算，按发送的函数定义估算 token。AIIVE_LLM_MAX_TOOLS 默认为 128，含控制和常驻。普通搜索不换出已有工具。显式 task_describe_capability 在必要时先换出未使用的候选，再换出最久未使用的定义，并报告 released。单个大定义可超出自动预算，不裁剪 Schema。历史名称直接调用沿用授权策略，有空间时补入清单。记录使用顺序不改变模型端声明顺序。查询历史滚动、上下文压缩与续跑均不清空清单。
 
 Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 按 AIIVE_WORKER_COMPACTION_RATIO（默认 85%）触发完整调用批次的增量摘要，未被已提交摘要覆盖的工具消息保持原文；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 
 执行视图是完整 Schema 的唯一来源。TaskContext 与 Function Calling 使用同一份选择快照。System/User Prompt 传递摘要、状态和指纹，参数 Schema 通过 Function Calling 传递。`task_state.tool_discovery` 保存查询、Namespace ID、能力 ID 和执行契约指纹。恢复时以当前执行视图重建定义，范围变化、卸载和指纹变化使旧引用失效。Worker 在绑定记录中保存已加载定义的指纹。若定义在模型调用期间发生变化，Runtime 以 `descriptor_changed` 拒绝旧调用，Broker 在分派时继续复核执行指纹。
+
+## 工具结果与源码导航
+
+主对话和 Worker 复用[原生分页工具清单](../../backend/aiive/runtime/tool_output_guard.py)。分页内容和游标一起进入上下文。Worker 的普通回执在单次观察预算内完整保留，超限时从现有 evidence_id 续读。证据的数据库内联阈值只决定存储位置。旧 Shell 回执和 MCP 搜索也遵循同一预算。后台进程运行时使用临时文件支持按字节轮询，已结束进程从头一页读完的流无需再生成日志产物。多页日志仍可按 artifact_id 续读。
+
+在 Python 文件中用 search_files 的 symbols 模式和 ClassName. 查询方法签名。签名从语法树生成，省略装饰器和函数体，过长时以省略号标记。按限定名调用 read_file 可取原始定义，同名重载按返回的行号读取。

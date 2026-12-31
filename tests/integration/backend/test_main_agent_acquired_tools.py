@@ -111,7 +111,15 @@ def test_main_retains_first_transform_after_discovering_five_more(db, monkeypatc
                 self.first = next(iter(aliases))
                 name, args = "search_worker_capabilities", {"query": "more"}
             elif len(results) == 2:
-                assert len(aliases) == 6 and self.first in aliases
+                assert len(aliases) == 2 and self.first in aliases
+                receipt = json.loads(str(results[-1].content).split("\n")[-1])
+                assert list(receipt["bound_tools"]) == keys[1:2]
+                assert [item["capability_id"] for item in receipt["tools"]] == [*keys[1:], "run_shell"]
+                name, args = "search_worker_capabilities", {"capability_id": keys[-1]}
+            elif len(results) == 3:
+                receipt = json.loads(str(results[-1].content).split("\n")[-1])
+                assert len(aliases) == 3 and receipt["bound_tools"][keys[-1]] in aliases
+                assert "definition" not in receipt
                 name, args = self.first, {"data": {"rows": [7, 8]}}
             else:
                 assert json.loads(str(results[-1].content).split("\n")[-1])["value"] == 15

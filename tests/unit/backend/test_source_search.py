@@ -57,3 +57,22 @@ def test_symbol_navigation_does_not_execute_file_and_keeps_exact_bytes(tmp_path)
     assert selected["content"] == method and selected["start_line"] == 3 and selected["end_line"] == 5
     assert "content" not in read_page(target, symbol="absent")
     assert read_page(tmp_path / "broken.py", symbol="open")["error_type"] == "symbol_parse_failed"
+
+
+def test_class_overview_preserves_async_signatures_and_pages_without_bodies(tmp_path):
+    path = tmp_path / "store.py"
+    path.write_text(
+        "class Store(Base):\n"
+        "    async def get(self, key: str, *, fresh: bool = False) -> int:\n"
+        "        return dangerous()\n"
+        "    def put(self, value): pass\n",
+        encoding="utf-8",
+    )
+    rows = search(path, "*", mode="symbols")["items"]
+    assert rows[0]["signature"] == "class Store(Base):"
+    page = search(path, "Store.", mode="symbols", limit=1)
+    assert page["items"] == rows[1:2] and page["next_offset"] == 1
+    assert rows[1]["signature"] == "async def get(self, key: str, *, fresh: bool = False) -> int:"
+    assert search(path, "Store.", mode="symbols", offset=page["next_offset"])["items"] == rows[2:]
+    assert "dangerous" not in str(rows)
+    assert "dangerous" in read_page(path, symbol=rows[1]["symbol"])["content"]

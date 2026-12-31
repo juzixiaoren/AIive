@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -15,6 +16,11 @@ def wire_definition(tool: BaseTool) -> dict[str, Any]:
     return {"type": "function", "function": {
         **function_definition(tool), "name": model_function_name(tool.safety.capability_id),
     }}
+
+
+def search_bindings(ranked: list[str], visible: Collection[str]) -> list[str]:
+    """Offer the best hit immediately. Repeating a search never loads its runners-up."""
+    return [key for index, key in enumerate(ranked) if index == 0 or key in visible]
 
 
 def _schema_tokens(tool: BaseTool) -> int:

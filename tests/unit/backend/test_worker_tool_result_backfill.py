@@ -1,18 +1,16 @@
-"""后台任务工具结果回填：Evidence 摘要复用统一守卫，大结果落盘并可续读（离线）。"""
+"""后台任务工具结果回填：完整证据只保存一次，超大结果按证据 ID 续读（离线）。"""
 from __future__ import annotations
 
 from tests.tool_helpers import invoke_test_tool, tool_method
 
 import json
-from pathlib import Path
 
 import pytest
 
 from aiive.config import settings
 from aiive.db.models import Thread
 from aiive.runtime.tool_output_guard import guard_tool_output
-from aiive.runtime.tool_output_store import is_managed_path
-from aiive.task_runtime.evidence import SUMMARY_LIMIT, EvidenceStore
+from aiive.task_runtime.evidence import EvidenceStore, model_observation
 from aiive.task_runtime.repository import TaskRepository
 from aiive.tools.builtin_files import ReadTextFileTool as handle_read_text_file
 
@@ -71,21 +69,18 @@ def test_desktop_delivery_returns_persisted_artifact_id_to_worker(db_session, tm
     assert payload["artifacts"] == [{"artifact_id": artifact.id, "name": "note.txt", "size": 5}]
 
 
-# 1. 大结果：Evidence 摘要走统一守卫，落盘 + 结构化摘要，可在预算内
-def test_large_result_summary_is_guarded_and_offloaded(db_session, output_dir) -> None:
+def test_oversized_legacy_shell_reuses_evidence_without_extra_log(db_session, output_dir) -> None:
     task, run, action = _action(db_session)
+    original = _shell_result(3000)
     evidence = EvidenceStore().capture_result(
-        db_session, task_id=task.id, run_id=run.id, action=action, result=_shell_result(3000),
+        db_session, task_id=task.id, run_id=run.id, action=action, result=original,
     )
     summary = json.loads(evidence.summary)
-    assert summary["ok"] is True
-    assert summary["exit_code"] == 0
-    assert summary["stdout_meta"]["total_lines"] == 3000
-    assert len(evidence.summary) <= SUMMARY_LIMIT
-    log_path = summary["log_path"]
-    assert log_path and is_managed_path(log_path)
-    log_text = Path(log_path).read_text(encoding="utf-8")
-    assert "line-02999" in log_text
+    assert summary["ok"] and summary["truncated"] and summary["exit_code"] == 0
+    assert "read_task_evidence" in summary["instruction"]
+    assert "log_path" not in summary and not list(output_dir.iterdir())
+    raw, more = EvidenceStore.read(db_session, evidence, 0, evidence.content_size)
+    assert not more and json.loads(raw) == original
 
 
 # 2. 小结果：摘要保持原样，不产生日志文件
@@ -118,7 +113,8 @@ def test_error_fields_survive_summary(db_session, output_dir) -> None:
     assert summary["exit_code"] == 2
     assert summary["error_type"] == "nonzero_exit"
     assert summary["error"] == "command failed"
-    assert summary["log_path"]
+    assert summary == payload
+    assert not list(output_dir.iterdir())
 
 
 # 4. 完整结果仍然进入对象存储：摘要变短不影响按范围读取
@@ -136,17 +132,17 @@ def test_full_payload_still_available_for_range_reads(db_session, output_dir) ->
     assert chunk and truncated is True
 
 
-# 5. 摘要不再被上下文装配二次切断：长度与原文一致，JSON 仍可解析
-def test_summary_is_not_truncated_again_by_context_assembler(db_session, output_dir) -> None:
+def test_failure_beyond_budget_keeps_diagnostics_and_evidence(db_session, output_dir):
     task, run, action = _action(db_session)
+    payload = {**_shell_result(3000), "ok": False, "exit_code": 2, "stderr": "compiler: invalid type"}
     evidence = EvidenceStore().capture_result(
-        db_session, task_id=task.id, run_id=run.id, action=action, result=_shell_result(3000),
+        db_session, task_id=task.id, run_id=run.id, action=action, result=payload,
     )
-    # 装配层对 evidence.summary 的切片上限是 1600 字符，摘要必须落在这个范围内。
-    assert len(evidence.summary) <= 1600
-    assert json.loads(evidence.summary)["stdout_meta"]["total_lines"] == 3000
-    stored = (action.result_summary or {}).get("summary")
-    assert stored == evidence.summary
+    action.status = "failed"
+    view = model_observation(action)
+    assert view["evidence_id"] == evidence.id and view["truncated"]
+    assert view["diagnostics"]["stderr"] == payload["stderr"] and view["exit_code"] == 2
+    assert not list(output_dir.iterdir())
 
 
 # 6. 分页读取结果不被后台预算收口：页内容原样保留
@@ -156,7 +152,7 @@ def test_paged_read_result_is_not_trimmed(db_session, output_dir) -> None:
     source.write_text("\n".join(f"row-{index:05d}" for index in range(500)), encoding="utf-8")
     page = invoke_test_tool(handle_read_text_file, str(source), offset=0, limit=50, max_chars=1000)
     assert page["ok"] is True
-    guarded = guard_tool_output("read_text_file", json.dumps(page), max_chars=1200)
+    guarded = guard_tool_output("read_text_file", page)
     payload = json.loads(guarded.content)
     assert payload["content"] == page["content"]
     assert "inline_trimmed" not in payload

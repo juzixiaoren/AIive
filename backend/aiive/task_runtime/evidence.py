@@ -11,99 +11,15 @@ from sqlalchemy.orm import Session
 
 from aiive.db.models import AgentAction, TaskArtifact, TaskEvidence
 from aiive.task_runtime.schemas import ActionStatus
-from aiive.tools.page_limits import OBSERVATION_CHARS
-from aiive.runtime.tool_output_guard import UNTRUSTED_NOTE, guard_tool_output
+from aiive.runtime.tool_output_guard import SUMMARY_LIMIT, guard_tool_output
 from aiive.storage.object_store import ObjectRef, get_range, import_content_addressed, put_content_addressed
 
 
 INLINE_LIMIT = 4096
-SUMMARY_LIMIT = 1200
 
 
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-
-
-def _summary(
-    tool_name: str,
-    value: Any,
-    *,
-    thread_id: str = "",
-    trace_id: str = "",
-    tool_call_id: str = "",
-) -> str:
-    """原生分页由工具负责。其余结果只在超过单次观察预算时引用已有的证据。"""
-    text = json.dumps(value, ensure_ascii=False, default=str)
-    if tool_name == "search_mcp" and len(text) > SUMMARY_LIMIT:
-        if summary := _mcp_search_summary(value):
-            return summary
-    if tool_name != "run_shell" and len(text) <= OBSERVATION_CHARS:
-        return text
-    # Already bounded by the file reader or shell capture. JSON escaping must
-    # not turn a valid page into a second, shorter preview with a stale cursor.
-    if isinstance(value, dict):
-        page = value.get("result", value.get("details", value))
-        if isinstance(page, dict) and (
-            (tool_name == "read_file" and "sha256" in page and "complete" in page)
-            or (tool_name == "read_text_file" and page.get("paged") is True)
-            or (tool_name in {"read_document", "read_knowledge_chunk", "fetch_web_page"}
-                and "text" in page and "next_offset" in page)
-            or (tool_name == "run_shell" and "preview_chars" in page)
-            or (tool_name == "shell_session" and "session_id" in page and "stdout_next_byte_offset" in page)
-        ):
-            return text
-    if tool_name == "run_shell":
-        # Compatibility with old executors returning unpaged raw streams.
-        return guard_tool_output(
-            tool_name, text, thread_id=thread_id, trace_id=trace_id,
-            tool_call_id=tool_call_id, max_chars=SUMMARY_LIMIT,
-        ).content
-    preview: dict[str, Any] = {
-        "truncated": True, "total_chars": len(text), "preview": text[:SUMMARY_LIMIT],
-        "note": UNTRUSTED_NOTE, "instruction": "使用 read_task_evidence 从 offset=0 读取完整 JSON。",
-    }
-    if isinstance(value, dict):
-        for key in ("ok", "error_type", "exit_code", "execution_status", "operation_id"):
-            if key in value:
-                preview[key] = value[key]
-    return json.dumps(preview, ensure_ascii=False, default=str)
-
-
-def _mcp_search_summary(value: Any) -> str | None:
-    """Keep source completeness and whole installation identities in the Worker's evidence budget."""
-    if not isinstance(value, dict):
-        return None
-    result = value.get("result", value)
-    if not isinstance(result, dict):
-        return None
-    sources, candidates = result.get("sources"), result.get("candidates")
-    if not isinstance(sources, dict) or not isinstance(candidates, list):
-        return None
-
-    preview: list[dict[str, Any]] = []
-    summary = {
-        "ok": bool(value.get("ok", True)),
-        "sources": {
-            key: {**{field: stats[field] for field in ("status", "truncated", "matches", "installable") if field in stats},
-                  "error": str(stats.get("error", ""))[:80]}
-            for key, stats in sources.items() if isinstance(stats, dict)
-        },
-        "candidates": preview,
-        "omitted_candidates": len(candidates),
-        "hint": "通过 read_task_evidence 和 next_offset 读取完整候选及启动参数。",
-        "note": UNTRUSTED_NOTE,
-    }
-    fields = ("name", "source", "version", "registry_version", "descriptor_hash", "installable",
-              "install_reason", "required_env", "uses_network", "launch_args")
-    for candidate in candidates:
-        if not isinstance(candidate, dict):
-            continue
-        preview.append({field: candidate[field] for field in fields if field in candidate and candidate[field] != ""})
-        if len(json.dumps(summary, ensure_ascii=False, separators=(",", ":"))) > SUMMARY_LIMIT:
-            preview.pop()
-            break
-    summary["omitted_candidates"] = len(candidates) - len(preview)
-    return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
 
 
 def model_observation(action: AgentAction) -> dict[str, Any]:
@@ -158,6 +74,8 @@ def model_observation(action: AgentAction) -> dict[str, Any]:
                 if not payload.get("output_artifacts"):
                     payload["instruction"] = "日志未能完整保存，未捕获部分无法从回执恢复。"
     else:
+        if action.capability_id == "shell_session" and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in ("output_artifacts", "exit_code") or k not in payload}
         payload[key] = value
     return payload
 
@@ -211,18 +129,13 @@ class EvidenceStore:
             inline = None
         else:
             inline = result
+        observation = guard_tool_output(action.capability_id, result)
         evidence = TaskEvidence(
             task_id=task_id,
             run_id=run_id,
             action_id=action.id,
             kind=kind,
-            summary=_summary(
-                action.capability_id,
-                result,
-                thread_id=task_id,
-                trace_id=run_id,
-                tool_call_id=action.id,
-            ),
+            summary=observation.content,
             inline_payload=inline,
             object_bucket=bucket,
             object_key=key,
@@ -245,7 +158,7 @@ class EvidenceStore:
             "summary": evidence.summary,
             "evidence_id": evidence.id,
             "content_size": evidence.content_size,
-            "truncated": evidence.summary != json.dumps(result, ensure_ascii=False, default=str),
+            "truncated": observation.truncated,
         }
         shell_result = result.get("result", result.get("details", result))
         if action.capability_id == "read_file" and isinstance(shell_result, dict) and shell_result.get("complete") is False:

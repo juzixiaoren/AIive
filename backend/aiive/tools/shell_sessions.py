@@ -199,12 +199,17 @@ def read_session(
             response[f"{stream}_next_byte_offset"] = position
             if byte_offset is None:
                 response[f"{stream}_next_offset"] = offset + len(page)
+            start = byte_offset if byte_offset is not None else offset
+            if result and (more or start or (result.get("capture_truncated") or {}).get(stream)):
+                # Live streams need temporary files. Only persist logs that span pages.
+                response[f"{stream}_log"] = result.get(f"{stream}_log")
+            if not start and more and (tail := (result.get("diagnostics") or {}).get(stream)):
+                response.setdefault("diagnostics", {})[stream] = tail
         if result:
             response.update(command_ok=result.get("ok"), exit_code=result.get("exit_code"),
                             duration_ms=result.get("duration_ms"),
                             timed_out=result.get("timed_out", False), cancelled=result.get("cancelled", False),
-                            error=result.get("error"), capture_truncated=result.get("capture_truncated"),
-                            stdout_log=result.get("stdout_log"), stderr_log=result.get("stderr_log"))
+                            error=result.get("error"), capture_truncated=result.get("capture_truncated"))
         if not live or response["stdout"] or response["stderr"] or cancel or (
             response["cancel_requested"] and not cancelling
         ):

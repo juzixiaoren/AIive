@@ -57,7 +57,7 @@ from aiive.runtime.context_assembler import ContextBudgetExceededError, ContextS
 from aiive.core.message_time import message_stamp, timestamp, tool_timing, with_message_stamp
 from aiive.runtime.execution_context import TurnExecutionContext
 from aiive.runtime.context_budget import ContextBudget
-from aiive.runtime.tool_bindings import DynamicTools
+from aiive.runtime.tool_bindings import DynamicTools, search_bindings
 from aiive.runtime.policy_engine import check_tool_calls, PolicyAction
 from aiive.control.tool_trust import ToolTrustPolicy
 from aiive.runtime.thread_state import ThreadState
@@ -72,7 +72,8 @@ from aiive.runtime.tool_events import (
 )
 from aiive.tools.langchain_adapter import build_langchain_tools
 from aiive.tools.registry import ToolRegistry
-from aiive.runtime.tool_normalizer import PAGED_TOOL_RESULTS, ToolResultNormalizer
+from aiive.runtime.tool_normalizer import ToolResultNormalizer
+from aiive.runtime.tool_output_guard import PAGED_TOOL_RESULTS
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.working_state import WorkingStateService
 from aiive.runtime.message_normalizer import normalize_tool_call, normalize_tool_result
@@ -608,6 +609,9 @@ class AgentGraph:
                 candidates[alias] = capability.with_definition(replace(
                     capability.definition, safety=replace(capability.safety, capability_id=alias),
                 ))
+            if not receipt.get("available"):
+                selected = search_bindings(list(candidates), dynamic.active)
+                candidates = {alias: candidates[alias] for alias in selected}
             changes = dynamic.activate(candidates, mode="describe" if receipt.get("available") else "search")
             added = [alias for alias in changes.loaded if registry.get(alias) is None]
             for alias in changes.released:
@@ -623,6 +627,9 @@ class AgentGraph:
             if not candidates:
                 return raw
             receipt["bound_tools"] = {by_alias[alias]: alias for alias in changes.loaded}
+            if receipt.get("available") and changes.loaded:
+                # The definition is already in the next request's native tool list.
+                receipt.pop("definition", None)
             if changes.deferred:
                 receipt["deferred"] = [by_alias[alias] for alias in changes.deferred]
             if changes.released:

@@ -22,11 +22,6 @@ from aiive.runtime.token_models import TokenCount
 logger = logging.getLogger(__name__)
 
 SINGLE_TOOL_RESULT_INLINE_LIMIT = settings.aiive_tool_result_inline_tokens
-PAGED_TOOL_RESULTS = frozenset({
-    "get_task_status", "read_tool_result", "read_file", "read_text_file",
-    "read_task_artifact", "read_task_evidence", "read_document", "read_knowledge_chunk",
-    "read_continuation_report", "fetch_web_page", "shell_session",
-})
 
 
 @dataclass

@@ -12,12 +12,8 @@ import pytest
 
 from aiive.config import settings
 from aiive.runtime.agent_graph import parse_tool_execution_receipt
-from aiive.runtime.tool_output_guard import (
-    BASH_HEAD_LINES,
-    BASH_TAIL_LINES,
-    INLINE_CHAR_LIMIT,
-    guard_tool_output,
-)
+from aiive.runtime.tool_output_guard import guard_tool_output
+from aiive.tools.page_limits import OBSERVATION_CHARS
 from aiive.runtime.tool_output_store import (
     cleanup_expired_tool_outputs,
     is_managed_path,
@@ -34,102 +30,32 @@ def output_dir(tmp_path, monkeypatch):
     return target
 
 
-def _shell_payload(lines: int, width: int = 20) -> str:
-    stdout = "\n".join(f"line-{i:05d}-" + "x" * width for i in range(lines))
-    return json.dumps({"ok": True, "exit_code": 0, "stdout": stdout, "stderr": "", "timed_out": False})
-
-
-# 1. 短结果原样回填
-def test_short_result_unchanged(output_dir) -> None:
-    payload = json.dumps({"ok": True, "result": "ok"})
-    guarded = guard_tool_output("mcp_fake", payload)
-    assert guarded.content == payload
-    assert guarded.offloaded is False
+@pytest.mark.parametrize("tool", ["mcp_fake", "run_shell", "read_document", "search_mcp"])
+def test_content_inside_observation_budget_is_not_offloaded(tool, output_dir):
+    payload = {"ok": True, "stdout": "a" * 5000, "text": "段落内容\n" * 800, "result": {"rows": [1, 2]}}
+    view = guard_tool_output(tool, payload)
+    assert not view.truncated and json.loads(view.content) == payload
     assert list(output_dir.iterdir()) == []
 
 
-# 2. Bash 超过 1000 行：首 50 + 尾 50 + 总数 + 省略区间 + 日志
-def test_bash_over_line_limit_offloads(output_dir) -> None:
-    total = 1500
-    guarded = guard_tool_output("run_shell", _shell_payload(total))
-    payload = json.loads(guarded.content)
-    assert guarded.offloaded is True
-    assert payload["exit_code"] == 0
-    assert payload["ok"] is True
-    assert payload["stdout_meta"]["total_lines"] == total
-    assert payload["stdout_meta"]["head_lines"] == BASH_HEAD_LINES
-    assert payload["stdout_meta"]["tail_lines"] == BASH_TAIL_LINES
-    assert payload["stdout_meta"]["omitted_lines"] == [BASH_HEAD_LINES, total - BASH_TAIL_LINES]
-    assert "已省略" in payload["stdout"]
-    assert payload["stdout"].splitlines()[0].startswith("line-00000")
-    assert payload["stdout"].splitlines()[-1].startswith(f"line-{total - 1:05d}")
-    log = Path(payload["log_path"])
-    assert log.is_file()
-    text = log.read_text(encoding="utf-8")
-    assert f"line-{total - 1:05d}" in text
-    assert text.count("\n") >= total
+@pytest.mark.parametrize("tool", ["run_shell", "mcp_fake"])
+@pytest.mark.parametrize("content", ["x" * (OBSERVATION_CHARS + 1), "traceback line\n" * 5000])
+def test_large_results_reference_evidence_without_writing_another_log(tool, content, output_dir):
+    data = {"ok": True, "stdout": content, "exit_code": 0} if tool == "run_shell" else {"ok": True, "result": content}
+    view = guard_tool_output(tool, data)
+    payload = json.loads(view.content)
+    assert view.truncated and payload["truncated"]
+    assert payload["total_chars"] == len(json.dumps(data)) and len(view.content) < OBSERVATION_CHARS
+    assert "read_task_evidence" in payload["instruction"] and content not in view.content
+    assert list(output_dir.iterdir()) == []
 
 
-# 3. Bash 行数不多但单行极长：仍受统一字符预算限制
-def test_bash_long_lines_bounded(output_dir) -> None:
-    payload = json.dumps({"ok": True, "exit_code": 1, "stdout": "y" * 5000, "stderr": "z" * 5000})
-    guarded = guard_tool_output("run_shell", payload)
-    assert len(guarded.content) < 6000
-    parsed = json.loads(guarded.content)
-    assert parsed["exit_code"] == 1
-    assert parsed["truncated"] is True
-    assert parsed["log_path"]
-    # 行数未超限 → 走统一字符预算（不重复首尾），省略区间是"单行内部被裁剪"以外的全部行
-    assert parsed["stdout_meta"]["mode"] == "char_budget"
-    assert parsed["stdout_meta"]["tail_lines"] == 0
-    assert parsed["stdout_meta"]["omitted_lines"] == [1, 1]
-    assert parsed["stderr_meta"]["mode"] == "char_budget"
-
-
-# 4. 超长 MCP 结果：摘要 + 类型 + 完整长度 + 日志路径
-def test_mcp_long_result_offloads(output_dir) -> None:
-    big = {"items": [{"id": i, "text": "a" * 40} for i in range(120)], "ok": True}
-    raw = json.dumps(big)
-    guarded = guard_tool_output("mcp_fake_search", raw)
-    assert len(raw) > INLINE_CHAR_LIMIT
-    assert len(guarded.content) < INLINE_CHAR_LIMIT * 2
-    parsed = json.loads(guarded.content)
-    assert parsed["truncated"] is True
-    assert parsed["result_type"] == "dict"
-    assert parsed["full_length"] == len(raw)
-    assert parsed["len_items"] == 120
-    assert parsed["log_path"]
-    log_text = Path(parsed["log_path"]).read_text(encoding="utf-8")
-    assert log_text.startswith("# tool=mcp_fake_search")
-    assert raw in log_text
-    # 只回填摘要：不得包含完整原始结果
-    assert raw not in guarded.content
-    assert len(guarded.content) < 1500
-
-
-# 5. 非 JSON 文本结果同样落盘
-def test_text_result_offloads(output_dir) -> None:
-    text = "traceback line\n" * 400
-    guarded = guard_tool_output("mcp_fake_text", text)
-    parsed = json.loads(guarded.content)
-    assert parsed["result_type"] == "text"
-    assert parsed["full_length"] == len(text)
-    assert text in Path(parsed["log_path"]).read_text(encoding="utf-8")
-
-
-# 6. 文件读取：超过 1000 字符不全文回填，返回路径/总数/分页提示
-def test_read_document_offloads(output_dir) -> None:
-    text = "段落内容\n" * 800
-    payload = json.dumps({"ok": True, "path": "C:/docs/a.pdf", "doc_type": "pdf", "text": text})
-    guarded = guard_tool_output("read_document", payload)
-    parsed = json.loads(guarded.content)
-    assert "text" not in parsed
-    assert parsed["content_inlined"] is False
-    assert parsed["path"] == "C:/docs/a.pdf"
-    assert parsed["total_chars"] == len(text)
-    assert parsed["total_lines"] == 800
-    assert "read_text_file" in parsed["hint"]
-    assert text in Path(parsed["log_path"]).read_text(encoding="utf-8")
+@pytest.mark.parametrize("tool", ["read_document", "read_file", "read_text_file", "shell_session", "search_files"])
+def test_native_pages_remain_intact_even_with_expensive_json_escaping(tool):
+    page = {"content": "\x01" * 8000, "next_offset": 8000}
+    assert len(json.dumps(page)) > OBSERVATION_CHARS
+    result = guard_tool_output(tool, {"ok": True, "result": page})
+    assert not result.truncated and json.loads(result.content)["result"] == page
 
 
 # 7. 短文件读取保持原行为
@@ -141,7 +67,7 @@ def test_read_text_file_short_unchanged(output_dir) -> None:
     assert result["content"] == "hello\nworld"
     assert result["total_lines"] == 2
     assert result["has_more"] is False
-    guarded = guard_tool_output("read_text_file", json.dumps(result))
+    guarded = guard_tool_output("read_text_file", result)
     assert json.loads(guarded.content)["content"] == "hello\nworld"
 
 
@@ -188,49 +114,22 @@ def test_read_text_file_reads_outside_path(output_dir, tmp_path) -> None:
     assert is_managed_path(str(outside)) is False
 
 
-# 11. 落盘失败：降级为有界预览，绝不回填完整大结果
-def test_save_failure_falls_back_bounded(output_dir, monkeypatch) -> None:
-    def _boom(*args, **kwargs):
-        raise OSError("disk full")
-
-    monkeypatch.setattr("aiive.runtime.tool_output_guard.save_tool_output", _boom)
-    raw = json.dumps({"ok": True, "result": "z" * 5000})
-    guarded = guard_tool_output("mcp_fake", raw)
-    parsed = json.loads(guarded.content)
-    assert parsed["offload_error"] == "log_write_failed"
-    assert parsed["full_length"] == len(raw)
-    assert len(guarded.content) < 2000
-    # 预览最多 PREVIEW_CHARS 字符，不得回填完整大结果
-    assert "z" * 400 not in guarded.content
-
-
-# 12. 重复调用：各自独立落盘，回填内容稳定且仍有界
 def test_repeated_calls_are_stable(output_dir) -> None:
-    raw = json.dumps({"ok": True, "blob": "q" * 3000})
+    raw = {"ok": True, "blob": "q" * OBSERVATION_CHARS}
     first = guard_tool_output("mcp_fake", raw)
-    second = guard_tool_output("mcp_fake", raw)
-    first_payload = json.loads(first.content)
-    second_payload = json.loads(second.content)
-    first_payload.pop("log_path")
-    second_payload.pop("log_path")
-    assert first_payload == second_payload
-    assert first.log_path != second.log_path
-    assert len(list(output_dir.glob("*.log"))) == 2
-    assert parse_tool_execution_receipt(first.content).ok is True
+    assert first == guard_tool_output("mcp_fake", raw)
+    assert first.truncated and parse_tool_execution_receipt(first.content).ok is True
+    assert not list(output_dir.iterdir())
 
 
-# 13. 结构化字段保留：错误信息与退出码不得丢失
 def test_error_fields_preserved(output_dir) -> None:
-    raw = json.dumps({"ok": False, "error": "boom", "error_type": "execution_failed", "exit_code": 2, "stdout": "e" * 4000})
+    raw = {"ok": False, "error": "boom", "error_type": "execution_failed",
+           "exit_code": 2, "stdout": "e" * OBSERVATION_CHARS}
     guarded = guard_tool_output("run_shell", raw)
     parsed = json.loads(guarded.content)
-    assert parsed["ok"] is False
-    assert parsed["error"] == "boom"
-    assert parsed["error_type"] == "execution_failed"
-    assert parsed["exit_code"] == 2
+    assert parsed["error"] == "boom" and parsed["exit_code"] == 2
     receipt = parse_tool_execution_receipt(guarded.content)
-    assert receipt.ok is False
-    assert receipt.error_type == "execution_failed"
+    assert receipt.ok is False and receipt.error_type == "execution_failed"
 
 
 # 14. 过期清理：只删本目录内超期日志，保留新日志与其他文件
@@ -253,8 +152,7 @@ def test_cleanup_removes_only_expired(output_dir) -> None:
 # 15. 进程重启：日志仍在，可按页读回原始内容
 def test_log_survives_restart_and_is_readable(output_dir) -> None:
     text = "\n".join(f"payload-{i}" for i in range(500))
-    guarded = guard_tool_output("mcp_fake", json.dumps({"ok": True, "data": text}))
-    log_path = json.loads(guarded.content)["log_path"]
+    log_path = str(save_tool_output(text, "run_shell"))
     assert Path(log_path).is_file()
     page = invoke_test_tool(handle_read_text_file, log_path, offset=0, limit=20, max_chars=800)
     assert page["ok"] is True
@@ -346,45 +244,14 @@ def test_dotdot_traversal_resolves(output_dir, tmp_path) -> None:
     assert result["content"] == "secret"
 
 
-# 23. MCP 注册表信封 {ok, result:{...}}：同样只回填摘要
 def test_mcp_envelope_result_summarized(output_dir) -> None:
-    inner = {"rows": [{"id": i, "blob": "b" * 30} for i in range(200)]}
-    raw = json.dumps({"ok": True, "result": inner})
-    guarded = guard_tool_output("mcp_fake_query", raw)
+    inner = {"rows": [{"id": i, "blob": "b" * 300} for i in range(200)]}
+    value = {"ok": True, "result": inner}
+    guarded = guard_tool_output("mcp_fake_query", value)
     parsed = json.loads(guarded.content)
-    assert parsed["ok"] is True
-    assert parsed["result_type"] == "dict"
-    assert parsed["full_length"] == len(raw)
-    assert parsed["keys_result"] == ["rows"]
-    assert raw not in guarded.content
-    assert Path(parsed["log_path"]).read_text(encoding="utf-8").endswith(raw)
-
-
-# 24. Bash 行数超限 + 超长行：首尾各 50 行必须完整回填，省略区间正确
-def test_bash_long_lines_keep_head_and_tail(output_dir) -> None:
-    total = 1200
-    wide = 5000
-    stdout = "\n".join(f"L{i:05d}" + "w" * wide for i in range(total))
-    raw = json.dumps({"ok": True, "exit_code": 0, "stdout": stdout, "stderr": ""})
-    guarded = guard_tool_output("run_shell", raw)
-    parsed = json.loads(guarded.content)
-    meta = parsed["stdout_meta"]
-    assert meta["mode"] == "head_tail"
-    assert meta["head_lines"] == BASH_HEAD_LINES
-    assert meta["tail_lines"] == BASH_TAIL_LINES
-    assert meta["omitted_lines"] == [BASH_HEAD_LINES, total - BASH_TAIL_LINES]
-    body = parsed["stdout"].splitlines()
-    head_part = body[:BASH_HEAD_LINES]
-    tail_part = body[-BASH_TAIL_LINES:]
-    assert head_part[0].startswith("L00000")
-    assert head_part[-1].startswith(f"L{BASH_HEAD_LINES - 1:05d}")
-    assert tail_part[0].startswith(f"L{total - BASH_TAIL_LINES:05d}")
-    assert tail_part[-1].startswith(f"L{total - 1:05d}")
-    # 单行被裁剪到 200 字符（含裁剪标记），整段体积有界
-    assert all(len(line) <= 200 + 32 for line in head_part + tail_part)
-    assert len(parsed["stdout"]) < 50_000
-    log_text = Path(parsed["log_path"]).read_text(encoding="utf-8")
-    assert f"L{total - 1:05d}" in log_text
+    assert parsed["ok"] and parsed["truncated"]
+    assert parsed["total_chars"] == len(json.dumps(value))
+    assert not list(output_dir.iterdir())
 
 
 # 25. 行内续读：line_range / char_range / next_char_offset 语义一致

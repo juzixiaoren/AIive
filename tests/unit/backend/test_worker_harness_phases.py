@@ -129,13 +129,13 @@ def test_compaction_boundary_preserves_pairing(db_session):
 @pytest.mark.parametrize("tool", ["run_shell", "read_file", "search_files"])
 def test_only_committed_summary_replaces_tool_history(db_session, tool):
     from aiive.forget.concurrency import forget_revision
-    from aiive.task_runtime.evidence import _summary
+    from aiive.runtime.tool_output_guard import guard_tool_output
 
     repo, task = task_for(db_session)
     repo.start_run(task.id, trigger="test")
     store = ConversationStore(repo, task)
     source = "file line\n" * 550 + "def register_target(): pass"
-    summary = _summary(tool, {"ok": True, "result": {"stdout": source, "preview_chars": 8000}})
+    summary = guard_tool_output(tool, {"ok": True, "result": {"stdout": source, "preview_chars": 8000}}).content
     assert json.loads(summary)["result"]["stdout"] == source
     for i in range(12):
         store.append(AIMessage(content="", tool_calls=[{"id": str(i), "name": tool, "args": {}}]))

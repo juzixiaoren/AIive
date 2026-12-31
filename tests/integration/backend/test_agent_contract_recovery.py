@@ -431,7 +431,7 @@ def _wait_for_discovery(service, registry, status):
     pytest.fail(f"Tool discovery did not reach {status}")
 
 
-def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_db, monkeypatch, worker_discovery):
+def test_worker_semantic_search_binds_best_and_explicit_selection_creates_evidence(durable_db, monkeypatch, worker_discovery):
     from aiive.tool_discovery.documents import DiscoveryMetadata
     from aiive.tools.registry import get_tool_registry
 
@@ -459,6 +459,8 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
         durable_db.commit()
         model = wire_model(monkeypatch, [
             json.dumps({"decision": "search_capabilities", "query": "整理报销金额", "limit": 5}, ensure_ascii=False),
+            json.dumps({"decision": "describe_capability", "capability_id": reader}),
+            json.dumps({"decision": "describe_capability", "capability_id": exporter}),
             json.dumps({"decision": "action", "capability_id": exporter, "arguments": {"format": "csv"}}),
             '{"decision":"finish","summary":"extracted two records"}',
         ])
@@ -468,10 +470,12 @@ def test_worker_semantic_search_binds_batch_and_broker_creates_evidence(durable_
         assert task.status == "succeeded"
         expected = {reader, exporter}
         assert not expected & model.bound_names[0]
-        assert expected <= model.bound_names[1]
+        assert expected <= model.bound_names[3]
         search = durable_db.query(AgentTaskEvent).filter_by(task_id=task_id, event_type="tool_search").one().payload
         assert search["mode"] == "hybrid" and search["status"] == "ready"
-        assert set(search["matched"]) == set(search["loaded"]) == {reader, exporter}
+        assert set(search["matched"]) == expected
+        assert search["loaded"] == search["matched"][:1]
+        assert model.bound_names[1] & expected == set(search["loaded"])
         assert set(search["matched_namespace_ids"]) == {"test:pdf", "test:tables"}
         saved = task.task_state["tool_discovery"]["loaded"]
         assert {item["capability_id"] for item in saved} == {reader, exporter}

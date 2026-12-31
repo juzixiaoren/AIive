@@ -217,7 +217,6 @@ def test_image_calls_vision_without_persisting_base64(
 
 
 def test_chunk_evidence_remains_available_to_worker(attachment, db_session):
-    from aiive.task_runtime.evidence import _summary
     from aiive.runtime.tool_output_guard import guard_tool_output
     import json
 
@@ -225,8 +224,7 @@ def test_chunk_evidence_remains_available_to_worker(attachment, db_session):
     result = invoke_test_tool(tools.ReadAttachmentTool, row.id, query="legal", max_chunks=2, ctx=ctx)
     text = json.dumps(result)
     assert len(text) > 1200
-    assert guard_tool_output("read_attachment", text).content == text
-    assert json.loads(_summary("read_attachment", result)) == json.loads(text)
+    assert json.loads(guard_tool_output("read_attachment", result).content) == json.loads(text)
 
 
 @pytest.mark.parametrize("finish_early", [False, True])

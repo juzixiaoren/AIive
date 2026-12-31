@@ -676,7 +676,7 @@ def test_installer_rejects_unpinned_dynamic_candidate_before_lookup(db, monkeypa
 
 def test_worker_evidence_preserves_large_mcp_search_status_and_install_identity():
     import json
-    from aiive.task_runtime.evidence import SUMMARY_LIMIT, _summary
+    from aiive.runtime.tool_output_guard import SUMMARY_LIMIT, guard_tool_output
 
     candidate = {
         "name": "registry:io.vendor/weather", "version": "1.2.3", "registry_version": "9.0.0",
@@ -689,7 +689,7 @@ def test_worker_evidence_preserves_large_mcp_search_status_and_install_identity(
         "github": {"status": "no_matches", "truncated": False, "matches": 0, "installable": 0, "error": ""},
         "builtin": {"status": "ok", "truncated": False, "matches": 1, "installable": 1, "error": ""},
     }
-    summary = _summary("search_mcp", {"ok": True, "result": {"sources": sources, "candidates": [candidate] * 50}})
+    summary = guard_tool_output("search_mcp", {"ok": True, "result": {"sources": sources, "candidates": [candidate] * 50}}).content
     preview = json.loads(summary)
     assert len(summary) <= SUMMARY_LIMIT
     assert preview["sources"] == sources

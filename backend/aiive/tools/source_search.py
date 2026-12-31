@@ -5,21 +5,34 @@ import ast
 import io
 import json
 from collections.abc import Iterable, Iterator
+from copy import copy
 from pathlib import Path
 from typing import Any
 
 from aiive.tools.page_limits import SEARCH_FILE_BYTES, SEARCH_LINE_CHARS, SEARCH_PAGE_CHARS
 
 
-def python_symbols(source: str) -> Iterator[dict[str, Any]]:
+_Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _signature(node: _Definition) -> str:
+    # Format only matched headers, never the body (or the bodies of nested classes).
+    header = copy(node)
+    header.decorator_list = []
+    header.body = [ast.Pass()]
+    text = ast.unparse(header).rsplit("\n", 1)[0]
+    return text if len(text) <= SEARCH_LINE_CHARS else text[:SEARCH_LINE_CHARS] + "…"
+
+
+def python_symbols(source: str) -> Iterator[tuple[dict[str, Any], _Definition]]:
     """Yield declarations in source order, including methods and nested definitions."""
-    def visit(parent: ast.AST, prefix: str) -> Iterator[dict[str, Any]]:
+    def visit(parent: ast.AST, prefix: str) -> Iterator[tuple[dict[str, Any], _Definition]]:
         for node in ast.iter_child_nodes(parent):
             if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = prefix + node.name
                 start = node.decorator_list[0].lineno if node.decorator_list else node.lineno
                 yield {"symbol": name, "kind": "class" if isinstance(node, ast.ClassDef) else "function",
-                       "line": node.lineno, "start_line": start, "end_line": node.end_lineno}
+                       "line": node.lineno, "start_line": start, "end_line": node.end_lineno}, node
                 yield from visit(node, name + ".")
             elif isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)):
                 yield from visit(node, prefix)
@@ -31,7 +44,7 @@ def select_symbol(text: str, symbol: str) -> dict[str, Any]:
     """Read by exact name only. Overloads and shadowed names require explicit lines."""
     try:
         entries = [
-            item for item in python_symbols(text)
+            item for item, _ in python_symbols(text)
             if symbol in (item["symbol"], item["symbol"].rsplit(".", 1)[-1])
         ]
     except (SyntaxError, RecursionError) as exc:
@@ -55,12 +68,12 @@ def _rows(path: Path, text: str, query: str, sensitive: bool, mode: str) -> Iter
         # Avoid parsing unrelated modules when looking for a known symbol.
         if needle != "*" and needle.split(".")[-1] not in (text if sensitive else text.casefold()):
             return
-        for entry in python_symbols(text):
+        for entry, node in python_symbols(text):
             name = str(entry["symbol"])
             if "." not in needle:
                 name = name.rsplit(".", 1)[-1]
             if needle == "*" or needle in (name if sensitive else name.casefold()):
-                yield {"path": str(path), **entry}
+                yield {"path": str(path), **entry, "signature": _signature(node)}
         return
 
     if needle not in (text if sensitive else text.casefold()):

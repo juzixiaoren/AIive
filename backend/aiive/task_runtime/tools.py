@@ -438,6 +438,10 @@ class SearchWorkerCapabilitiesTool(BaseTool):
                         "memory_ids": refs.get("memory_record", []),
                     })
                     db.commit()
+                # Full contracts remain available by ID. Keep the search page focused on selection.
+                fields = ("capability_id", "description", "namespace_id", "executor_node_id", "risk_level",
+                          "requires_confirmation", "writes_external_world", "uses_network", "can_delete", "can_access_secret")
+                result["tools"] = [{key: item[key] for key in fields if item.get(key)} for item in result["tools"]]
                 return result
             from aiive.desktop.connection_manager import desktop_connection_manager
             from aiive.desktop.node_service import desktop_node_service
@@ -462,11 +466,11 @@ def build_main_agent_registry() -> ToolRegistry:
     ))
     registry.register(_registration(
         "search_worker_capabilities",
-        "空参数列出已登记电脑的名称、节点 ID、在线状态和工具命名空间。按关键词搜索能力或按 capability_id 查看完整参数。"
+        "空参数列出已登记电脑的名称、节点 ID、在线状态和工具命名空间。按关键词搜索能力，按 capability_id 查看定义或加载指定转换。"
         + "包含内置工具、在线桌面与已启用的 MCP。本轮可绑定已验证的 JSON 转换。需要设备授权的能力可用于持久任务；本机文件与网络访问由服务器环境决定。",
         {
             "query": {"type": "str", "description": "工具关键词、用途或命名空间名称"},
-            "capability_id": {"type": "str", "description": "精确能力 ID，返回完整定义"},
+            "capability_id": {"type": "str", "description": "精确能力 ID，转换加载后按 bound_tools 中的名称调用"},
             "target_node_id": {"type": "str", "description": "可选，与 delegate_task 的桌面节点一致"},
         },
         SearchWorkerCapabilitiesTool,
