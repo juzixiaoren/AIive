@@ -11,7 +11,7 @@ from aiive.core.function_calling import model_function_name
 from aiive.db.models import AgentTask
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.tool_bindings import BindingChanges, DynamicTools, search_bindings
-from aiive.task_runtime.control_tools import CONTROL_NAMES
+from aiive.task_runtime.control_tools import MODEL_CONTROL_NAMES
 from aiive.tool_discovery import MAX_LIMIT, MAX_QUERY_CHARS
 from aiive.tools.base import BaseTool
 from aiive.tools.registry import ToolRegistry
@@ -126,7 +126,7 @@ def activate_tools(
     active = _active(execution, discovery, fixed)
     # Reserve the complete control set so activating a child or skill cannot evict previously loaded tools.
     bindings = DynamicTools(
-        len(CONTROL_NAMES) + len(resident), ContextBudget.worker().hard_input_limit,
+        len(MODEL_CONTROL_NAMES) + len(resident), ContextBudget.worker().hard_input_limit,
         active=active, used=[k for k in discovery.get("used", []) if k in active],
     )
     authorized = {key: tool for key in requested if (tool := execution.get(key)) is not None}

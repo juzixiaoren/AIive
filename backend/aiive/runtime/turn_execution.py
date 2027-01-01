@@ -71,6 +71,7 @@ from aiive.runtime.thread_lease import (
     acquire_thread_lease,
     release_thread_lease,
     renew_thread_lease,
+    wait_for_turn_release,
 )
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.runtime.token_models import ModelProfile, TokenSafetyConfig
@@ -326,10 +327,14 @@ class TurnExecutionService:
         # 导致并发请求被串行化。用 asyncio.to_thread 丢到线程池执行，立即让出
         # 事件循环。每段内部各自新建并关闭 DB 会话，会话生命周期不跨线程，
         # 满足 SQLAlchemy Session 的线程约束。
+        cancel_wait = threading.Event()
         try:
             turn, execution_id, lease_token = await asyncio.to_thread(
-                self._resolve_and_preempt, message, thread_id, turn_id,
+                self._resolve_and_preempt, message, thread_id, turn_id, cancel_wait=cancel_wait,
             )
+        except asyncio.CancelledError:
+            cancel_wait.set()
+            raise
         except TurnConflictError as e:
             err_msg = str(e)
             if err_msg == "turn_cached":
@@ -585,13 +590,9 @@ class TurnExecutionService:
 
     def _resolve_and_preempt(
         self, message: str, thread_id: str | None, turn_id: str | None,
+        *, cancel_wait: threading.Event | None = None, wait_for_report: bool = True,
     ) -> tuple[TurnRecord, str, int]:
-        """取得线程占用并把 Turn 置为 running；忙则立刻失败且不落任何业务行。
-
-        顺序（关键）：幂等检查（只读）→ 用预生成 TurnRecord ID 抢占线程租约
-        → 持久化 TurnRecord + user_message Event → 原子置 running。前台请求
-        不等待其他 Turn：拿不到占用直接返回 busy，输入不排队、不入库。
-        """
+        """先检查幂等性，再取得租约，最后才创建 Turn 和消息。"""
         turn_id = turn_id or str(_uuid.uuid4())
         # 普通用户消息只能进入 ConversationState 指向的唯一 Thread。
         # 校验必须先于租约/TurnRecord/Event：显式传入的旧 thread_id 一律拒绝，
@@ -654,7 +655,6 @@ class TurnExecutionService:
         finally:
             db.close()
 
-        # ── 线程级占用：立即尝试（wait_seconds=0），不等待任何其他 Turn ──
         lease = acquire_thread_lease(
             committed_tid,
             owner_kind=OWNER_TURN,
@@ -662,9 +662,18 @@ class TurnExecutionService:
             ttl_seconds=TURN_LEASE_SECONDS,
         )
         if lease is None:
+            if (wait_for_report and self._message_source is MessageSource.USER
+                    and wait_for_turn_release(committed_tid, MessageSource.RUNTIME_EVENT.value,
+                                              cancel_wait or threading.Event())):
+                # 汇报期间线程或幂等记录可能已变化。沿用原请求 ID，重新校验一次。
+                return self._resolve_and_preempt(
+                    message, committed_tid, turn_id, wait_for_report=False, cancel_wait=cancel_wait,
+                )
             raise TurnConflictError("turn_in_progress")
 
         try:
+            if cancel_wait is not None and cancel_wait.is_set():
+                raise TurnConflictError("turn_in_progress")
             turn_record_id = self._persist_started_turn(
                 committed_tid, turn_id, fingerprint, turn_record_id, message,
             )

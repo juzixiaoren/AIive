@@ -1,3 +1,4 @@
+import { chatState, statusText, type ChatState } from "../../../shared/chat/session";
 import { ToolSteps } from "../../../shared/chat/ToolSteps";
 import { startTool, endTool, preserveInterruptedSteps, toolItems } from "../../../shared/chat/turn";
 import { useLayoutEffect } from "react";
@@ -140,8 +141,8 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState("");
   const [approvalBusyId, setApprovalBusyId] = useState("");
-  /** 服务端线程级执行状态：idle / running（可中断）/ busy（后台占用）。 */
-  const [execState, setExecState] = useState<"idle" | "running" | "busy">("idle");
+  const [execState, setExecState] = useState<ChatState>("idle");
+  const canSend = execState === "idle" || execState === "reporting";
   const [remoteRunning, setRemoteRunning] = useState(false);
   /** 远端 Turn 是否仍活跃：只在 idle 时清除（interrupting 不清除）。 */
   const remoteTurnActiveRef = useRef(false);
@@ -158,13 +159,16 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
   /** 用服务端状态收敛发送/停止按钮（初始化、WS 广播、重连共用）。 */
   const applyStatus = useCallback((status: ExecutionStatus) => {
-    setExecState(status.state);
+    // 本地流由 started 绑定本轮 ID。汇报的状态推送不能接管停止按钮。
+    if (streamingRef.current) {
+      if (status.active_turn?.source === "runtime_event") historyRefreshPendingRef.current = true;
+      return;
+    }
+    setExecState(chatState(status));
     if (status.state === "running" && status.active_turn?.turn_record_id) {
       activeTurnRecordIdRef.current = status.active_turn.turn_record_id;
-      // interrupting 只影响提示文案，不能清除「远端仍活跃」标记。
-      const remote = !streamingRef.current;
-      if (remote) remoteTurnActiveRef.current = true;
-      setRemoteRunning(remote);
+      remoteTurnActiveRef.current = true;
+      setRemoteRunning(true);
     } else if (status.state === "idle") {
       activeTurnRecordIdRef.current = "";
       remoteTurnActiveRef.current = false;
@@ -311,11 +315,11 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
   /** 停止：走服务端中断（持久化取消信号），不本地 abort，等收口广播/事件。 */
   const stopStreaming = async () => {
-    if (!threadId || stopping) return;
+    if (!threadId || stopping || !activeTurnRecordIdRef.current) return;
     setStopping(true);
     setError("");
     try {
-      await interruptTurn(threadId, activeTurnRecordIdRef.current || undefined);
+      await interruptTurn(threadId, activeTurnRecordIdRef.current);
       try {
         applyStatus(await getExecutionStatus(threadId));
       } catch {
@@ -371,7 +375,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     const content = input.trim() || (attachments.length ? "请阅读附件。" : "");
     if (attachmentBlocked) return;
     if (!content || streamingRef.current || !configured || !conversationReady) return;
-    if (execState !== "idle") {
+    if (!canSend) {
       // 忙状态下的消息不排队、不落库。
       setError(execState === "busy" ? "后台任务处理中，请稍候" : "Agent 正在回复，请稍候");
       return;
@@ -386,7 +390,8 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
     const controller = new AbortController();
     abortRef.current = controller;
     setError("");
-    setExecState("running");
+    if (execState === "reporting") historyRefreshPendingRef.current = true;
+    setExecState(execState === "reporting" ? "waiting" : "sending");
     setRemoteRunning(false);
     activeTurnRecordIdRef.current = "";
     setStreaming(true);
@@ -396,7 +401,6 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
 
     /** 是否已收到 started（服务端已创建 Turn）；用于区分「未落库的 Busy」回滚。 */
     let started = false;
-    let statusSynced = false;
 
     try {
       const result = await streamMessage(
@@ -405,6 +409,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         {
           onStarted: (nextThreadId, turnRecordId) => {
             started = true;
+            setExecState("running");
             pendingTurnRef.current = null;
 
             setThreadId(nextThreadId);
@@ -461,14 +466,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           if (staleBeforeStart) {
             await retryConversation();
             historyRefreshPendingRef.current = false;
-          } else {
-            try {
-              applyStatus(await getExecutionStatus(threadId));
-            } catch {
-              // 状态查询失败时保留提示，后续 WS 广播会恢复按钮。
-            }
           }
-          statusSynced = true;
         } else if (!started) {
           // 未收到 started：服务端没有创建本轮 Turn，撤回两个乐观气泡并恢复输入。
           setMessages((current) => current.filter(
@@ -477,12 +475,6 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           setInput((current) => (current.trim() ? current : content));
           setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
           await refreshHistory();
-          try {
-            applyStatus(await getExecutionStatus(threadId));
-          } catch {
-            // 状态查询失败时保留现有提示。
-          }
-          statusSynced = true;
         } else {
           setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
           setMessages(current => preserveInterruptedSteps(current, replyId));
@@ -499,7 +491,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
         await refreshHistory();
       }
       // 结束后重新读取服务端状态：后台 GoalDecision 可能已接手，不能盲置 idle。
-      if (!controller.signal.aborted && !statusSynced) {
+      if (!controller.signal.aborted) {
         try {
           applyStatus(await getExecutionStatus(threadId));
         } catch {
@@ -556,7 +548,7 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
             {loadingOlder ? "加载中…" : "加载更早消息"}
           </button>}
           {messages.length === 0 && (
-            <Welcome onPick={conversationReady && !input && execState === "idle" ? text => {
+            <Welcome onPick={conversationReady && !input && canSend ? text => {
               setInput(text);
               textareaRef.current?.focus();
             } : undefined} />
@@ -643,19 +635,17 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
           )}
           {conversationReady && execState !== "idle" && (
             <div className="status-banner" role="status">
-              {execState === "busy"
-                ? "后台任务处理中，请稍候…"
-                : remoteRunning ? "Agent 正在其他设备回复…" : "Agent 正在回复…"}
+              {statusText(execState, remoteRunning)}
             </div>
           )}
           <div className="mobile-compose-box">
-            <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+            <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={attachmentToken} uploadUrl={`${appConfig.backendBaseUrl}/api/attachments`} disabled={!conversationReady || !canSend} onChange={attachmentChanged} />
           <div className={`composer ${streaming ? "is-streaming" : ""}`}>
             <textarea
               ref={textareaRef}
               rows={1}
               value={input}
-              disabled={!conversationReady || streaming || execState !== "idle" || !configured}
+              disabled={!conversationReady || streaming || !canSend || !configured}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
                 if (sendsMessage(event.nativeEvent)) {
@@ -674,12 +664,12 @@ export function ChatApp({ username, onLogout, active, onOpenWork }: { username: 
               onClick={execState === "running" ? () => void stopStreaming() : send}
               disabled={
                 !conversationReady
-                || execState === "busy"
+                || (!canSend && execState !== "running")
                 || stopping
-                || (execState === "idle" && (attachmentBlocked || (!input.trim() && !attachments.length) || !configured))
+                || (canSend && (attachmentBlocked || (!input.trim() && !attachments.length) || !configured))
               }
               aria-label={
-                execState === "running" ? "停止生成" : execState === "busy" ? "处理中" : "发送消息"
+                execState === "running" ? "停止生成" : !canSend ? "处理中" : "发送消息"
               }
             >
               {execState === "running" ? <StopIcon /> : <SendIcon />}

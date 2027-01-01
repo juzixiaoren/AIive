@@ -164,6 +164,7 @@ def describe_execution_status(db: Session, thread_id: str) -> dict[str, object]:
             "interrupting": cancel_requested,
             "active_turn": {
                 "turn_record_id": turn.id,
+                "source": turn.source,
                 "turn_id": turn.turn_id,
                 "started_at": _iso(turn.updated_at),
                 "cancel_requested_at": _iso(turn.cancel_requested_at),

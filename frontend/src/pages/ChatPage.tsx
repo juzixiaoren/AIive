@@ -1,3 +1,4 @@
+import { chatState, statusText, type ChatState } from "../../../shared/chat/session";
 import { readHistoryWindow } from "../../../shared/chat/history";
 import { Icon, Welcome } from "../../../shared/ui/Elements";
 import { SnoozeControl } from "../../../shared/reminders/SnoozeControl";
@@ -83,8 +84,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
-  /** 服务端线程级执行状态：idle / running（可中断）/ busy（后台占用）。 */
-  const [execState, setExecState] = useState<"idle" | "running" | "busy">("idle");
+  const [execState, setExecState] = useState<ChatState>("idle");
+  const canSend = execState === "idle" || execState === "reporting";
   /** 当前 Turn 由其他设备发起（用于提示"Agent 正在回复"）。 */
   const [remoteRunning, setRemoteRunning] = useState(false);
   /** 远端 Turn 是否仍活跃：只在 idle 时清除（interrupting 不清除）。 */
@@ -95,14 +96,16 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
 
   /** 用服务端状态统一收敛发送/停止按钮与提示（初始化、WS 广播、重连共用）。 */
   const applyExecutionStatus = useCallback((status: ExecutionStatus) => {
-    setExecState(status.state);
+    // 本地流由 started 绑定本轮 ID。汇报的状态推送不能接管停止按钮。
+    if (inFlightRef.current) {
+      if (status.active_turn?.source === "runtime_event") historyRefreshPendingRef.current = true;
+      return;
+    }
+    setExecState(chatState(status));
     if (status.state === "running" && status.active_turn?.turn_record_id) {
       activeTurnRecordIdRef.current = status.active_turn.turn_record_id;
-      // 本地请求在途时不算远端执行；interrupting 只影响提示文案，
-      // 不能清除「远端仍活跃」标记（否则取消收口后不会刷新历史）。
-      const remote = !inFlightRef.current;
-      if (remote) remoteTurnActiveRef.current = true;
-      setRemoteRunning(remote);
+      remoteTurnActiveRef.current = true;
+      setRemoteRunning(true);
     } else if (status.state === "idle") {
       activeTurnRecordIdRef.current = undefined;
       remoteTurnActiveRef.current = false;
@@ -483,7 +486,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
     const text = input.trim() || (attachments.length ? "请阅读附件。" : "");
     if (attachmentBlocked) return;
     if (!text || inFlightRef.current || !conversationReady) return;
-    if (execState !== "idle") {
+    if (!canSend) {
       // 忙状态下的消息不排队、不落库：明确提示，保留用户输入。
       setError(execState === "busy" ? "后台任务正在处理中，请稍候" : "Agent 正在回复，请稍候");
       return;
@@ -495,7 +498,8 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
     historyGenerationRef.current += 1;
     setError(null);
     setLoading(true);
-    setExecState("running");
+    if (execState === "reporting") historyRefreshPendingRef.current = true;
+    setExecState(execState === "reporting" ? "waiting" : "sending");
     setRemoteRunning(false);
     activeTurnRecordIdRef.current = undefined;
 
@@ -524,7 +528,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
     /** 是否已收到 started（服务端已创建 Turn）；用于区分「未落库的 Busy」回滚。 */
     let started = false;
     /** catch/finally 是否已重新同步过执行状态，避免重复或覆盖新状态。 */
-    let statusSynced = false;
 
     try {
       const ac = new AbortController();
@@ -535,6 +538,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
         // onStarted：Turn 已持久化后立即记录真实线程 ID，供首次对话断流恢复。
         (event) => {
           started = true;
+          setExecState("running");
           pendingTurnRef.current = null;
 
           activeStreamThreadIdRef.current = event.thread_id;
@@ -635,14 +639,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
           if (staleBeforeStart) {
             await retryConversation();
             historyRefreshPendingRef.current = false;
-          } else {
-            try {
-              applyExecutionStatus(await getExecutionStatus(threadId));
-            } catch {
-              // 状态查询失败时保留提示，后续 WS 广播会恢复按钮。
-            }
           }
-          statusSynced = true;
         } else {
           setError(e instanceof Error ? e.message : "未知错误");
           const recoveryThreadId = activeStreamThreadIdRef.current || threadId;
@@ -656,12 +653,6 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             ));
             setInput((prev) => (prev.trim() ? prev : text));
             if (recoveryThreadId) await loadRemoteMessages(recoveryThreadId);
-            try {
-              applyExecutionStatus(await getExecutionStatus(recoveryThreadId));
-            } catch {
-              // 状态查询失败时保留现有提示。
-            }
-            statusSynced = true;
           } else {
             setMessages(prev => preserveInterruptedSteps(prev, placeholderMsg.id));
           }
@@ -680,7 +671,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
       }
       // 本轮结束后不要无条件置 idle：后台 GoalDecision 可能已接手占用。
       // 重新读取服务端状态；查询失败时才退回 idle 以保证按钮可用。
-      if (!wasAborted && !statusSynced) {
+      if (!wasAborted) {
         try {
           applyExecutionStatus(await getExecutionStatus(resolvedThreadId));
         } catch {
@@ -692,7 +683,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
 
   /** 停止：走服务端中断（持久化取消信号），不 abort 本地流，等收口广播。 */
   const handleStop = async () => {
-    if (!threadId || stopping) return;
+    if (!threadId || stopping || !activeTurnRecordIdRef.current) return;
     setStopping(true);
     setError(null);
     try {
@@ -748,7 +739,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             {loadingHistory ? "加载中…" : "加载更早消息"}
           </button>
         )}
-        {messages.length === 0 && <Welcome onPick={conversationReady && !input && execState === "idle" ? text => {
+        {messages.length === 0 && <Welcome onPick={conversationReady && !input && canSend ? text => {
           setInput(text);
           textareaRef.current?.focus();
         } : undefined} />}
@@ -977,16 +968,14 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
           <div className="mb-2 flex items-center justify-between rounded-lg border border-divider bg-background px-3 py-2 text-xs text-muted">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
-              {execState === "busy"
-                ? "后台任务处理中，请稍候…"
-                : remoteRunning ? "Agent 正在其他设备回复…" : "Agent 正在回复…"}
+              {statusText(execState, remoteRunning)}
             </span>
             {execState === "running" && <span className="text-faint">点击停止可中断</span>}
           </div>
         )}
 
         <div className="compose-box">
-          <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL(BASE_PATH + "api/attachments", window.location.origin).href} disabled={!conversationReady || execState !== "idle"} onChange={attachmentChanged} />
+          <AttachmentComposer pasteTarget={textareaRef} key={attachmentKey} recovery={attachmentRecovery} fetcher={attachmentFetch} readCredential={getToken} uploadUrl={new URL(BASE_PATH + "api/attachments", window.location.origin).href} disabled={!conversationReady || !canSend} onChange={attachmentChanged} />
 
           <textarea
             ref={textareaRef}
@@ -996,7 +985,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={conversationReady ? "发消息给 AIive…" : syncFailed ? "对话同步失败" : "正在同步对话…"}
-            disabled={!conversationReady || loading || execState !== "idle"}
+            disabled={!conversationReady || loading || !canSend}
             aria-label="消息"
             className="resize-none text-content placeholder-faint disabled:opacity-50 leading-relaxed max-h-40 overflow-y-auto"
           />
@@ -1008,7 +997,7 @@ export default function ChatPage({ onInspectTrace, onOpenWork, active = true, ow
             >
               {stopping ? "停止中…" : "停止"}
             </button>
-          ) : execState === "busy" ? (
+          ) : !canSend ? (
             <button
               type="button"
               disabled

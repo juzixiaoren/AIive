@@ -727,10 +727,10 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
                         "description": "Obtain the runtime identity receipt", "verification": "tool_result",
                         "capability_id": "get_runtime_identity"}]}}, enqueue=False)
     steps = iter([
-        ("task_describe_capability", {"capability_id": "read_nonexistent_heliotrope_identity"}),
-        ("task_describe_capability", {"capability_id": "read_file"}),
+        ("task_search_capabilities", {"capability_id": "read_nonexistent_heliotrope_identity"}),
+        ("task_search_capabilities", {"capability_id": "read_file"}),
         ("read_file", {"path": "missing.txt"}),
-        ("task_describe_capability", {"capability_id": "get_runtime_identity"}),
+        ("task_search_capabilities", {"capability_id": "get_runtime_identity"}),
         ("get_runtime_identity", {}),
         ("task_finish", {}),
     ])
@@ -777,7 +777,7 @@ def test_verified_recovery_is_recalled_by_both_agents_and_erased(experience_db, 
         assert any(a["tool"] == "read_file" and a["result"] == "failed" for a in trace["attempts"])
         assert any(a["tool"] == "get_runtime_identity" and a["result"] == "succeeded" for a in trace["attempts"])
         if "get_runtime_identity" not in {tool["function"]["name"] for tool in tools}:
-            return AIMessage(content="", tool_calls=[{"name": "task_describe_capability",
+            return AIMessage(content="", tool_calls=[{"name": "task_search_capabilities",
                              "args": {"capability_id": "get_runtime_identity"}, "id": "reuse"}])
         return AIMessage(content="", tool_calls=[
             {"name": "get_runtime_identity", "args": {}, "id": "immediate"},

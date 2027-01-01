@@ -112,7 +112,8 @@ def test_duplicate_ids_rejected_and_repair_pairing_is_unambiguous():
     ("task_watch", {"watch": {"watch_type": "time", "config": {"at": "2026-11-17T00:00:00Z"}}}, "watch"),
     ("task_search_capabilities", {"query": "file"}, "search_capabilities"),
     ("task_search_capabilities", {"query": "file", "namespace_ids": ["builtin:utilities"], "limit": 8}, "search_capabilities"),
-    ("task_describe_capability", {"capability_id": "probe"}, "describe_capability"),
+    ("task_search_capabilities", {"capability_id": "probe"}, "describe_capability"),
+    ("task_describe_capability", {"capability_id": "probe"}, "describe_capability"),  # 历史会话
 ])
 def test_controls_map_to_internal_dto(name, args, decision):
     controls = ControlRegistry()

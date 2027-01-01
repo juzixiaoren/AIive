@@ -22,7 +22,7 @@ def test_main_dynamically_binds_transform_on_the_same_turn(db, monkeypatch):
     arguments = {"name": "sum_rows", "description": "Add row values", "expression": "sum(rows)",
                  "examples": [{"input": {"rows": [4, 5]}, "expected": 9}]}
     calls = iter([
-        ("task_describe_capability", {"capability_id": "register_json_transform"}),
+        ("task_search_capabilities", {"capability_id": "register_json_transform"}),
         ("register_json_transform", arguments),
         ("task_finish", {"summary": "Registered sum_rows"}),
     ])

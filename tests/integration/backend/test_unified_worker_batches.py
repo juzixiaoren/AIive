@@ -58,7 +58,7 @@ FINISH = [("task_finish", {"summary": "Batch delivered."})]
 
 
 def describe(*capabilities):
-    return [[("task_describe_capability", {"capability_id": key})] for key in capabilities]
+    return [[("task_search_capabilities", {"capability_id": key})] for key in capabilities]
 
 
 def runtime(db, *turns):
@@ -189,7 +189,7 @@ def test_batch_records_each_tool_call_in_the_persistent_conversation(db_session,
         row.tool_call_id for row in rows
     ]
     answers = [message for message in messages if isinstance(message, ToolMessage)]
-    assert [message.name for message in answers] == ["task_describe_capability", "read_file", "read_file", "task_finish"]
+    assert [message.name for message in answers] == ["task_search_capabilities", "read_file", "read_file", "task_finish"]
     assert len({message.tool_call_id for message in answers}) == len(answers)
     assert task.task_state["last_decision"][0]["name"] == "task_finish"
     from aiive.task_runtime.read_repository import TaskReadRepository

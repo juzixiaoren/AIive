@@ -117,7 +117,7 @@ def test_agent_creates_and_reuses_verified_runtime_capability(database_tools):
         elif step == 1:
             # 搜索结果说明如何加载定义，具体名称由模型选择；此处只要求有可操作的回执。
             assert any(type(message).__name__ == "ToolMessage" for message in messages)
-            name, args = "task_describe_capability", {"capability_id": "register_json_transform"}
+            name, args = "task_search_capabilities", {"capability_id": "register_json_transform"}
         elif step == 2:
             schema = next(item["function"]["parameters"] for item in kwargs["tools"]
                           if item["function"]["name"] == "register_json_transform")

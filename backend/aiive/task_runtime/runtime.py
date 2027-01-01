@@ -644,7 +644,7 @@ class PersistentTaskRuntime:
             if requested - visible:
                 state["binding_update"] = {
                     "available": sorted(requested & visible), "deferred": sorted(requested - visible),
-                    "instruction": "本批操作后的最终工具清单以当前定义为准。需要 deferred 中的工具时用 task_describe_capability 加载。",
+                    "instruction": "本批操作后的最终工具清单以当前定义为准。需要 deferred 中的工具时用 task_search_capabilities 的 capability_id 加载。",
                 }
         if valid_calls == 0:
             correction_failures = int(state.get("validation_failures", 0)) + 1
@@ -1110,7 +1110,7 @@ class PersistentTaskRuntime:
                 if search.get("experience_uses"):
                     payload["uses"] = search["experience_uses"]
                 if not matched:
-                    payload["instruction"] = "没有匹配的工具。换一个关键词或命名空间，已知准确 ID 时用 task_describe_capability。"
+                    payload["instruction"] = "没有匹配的工具。换一个关键词或命名空间，已知准确 ID 时传 capability_id。"
                 elif not any(item["in_scope"] for item in search["tools"]):
                     payload["instruction"] = "本次返回的匹配项均不在授权范围内。"
                 if search["status"] in {"ready", "disabled", "empty_catalog"}:
@@ -1121,7 +1121,7 @@ class PersistentTaskRuntime:
             changes = activate_tools(execution, discovery, payload["matched"], task=task)
             payload.update(loaded=changes.loaded, deferred=changes.deferred)
             if changes.deferred:
-                payload["instruction"] = "deferred 中的工具未加载。需要时用 task_describe_capability 指定 ID 加载。"
+                payload["instruction"] = "deferred 中的工具未加载。需要时用 task_search_capabilities 的 capability_id 加载。"
         else:
             capability_id = proposal.capability_id.strip()
             definition = self.broker.describe_capability(task, capability_id, views=views)

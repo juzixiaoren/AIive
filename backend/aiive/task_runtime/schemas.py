@@ -263,8 +263,11 @@ class ControlDecision(BaseModel):
             raise ValueError("watch decision requires watch config")
         if self.decision in {"search_capabilities", "search_skills"} and not self.query.strip():
             raise ValueError("search_capabilities decision requires query")
-        if self.decision == "describe_capability" and not self.capability_id.strip():
-            raise ValueError("describe_capability decision requires capability_id")
+        if self.decision == "describe_capability":
+            if not self.capability_id.strip():
+                raise ValueError("provide the exact capability_id")
+            if self.query or self.namespace_ids:
+                raise ValueError("provide either capability_id alone or query with optional namespace_ids")
         if self.decision in {"load_skill", "unload_skill"} and not self.skill_id.strip():
             raise ValueError("skill decision requires skill_id")
         if self.decision == "read_handoff_message" and not self.reference_id:

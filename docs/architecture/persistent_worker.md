@@ -10,6 +10,8 @@ TaskRepository → Outbox → PersistentTaskRuntime
   → 执行、等待外部事件或提交结果
 ```
 
+用户可以在主动汇报（runtime_event）期间提交下一条消息。请求在连接内最多等待 35 秒，汇报释放会话后重新检查线程、请求 ID 和占用状态，取得租约才写入消息。超时返回忙，客户端恢复输入。其他用户对话和后台目标决策占用时仍立即返回忙。
+
 主对话的执行图由 `agent_graph.py` 构建。Worker 以数据库里的 Task、Run 和 Action 为准。每次唤醒优先处理待执行操作，工具回执齐全后才再次调用模型。达到单次运行的轮次上限时保存检查点，下一次运行接着处理剩余操作。
 
 `agent_core.py` 统一模型调用、能力发现和经验检索。Worker 在请求模型前保存本轮工具契约，在模型返回后重新获取目录。同一批搜索、描述和参数校验共用这份目录和任务授权视图。实际派发时再次核对工具定义和权限。
@@ -79,7 +81,7 @@ run_shell 前后台默认开启 Bash 的 set -eo pipefail。探测命令应显�
 
 ## 能力获取、代码修改和经验
 
-Agent 可以用 `task_search_capabilities` 和 `task_describe_capability` 发现当前可用工具。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用真实文件系统、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前服务器环境配置与网络条件约束。
+Agent 可以用 `task_search_capabilities` 发现当前可用工具。传 query 搜索，已知准确 ID 时传 capability_id 直接加载。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用真实文件系统、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前服务器环境配置与网络条件约束。
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或真实源码交付流程实现。
 

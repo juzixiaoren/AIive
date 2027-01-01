@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import UTC, datetime
 
@@ -100,6 +101,58 @@ def test_current_thread_created_only_when_library_is_empty(db_session) -> None:
 # ----------------------------------------------------------------------
 # 2. 忙状态：立即失败且不落库
 # ----------------------------------------------------------------------
+def test_user_waits_for_report_before_persisting(db_session, monkeypatch) -> None:
+    thread_id = _current_thread(db_session)
+    background = TurnExecutionService(llm_client=FakeLLMClient(), message_source="runtime_event")
+    report, _, token = background._resolve_and_preempt(  # pyright: ignore[reportPrivateUsage]
+        "后台汇报", thread_id, str(uuid.uuid4()),
+    )
+    status = describe_execution_status(db_session, thread_id)
+    assert status["active_turn"]["source"] == "runtime_event"  # type: ignore[index]
+    turn_id = str(uuid.uuid4())
+    waiting = threading.Event()
+
+    def finish_report(timeout):
+        assert timeout > 0
+        assert db_session.query(TurnRecord).filter_by(turn_id=turn_id).first() is None
+        assert db_session.query(Event).filter_by(turn_id=turn_id).first() is None
+        db_session.query(TurnRecord).filter_by(id=report.id).update({"status": "completed"})
+        assert release_thread_lease(db_session, thread_id, owner_kind=OWNER_TURN,
+                                    owner_id=report.id, fencing_token=token)
+        db_session.commit()
+        return False
+
+    monkeypatch.setattr(waiting, "wait", finish_report)
+    turn, _, next_token = _service()._resolve_and_preempt(  # pyright: ignore[reportPrivateUsage]
+        "下一条", thread_id, turn_id, cancel_wait=waiting,
+    )
+    assert next_token > token and turn.turn_id == turn_id
+    assert db_session.query(Event).filter_by(turn_id=turn_id, event_type="user_message").count() == 1
+
+
+@pytest.mark.parametrize("source", ["user", "runtime_event"])
+def test_busy_user_or_cancelled_wait_never_creates_turn(db_session, source, monkeypatch) -> None:
+    thread_id = _current_thread(db_session)
+    owner = TurnExecutionService(llm_client=FakeLLMClient(), message_source=source)
+    owner._resolve_and_preempt("执行中", thread_id, str(uuid.uuid4()))  # pyright: ignore[reportPrivateUsage]
+    turn_id = str(uuid.uuid4())
+    waiting = threading.Event()
+
+    def cancel(timeout):
+        assert source == "runtime_event" and timeout > 0
+        waiting.set()
+        return True
+
+    monkeypatch.setattr(waiting, "wait", cancel)
+    with pytest.raises(TurnConflictError, match="turn_in_progress"):
+        _service()._resolve_and_preempt(  # pyright: ignore[reportPrivateUsage]
+            "未提交", thread_id, turn_id, cancel_wait=waiting,
+        )
+    assert waiting.is_set() == (source == "runtime_event")
+    assert db_session.query(TurnRecord).filter_by(turn_id=turn_id).first() is None
+    assert db_session.query(Event).filter_by(turn_id=turn_id).first() is None
+
+
 def test_busy_foreground_fails_without_persisting_anything(db_session) -> None:
     thread_id = _current_thread(db_session)
     held = acquire_thread_lease(

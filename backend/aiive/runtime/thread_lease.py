@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
+from threading import Event
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -25,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aiive.db.base import SessionLocal
-from aiive.db.models import ThreadExecutionLease
+from aiive.db.models import ThreadExecutionLease, TurnRecord
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ TURN_LEASE_SECONDS = 300
 GOAL_DECISION_LEASE_SECONDS = 90
 
 ACQUIRE_POLL_SECONDS = 0.1
-# 前台等待后台决策的上限：单次决策模型超时 30s，再留一点应用余量。
+# 前台请求等待当前主动汇报收尾的上限。
 FOREGROUND_WAIT_SECONDS = 35.0
 
 
@@ -123,36 +124,41 @@ def acquire_thread_lease(
     owner_kind: str,
     owner_id: str,
     ttl_seconds: int,
-    wait_seconds: float = 0.0,
 ) -> LeaseGrant | None:
-    """抢占线程级占用；wait_seconds>0 时按短间隔轮询（前台让路用）。
-
-    每次尝试都是独立短事务，函数返回时没有打开的事务，调用方可以放心在
-    之后执行模型调用。
-    """
+    """只尝试一次，退出时交还连接。等待后必须由调用方重新校验请求。"""
     if not thread_id:
         return None
-    deadline = time.monotonic() + max(0.0, wait_seconds)
-    while True:
-        db = SessionLocal()
-        try:
-            now = datetime.now(UTC)
-            token = _try_acquire(
-                db, thread_id, owner_kind, owner_id, ttl_seconds, now,
-            )
-            if token is not None:
-                return LeaseGrant(
-                    thread_id=thread_id,
-                    owner_kind=owner_kind,
-                    owner_id=owner_id,
-                    fencing_token=token,
-                    lease_expires_at=now + timedelta(seconds=ttl_seconds),
-                )
-        finally:
-            db.close()
-        if time.monotonic() >= deadline:
+    with SessionLocal() as db:
+        now = datetime.now(UTC)
+        token = _try_acquire(db, thread_id, owner_kind, owner_id, ttl_seconds, now)
+        if token is None:
             return None
-        time.sleep(ACQUIRE_POLL_SECONDS)
+        return LeaseGrant(
+            thread_id=thread_id, owner_kind=owner_kind, owner_id=owner_id,
+            fencing_token=token, lease_expires_at=now + timedelta(seconds=ttl_seconds),
+        )
+
+
+def wait_for_turn_release(thread_id: str, source: str, cancelled: Event) -> bool:
+    """仅等待指定来源的 Turn 交还线程。等待期间不持有连接，也不保存用户输入。"""
+    deadline = time.monotonic() + FOREGROUND_WAIT_SECONDS
+    while not cancelled.is_set():
+        with SessionLocal() as db:
+            holder = db.query(ThreadExecutionLease.owner_kind, TurnRecord.source).outerjoin(
+                TurnRecord, TurnRecord.id == ThreadExecutionLease.owner_id,
+            ).filter(
+                ThreadExecutionLease.thread_id == thread_id,
+                ThreadExecutionLease.lease_expires_at > datetime.now(UTC),
+            ).one_or_none()
+            if holder is None:
+                return not cancelled.is_set()
+            if holder.owner_kind != OWNER_TURN or holder.source != source:
+                return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        cancelled.wait(min(ACQUIRE_POLL_SECONDS, remaining))
+    return False
 
 
 def renew_thread_lease(

@@ -1,6 +1,7 @@
 """Worker 控制调用：以原生工具暴露给模型，由 Runtime 直接处理，不生成 AgentAction。"""
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, ClassVar, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -21,7 +22,7 @@ class _Args(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
 
-class FinishArgs(_Args):
+class ReportArgs(_Args):
     summary: str = Field(min_length=1, pattern=r"\S", description="直接交付给用户的完整正文，支持 Markdown。长篇成果也可以保存为产物并说明位置。")
     evidence_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的证据 ID。省略时自动关联。")
     artifact_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的产物 ID 或已完成直接子任务标为 deliverable 的产物 ID。省略时关联本任务产物。")
@@ -33,6 +34,9 @@ class FinishArgs(_Args):
     )
     risks: list[ReportNote] = Field(default_factory=list, description="需要用户知晓的风险。")
     unresolved: list[ReportNote] = Field(default_factory=list, description="未解决或待用户决定的事项。")
+
+
+class FinishArgs(ReportArgs):
     verification_claims: list[VerificationClaim] = Field(
         default_factory=list,
         description="仅显式客观验收项需要 criterion_id 和 refs（证据或产物 ID）。自然语言要求由正文直接回答。",
@@ -48,7 +52,8 @@ class WatchArgs(_Args):
 
 
 class SearchCapabilitiesArgs(_Args):
-    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS, description="按目标描述或工具的准确名称搜索。")
+    query: str = Field(default_factory=str, min_length=1, max_length=MAX_QUERY_CHARS, description="关键词或目标描述。")
+    capability_id: str = Field(default_factory=str, min_length=1, description="已知工具的准确 ID。")
     namespace_ids: list[str] = Field(
         default_factory=list, max_length=MAX_LIMIT, description="只在指定命名空间内搜索；省略时全局搜索。",
     )
@@ -129,7 +134,7 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_finish": ("finish", FinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
     "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
     "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。event 的 subagent_update 等待任一直接子任务完成或提问，无需 task_id。文件监听作用于指定的真实路径。"),
-    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "搜索工具并尝试加载首个授权匹配。其他候选用 task_describe_capability 按 ID 加载。"),
+    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "二选一：query 搜索并加载首个授权匹配，capability_id 直接加载指定工具。已加载的工具直接调用。"),
     "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
     "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
     "task_load_skill": ("load_skill", LoadSkillArgs, "加载一个 Skill，按 next_offset 续读说明。"),
@@ -146,6 +151,8 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
     "task_list_subagents": ("list_subagents", _Args, "列出当前任务的直接子任务及状态。"),
 }
 CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)
+# 旧会话仍可重放按 ID 加载的调用，新会话只声明一个发现入口。
+MODEL_CONTROL_NAMES = CONTROL_NAMES - {"task_describe_capability"}
 # 结束当前 Run 的控制调用：必须单独发出。
 TERMINAL_CONTROLS: frozenset[str] = frozenset({"task_finish", "task_ask_user", "task_watch"})
 
@@ -180,6 +187,7 @@ class ControlRegistry:
 
     def __init__(self) -> None:
         self._specs: FunctionSpecs = FunctionSpecs()
+        self._report_schema: dict[str, Any] = _input_schema("task_finish", ReportArgs)
         for name, (_, model, description) in CONTROLS.items():
             self._specs.register(FunctionSpec(
                 CapabilitySafetySchema(name, "local_builtin", "trusted", "low"),
@@ -188,7 +196,7 @@ class ControlRegistry:
 
     def definitions(self, task: AgentTask | None = None) -> list[dict[str, Any]]:
         """Expose controls with an applicable target. Validation still covers every control."""
-        inactive: set[str] = set()
+        inactive = set(CONTROL_NAMES - MODEL_CONTROL_NAMES)
         if task is not None:
             from aiive.skills.catalog import selected_skill_ids
 
@@ -201,10 +209,23 @@ class ControlRegistry:
                 inactive.add("task_unload_skill")
             if not any(key in (brief.get("initial_input") or {}) for key in get_args(TaskInputKey)):
                 inactive.add("task_read_input")
-        return [
-            {"type": "function", "function": function_definition(spec)}
-            for spec in self._specs.registrations() if spec.safety.capability_id not in inactive
-        ]
+        definitions: list[dict[str, Any]] = []
+        for spec in self._specs.registrations():
+            name = spec.safety.capability_id
+            if name in inactive:
+                continue
+            function = function_definition(spec)
+            if name == "task_finish" and task is not None:
+                from aiive.task_runtime.verification import task_contract
+
+                criteria = task_contract(task).criteria
+                if criteria:
+                    claim = function["parameters"]["$defs"]["VerificationClaim"]
+                    claim["properties"]["criterion_id"]["enum"] = [item.id for item in criteria]
+                else:
+                    function["parameters"] = deepcopy(self._report_schema)
+            definitions.append({"type": "function", "function": function})
+        return definitions
 
     def validate(self, name: str, arguments: object) -> ToolValidationResult:
         spec = self._specs.get(name)
@@ -213,7 +234,7 @@ class ControlRegistry:
         if not result.ok:
             return result
         try:
-            ControlDecision.model_validate({"decision": CONTROLS[name][0], **result.validated_params}, strict=True)
+            self.proposal(name, result.validated_params)
         except ValidationError as error:
             return ToolValidationResult(ok=False, issues=[
                 ToolArgumentIssue(
@@ -226,4 +247,7 @@ class ControlRegistry:
         return result
 
     def proposal(self, name: str, arguments: dict[str, Any]) -> ControlDecision:
-        return ControlDecision.model_validate({"decision": CONTROLS[name][0], **arguments}, strict=True)
+        decision = CONTROLS[name][0]
+        if name == "task_search_capabilities" and "capability_id" in arguments:
+            decision = "describe_capability"
+        return ControlDecision.model_validate({"decision": decision, **arguments}, strict=True)
