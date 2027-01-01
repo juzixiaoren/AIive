@@ -141,6 +141,8 @@ class VerificationCriterion(BaseModel):
     acceptance_index: int | None = Field(default=None, ge=1, le=64)
     required: bool = True
     capability_id: str = Field(default="", max_length=255)
+    # Only the delegate_task receipt shorthand is mechanically verifiable.
+    auto_bind_receipt: bool = False
 
 
 class VerificationContract(BaseModel):
@@ -149,10 +151,16 @@ class VerificationContract(BaseModel):
     criteria: list[VerificationCriterion] = Field(default_factory=list, max_length=192)
 
     @model_validator(mode="after")
-    def unique_ids(self) -> "VerificationContract":
+    def validate_criteria(self) -> "VerificationContract":
+        if any(c.auto_bind_receipt and (c.verification != "tool_result" or not c.capability_id) for c in self.criteria):
+            raise ValueError("automatic_receipt_requires_tool_id")
         if len({item.id for item in self.criteria}) != len(self.criteria):
             raise ValueError("verification_criterion_ids_must_be_unique")
         return self
+
+    @property
+    def worker_criteria(self) -> list[VerificationCriterion]:
+        return [c for c in self.criteria if not c.auto_bind_receipt]
 
     def validate_links(self, acceptance: list[str]) -> None:
         if any(item.acceptance_index and item.acceptance_index > len(acceptance) for item in self.criteria):

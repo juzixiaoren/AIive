@@ -34,7 +34,9 @@ Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才
 
 控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`，以及计划、Skill、笔记、来源查阅、Handoff 与 `spawn_subagent` / `task_get_subagent` 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ControlDecision`，具体完成、提问、观察、发现与子任务处理仍由 Runtime 处理。
 
-普通任务在 summary 中回答自然语言要求。只有 verification_contract.criteria 非空时，task_finish 才展示 verification_claims，并将 criterion_id 的选项限定为本任务的验收 ID。服务端独立核验引用和验收结果。
+普通任务在 summary 中回答自然语言要求，系统自动关联本任务可见的证据。主对话委派时用 tool_result 指定工具回执，Runtime 在完成时为它选择本任务最近一条符合要求的成功回执。没有合格回执时，反馈缺少的工具名。回执只证明调用成功，内容和质量要求仍须单独交付。
+
+只有需要 Worker 选择证据、产物或提供判断的自定义验收项才会进入模型的 verification_contract 和 task_finish 的 verification_claims。服务端独立核验引用和验收结果。历史任务的显式证据选择继续按原规则校验。
 
 内部 `ActionProposal` DTO 已移除。Worker 不使用 JSON mode、文本 JSON 解析或 JSON Repair，不保留旧 JSON 协议回退。模型必须支持 Function Calling；协议不合法时给出结构化纠错，耗尽后安全收敛。
 
@@ -68,9 +70,9 @@ Worker 执行链：Function Calling → 共享参数校验 → 控制调用生�
 
 ## 上下文与发现
 
-Worker 的工具搜索接受 query、可选 namespace_ids 和 limit（默认 8，最大 16）。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名。Broker 返回目录匹配与授权标识。每次搜索只尝试自动加载排名第一的可用工具。再次搜索时，首项已经可见就复用它，后面的候选不会逐个进入上下文。查询缓存只保留检索结果。回执的 loaded 列出本次匹配中可见的定义，matched_tools 提供其余候选的 ID、简述和授权状态。deferred 只表示因容量未能加载的定义。已知 ID 可给同一个工具传 capability_id，同一批可指定多个工具。
+Worker 的工具发现只向模型提供 query。准确 ID 命中当前目录时，直接检查任务授权并加载定义。没有授权时返回权限错误。其余查询走关键词检索。Discovery Service 融合 Exact、BM25 和可用的 Dense 排名。Broker 返回目录匹配与授权标识。每次搜索只尝试自动加载排名第一的可用工具。再次搜索时，首项已经可见就复用它，后面的候选不会逐个进入上下文。查询缓存只保留检索结果。回执的 loaded 列出本次匹配中可见的定义，matched_tools 提供其余候选的 ID、简述和授权状态。deferred 只表示因容量未能加载的定义。已知 ID 时用它作为 query。同一批可发出多次加载请求。
 
-主对话与 Worker 共用 [动态绑定规则](../../backend/aiive/runtime/tool_bindings.py)。主对话只在当前回合绑定已通过校验的 JSON 转换工具，按 capability_id 选择其他转换。加载成功后直接使用原生定义，回执提供调用名。其他类型仍走委派。Worker 只绑定执行视图内的工具。动态定义预算按 AIIVE_TOOL_BUDGET_RATIO（默认 10%）乘以可输入窗口计算，按发送的函数定义估算 token。AIIVE_LLM_MAX_TOOLS 默认为 128，含控制和常驻。普通搜索不换出已有工具。显式指定 capability_id 加载 在必要时先换出未使用的候选，再换出最久未使用的定义，并报告 released。单个大定义可超出自动预算，不裁剪 Schema。历史名称直接调用沿用授权策略，有空间时补入清单。记录使用顺序不改变模型端声明顺序。查询历史滚动、上下文压缩与续跑均不清空清单。
+主对话与 Worker 共用 [动态绑定规则](../../backend/aiive/runtime/tool_bindings.py)。主对话只在当前回合绑定已通过校验的 JSON 转换工具，按 capability_id 选择其他转换。加载成功后直接使用原生定义，回执提供调用名。其他类型仍走委派。Worker 只绑定执行视图内的工具。动态定义预算按 AIIVE_TOOL_BUDGET_RATIO（默认 10%）乘以可输入窗口计算，按发送的函数定义估算 token。AIIVE_LLM_MAX_TOOLS 默认为 128，含控制和常驻。普通搜索不换出已有工具。用准确 ID 加载 在必要时先换出未使用的候选，再换出最久未使用的定义，并报告 released。单个大定义可超出自动预算，不裁剪 Schema。历史名称直接调用沿用授权策略，有空间时补入清单。记录使用顺序不改变模型端声明顺序。查询历史滚动、上下文压缩与续跑均不清空清单。
 
 Conversation 以 `AgentTaskEvent` 持久化 Assistant/Tool 消息并按内部唯一 `tool_call_id` 配对。`compaction.py` 按 AIIVE_WORKER_COMPACTION_RATIO（默认 85%）触发完整调用批次的增量摘要，未被已提交摘要覆盖的工具消息保持原文；`conversation.py` 每轮只读最新可见摘要与之后的增量。模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终无法恢复时产生 `ContextCapacityError`，Runtime 用现有完成机制以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 

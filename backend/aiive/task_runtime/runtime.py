@@ -588,11 +588,9 @@ class PersistentTaskRuntime:
                 arguments = validation.validated_params
                 proposal = self.controls.proposal(name, arguments)
                 receipt, terminal = self._control_call(task, run, call, proposal, views)
-                if proposal.decision == "search_capabilities":
+                if proposal.decision in {"search_capabilities", "describe_capability"}:
                     requested.update(receipt.get("loaded", []))
                     requested.update(receipt.get("deferred", []))
-                elif proposal.decision == "describe_capability" and receipt.get("loaded"):
-                    requested.add(proposal.capability_id.strip())
                 self._record_control_result(task, run, store, call, receipt)
                 continue
             if error := call_errors.get(call["id"]):
@@ -644,7 +642,7 @@ class PersistentTaskRuntime:
             if requested - visible:
                 state["binding_update"] = {
                     "available": sorted(requested & visible), "deferred": sorted(requested - visible),
-                    "instruction": "本批操作后的最终工具清单以当前定义为准。需要 deferred 中的工具时用 task_search_capabilities 的 capability_id 加载。",
+                    "instruction": "本批操作后的最终工具清单以当前定义为准。需要 deferred 中的工具时把它的 ID 作为 query 加载。",
                 }
         if valid_calls == 0:
             correction_failures = int(state.get("validation_failures", 0)) + 1
@@ -731,7 +729,7 @@ class PersistentTaskRuntime:
         self, task: AgentTask, run: AgentRun, call: Mapping[str, Any], proposal: ControlDecision, views: CapabilityViews,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Return an operation receipt and, on success, any terminal transition."""
-        from aiive.task_runtime.verification import verify_finish
+        from aiive.task_runtime.verification import bind_tool_receipts, verification_report, verify_finish
 
         name = str(call["name"])
         if name in TERMINAL_CONTROLS and self._has_new_input(task):
@@ -740,8 +738,8 @@ class PersistentTaskRuntime:
         payload: dict[str, Any]
         try:
             if proposal.decision == "finish":
-                claims = [item.model_dump(mode="json") for item in proposal.verification_claims]
-                issues = verify_finish(self.db, task, proposal.verification_claims,
+                verified = bind_tool_receipts(self.db, task, proposal.verification_claims)
+                issues = verify_finish(self.db, task, verified,
                                        succeeded=proposal.report_status == "succeeded",
                                        evidence_refs=proposal.evidence_refs, artifact_refs=proposal.artifact_refs)
                 if issues:
@@ -762,9 +760,8 @@ class PersistentTaskRuntime:
                         return self._watch_receipt(task, watch, {"watch_type": "event", "config": watch.config},
                                                    "尚有子任务在执行，已自动等待。本次报告未提交。唤醒后先读取子任务结果或问题。")
                 # A passing check is useful evidence even when the overall goal remains unverified.
-                from aiive.task_runtime.verification import verification_report
-
-                steps = [item["method"] for item in verification_report(task, proposal.verification_claims)
+                claims = [item.model_dump(mode="json") for item in verified]
+                steps = [item["method"] for item in verification_report(task, verified)
                          if item.get("refs")]
                 if proposal.report_status == "succeeded" and (
                     (task.task_brief or {}).get("initial_input") or {}
@@ -1071,8 +1068,14 @@ class PersistentTaskRuntime:
         usage = dict(task.usage or {})
         available, execution = views
         payload: dict[str, Any]
-        event_type = "tool_search"
-        if proposal.decision == "search_capabilities":
+        # A literal catalogue ID selects one tool, including when it is outside
+        # scope. Never silently substitute another tool for a denied exact ID.
+        capability_id = (proposal.capability_id or proposal.query).strip()
+        exact = proposal.decision == "describe_capability" or (
+            not proposal.namespace_ids and available.get(capability_id) is not None
+        )
+        if not exact:
+            event_type = "tool_search"
             namespace_ids = sorted(set(proposal.namespace_ids))
             query = normalize_query(proposal.query)
             fingerprint = hashlib.sha256(json.dumps(
@@ -1110,7 +1113,7 @@ class PersistentTaskRuntime:
                 if search.get("experience_uses"):
                     payload["uses"] = search["experience_uses"]
                 if not matched:
-                    payload["instruction"] = "没有匹配的工具。换一个关键词或命名空间，已知准确 ID 时传 capability_id。"
+                    payload["instruction"] = "没有匹配的工具。请改用其他关键词或准确的工具 ID。"
                 elif not any(item["in_scope"] for item in search["tools"]):
                     payload["instruction"] = "本次返回的匹配项均不在授权范围内。"
                 if search["status"] in {"ready", "disabled", "empty_catalog"}:
@@ -1121,9 +1124,8 @@ class PersistentTaskRuntime:
             changes = activate_tools(execution, discovery, payload["matched"], task=task)
             payload.update(loaded=changes.loaded, deferred=changes.deferred)
             if changes.deferred:
-                payload["instruction"] = "deferred 中的工具未加载。需要时用 task_search_capabilities 的 capability_id 加载。"
+                payload["instruction"] = "deferred 中的工具未加载，需要时把它的 ID 作为 query 加载。"
         else:
-            capability_id = proposal.capability_id.strip()
             definition = self.broker.describe_capability(task, capability_id, views=views)
             in_scope = bool(definition and definition.get("in_scope"))
             event_type = "tool_describe"
@@ -1155,6 +1157,9 @@ class PersistentTaskRuntime:
         self.repo.append_event(task.id, event_type, payload, visibility="internal", run_id=run.id)
         # The next request already contains the schemas of loaded tools. Keep
         # full search diagnostics in the event, not in every subsequent prompt.
+        if exact and payload.get("loaded"):
+            return {"ok": True, "loaded": [capability_id], "released": payload["released"],
+                    "function_name": payload["function_name"]}
         receipt = {key: value for key, value in payload.items()
                    if key not in {"experience_classification", "uses", "matched", "matched_tools"}}
         if "matched_tools" in payload:

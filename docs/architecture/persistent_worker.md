@@ -53,7 +53,7 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 - 重载时只使用最新有效摘要和覆盖范围之后的原始消息。较早摘要即使写入时间晚于本次覆盖范围，也不会再次进入对话。每轮检查待结算调用只读取最近一批决策和回应，模型决策继续读取完整的有效上下文。
 - 模型返回上下文容量拒绝时归一化后强制压缩并重试一次；最终仍不可恢复时产生 `ContextCapacityError`，Runtime 以 `context_capacity_unrecoverable` 结束任务，保留 Conversation、Action、Evidence、Artifact 和最后有效摘要，用户可通过续作机制继续。
 - 模型提供商的限流按恢复时间处理。会话与证据保留策略以任务终态为准。
-- Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，可用 `evidence_refs` 和 `artifact_refs` 选择证据和产物。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。
+- Worker 使用 `task_finish` 的 `summary` 直接提交最终正文，系统自动关联本任务可见证据。可以用 `artifact_refs` 选择交付产物。指定工具的成功回执由 Runtime 自动核验，其他自定义验收仍由 Worker 选择对应证据。工作中心继续分页展示报告。长篇或二进制交付可先写文件，再用 `save_task_artifact` 保存独立副本。升级前已提交的待生成报告从原有正文恢复。
 - 自然语言验收条件留给 Worker 判断。显式客观条件通过 `verification_claims` 引用回执。命令退出码只能说明执行结果，不能单独证明测试内容或范围。发布、CI、晋升与回滚保留独立校验。
 - 参数错误、权限拒绝和执行失败按次返回。Worker 自行决定调整方法、重试或以 `partial`、`failed` 收尾，可附 `stop_reason`。同一批次去重，用户已拒绝的相同审批请求不会重复提交。
 - `AIIVE_WORKER_MAX_OUTPUT_TOKENS` 单独设置 Worker 输出上限，同时用于上下文预留和模型调用。未配置时沿用全局值。
@@ -81,7 +81,7 @@ run_shell 前后台默认开启 Bash 的 set -eo pipefail。探测命令应显�
 
 ## 能力获取、代码修改和经验
 
-Agent 可以用 `task_search_capabilities` 发现当前可用工具。传 query 搜索，已知准确 ID 时传 capability_id 直接加载。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用真实文件系统、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前服务器环境配置与网络条件约束。
+Agent 可以用 `task_search_capabilities` 发现当前可用工具。query 接受准确 ID 或目标描述。准确 ID 命中时直接检查权限并加载，其他输入按目标搜索。经授权的网页搜索和读取可查 GitHub、官方文档、PyPI 和 npm。目录检索、安装、验证、启用的 MCP 通过现有能力服务接入。工具目录每次决策时更新，已启用版本从数据库恢复。CLI、第三方库和浏览器操作使用真实文件系统、Shell 和可用的桌面或 MCP 能力。包安装与外部调用受当前服务器环境配置与网络条件约束。
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或真实源码交付流程实现。
 

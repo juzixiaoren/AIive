@@ -36,7 +36,7 @@ class ScriptedCodingModel:
         if name not in self.functions:
             self.pending = (tool, args)
             return AIMessage(content="", tool_calls=[{
-                "name": "task_search_capabilities", "args": {"capability_id": tool}, "id": f"describe_{name}",
+                "name": "task_search_capabilities", "args": {"query": tool}, "id": f"describe_{name}",
             }])
         self.pending = None
         definition = self.functions[name]
@@ -227,7 +227,7 @@ def test_worker_waits_for_background_streams_and_exit(db_session, tmp_path, monk
             name = "shell_session"
             if name not in self.functions:
                 return AIMessage(content="", tool_calls=[{
-                    "name": "task_search_capabilities", "args": {"capability_id": "shell_session"}, "id": "describe_shell_session",
+                    "name": "task_search_capabilities", "args": {"query": "shell_session"}, "id": "describe_shell_session",
                 }])
             current = _result(db_session, actions[-1])
             if actions[-1].capability_id == "shell_session":

@@ -126,7 +126,7 @@ def test_agent_acquires_mcp_and_uses_restored_stdio_tool(database_tools, local_n
                                              "candidate_descriptor_hash": chosen["descriptor_hash"]}
             name = capability
             if name not in {tool["function"]["name"] for tool in tools}:
-                name, args = "task_search_capabilities", {"capability_id": capability}
+                name, args = "task_search_capabilities", {"query": capability}
             else:
                 cursor += 1
                 if capability == "install_mcp_sandbox":

@@ -28,6 +28,7 @@ from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillDefinition, SkillService, selected_skill_ids
 from aiive.task_runtime.read_repository import TaskReadRepository, TaskContentUnavailable
 from aiive.task_runtime.schemas import TaskInputKey, WorkerPlan
+from aiive.task_runtime.verification import task_contract
 from aiive.tools.page_limits import HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS
 from aiive.tools.registry import ToolRegistry
 
@@ -123,7 +124,9 @@ class ContextEngine:
             "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
-            "verification_contract": brief.get("verification_contract"),
+            "verification_contract": {"criteria": [
+                item.model_dump(exclude={"auto_bind_receipt"}) for item in task_contract(task).worker_criteria
+            ]},
             "plan": plan_view(state.get("plan", [])),
             **({"binding_update": state["binding_update"]} if state.get("binding_update") else {}),
             "attachment_processing": state.get("attachment_processing"),

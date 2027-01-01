@@ -58,7 +58,7 @@ FINISH = [("task_finish", {"summary": "Batch delivered."})]
 
 
 def describe(*capabilities):
-    return [[("task_search_capabilities", {"capability_id": key})] for key in capabilities]
+    return [[("task_search_capabilities", {"query": key})] for key in capabilities]
 
 
 def runtime(db, *turns):

@@ -24,7 +24,6 @@ class _Args(BaseModel):
 
 class ReportArgs(_Args):
     summary: str = Field(min_length=1, pattern=r"\S", description="直接交付给用户的完整正文，支持 Markdown。长篇成果也可以保存为产物并说明位置。")
-    evidence_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的证据 ID。省略时自动关联。")
     artifact_refs: list[ReferenceId] = Field(default_factory=list, description="可选，本任务的产物 ID 或已完成直接子任务标为 deliverable 的产物 ID。省略时关联本任务产物。")
     report_status: Literal["succeeded", "partial", "failed"] = Field(
         default="succeeded", description="succeeded 表示验收条件全部满足；否则用 partial 或 failed。",
@@ -51,7 +50,17 @@ class WatchArgs(_Args):
     watch: dict[str, Any] = Field(description="等待一个条件成立后恢复任务：时间、文件、节点或事件。")
 
 
+class StoredFinishArgs(FinishArgs):
+    """Keep validating explicit evidence selections from earlier conversations."""
+    evidence_refs: list[ReferenceId] = Field(default_factory=list)
+
+
+class ToolQueryArgs(_Args):
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS, description="准确工具 ID 或目标描述。")
+
+
 class SearchCapabilitiesArgs(_Args):
+    """Also accepts the ID and search filters used by earlier conversations."""
     query: str = Field(default_factory=str, min_length=1, max_length=MAX_QUERY_CHARS, description="关键词或目标描述。")
     capability_id: str = Field(default_factory=str, min_length=1, description="已知工具的准确 ID。")
     namespace_ids: list[str] = Field(
@@ -131,10 +140,10 @@ class AnswerSubagentArgs(_Args):
 
 # 工具名 -> (内部决策名, 参数模型, 描述)
 CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
-    "task_finish": ("finish", FinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
+    "task_finish": ("finish", StoredFinishArgs, "提交交付结果，或说明停止原因并以 partial / failed 主动结束任务。复核未通过时返回具体问题。"),
     "task_ask_user": ("ask_user", AskUserArgs, "缺少必要信息时向用户提问并暂停任务；进度会保留。"),
     "task_watch": ("watch", WatchArgs, "等待一个条件成立后恢复任务。event 的 subagent_update 等待任一直接子任务完成或提问，无需 task_id。文件监听作用于指定的真实路径。"),
-    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "二选一：query 搜索并加载首个授权匹配，capability_id 直接加载指定工具。已加载的工具直接调用。"),
+    "task_search_capabilities": ("search_capabilities", SearchCapabilitiesArgs, "按准确 ID 加载工具，或按目标搜索并加载首个授权匹配。已加载的工具直接调用。"),
     "task_describe_capability": ("describe_capability", DescribeCapabilityArgs, "按准确 ID 加载或刷新一个已授权工具的定义。"),
     "task_search_skills": ("search_skills", SearchSkillsArgs, "按主题或 ID 搜索可用的 Skill，返回摘要。"),
     "task_load_skill": ("load_skill", LoadSkillArgs, "加载一个 Skill，按 next_offset 续读说明。"),
@@ -188,6 +197,8 @@ class ControlRegistry:
     def __init__(self) -> None:
         self._specs: FunctionSpecs = FunctionSpecs()
         self._report_schema: dict[str, Any] = _input_schema("task_finish", ReportArgs)
+        self._claim_schema: dict[str, Any] = _input_schema("task_finish", FinishArgs)
+        self._query_schema: dict[str, Any] = _input_schema("task_search_capabilities", ToolQueryArgs)
         for name, (_, model, description) in CONTROLS.items():
             self._specs.register(FunctionSpec(
                 CapabilitySafetySchema(name, "local_builtin", "trusted", "low"),
@@ -215,15 +226,16 @@ class ControlRegistry:
             if name in inactive:
                 continue
             function = function_definition(spec)
-            if name == "task_finish" and task is not None:
+            if name == "task_search_capabilities":
+                function["parameters"] = deepcopy(self._query_schema)
+            elif name == "task_finish":
                 from aiive.task_runtime.verification import task_contract
 
-                criteria = task_contract(task).criteria
+                criteria = task_contract(task).worker_criteria if task is not None else []
+                function["parameters"] = deepcopy(self._claim_schema if criteria or task is None else self._report_schema)
                 if criteria:
                     claim = function["parameters"]["$defs"]["VerificationClaim"]
                     claim["properties"]["criterion_id"]["enum"] = [item.id for item in criteria]
-                else:
-                    function["parameters"] = deepcopy(self._report_schema)
             definitions.append({"type": "function", "function": function})
         return definitions
 

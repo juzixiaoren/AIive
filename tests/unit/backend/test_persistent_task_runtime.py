@@ -286,6 +286,24 @@ def test_delegate_task_preserves_text_and_binds_only_explicit_receipts(db_sessio
     assert criterion["acceptance_index"] == 2
     assert criterion["verification"] == "tool_result"
     assert criterion["capability_id"] == "get_runtime_identity"
+    assert criterion["auto_bind_receipt"]
+    agent = ScriptedWorkerAgent(
+        worker_call("finish", {"summary": "Premature"}),
+        worker_call("get_runtime_identity"),
+        worker_call("finish", {"summary": "Identity checked"}),
+    )
+    result = PersistentTaskRuntime(db_session, agent_executor=agent).run(delegated["task_id"])
+    assert result["status"] == "succeeded"
+    assert result["report"]["summary"] == "Identity checked"
+    assert any(
+        "successful_tool_receipt_missing:get_runtime_identity" in str(message.content) for message in agent.contexts[1]
+    )
+    for batch in agent.tools:
+        finish = next(t["function"]["parameters"] for t in batch if t["function"]["name"] == "task_finish")
+        assert {"evidence_refs", "verification_claims"}.isdisjoint(finish["properties"])
+    verified, = result["report"]["verification"]
+    assert verified["criterion_id"] == criterion["id"] and verified["method"] == "tool_result"
+    assert verified["refs"] == result["report"]["evidence_refs"] and len(verified["refs"]) == 1
 
 
 def test_delegate_task_accepts_read_only_as_task_intent(db_session) -> None:

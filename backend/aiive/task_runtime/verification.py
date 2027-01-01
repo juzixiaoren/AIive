@@ -143,6 +143,32 @@ def task_contract(task: AgentTask) -> VerificationContract:
     return VerificationContract.model_validate((task.task_brief or {}).get("verification_contract") or {})
 
 
+def bind_tool_receipts(db: Session, task: AgentTask, claims: list[VerificationClaim]) -> list[VerificationClaim]:
+    """Bind only explicit receipt requirements, never infer content or test quality."""
+    submitted = {claim.criterion_id for claim in claims}
+    pending = [c for c in task_contract(task).criteria if c.auto_bind_receipt and c.id not in submitted]
+    if not pending:
+        return claims
+
+    reader = TaskReadRepository(db)
+    matched: dict[str, str] = {}
+    required = {c.capability_id: c for c in pending}
+    rows = db.query(AgentAction.capability_id, TaskEvidence.id).join(
+        TaskEvidence, TaskEvidence.action_id == AgentAction.id,
+    ).filter(
+        AgentAction.task_id == task.id, TaskEvidence.task_id == task.id,
+        AgentAction.status == "succeeded", AgentAction.capability_id.in_(required.keys()),
+        TaskEvidence.kind.in_(("tool_result", "desktop_reconciliation")),
+    ).order_by(AgentAction.sequence.desc(), TaskEvidence.created_at.desc())
+    for capability, identity in rows:
+        if capability not in matched and valid_verification_reference(reader, task.id, required[capability], identity):
+            matched[capability] = identity
+            if len(matched) == len(required):
+                break
+    return [*claims, *(VerificationClaim(criterion_id=c.id, refs=[matched[c.capability_id]])
+                       for c in pending if c.capability_id in matched)]
+
+
 def verification_report(task: AgentTask, claims: list[VerificationClaim]) -> list[dict[str, Any]]:
     criteria = {item.id: item for item in task_contract(task).criteria}
     return [{
@@ -234,8 +260,10 @@ def verify_finish(
             issues.append(f"invalid_verification_reference:{criterion.id}")
     if not succeeded:
         return issues
-    issues.extend(f"required_criterion_missing:{item.id}" for item in contract.criteria
-                  if item.required and item.verification != "agent_judgment" and item.id not in submitted)
+    for item in contract.criteria:
+        if item.required and item.verification != "agent_judgment" and item.id not in submitted:
+            issues.append(f"successful_tool_receipt_missing:{item.capability_id}" if item.auto_bind_receipt
+                          else f"required_criterion_missing:{item.id}")
     state = task.task_state or {}
     for identity in (task.task_brief or {}).get("initial_input", {}).get("full_read_attachment_ids", []):
         attachment = db.get(Attachment, identity)

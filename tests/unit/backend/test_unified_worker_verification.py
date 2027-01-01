@@ -108,6 +108,31 @@ def test_verification_rejects_failed_wrong_type_or_cross_task_evidence_and_artif
     ]
 
 
+def test_automatic_receipt_respects_task_scope_and_success_and_preserves_manual_claims(db_session):
+    from aiive.task_runtime.verification import bind_tool_receipts
+
+    db = db_session
+    repo, task, run = task_run(db, verification_contract={"criteria": [
+        {**criterion("auto", "tool_result", "read_file"), "auto_bind_receipt": True},
+        criterion("manual", "tool_result", "read_file"),
+    ]})
+    _, other, other_run = task_run(db)
+    foreign = settled(repo, other, other_run, "read_file", {}, "succeeded")
+    receipt(db, other, other_run, foreign, {"ok": True})
+    failed = settled(repo, task, run, "read_file", {}, "failed")
+    receipt(db, task, run, failed, {"ok": True})
+    wrong = settled(repo, task, run, "write_file", {}, "succeeded")
+    receipt(db, task, run, wrong, {"ok": True})
+    pending = settled(repo, task, run, "read_file", {"path": "pending"}, "succeeded")
+    receipt(db, task, run, pending, {"ok": True, "result": {"status": "running"}})
+    assert not bind_tool_receipts(db, task, [])
+    valid = settled(repo, task, run, "read_file", {"path": "valid"}, "succeeded")
+    item = receipt(db, task, run, valid, {"ok": True})
+    assert bind_tool_receipts(db, task, []) == [claim("auto", item)]
+    assert bind_tool_receipts(db, task, [claim("manual", item)]) == [claim("manual", item), claim("auto", item)]
+    assert [c.id for c in task_contract(task).worker_criteria] == ["manual"]
+
+
 def test_optional_contract_checks_command_completion_and_exit_when_specified(db_session):
     db = db_session
     repo, task, run = task_run(db, acceptance_criteria=["Actual test"], verification_contract={"criteria": [

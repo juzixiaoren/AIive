@@ -115,17 +115,14 @@ def test_agent_creates_and_reuses_verified_runtime_capability(database_tools):
         if step == 0:
             name, args = "task_search_capabilities", {"query": "register_json_transform"}
         elif step == 1:
-            # 搜索结果说明如何加载定义，具体名称由模型选择；此处只要求有可操作的回执。
             assert any(type(message).__name__ == "ToolMessage" for message in messages)
-            name, args = "task_search_capabilities", {"capability_id": "register_json_transform"}
-        elif step == 2:
             schema = next(item["function"]["parameters"] for item in kwargs["tools"]
                           if item["function"]["name"] == "register_json_transform")
             assert "expression" in schema["properties"]
             name, args = "register_json_transform", arguments
-        elif step in {3, 6}:
+        elif step in {2, 5}:
             name, args = "task_search_capabilities", {"query": "count_orders"}
-        elif step in {4, 7}:
+        elif step in {3, 6}:
             loaded = next(json.loads(message.content)["loaded"]
                           for message in reversed(messages)
                           if type(message).__name__ == "ToolMessage" and message.name == "task_search_capabilities")

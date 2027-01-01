@@ -77,7 +77,7 @@ class DelegateTaskTool(BaseTool):
             description = f"取得 {tool} 的成功调用回执"
             acceptance.append(description)
             criteria.append({"id": f"receipt_{index}", "acceptance_index": index, "description": description,
-                             "verification": "tool_result", "capability_id": tool})
+                             "verification": "tool_result", "capability_id": tool, "auto_bind_receipt": True})
         raw_brief: dict[str, Any] = {
             "acceptance_criteria": acceptance,
             "constraints": constraints or [],

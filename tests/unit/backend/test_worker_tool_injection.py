@@ -191,7 +191,7 @@ def test_worker_control_definitions_follow_available_targets(db_session):
 def test_read_only_worker_can_load_deferred_tools_and_keep_them(db_session):
     task = _task(db_session, {"read_only": True})
     agent = ScriptedWorkerAgent(
-        [worker_call("search_capabilities", {"capability_id": name}) for name in ("run_shell", "read_text_file")],
+        [worker_call("search_capabilities", {"query": name}) for name in ("run_shell", "read_text_file")],
         worker_call("update_plan", {"plan": ["Check files"]}),
         worker_call("finish", {"summary": "Checked definitions"}),
     )
@@ -199,6 +199,9 @@ def test_read_only_worker_can_load_deferred_tools_and_keep_them(db_session):
     first, second, third = [{item["function"]["name"] for item in batch} for batch in agent.tools]
     assert {"search_files", "read_file", "task_search_capabilities"} <= first
     assert "task_describe_capability" not in first
+    query = next(item["function"]["parameters"] for item in agent.tools[0]
+                 if item["function"]["name"] == "task_search_capabilities")
+    assert set(query["properties"]) == {"query"} and query["required"] == ["query"]
     assert {"write_file", "edit_file", "apply_patch", "read_text_file", "run_shell"}.isdisjoint(first)
     assert second == third == first | {"run_shell", "read_text_file"}
     assert not db_session.query(AgentAction).filter_by(task_id=task.id).count()
@@ -211,8 +214,8 @@ def test_runtime_discovery_creates_no_action_and_records_state(db_session, monke
     monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
     task = _task(db_session, {"allowed_capabilities": ["get_runtime_identity", "probe_tool"]})
     agent = ScriptedWorkerAgent(
+        worker_call("search_capabilities", {"query": "probe"}),
         worker_call("search_capabilities", {"query": "probe_tool"}),
-        worker_call("search_capabilities", {"capability_id": "probe_tool"}),
         worker_call("get_runtime_identity"),
         worker_call("finish", {"summary": "done"}),
     )
@@ -223,7 +226,8 @@ def test_runtime_discovery_creates_no_action_and_records_state(db_session, monke
         "get_runtime_identity"]
     db_session.refresh(task)
     discovery = discovery_state(task.task_state)
-    assert discovery["queries"][0]["query"] == "probe_tool"
+    assert task.usage["discovery_queries"] == 1
+    assert discovery["queries"][0]["query"] == "probe"
     assert "probe_tool" in discovery["queries"][0]["capability_ids"]
     assert [item["capability_id"] for item in discovery["loaded"]] == ["probe_tool", "get_runtime_identity"]
     assert "get_runtime_identity" in {item["function"]["name"] for item in agent.tools[-1]}
@@ -300,9 +304,9 @@ def test_cached_search_rechecks_capacity_and_describe_reports_replacement(db_ses
     monkeypatch.setattr(CapabilityBroker, "available_registry", lambda *_: registry)
     monkeypatch.setattr(settings, "aiive_llm_max_tools", len(MODEL_CONTROL_NAMES) + 1)
     task = _task(db_session, {"capability_policy": "unified"})
-    search = worker_call("search_capabilities", {"query": "alpha_tool", "limit": 1})
+    search = worker_call("search_capabilities", {"query": "alpha"})
     agent = ScriptedWorkerAgent(
-        search, worker_call("search_capabilities", {"capability_id": "beta_tool"}), search,
+        search, worker_call("search_capabilities", {"query": "beta_tool"}), search,
         worker_call("finish", {"summary": "done"}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
@@ -325,8 +329,8 @@ def test_same_batch_replacement_reports_final_binding_in_current_state(db_sessio
     monkeypatch.setattr(settings, "aiive_llm_max_tools", len(MODEL_CONTROL_NAMES) + 1)
     task = _task(db_session, {"capability_policy": "unified"})
     agent = ScriptedWorkerAgent(
-        [worker_call("search_capabilities", {"query": "alpha_tool", "limit": 1}),
-         worker_call("search_capabilities", {"capability_id": "beta_tool"})],
+        [worker_call("search_capabilities", {"query": "alpha_tool"}),
+         worker_call("search_capabilities", {"query": "beta_tool"})],
         worker_call("finish", {"summary": "done"}),
     )
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
@@ -364,6 +368,7 @@ def test_finish_schema_only_offers_declared_criteria(db_session):
     task.task_brief = {**task.task_brief, "acceptance_criteria": ["说明运行版本"], "verification_contract": {}}
     assert "verification_claims" not in parameters()["properties"]
     assert "VerificationClaim" not in parameters().get("$defs", {})
+    assert "evidence_refs" not in parameters()["properties"]
     task.task_brief = {**task.task_brief, "verification_contract": {"criteria": [
         {"id": "version", "description": "说明运行版本", "verification": "tool_result"},
     ]}}
@@ -398,11 +403,26 @@ def test_repeated_search_reloads_results_and_missing_id_reaches_repair(db_sessio
         worker_call("finish", {"report_status": "partial", "summary": "Export unavailable"}))
     PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
     first, second = [json.loads(msg.content) for msg in agent.contexts[2] if msg.type == "tool"]
-    assert first["matched_tools"] == second["matched_tools"]
-    assert "get_runtime_identity" in second["loaded"]
+    assert first == second
+    assert first["loaded"] == ["get_runtime_identity"]
+    assert "matched_tools" not in first
+    assert not task.usage.get("discovery_queries")
     assert "get_runtime_identity" in {item["function"]["name"] for item in agent.tools[2]}
     gap = gap_evidence(db_session, task)
     assert gap["missing"] == ["missing_export_widget"]
+
+
+def test_exact_query_rejects_out_of_scope_without_falling_back(db_session, monkeypatch):
+    task = _task(db_session, {"capability_policy": "explicit", "allowed_capabilities": ["echo"]})
+    monkeypatch.setattr(CapabilityBroker, "search_capabilities", lambda *_a, **_kw: pytest.fail("unexpected search"))
+    agent = ScriptedWorkerAgent(
+        worker_call("search_capabilities", {"query": "get_runtime_identity"}),
+        worker_call("finish", {"summary": "Out of scope", "report_status": "partial"}),
+    )
+    PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)
+    receipt = json.loads(next(m.content for m in agent.contexts[1] if m.type == "tool"))
+    assert receipt["error_type"] == "capability_scope_denied"
+    assert "get_runtime_identity" not in {item["function"]["name"] for item in agent.tools[-1]}
 
 
 def test_execution_does_not_depend_on_injection(db_session) -> None:
