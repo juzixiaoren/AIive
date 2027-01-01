@@ -383,7 +383,7 @@ class ContextAssembler:
                 elif source == "core":
                     text = render_core_memory([item])
                 else:
-                    text = item if isinstance(item, str) else _json.dumps(item, ensure_ascii=False, default=str)
+                    text = item if isinstance(item, str) else prompt_json(item)
                 msgs = [{"role": "system", "content": text}]
             return self._token_counter.count_messages(self._profile.full_name, msgs).estimated_tokens
 
