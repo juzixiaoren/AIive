@@ -473,8 +473,8 @@ class SearchWorkerCapabilitiesTool(BaseTool):
 
 
 
-def build_main_agent_registry() -> ToolRegistry:
-    """User-facing task, attachment, reminder, memory and privacy controls."""
+def build_main_agent_registry(*, require_context_choice: bool = False) -> ToolRegistry:
+    """Chat turns choose the handoff explicitly. Existing direct callers keep recent context by default."""
     registry = ToolRegistry()
     registry.register(_registration(
         "list_skills",
@@ -498,11 +498,14 @@ def build_main_agent_registry() -> ToolRegistry:
     # 的内部接口中；title 由 Runtime 生成。
     registry.register(_registration(
         "delegate_task",
-        "把用户目标委派给后台 Worker 持续执行并交付。系统自动带入来源会话中的用户原话和可见材料，"
-        + "Worker 自行调查目录、工具和 Skill，并自行决定如何验证。",
+        "委派给后台 Worker 持续执行并交付。Worker 可自行调查目录、工具和 Skill。根据用户原话选择是否需要上文。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1, "maxLength": 20000, "pattern": r"\S",
                      "description": "用户目标，写清用户想要的结果。"},
+            "standalone": {
+                "type": "bool", "required": require_context_choice,
+                "description": "只看当前用户原话及本条附件就能完成时填 true。需要之前的材料、约束、选择或执行结果，或不确定时填 false，带上近期对话。",
+            },
             "constraints": {
                 "type": "list",
                 "maxItems": 64, "description": "用户明确说过的约束；用户没有说过的不写。",
@@ -519,7 +522,6 @@ def build_main_agent_registry() -> ToolRegistry:
                 "type": "list", "items": {"type": "string"}, "maxItems": 5,
                 "description": "仅在用户明确要求全文审阅时传入相应附件 ID。系统核对读取覆盖范围。",
             },
-            "standalone": {"type": "bool", "description": "本条用户消息已完整说明任务且不依赖此前对话时设为 true，只自动带入本条原话和本条附件。省略时保留近期上下文。"},
             "read_only": {"type": "bool", "description": "用户明确只要求阅读或审查时设为 true。"},
             "selfdev": {"type": "bool", "default": False,
                         "description": "审查或修改 AIive 自身源码时设为 true，首轮加载开发与部署差异。不会授予发布或部署权限。"},

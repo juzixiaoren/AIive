@@ -413,6 +413,44 @@ def test_goal_only_delegation_discovers_visible_material_and_delivers(files, db_
     assert not any("private" in str(item.payload) for item in events)
 
 
+@pytest.mark.parametrize("standalone", [True, False])
+def test_turn_handoff_keeps_current_material_and_only_preloads_needed_history(
+    files, db_session, monkeypatch, standalone,
+):
+    import json
+
+    from aiive.runtime.turn_tool_surface import build_turn_tool_registry
+    from aiive.task_runtime import tools as meta
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.handoff import find_sources
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    (previous, current), main = files
+    turn = db_session.get(TurnRecord, current.turn_record_id)
+    turn.request_event_id = current.event_id
+    main.turn_record_id = turn.id
+    db_session.get(Event, previous.event_id).payload = {"content": "Exclude refunds. Keep the original currency."}
+    request = "Summarize the attached note." if standalone else "Use the same rules for this one."
+    db_session.get(Event, current.event_id).payload = {"content": request}
+    db_session.commit()
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    monkeypatch.setattr(meta, "SessionLocal", lambda: db_session)
+
+    delegate, = build_langchain_tools(build_turn_tool_registry(), main, ["delegate_task"])
+    reply = json.loads(delegate.invoke({"goal": "Summarize the file", "standalone": standalone}))
+    repo = TaskRepository(db_session)
+    task, _ = repo.start_run(reply["task_id"], trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    text = "\n".join(str(message.content) for message in store.load())
+    assert text.count(request) == 1 and current.id in text
+    assert ("Exclude refunds." in text) == (not standalone)
+    assert (previous.id in text) == (not standalone)
+    match, = find_sources(db_session, task, kind="message", query="refunds", offset=0)["items"]
+    assert match["id"] == previous.event_id
+
+
 def test_standalone_delegation_keeps_current_message_and_attachment_and_can_recall_prior_turn(files, db_session):
     from aiive.task_runtime.conversation import ConversationStore
     from aiive.task_runtime.handoff import find_sources

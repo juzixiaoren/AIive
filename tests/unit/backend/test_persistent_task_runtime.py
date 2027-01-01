@@ -267,6 +267,30 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     }
 
 
+def test_chat_turn_requires_explicit_handoff_but_direct_callers_remain_compatible() -> None:
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from aiive.runtime.turn_tool_surface import build_turn_tool_registry
+    from aiive.tools.langchain_adapter import build_langchain_tools
+    from aiive.tools.tool_validation import validate_tool_params
+
+    registry = build_turn_tool_registry()
+    delegate = registry.get("delegate_task")
+    assert delegate is not None
+    tool, = build_langchain_tools(registry, visible_tool_ids=["delegate_task"])
+    schema = convert_to_openai_tool(tool)["function"]["parameters"]
+    assert set(schema["required"]) == {"goal", "standalone"}
+    assert "default" not in schema["properties"]["standalone"]
+    for choice in (True, False):
+        args = {"goal": "Inspect the report", "standalone": choice}
+        assert validate_tool_params(delegate, args).ok
+    missing = validate_tool_params(delegate, {"goal": "Inspect the report"})
+    assert not missing.ok and any(issue.path == "standalone" for issue in missing.issues)
+    assert not validate_tool_params(delegate, {"goal": "Inspect", "standalone": "false"}).ok
+    direct = build_main_agent_registry().get("delegate_task")
+    assert direct is not None and validate_tool_params(direct, {"goal": "Inspect"}).ok
+
+
 def test_delegate_task_preserves_text_and_binds_only_explicit_receipts(db_session) -> None:
     from aiive.context.run_context import RunContext
     from aiive.tools.langchain_adapter import build_langchain_tools
