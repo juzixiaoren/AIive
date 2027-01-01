@@ -436,7 +436,7 @@ def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, t
         task_brief={"scope": {"capability_policy": "unified"}},
     )
     steps = [
-        _call("read_file", path="probe.txt"),
+        _call("read_file", path=str(source / "probe.txt")),
         _call("apply_patch", patch=f"*** Begin Patch\n*** Update File: {source / 'probe.txt'}\n"
               "@@\n-development\n+updated\n*** End Patch"),
         _call("run_shell", command='test "$PWD" = "$AIIVE_SOURCE_ROOT" && test "$PYTHONPATH" = "$PWD/backend" && grep -Fx updated probe.txt', cwd="."),
@@ -694,3 +694,78 @@ def test_low_disk_defers_only_development_without_shared_write(db_session, tmp_p
     assert runtime.run(chat.id)["status"] == "succeeded"
     assert not chat.task_state.get("development_workspace")
     assert (source / "file").read_bytes() == b"base\n"
+
+
+@pytest.mark.skipif(not resolve_bash(), reason="Bash required")
+def test_ordinary_shell_and_files_share_scratch_across_resume_without_git(db_session, tmp_path, monkeypatch):
+    from aiive.project_paths import task_scratch
+    from tests.support import ScriptedWorkerAgent, worker_call
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "probe.txt").write_text("source")
+    (source / "AGENTS.md").write_text("project only")
+    _managed_repo(source, tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "aiive_data_dir", str(source / ".data"))
+    monkeypatch.setattr(settings, "aiive_development_reserve_gib", 1 + shutil.disk_usage(tmp_path).total // 1024**3)
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    thread = Thread(title="Scratch")
+    db_session.add(thread)
+    db_session.flush()
+    repo = TaskRepository(db_session)
+    task = repo.create_task(thread_id=thread.id, goal="Create temporary file", enqueue=False)
+    other = repo.create_task(thread_id=thread.id, goal="Other", enqueue=False)
+    folder = task_scratch(task)
+    assert folder and not folder.exists() and folder != task_scratch(other)
+
+    agent = ScriptedWorkerAgent(
+        worker_call("run_shell", {"command": 'test -z "$AIIVE_SOURCE_ROOT$PYTHONPATH" && echo alpha > probe.txt'}),
+        worker_call("ask_user", {"question": "Which replacement?"}),
+        worker_call("edit_file", {"path": "probe.txt", "old_text": "alpha", "new_text": "beta"}),
+        worker_call("run_shell", {"command": "grep -Fx beta probe.txt", "cwd": "."}),
+        worker_call("finish", {"summary": "Done"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "blocked_user"
+    assert (folder / "probe.txt").read_text().strip() == "alpha"
+    repo.send_input(task.id, "beta")
+    db_session.commit()
+    db_session.expire_all()
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [row.status for row in actions] == ["succeeded"] * 3
+    assert (folder / "probe.txt").read_text().strip() == "beta"
+    assert (source / "probe.txt").read_text() == "source"
+    assert not task.task_state.get("development_workspace") and not task.task_state.get("development_started")
+    for messages in agent.contexts:
+        state = json.loads(messages[-1].content)["current_state"]
+        assert state["runtime"]["cwd"] == str(folder)
+        assert "development" not in state["runtime"] and not state.get("project_guidance")
+
+
+@pytest.mark.skipif(not resolve_bash(), reason="Bash required")
+def test_first_checkout_preserves_relative_scratch_writes_in_same_decision(db_session, tmp_path, monkeypatch):
+    from aiive.project_paths import task_scratch
+    from tests.support import ScriptedWorkerAgent, worker_call
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "probe.txt").write_bytes(b"base\n")
+    _managed_repo(source, tmp_path, monkeypatch)
+    ToolTrustPolicy.save(db_session, "full_trust", None)
+    thread = Thread(title="Mixed batch")
+    db_session.add(thread)
+    db_session.flush()
+    task = TaskRepository(db_session).create_task(thread_id=thread.id, goal="Inspect project", enqueue=False)
+    folder = task_scratch(task)
+    agent = ScriptedWorkerAgent([
+        worker_call("run_shell", {"cwd": str(source), "command": 'test "$PWD" = "$AIIVE_SOURCE_ROOT" && grep -Fx base probe.txt'}),
+        worker_call("write_file", {"path": "temp.txt", "content": "temporary", "create_only": True}),
+    ], worker_call("finish", {"summary": "Done"}))
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
+    assert [row.status for row in actions] == ["succeeded"] * 2
+    assert folder and (folder / "temp.txt").read_text() == "temporary"
+    assert not (source / "temp.txt").exists()
+    checkout = task.task_state["development_workspace"]["path"]
+    assert checkout != str(source)
+    assert json.loads(agent.contexts[1][-1].content)["current_state"]["runtime"]["cwd"] == checkout

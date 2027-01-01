@@ -236,7 +236,7 @@ class TaskRepository:
             target_node_id=target_node_id,
             task_brief=brief.model_dump(mode="json"),
             task_state={"plan": [], "inputs": [], "last_decision": None,
-                        **({"development_mode": "worktree"} if managed_branch() else {})},
+                        **({"development_mode": "worktree", "default_directory": "task"} if managed_branch() else {})},
             usage={
                 "runs": 0,
                 "model_calls": 0,

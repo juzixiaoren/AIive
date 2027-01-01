@@ -106,7 +106,7 @@ def _poll_job():
 
 
 def _tool_output_cleanup_job() -> None:
-    """删除工具输出专用目录内超过保留期的日志（只碰本目录的 .log）。"""
+    """分别清理过期工具日志、请求追踪和已结束任务的临时目录。"""
     try:
         from aiive.runtime.tool_output_store import cleanup_expired_tool_outputs
 
@@ -121,6 +121,13 @@ def _tool_output_cleanup_job() -> None:
         cleanup_expired_traces()
     except OSError:
         logger.exception("Worker 上下文追踪清理失败")
+    try:
+        from aiive.task_runtime.development_workspace import prune_task_directories
+
+        with SessionLocal() as db:
+            prune_task_directories(db)
+    except Exception:
+        logger.exception("Worker 临时目录清理失败")
 
 
 def start_daemon():

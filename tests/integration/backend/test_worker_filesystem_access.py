@@ -145,7 +145,7 @@ def test_full_trust_goal_only_delegation_edits_checks_and_pushes(db_session, tmp
             assert "goal" not in context["task"]
             assert messages[2].type == "human" and messages[2].content.startswith(f"【任务】{goal}")
             assert context["tool_trust_mode"] == "full_trust" and context["task"]["scope"]["allow_secrets"]
-            cwd = context["runtime"]["canonical_source_root"]
+            cwd = json.loads(messages[-1].content)["current_state"]["runtime"]["canonical_source_root"]
             receipts = [json.loads(m.content) for m in messages if m.type == "tool"]
             if not receipts:
                 call = worker_call("read_file", {"filename": "check.sh"})
@@ -194,7 +194,7 @@ def test_selfdev_worker_reads_supplied_files_and_retries_same_command(db_session
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     context = json.loads(agent.contexts[0][1].content)
     assert context["task"]["inputs"]["files"] == ["check.sh"]
-    assert context["runtime"]["canonical_source_root"] == str(tmp_path)
+    assert json.loads(agent.contexts[0][-1].content)["current_state"]["runtime"]["canonical_source_root"] == str(tmp_path)
     failure = next(json.loads(msg.content) for msg in agent.contexts[1] if msg.type == "tool")
     assert failure["error_type"] == "shell_exit_nonzero"
     assert failure["exit_code"] == 1 and failure["diagnostics"]["stdout"].endswith("last-line\n")

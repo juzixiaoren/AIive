@@ -13,6 +13,7 @@ import os
 import platform
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, get_args
 
 from langchain_core.messages import BaseMessage, SystemMessage
@@ -22,7 +23,7 @@ from sqlalchemy.orm import Session, load_only
 from aiive.core.message_time import as_utc, timestamp
 from aiive.core.scheduling_time import user_timezone
 from aiive.db.models import AgentAction, AgentTask, AgentTaskEvent
-from aiive.project_paths import source_root, task_checkout, worker_cwd
+from aiive.project_paths import source_root, task_checkout, task_scratch, worker_cwd
 from aiive.prompts import get_prompt_registry
 from aiive.runtime.agent_core import recall_experience
 from aiive.skills.catalog import SkillDefinition, SkillService, selected_skill_ids
@@ -37,18 +38,26 @@ LEGACY_PLAN_PREVIEW_CHARS = 6_000
 _WORKER_PLAN = TypeAdapter(WorkerPlan)
 
 
-def worker_environment(*, development: bool = False, workspace: dict[str, Any] | None = None) -> dict[str, Any]:
+def worker_environment(
+    *, development: bool = False, workspace: dict[str, Any] | None = None, scratch: Path | None = None,
+) -> dict[str, Any]:
     from aiive.selfdev.development import development_status
     from aiive.tools.local_shell import resolve_bash
 
     source = worker_cwd(workspace["path"]) if workspace else source_root()
-    cwd = str(source if workspace else worker_cwd())
-    return {"os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
-            "cwd": cwd, "shell_cwd": cwd, "canonical_source_root": str(source),
-            "development": development_status(workspace) if workspace else development_status() if development else {},
-            "source_git_metadata": "present" if (source / ".git").exists() else "absent",
-            "runtime_app_root": os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
-            "loaded_source_commit": os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None}
+    cwd = str(source if workspace else scratch or worker_cwd())
+    runtime: dict[str, Any] = {
+        "os": platform.system(), "architecture": platform.machine(), "shell": resolve_bash(),
+        "cwd": cwd, "canonical_source_root": str(source),
+    }
+    if scratch is None:
+        runtime.update(
+            shell_cwd=cwd, development=development_status(workspace) if workspace else development_status() if development else {},
+            source_git_metadata="present" if (source / ".git").exists() else "absent",
+            runtime_app_root=os.environ.get("AIIVE_RUNTIME_APP_ROOT"),
+            loaded_source_commit=os.environ.get("AIIVE_LOADED_SOURCE_COMMIT") or None,
+        )
+    return runtime
 
 
 def bounded_value(value: Any, max_chars: int) -> Any:
@@ -120,7 +129,8 @@ class ContextEngine:
         context: dict[str, Any] = {
             **({"continuation": continuation} if continuation is not None else {}),
             "project_guidance": project_guidance(task),
-            "runtime": worker_environment(development=bool(state.get("development_started")), workspace=task_checkout(task)),
+            "runtime": worker_environment(development=bool(state.get("development_started")),
+                                          workspace=task_checkout(task), scratch=task_scratch(task)),
             "tool_trust_mode": mode,
             "handoff": brief.get("handoff_context"),
             "worker_handoff": state.get("worker_handoff"),
@@ -161,7 +171,7 @@ class ContextEngine:
             from aiive.task_runtime.subagents import subagent_progress
 
             context["subagents"] = subagent_progress(reader, task)
-        if state.get("development_baseline"):
+        if state.get("development_baseline") and "development" in context["runtime"]:
             from aiive.selfdev.development import task_changes
 
             development = context["runtime"]["development"]
@@ -200,7 +210,8 @@ class ContextEngine:
         for group, keys in (
             ("temporal", ("current_time", "task_age_seconds")),
             ("task", ("status", "usage")),
-            ("runtime", ("development", "development_tools", "publisher_configured")),
+            ("runtime", ("cwd", "shell_cwd", "canonical_source_root", "development", "development_tools",
+                         "publisher_configured", "source_git_metadata", "runtime_app_root", "loaded_source_commit")),
         ):
             if group in stable:
                 fields = dict(stable[group])
@@ -235,14 +246,15 @@ class ContextEngine:
         instruction, events = store.decision_events()
         assignment = store.decode(instruction) if instruction is not None else None
         context = self.task_context(task)
-        context["runtime"]["development_tools"] = [
-            name for name in ("get_runtime_identity", "run_selfdev_tests", "publish_task_pr",
-                              "get_task_pr_status", "promote_slot", "rollback_slot")
-            if execution.get(name) is not None
-        ]
-        context["runtime"]["publisher_configured"] = bool(
-            os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
-        )
+        if "development" in context["runtime"]:
+            context["runtime"]["development_tools"] = [
+                name for name in ("get_runtime_identity", "run_selfdev_tests", "publish_task_pr",
+                                  "get_task_pr_status", "promote_slot", "rollback_slot")
+                if execution.get(name) is not None
+            ]
+            context["runtime"]["publisher_configured"] = bool(
+                os.getenv("AIIVE_GITHUB_PUBLISHER_URL") and os.getenv("AIIVE_GITHUB_PUBLISHER_SECRET")
+            )
         service = SkillService(self.db)
         skills = [skill for key in reversed(selected_skill_ids(task))
                   if (skill := service.get(key)) is not None and skill.instructions

@@ -4,14 +4,16 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from filelock import FileLock, Timeout
+from sqlalchemy.orm import Session
 
 from aiive.config import settings
 from aiive.db.models import AgentTask
-from aiive.project_paths import runtime_root, source_root, task_checkout
+from aiive.project_paths import runtime_root, scratch_root, source_root, task_checkout
 from aiive.selfdev import development
 from aiive.task_runtime.project_guidance import remember_project_paths
 from aiive.task_runtime.worktree import GIT_TIMEOUT_SECONDS, WorktreeIsolation, run_git
@@ -31,7 +33,7 @@ def managed(task: AgentTask) -> bool:
     return (task.task_state or {}).get("development_mode") == "worktree"
 
 
-def needs_checkout(tool: Any, arguments: dict[str, Any]) -> bool:
+def needs_checkout(tool: Any, arguments: dict[str, Any], *, scratch: Path | None = None) -> bool:
     """Also handle a generic task whose first interaction is a write or a shell."""
     if tool is None or tool.executor_kind == "desktop_node":
         return False
@@ -41,9 +43,35 @@ def needs_checkout(tool: Any, arguments: dict[str, Any]) -> bool:
         return False
     for key in tool.definition.path_parameters:
         value = arguments.get(key) or "."
-        if isinstance(value, str) and (source_root() / Path(value).expanduser()).resolve().is_relative_to(source_root()):
-            return True
+        base = source_root() if key == "workspace" else scratch or source_root()
+        if isinstance(value, str):
+            target = (base / Path(value).expanduser()).resolve()
+            if target.is_relative_to(source_root()) and not target.is_relative_to(scratch_root()):
+                return True
     return False
+
+
+def prune_task_directories(db: Session) -> None:
+    """Expire only terminal tasks' scratch data. Git worktrees and user paths are separate."""
+    from aiive.task_runtime.repository import TERMINAL_TASK_STATES
+
+    root = scratch_root()
+    if not root.is_dir() or root.is_symlink():
+        return
+    directories = {p.name: p for p in root.iterdir() if not p.is_symlink() and p.is_dir()}
+    if not directories:
+        return
+    cutoff = datetime.now(UTC) - timedelta(days=settings.aiive_coding_workspace_retention_days)
+    expired = db.query(AgentTask.id).filter(
+        AgentTask.id.in_(list(directories)), AgentTask.status.in_(TERMINAL_TASK_STATES),
+        AgentTask.completed_at < cutoff,
+    ).all()
+    for (task_id,) in expired:
+        try:
+            if not task_has_live_sessions(task_id):
+                shutil.rmtree(directories[task_id])
+        except (OSError, ValueError):
+            logger.warning("Cannot retire task directory %s", task_id, exc_info=True)
 
 
 def check_capacity(root: Path, base: str, destination: Path) -> None:

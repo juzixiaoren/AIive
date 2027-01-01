@@ -3,16 +3,20 @@ import json
 
 from aiive.db.models import Thread
 from aiive.task_runtime.context_engine import ContextEngine
-from aiive.task_runtime.project_guidance import enters_source_root
+from aiive.task_runtime.development_workspace import needs_checkout
 from aiive.task_runtime.repository import TaskRepository
 from aiive.tools.registry import ToolRegistry, get_tool_registry
 
 
-def test_source_navigation_only_accepts_literal_checkout():
-    assert enters_source_root("cd /source && ls", "/source")
-    assert enters_source_root("cd -- '/source/' && ls", "/source")
-    for other in ("cd /source2 && ls", "echo 'cd /source && ls'", "cd $TARGET && ls", "cd /tmp && ls"):
-        assert not enters_source_root(other, "/source")
+def test_checkout_selection_uses_explicit_paths_not_shell_syntax(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+    scratch = tmp_path / "scratch"
+    shell = get_tool_registry().get("run_shell")
+    assert not needs_checkout(shell, {"command": "test -e /tmp/example"}, scratch=scratch)
+    assert not needs_checkout(shell, {"command": f"echo 'cd {source} && ls'", "cwd": "."}, scratch=scratch)
+    assert needs_checkout(shell, {"command": "ls", "cwd": str(source)}, scratch=scratch)
+    assert needs_checkout(shell, {"command": "ls"})  # Persisted tasks retain source-relative semantics.
 
 
 def create_task(db):
@@ -85,3 +89,26 @@ def test_experience_records_changes_including_clear(db_session):
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     events = db_session.query(AgentTaskEvent).filter_by(task_id=task.id, event_type="experience_used")
     assert [row.payload["uses"] for row in events.order_by(AgentTaskEvent.sequence)] == [first, updated, []]
+
+
+def test_retire_only_expired_task_directories_without_live_sessions(db_session, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from aiive.config import settings
+    from aiive.project_paths import scratch_root
+    from aiive.task_runtime import development_workspace
+
+    monkeypatch.setattr(settings, "aiive_data_dir", str(tmp_path))
+    old, running, recent, live = [create_task(db_session)[1] for _ in range(4)]
+    now = datetime.now(UTC)
+    for task in (old, running, recent, live):
+        (scratch_root() / task.id).mkdir(parents=True)
+        if task != running:
+            task.status = "succeeded"
+            task.completed_at = now - timedelta(days=settings.aiive_coding_workspace_retention_days + 1)
+    recent.completed_at = now
+    db_session.flush()
+    (scratch_root() / "unrelated").mkdir()
+    monkeypatch.setattr(development_workspace, "task_has_live_sessions", lambda task_id: task_id == live.id)
+    development_workspace.prune_task_directories(db_session)
+    assert {p.name for p in scratch_root().iterdir()} == {running.id, recent.id, live.id, "unrelated"}

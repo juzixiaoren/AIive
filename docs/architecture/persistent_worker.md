@@ -97,7 +97,9 @@ Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供�
 
 新建且不允许覆盖时传 write_file(create_only=true)。目标已存在返回 file_exists。正常写入仍支持 expected_sha256。文件读回已给出所需内容时可直接交付，状态变化或需要独立复核时再决定是否重读。
 
-Worker 直接操作服务器进程的真实文件系统。文件工具接受绝对路径或相对 runtime.cwd 的路径。Shell 与文件工具的默认目录一致，托管开发时从开发仓库启动，非托管时使用进程工作目录，仍可显式指定其他目录；不需要工作区申请、候选目录或 Git Worktree。文件与命令能否执行由操作系统和容器权限决定，AIive 不再设置应用层目录或网络白名单。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
+Worker 直接操作服务器进程的真实文件系统。文件、补丁和 Shell 的相对路径都从本轮 `current_state.runtime.cwd` 解析。受管部署的新普通任务按需使用数据卷中的 `task-scratch/<任务 ID>`，暂停和重启后沿用。非托管环境和已有任务保留原目录。临时交付物通过 `save_task_artifact` 保存。现有清理作业只回收已结束且超过 `AIIVE_CODING_WORKSPACE_RETENTION_DAYS`（默认 7 天）的任务临时目录，仍有后台会话的任务留待下次清理。
+
+开发任务和普通任务进入源码后的目录规则见[自开发工作区](selfdev-github.md)。默认工作目录不限制绝对路径，实际访问权限由操作系统和容器决定。Desktop Node 是独立的远程设备能力，与本机文件执行解耦。
 
 全局 Tool Trust 在 Action 派发意图处读取。Worker 本机文件读写、删除与 Shell 不进入人工审批；其他独立业务能力保留原有审批规则。Full Trust 免除其余 AIive 工具审批。切入时唤醒仍有效的待审批 Action，保留原审批并在派发时记录当前模式。切回 Standard 时，尚未派发的 Action 重新按规则判断。
 

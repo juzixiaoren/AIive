@@ -11,6 +11,7 @@ import logging
 import subprocess
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from langchain_core.messages import ToolMessage
@@ -30,7 +31,7 @@ from aiive.db.models import (
 from aiive.task_runtime.agent_executor import AgentDecision, TaskAgentExecutor
 from aiive.task_runtime.context_engine import bounded_value
 from aiive.selfdev import development as dev_checkout
-from aiive.project_paths import task_checkout
+from aiive.project_paths import task_checkout, task_scratch
 from aiive.task_runtime import development_workspace as workspaces
 from aiive.tools.page_limits import (
     HANDOFF_MESSAGE_PAGE_CHARS, HISTORY_PREVIEW_CHARS, WORKER_CONTEXT_PAGE_CHARS, WORKER_EVENT_CHARS,
@@ -85,7 +86,6 @@ def derived_preconditions(arguments: dict[str, Any], *, local: bool, destructive
     """
     if not local or not destructive:
         return {}
-    from pathlib import Path
 
     path = next((arguments[key] for key in ("path", "target", "source")
                  if isinstance(arguments.get(key), str) and arguments[key]), None)
@@ -547,10 +547,11 @@ class PersistentTaskRuntime:
         message = unique_call_ids(decision.message)
         views = self.broker.snapshot(task)
         available, execution = views
+        scratch = task_scratch(task)
         # Allocate before persisting any part of the batch. A read and write in
         # the same decision must resolve against the same checkout.
         if workspaces.managed(task) and not task_checkout(task) and any(
-            workspaces.needs_checkout(execution.get(names.get(call["name"], call["name"])), call["args"])
+            workspaces.needs_checkout(execution.get(names.get(call["name"], call["name"])), call["args"], scratch=scratch)
             for call in message.tool_calls if call["name"] not in CONTROL_NAMES
         ):
             task.task_state = {**(task.task_state or {}), "checkout_requested": True}
@@ -625,8 +626,10 @@ class PersistentTaskRuntime:
             if not validation.ok:
                 rejected.append(tool_error(call, validation.error_payload(name)))
                 continue
-            action = self._plan_action(task, run, capability_id, str(call["id"]), validation.validated_params,
-                                       available, trust, seen, descriptors.get(capability_id))
+            action = self._plan_action(
+                task, run, capability_id, str(call["id"]), validation.validated_params,
+                available, trust, seen, descriptors.get(capability_id), scratch=scratch,
+            )
             valid_calls += 1
             if action.status not in {ActionStatus.READY.value, ActionStatus.AWAITING_APPROVAL.value}:
                 self._record_tool_result(task, action)
@@ -829,7 +832,7 @@ class PersistentTaskRuntime:
     def _plan_action(
         self, task: AgentTask, run: AgentRun, capability_id: str, tool_call_id: str, arguments: dict[str, Any],
         available: ToolRegistry, trust: ToolTrustPolicy, seen: set[str],
-        descriptor_at_decision: str | None,
+        descriptor_at_decision: str | None, *, scratch: Path | None,
     ) -> AgentAction:
         """为一个合法的工具调用创建 Action 并完成授权；返回的 Action 可能已处于失败终态。"""
         from aiive.tools.derived_capabilities import JsonTransformTool
@@ -843,6 +846,9 @@ class PersistentTaskRuntime:
             prepared = PreparedCapability(tool, ActionPolicyDecision("block", "descriptor_changed"))
         else:
             try:
+                if scratch and task_checkout(task) and tool:
+                    # Mixed batch: preserve the relative paths of the decision that opened the checkout.
+                    arguments = self.broker.resolve_arguments(tool, arguments, scratch=scratch)
                 prepared = self.broker.prepare(task, capability_id, arguments, available=available, trust=trust)
             except (ValueError, OSError, RuntimeError) as error:
                 prepared = PreparedCapability(tool, ActionPolicyDecision("block", str(error)[:200]))
@@ -859,13 +865,11 @@ class PersistentTaskRuntime:
         path_parameters = registration.definition.path_parameters if registration else ()
         if block_reason is None and node is None and prepared.workspace_arguments:
             from aiive.project_paths import source_root
-            from aiive.task_runtime.project_guidance import enters_source_root, remember_project_paths
+            from aiive.task_runtime.project_guidance import remember_project_paths
 
             paths = [value for key, value in prepared.workspace_arguments.items()
                      if key in path_parameters and isinstance(value, str)]
             root = source_root()
-            if capability_id == "run_shell" and enters_source_root(str(arguments.get("command") or ""), str(root)):
-                paths.append(str(root))
             remember_project_paths(task, paths)
             # A generic task may discover the checkout and edit it in the very first batch.
             state = task.task_state or {}

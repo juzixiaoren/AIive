@@ -1,19 +1,13 @@
 """Project instructions discovered from the real paths a Worker touches."""
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from aiive.db.models import AgentTask
+from aiive.project_paths import scratch_root
 
 MAX_GUIDANCE_FILES = 24
 MAX_GUIDANCE_CHARS = 12_000
-
-
-def enters_source_root(command: str, root: str) -> bool:
-    """Recognize literal navigation to the known checkout for project guidance only."""
-    path = re.escape(root.rstrip("/")) + "/?"
-    return bool(re.match(rf"""^\s*cd\s+(?:--\s+)?(?:'{path}'|"{path}"|{path})\s*&&""", command))
 
 
 def remember_project_paths(task: AgentTask, paths: list[str]) -> None:
@@ -23,6 +17,8 @@ def remember_project_paths(task: AgentTask, paths: list[str]) -> None:
     tracked = list(state.get("project_guidance_paths") or [])
     for value in paths:
         path = Path(value).resolve()
+        if path.is_relative_to(scratch_root()):
+            continue
         directory = path if path.is_dir() else path.parent
         root = next((item for item in (directory, *directory.parents) if (item / ".git").exists()), directory)
         for item in (root, *reversed([p for p in directory.parents if p.is_relative_to(root) and p != root]), directory):

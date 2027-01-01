@@ -7,6 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 PUBLISHER_ENV_KEYS = frozenset({
     "AIIVE_HTTP_CREDENTIALS",
@@ -39,6 +40,20 @@ def runtime_root() -> Path:
 
 def task_checkout(task: Any) -> dict[str, Any]:
     return (task.task_state or {}).get("development_workspace") or {}
+
+
+def scratch_root() -> Path:
+    from aiive.storage.data_paths import data_root
+
+    return data_root() / "task-scratch"
+
+
+def task_scratch(task: Any) -> Path | None:
+    """New managed tasks start outside Git. Resumed legacy tasks keep their original cwd."""
+    state = task.task_state or {}
+    if state.get("default_directory") != "task" or state.get("development_started") or task_checkout(task):
+        return None
+    return scratch_root() / str(UUID(task.id))
 
 
 def worker_cwd(checkout: str = "") -> Path:
