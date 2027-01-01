@@ -73,7 +73,7 @@ Task Context 读取当前 TaskState、近期可见回执、事件和所选能力
 
 ## 工具限制和长任务
 
-普通委派的 read_only 表达意图。用户明确指定只允许哪些业务工具时，用 only_tools 列出能力 ID。空列表禁用全部业务工具。此时 Broker 和执行视图使用同一集合，禁止子委派。任务控制、工具搜索和状态查询仍可用。主 Agent 按 execution_scope 回执说明边界。工具限制无法约束已获授权 Shell 里的网络行为。旧 restricted 任务继续沿用原本的本机工具例外。
+普通委派的 read_only 表达意图。主对话委派时明确选择 `tool_access`。通常填 `"default"`，指定操作方式或材料仍保留默认工具范围。用户明确排除其他业务工具时用 `{"only":["run_shell"]}` 这样的非空清单，明确禁用全部业务工具时填 `"none"`。后两种情况下 Broker 和执行视图使用同一集合，禁止子委派。旧程序调用仍可省略此项或用空列表禁用全部业务工具。任务控制、工具搜索和状态查询仍可用。主 Agent 按 execution_scope 回执说明边界。工具限制无法约束已获授权 Shell 里的网络行为。旧 restricted 任务继续沿用原本的本机工具例外。
 
 run_shell 前后台默认开启 Bash 的 set -eo pipefail。探测命令应显式处理预期的非零退出。需要保持普通 Bash 行为时可指定 strict=false。复合命令的退出码不能证明业务目标已经达成。Shell 首次返回受输出预算限制，完整日志可通过产物续读。已进入历史的回执不会再缩成短预览。任务上下文展示累计用量，不据此自动停止任务。
 
@@ -85,7 +85,7 @@ Agent 可以用 `task_search_capabilities` 发现当前可用工具。query 接�
 
 Agent 可以用 `register_json_transform` 定义一个 JMESPath 转换并提供输入、预期输出示例。通过实际执行示例的版本写入 Capability 和 CapabilityVersion。后续决策读取已提交的版本并生成原生函数定义，实际调用经 Broker 产生 Action 和 Evidence。数据库保存的定义可供新进程和后续任务发现。需运行代码的新能力可通过 MCP 或真实源码交付流程实现。
 
-通用委派只需目标。来源消息和可见附件按会话绑定。Worker 可分页查找消息、任务、证据和产物。`read_attachment` 支持按块号跳读、关键词检索和单次读取 1–8 块。仅当用户明确要求通读时，委派方才在 `full_read_attachment_ids` 指定附件。系统自动合并同一内容哈希下的读取范围，验收时核对完整覆盖或图片分析回执。遗忘后按来源可见性过滤。API 和定时任务沿用其输入和显式引用。
+来源消息和可见附件按会话绑定。主对话在 `attachment_ids` 传本次所需的引用，由 Worker 读取原件，避免预读后复制到目标。指定引用时仅预载所选附件的元信息，即使原消息已超出近期对话窗口。未指定时沿用来源消息的附件。引用不改变工具授权。已授权的 `read_attachment` 在有明确引用时首轮可用。Worker 可分页查找消息、任务、证据和产物。`read_attachment` 支持按块号跳读、关键词检索和单次读取 1–8 块。仅当用户明确要求通读时，委派方才在 `full_read_attachment_ids` 指定附件。系统自动合并同一内容哈希下的读取范围，验收时核对完整覆盖或图片分析回执。遗忘后按来源可见性过滤。API 和定时任务沿用其输入和显式引用。
 
 `read_file` 和 `read_text_file` 未指定范围时请求整文件。超过 8000 个解码字符时返回 `file_pagination_required`、路径、总字符数和首页参数，不返回正文。`read_file` 从 `start_line=1, limit=8000` 开始，`read_text_file` 从 `offset=0, limit=50` 开始。显式请求页面后按返回的游标续读，行内偏移也要传回。`read_file` 的二进制读取仍按字节分页。
 

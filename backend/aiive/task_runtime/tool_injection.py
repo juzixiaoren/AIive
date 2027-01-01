@@ -38,6 +38,9 @@ def _resident(execution: ToolRegistry, task: AgentTask | None) -> dict[str, Base
     brief = task.task_brief if task is not None else None
     scope = (brief or {}).get("scope") or {}
     tools = {key: tool for key in WORKER_RESIDENT_CAPABILITIES if (tool := execution.get(key)) is not None}
+    if task is not None and (task.task_state or {}).get("required_attachment_ids"):
+        if reader := execution.get("read_attachment"):
+            tools["read_attachment"] = reader
     if scope.get("read_only") and scope.get("capability_policy") != "explicit":
         tools = {key: tool for key, tool in tools.items() if not tool.safety.writes_external_world}
     if "read_file" not in tools and (legacy := execution.get("read_text_file")) is not None:

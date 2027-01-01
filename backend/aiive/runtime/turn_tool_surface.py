@@ -19,7 +19,7 @@ from aiive.tools.registry import ToolRegistry
 
 def build_turn_tool_registry(open_questions: list[Any] | None = None) -> ToolRegistry:
     """构建本轮对话 Agent 的工具面。"""
-    registry = build_main_agent_registry(require_context_choice=True)
+    registry = build_main_agent_registry(require_handoff_choices=True)
     register_notify_user(registry)
     if open_questions:
         register_answer_goal_question(registry)

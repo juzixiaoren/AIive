@@ -263,7 +263,7 @@ def test_delegate_task_exposes_only_user_intent_parameters() -> None:
     parameters = convert_to_openai_tool(delegate)["function"]["parameters"]["properties"]
     assert set(parameters) == {
         "goal", "constraints", "acceptance_criteria", "read_only", "selfdev", "publish_pr", "promote", "rollback",
-        "target_node_id", "capability_gap_task_id", "full_read_attachment_ids", "only_tools", "standalone",
+        "target_node_id", "capability_gap_task_id", "attachment_ids", "full_read_attachment_ids", "only_tools", "standalone",
     }
 
 
@@ -279,14 +279,19 @@ def test_chat_turn_requires_explicit_handoff_but_direct_callers_remain_compatibl
     assert delegate is not None
     tool, = build_langchain_tools(registry, visible_tool_ids=["delegate_task"])
     schema = convert_to_openai_tool(tool)["function"]["parameters"]
-    assert set(schema["required"]) == {"goal", "standalone"}
-    assert "default" not in schema["properties"]["standalone"]
+    assert set(schema["required"]) == {"goal", "standalone", "tool_access"}
+    for name in ("standalone", "tool_access"):
+        assert "default" not in schema["properties"][name]
+    args = {"goal": "Inspect the report", "standalone": False, "tool_access": "default"}
     for choice in (True, False):
-        args = {"goal": "Inspect the report", "standalone": choice}
-        assert validate_tool_params(delegate, args).ok
-    missing = validate_tool_params(delegate, {"goal": "Inspect the report"})
-    assert not missing.ok and any(issue.path == "standalone" for issue in missing.issues)
-    assert not validate_tool_params(delegate, {"goal": "Inspect", "standalone": "false"}).ok
+        for allowed in ("default", "none", {"only": ["run_shell"]}):
+            assert validate_tool_params(delegate, {**args, "standalone": choice, "tool_access": allowed}).ok
+    for name in ("standalone", "tool_access"):
+        missing = validate_tool_params(delegate, {k: v for k, v in args.items() if k != name})
+        assert not missing.ok and any(issue.path == name for issue in missing.issues)
+    assert not validate_tool_params(delegate, {**args, "standalone": "false"}).ok
+    for invalid in (None, [], ["default"], "null", {"only": []}, {"only": [""]}):
+        assert not validate_tool_params(delegate, {**args, "tool_access": invalid}).ok
     direct = build_main_agent_registry().get("delegate_task")
     assert direct is not None and validate_tool_params(direct, {"goal": "Inspect"}).ok
 

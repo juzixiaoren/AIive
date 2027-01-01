@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
-from typing import Annotated, Any, TypedDict, override
+from typing import Annotated, Any, Literal, TypedDict, override
 
 from fastapi.encoders import jsonable_encoder
 from pydantic import Field
@@ -29,6 +29,10 @@ def _require_context(ctx: RunContext | None) -> RunContext:
     if ctx is None or not ctx.thread_id:
         raise ValueError("task_meta_tool_requires_run_context")
     return ctx
+
+
+class ToolAllowlist(TypedDict):
+    only: Annotated[list[Annotated[str, Field(pattern=r"^\S+$")]], Field(min_length=1, max_length=128)]
 
 
 class ToolReceiptCriterion(TypedDict):
@@ -64,6 +68,7 @@ class DelegateTaskTool(BaseTool):
         ctx: RunContext | None = None,
         *, standalone: bool = False, selfdev: bool = False, publish_pr: bool = False, promote: bool = False, rollback: bool = False,
         capability_gap_task_id: str = "", read_only: bool = False,
+        tool_access: Literal["default", "none"] | ToolAllowlist = "default",
     ) -> dict[str, Any]:
         run_ctx = _require_context(ctx)
         acceptance: list[str] = []
@@ -78,6 +83,12 @@ class DelegateTaskTool(BaseTool):
             acceptance.append(description)
             criteria.append({"id": f"receipt_{index}", "acceptance_index": index, "description": description,
                              "verification": "tool_result", "capability_id": tool, "auto_bind_receipt": True})
+        if tool_access == "none":
+            only_tools = []
+        elif isinstance(tool_access, dict):
+            only_tools = tool_access["only"]
+        references = list(attachment_ids or [])
+        references.extend(aid for aid in full_read_attachment_ids or [] if aid not in references)
         raw_brief: dict[str, Any] = {
             "acceptance_criteria": acceptance,
             "constraints": constraints or [],
@@ -99,7 +110,7 @@ class DelegateTaskTool(BaseTool):
                 **({"publish_pr_requested": True} if publish_pr else {}),
                 **({"promote_requested": True} if promote else {}),
                 **({"rollback_requested": True} if rollback else {}),
-                "attachment_ids": attachment_ids or full_read_attachment_ids or [],
+                "attachment_ids": references,
                 "full_read_attachment_ids": full_read_attachment_ids or [],
                 **({"user_timezone": run_ctx.user_timezone} if run_ctx.user_timezone else {}),
             },
@@ -473,7 +484,7 @@ class SearchWorkerCapabilitiesTool(BaseTool):
 
 
 
-def build_main_agent_registry(*, require_context_choice: bool = False) -> ToolRegistry:
+def build_main_agent_registry(*, require_handoff_choices: bool = False) -> ToolRegistry:
     """Chat turns choose the handoff explicitly. Existing direct callers keep recent context by default."""
     registry = ToolRegistry()
     registry.register(_registration(
@@ -493,18 +504,34 @@ def build_main_agent_registry(*, require_context_choice: bool = False) -> ToolRe
         },
         SearchWorkerCapabilitiesTool,
     ))
+    access = {
+        "tool_access": {
+            "required": True,
+            "description": '通常填 "default"，包括指定操作方式、材料、只读或不联网。只有用户明确排除其他工具时填 {"only": ["工具ID"]}。明确禁用全部业务工具填 "none"。限制工具时禁子委派，任务控制仍可用。',
+        },
+    } if require_handoff_choices else {
+        "only_tools": {
+            "type": "list", "items": {"type": "string", "minLength": 1}, "maxItems": 128,
+            "description": "仅允许这些业务工具，空列表禁止全部业务工具。",
+        },
+    }
     # delegate_task 对主 Agent 可见的参数只有用户意图和显式工具限制。目录、网络、凭据、环境、
-    # 交接上下文、验证契约、Skill 和附件由 Runtime / Worker 侧处理，保留在 DelegateTaskTool
+    # 交接上下文、验证契约和 Skill 由 Runtime / Worker 侧处理，保留在 DelegateTaskTool
     # 的内部接口中；title 由 Runtime 生成。
     registry.register(_registration(
         "delegate_task",
-        "委派给后台 Worker 持续执行并交付。Worker 可自行调查目录、工具和 Skill。根据用户原话选择是否需要上文。",
+        "委派给后台 Worker 持续执行并交付。Worker 可自行调查目录、工具和 Skill。交接材料时传引用，由 Worker 读取。",
         {
             "goal": {"type": "str", "required": True, "minLength": 1, "maxLength": 20000, "pattern": r"\S",
-                     "description": "用户目标，写清用户想要的结果。"},
+                     "description": "用户要的结果和关键决定。不要复制附件正文或工具输出。"},
             "standalone": {
-                "type": "bool", "required": require_context_choice,
+                "type": "bool", "required": require_handoff_choices,
                 "description": "只看当前用户原话及本条附件就能完成时填 true。需要之前的材料、约束、选择或执行结果，或不确定时填 false，带上近期对话。",
+            },
+            **access,
+            "attachment_ids": {
+                "type": "list", "items": {"type": "string", "minLength": 1}, "maxItems": 5,
+                "description": "本次要处理的聊天附件 ID，含沿用的旧附件。从附件引用取值，不填文件名。",
             },
             "constraints": {
                 "type": "list",
@@ -513,10 +540,6 @@ def build_main_agent_registry(*, require_context_choice: bool = False) -> ToolRe
             "acceptance_criteria": {
                 "type": "list",
                 "maxItems": 64, "description": "仅写用户明确提出的验收标准。一般用文字。仅当用户要求取得指定工具的成功回执时用 tool_result 填精确工具 ID。内容、质量或执行效果仍须单独写成文字。",
-            },
-            "only_tools": {
-                "type": "list", "items": {"type": "string", "minLength": 1}, "maxItems": 128,
-                "description": "仅当用户明确限定可用工具时传入精确能力 ID。仅允许这些业务工具，禁子委派。空列表禁止全部业务工具。控制调用仍可用。",
             },
             "full_read_attachment_ids": {
                 "type": "list", "items": {"type": "string"}, "maxItems": 5,

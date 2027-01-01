@@ -98,8 +98,13 @@ def bind_conversation_origin(db: Session, task: AgentTask) -> None:
 def source_attachments(db: Session, task: AgentTask, event_ids: list[str]) -> list[dict[str, Any]]:
     from aiive.runtime.attachments import visible_rows
 
+    # Explicit references can precede the recent history window.
+    selected = (task.task_state or {}).get("required_attachment_ids")
+    if not selected and not event_ids:
+        return []
     rows = db.query(Attachment).filter(
-        Attachment.thread_id == task.thread_id, Attachment.event_id.in_(event_ids),
+        Attachment.thread_id == task.thread_id,
+        Attachment.id.in_(selected) if selected else Attachment.event_id.in_(event_ids),
     ).order_by(Attachment.created_at.desc(), Attachment.id.desc()).limit(20).all()
     return [{"id": row.id, "message_id": row.event_id, "name": row.filename, "mime": row.mime, "size": row.size}
             for row in visible_rows(db, rows)]

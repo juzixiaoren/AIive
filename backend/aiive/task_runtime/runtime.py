@@ -440,12 +440,11 @@ class PersistentTaskRuntime:
                 lines.append(f"【用户原话 message_id={origin['id']}】{content}")
             if origin.get("truncated"):
                 lines.append(f"原文未完，用 task_read_handoff_message(reference_id={origin['id']}, offset={len(content)}) 续读。")
-        if user_event_ids and (attachments := source_attachments(self.db, task, user_event_ids)):
-            lines.append("【用户提供的附件】\n" + "\n".join(
+        if attachments := source_attachments(self.db, task, user_event_ids):
+            lines.append("【用户提供的附件（仅元信息，正文以原件为准）】\n" + "\n".join(
                 f"- id={row['id']} {row['name']} ({row['mime']}, {row['size']} 字节，message_id={row['message_id']})"
                 for row in attachments
             ))
-            lines.append("可用 list_thread_attachments 发现更多附件，再用 read_attachment 分段读取。")
         store.note("\n\n".join(lines), kind="task_instruction", dedupe_key="bootstrap:instruction",
                    meta={"source_event_ids": [origin["id"]]} if origin else None)
         self._legacy_summary(task, store)

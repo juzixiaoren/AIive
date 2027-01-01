@@ -207,10 +207,7 @@ def test_delegate_persists_structured_grant(files, db_session, monkeypatch):
     task = db_session.get(AgentTask, result["task_id"])
     assert task.task_state["required_attachment_ids"] == [a.id]
     assert task.task_brief["initial_input"]["attachment_ids"] == [a.id]
-    assert (
-        "attachment_ids"
-        not in meta.build_main_agent_registry().definition("delegate_task")["parameters"]
-    )
+    assert not task.task_brief["initial_input"]["full_read_attachment_ids"]
 
 
 def test_query_zero_match_whitespace_and_eof(files):
@@ -438,7 +435,9 @@ def test_turn_handoff_keeps_current_material_and_only_preloads_needed_history(
     monkeypatch.setattr(meta, "SessionLocal", lambda: db_session)
 
     delegate, = build_langchain_tools(build_turn_tool_registry(), main, ["delegate_task"])
-    reply = json.loads(delegate.invoke({"goal": "Summarize the file", "standalone": standalone}))
+    reply = json.loads(delegate.invoke({
+        "goal": "Summarize the file", "standalone": standalone, "tool_access": "default",
+    }))
     repo = TaskRepository(db_session)
     task, _ = repo.start_run(reply["task_id"], trigger="test")
     store = ConversationStore(repo, task)
@@ -449,6 +448,53 @@ def test_turn_handoff_keeps_current_material_and_only_preloads_needed_history(
     assert (previous.id in text) == (not standalone)
     match, = find_sources(db_session, task, kind="message", query="refunds", offset=0)["items"]
     assert match["id"] == previous.event_id
+
+
+@pytest.mark.parametrize(("choice", "allowlist"), [
+    ("default", None), ("none", []),
+    ({"only": ["run_shell"]}, ["run_shell"]), ({"only": ["read_attachment"]}, ["read_attachment"]),
+])
+def test_chat_delegation_preloads_selected_reference_within_tool_scope(
+    files, db_session, monkeypatch, choice, allowlist,
+):
+    import json
+
+    from aiive.config import settings
+    from aiive.control.capability_broker import CapabilityBroker
+    from aiive.runtime.turn_tool_surface import build_turn_tool_registry
+    from aiive.task_runtime import tools as meta
+    from aiive.task_runtime.conversation import ConversationStore
+    from aiive.task_runtime.runtime import PersistentTaskRuntime
+    from aiive.task_runtime.tool_injection import bound_capabilities
+    from aiive.tools.langchain_adapter import build_langchain_tools
+
+    (previous, current), main = files
+    turn = db_session.get(TurnRecord, current.turn_record_id)
+    turn.request_event_id = current.event_id
+    main.turn_record_id = turn.id
+    db_session.get(Event, current.event_id).payload = {"content": "Use the earlier file."}
+    db_session.commit()
+    monkeypatch.setattr(settings, "aiive_worker_handoff_messages", 1)
+    monkeypatch.setattr(db_session, "close", lambda: None)
+    monkeypatch.setattr(meta, "SessionLocal", lambda: db_session)
+    delegate, = build_langchain_tools(build_turn_tool_registry(), main, ["delegate_task"])
+    reply = json.loads(delegate.invoke({
+        "goal": "Summarize the earlier file", "standalone": False, "tool_access": choice,
+        "attachment_ids": [previous.id], "read_only": True,
+    }))
+    assert reply["execution_scope"]["tool_allowlist"] == allowlist
+    repo = TaskRepository(db_session)
+    task, _ = repo.start_run(reply["task_id"], trigger="test")
+    store = ConversationStore(repo, task)
+    PersistentTaskRuntime(db_session)._bootstrap(task, store)
+    text = "\n".join(str(message.content) for message in store.load())
+    assert previous.id in text and previous.filename in text and current.id not in text
+    assert "Use the earlier file." in text and "payment clause" not in text
+    assert task.task_state["required_attachment_ids"] == [previous.id]
+    assert not task.task_brief["initial_input"]["full_read_attachment_ids"]
+    execution = CapabilityBroker(db_session).registry_for(task)
+    names = {tool.safety.capability_id for tool in bound_capabilities(execution, {}, task=task)}
+    assert ("read_attachment" in names) == (allowlist is None or "read_attachment" in allowlist)
 
 
 def test_standalone_delegation_keeps_current_message_and_attachment_and_can_recall_prior_turn(files, db_session):
