@@ -162,6 +162,24 @@ CONTROLS: dict[str, tuple[str, type[_Args], str]] = {
 CONTROL_NAMES: frozenset[str] = frozenset(CONTROLS)
 # 旧会话仍可重放按 ID 加载的调用，新会话只声明一个发现入口。
 MODEL_CONTROL_NAMES = CONTROL_NAMES - {"task_describe_capability"}
+# These controls have no external executor. Only the schema is deferred.
+DEFERRED_CONTROLS = {
+    "task_watch": "等待条件",
+    "task_update_handoff": "保存笔记",
+    "task_find_sources": "查找来源",
+    "task_read_handoff_message": "读取来源消息",
+    "task_read_history": "读取历史回执",
+}
+
+
+def bind_control(task: AgentTask, name: str) -> None:
+    """Retain a requested control across runs, including calls from earlier conversations."""
+    state = task.task_state or {}
+    loaded = state.get("loaded_controls", [])
+    if name in DEFERRED_CONTROLS and name not in loaded:
+        task.task_state = {**state, "loaded_controls": [*loaded, name]}
+
+
 # 结束当前 Run 的控制调用：必须单独发出。
 TERMINAL_CONTROLS: frozenset[str] = frozenset({"task_finish", "task_ask_user", "task_watch"})
 
@@ -212,13 +230,21 @@ class ControlRegistry:
             from aiive.skills.catalog import selected_skill_ids
 
             brief = task.task_brief or {}
-            if not (task.task_state or {}).get("has_subagents"):
+            state = task.task_state or {}
+            loaded = set(state.get("loaded_controls", []))
+            initial = brief.get("initial_input") or {}
+            if state.get("has_subagents") or state.get("imported_goal") or initial.get("publish_pr_requested"):
+                loaded.add("task_watch")
+            if "task_find_sources" in loaded:
+                loaded.add("task_read_handoff_message")
+            inactive.update(DEFERRED_CONTROLS.keys() - loaded)
+            if not state.get("has_subagents"):
                 inactive.update(("task_get_subagent", "task_list_subagents", "task_answer_subagent"))
             if (brief.get("scope") or {}).get("capability_policy") == "explicit":
                 inactive.add("spawn_subagent")
             if not selected_skill_ids(task):
                 inactive.add("task_unload_skill")
-            if not any(key in (brief.get("initial_input") or {}) for key in get_args(TaskInputKey)):
+            if not any(key in initial for key in get_args(TaskInputKey)):
                 inactive.add("task_read_input")
         definitions: list[dict[str, Any]] = []
         for spec in self._specs.registrations():
@@ -228,6 +254,9 @@ class ControlRegistry:
             function = function_definition(spec)
             if name == "task_search_capabilities":
                 function["parameters"] = deepcopy(self._query_schema)
+                function["description"] += " 以下控制工具按 ID 加载：" + "、".join(
+                    f"{key}（{purpose}）" for key, purpose in DEFERRED_CONTROLS.items()
+                )
             elif name == "task_finish":
                 from aiive.task_runtime.verification import task_contract
 

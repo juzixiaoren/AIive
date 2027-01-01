@@ -449,6 +449,12 @@ def test_managed_worker_uses_one_checkout_for_read_patch_and_shell(db_session, t
     actions = db_session.query(AgentAction).filter_by(task_id=task.id).order_by(AgentAction.sequence).all()
     assert [row.status for row in actions] == ["succeeded"] * 4
     assert _result(db_session, actions[0])["path"] == str(source / "probe.txt")
+    from aiive.task_runtime.conversation import ConversationStore
+
+    history = ConversationStore(TaskRepository(db_session), task).load()
+    notes = [msg.content for msg in history if msg.type == "human" and "【工作区切换】" in msg.content]
+    assert len(notes) == 1 and "probe.txt" in notes[0]
+    assert any(msg.type == "tool" and "development" in msg.content for msg in history)
     workspace = task.task_state["development_workspace"]
     assert workspace["base"] == base and workspace["integrated"] != base
     assert not Path(workspace["path"]).exists()
@@ -769,3 +775,34 @@ def test_first_checkout_preserves_relative_scratch_writes_in_same_decision(db_se
     checkout = task.task_state["development_workspace"]["path"]
     assert checkout != str(source)
     assert json.loads(agent.contexts[1][-1].content)["current_state"]["runtime"]["cwd"] == checkout
+
+
+def test_checkout_reuse_only_matches_latest_verified_reads(tmp_path, monkeypatch):
+    import hashlib
+
+    from langchain_core.messages import ToolMessage
+
+    from aiive.task_runtime.development_workspace import matching_checkout_reads
+
+    source = tmp_path / "source"
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setenv("AIIVE_SOURCE_ROOT", str(source))
+
+    def read(path, content):
+        result = {"path": str(path), "sha256": hashlib.sha256(content).hexdigest()}
+        return ToolMessage(name="read_file", tool_call_id="read", content=json.dumps({"ok": True, "result": result}))
+
+    for name in ("unchanged", "changed", "older", "outside"):
+        (tree / name).write_bytes(b"same")
+    messages = [
+        read(source / "unchanged", b"same"),
+        read(source / "unchanged", b"same"),
+        read(source / "changed", b"different"),
+        read(source / "missing", b"same"),
+        read(source / "older", b"same"),
+        read(source / "older", b"newer"),
+        read(tmp_path / "outside", b"same"),
+        ToolMessage(name="read_file", tool_call_id="failed", content='{"ok":false}'),
+    ]
+    assert matching_checkout_reads(messages, tree) == ["unchanged"]

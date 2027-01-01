@@ -1,6 +1,8 @@
 """Lifecycle of the managed checkout. Ordinary paths and old tasks keep their original semantics."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import shutil
 import subprocess
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from filelock import FileLock, Timeout
+from langchain_core.messages import BaseMessage, ToolMessage
 from sqlalchemy.orm import Session
 
 from aiive.config import settings
@@ -49,6 +52,38 @@ def needs_checkout(tool: Any, arguments: dict[str, Any], *, scratch: Path | None
             if target.is_relative_to(source_root()) and not target.is_relative_to(scratch_root()):
                 return True
     return False
+
+
+def matching_checkout_reads(messages: list[BaseMessage], checkout: Path) -> list[str]:
+    """At checkout creation only, compare the latest visible file receipts against the new tree."""
+    root = source_root()
+    reads: dict[Path, str] = {}
+    for message in messages:
+        if not isinstance(message, ToolMessage) or message.name != "read_file" or not isinstance(message.content, str):
+            continue
+        try:
+            receipt = json.loads(message.content)
+        except ValueError:
+            continue
+        result = receipt.get("result") if isinstance(receipt, dict) and receipt.get("ok") else None
+        if not isinstance(result, dict) or not isinstance(result.get("path"), str):
+            continue
+        path = Path(result["path"])
+        if path.is_relative_to(root) and ".." not in path.parts:
+            reads[path.relative_to(root)] = result.get("sha256", "")
+
+    matches = []
+    for relative, digest in reads.items():
+        candidate = checkout / relative
+        try:
+            if not digest or candidate.resolve() != candidate or not candidate.is_file():
+                continue
+            with candidate.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
+                    matches.append(str(relative))
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return matches
 
 
 def prune_task_directories(db: Session) -> None:

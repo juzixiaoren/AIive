@@ -9,7 +9,7 @@ from aiive.control.capability_broker import CapabilityBroker
 from aiive.control.scope import TaskScope
 from aiive.db.models import AgentAction, Event, TaskEvidence, Thread, TurnRecord
 from aiive.task_runtime.context_engine import ContextEngine
-from aiive.task_runtime.control_tools import ControlRegistry
+from aiive.task_runtime.control_tools import DEFERRED_CONTROLS, ControlRegistry
 from aiive.task_runtime.handoff import declared_reference, visible_message
 from aiive.task_runtime.repository import TaskRepository
 from aiive.task_runtime.router import normalize_task_brief
@@ -182,10 +182,53 @@ def test_worker_control_definitions_follow_available_targets(db_session):
     dependent = {"task_list_subagents", "task_get_subagent", "task_answer_subagent", "task_unload_skill", "task_read_input"}
     initial = names()
     assert dependent.isdisjoint(initial)
-    assert {"spawn_subagent", "task_load_skill", "task_watch", "task_finish", "task_search_capabilities"} <= initial
+    assert {"spawn_subagent", "task_load_skill", "task_finish", "task_search_capabilities"} <= initial
+    assert initial.isdisjoint(DEFERRED_CONTROLS)
     task.task_state = {**task.task_state, "has_subagents": True, "loaded_skill_ids": ["document_processing"]}
     task.task_brief = {**task.task_brief, "initial_input": {"files": ["README.md"]}}
-    assert names() == initial | dependent
+    assert names() == initial | dependent | {"task_watch"}
+
+
+def test_deferred_controls_keep_full_schemas_and_survive_resume(db_session):
+    task = _task(db_session, {"capability_policy": "unified"})
+    agent = ScriptedWorkerAgent(
+        [worker_call("search_capabilities", {"query": name}) for name in ("task_watch", "task_find_sources")],
+        worker_call("ask_user", {"question": "Continue?"}),
+        worker_call("search_capabilities", {"query": "task_update_handoff"}),
+        worker_call("finish", {"summary": "Done"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "blocked_user"
+    TaskRepository(db_session).send_input(task.id, "Yes")
+    db_session.commit()
+    db_session.expire_all()
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+
+    first, loaded, resumed, last = agent.tools
+    assert first == loaded[:len(first)] and loaded == resumed
+    initial = {d["function"]["name"]: d["function"] for d in first}
+    assert initial.keys().isdisjoint(DEFERRED_CONTROLS)
+    assert all(k in initial["task_search_capabilities"]["description"] for k in DEFERRED_CONTROLS)
+    assert {d["function"]["name"] for d in loaded[len(first):]} == {
+        "task_watch", "task_find_sources", "task_read_handoff_message",
+    }
+    canonical = {d["function"]["name"]: d for d in ControlRegistry().definitions()}
+    for item in last[len(first):]:
+        assert item == canonical[item["function"]["name"]]
+    assert canonical["task_update_handoff"] in last
+    assert "binding_update" not in json.loads(agent.contexts[1][-1].content)["current_state"]
+    assert not db_session.query(AgentAction).filter_by(task_id=task.id).count()
+
+
+def test_prior_control_call_exposes_schema_even_when_argument_rejected(db_session):
+    task = _task(db_session, {"capability_policy": "unified"})
+    agent = ScriptedWorkerAgent(
+        worker_call("task_watch", {"unexpected": True}),
+        worker_call("finish", {"summary": "Done"}),
+    )
+    assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
+    assert "task_watch" not in {item["function"]["name"] for item in agent.tools[0]}
+    assert "task_watch" in {item["function"]["name"] for item in agent.tools[1]}
+    assert task.usage["control_rejections"] == 1
 
 
 def test_read_only_worker_can_load_deferred_tools_and_keep_them(db_session):

@@ -28,11 +28,13 @@ ToolRegistry 是有效工具契约的唯一入口。显式 `input_schema`（包�
 
 Main 的 `build_langchain_tools` 从共享 `function_definition` 获取 Schema，生成 StructuredTool。模型返回的有效调用经过本地校验与策略处理后，继续由既有 ToolNode/Registry 执行。普通文本回答合法；批量参数无效时整批不执行。真实 ToolCall ID 与业务参数分离，执行结果保留 error_type、execution_status、operation_id、retryable 和 issues。
 
-Worker 使用原生工具调用：本轮绑定控制工具、常驻能力和已加载定义（只保存 id 与定义指纹，Schema 每次按当前注册表重建）。模型直接看到原始工具 Schema，函数名就是 `capability_id`，参数就是工具参数，不再有 `propose_*` 包装层。调用是否受理由授权执行视图和 Broker 策略决定，不由模型可见性决定；越界或未加载的调用返回带 `error_type` 与 `instruction` 的 Tool 消息。
+Worker 使用原生工具调用：本轮绑定控制工具、常驻能力和已加载定义（只保存 id 与定义指纹，Schema 每次按当前注册表重建）。模型直接看到原始工具 Schema，函数名就是 `capability_id`，参数就是工具参数，不再有 `propose_*` 包装层。调用是否受理由授权执行视图和 Broker 策略决定，不由模型可见性决定；越界或未知的调用返回带 `error_type` 与 `instruction` 的 Tool 消息。
 
 Assistant 消息先与对应的 AgentAction 在同一事务落库，提交后才执行工具；每个调用的结果作为独立 Tool 消息按 `tool_call_id` 回到对话。`task_finish`、`task_ask_user`、`task_watch` 会结束当前执行，必须单独调用。
 
 控制工具统一为 `task_*`：`task_finish`、`task_ask_user`、`task_watch`、`task_search_capabilities`，以及计划、Skill、笔记、来源查阅、Handoff 与 `spawn_subagent` / `task_get_subagent` 相关入口。控制参数由 `ControlRegistry` 用同一套 JSON Schema 校验，生成内部 `ControlDecision`，具体完成、提问、观察、发现与子任务处理仍由 Runtime 处理。
+
+等待、工作笔记、来源查询、来源消息与历史回执的控制工具按需显示。`task_search_capabilities` 的说明列出这些工具的 ID 和用途。将准确 ID 传给 `query`，下一轮即可使用完整参数定义。加载记录跟随任务持久化，与执行器能力的搜索结果分开。旧对话直接调用控制工具时仍校验参数，参数有误时下一轮也可查看该工具的定义。查询来源会同时提供消息读取工具。已有子任务、需要跟踪 PR 或从旧计划恢复时，自动提供 `task_watch`。
 
 普通任务在 summary 中回答自然语言要求，系统自动关联本任务可见的证据。主对话委派时用 tool_result 指定工具回执，Runtime 在完成时为它选择本任务最近一条符合要求的成功回执。没有合格回执时，反馈缺少的工具名。回执只证明调用成功，内容和质量要求仍须单独交付。
 

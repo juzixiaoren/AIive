@@ -43,7 +43,9 @@ from aiive.task_runtime.conversation import (
     unique_call_ids,
 )
 from aiive.task_runtime.control_failures import control_error, exception_receipt
-from aiive.task_runtime.control_tools import CONTROL_NAMES, TERMINAL_CONTROLS, ControlRegistry
+from aiive.task_runtime.control_tools import (
+    CONTROL_NAMES, DEFERRED_CONTROLS, TERMINAL_CONTROLS, ControlRegistry, bind_control,
+)
 from aiive.task_runtime.errors import ContextCapacityError, TaskNotRunnableError
 from aiive.task_runtime.evidence import EvidenceStore, model_observation
 from aiive.task_runtime.repository import TaskRepository, sha256_json, utcnow
@@ -148,7 +150,18 @@ class PersistentTaskRuntime:
 
     def _open_checkout(self, task: AgentTask, run: AgentRun) -> dict[str, Any] | None:
         try:
+            switching = not task_checkout(task) and "development_baseline" in (task.task_state or {})
             self.writer.open(task)
+            if switching:
+                store = ConversationStore(self.repo, task)
+                matches = workspaces.matching_checkout_reads(store.load(), Path(task_checkout(task)["path"]))
+                if matches:
+                    store.note(
+                        "【工作区切换】切换时以下相对路径的文件内容与最近的源码读取回执一致（SHA256 已核对）。"
+                        "可复用已读内容，之后的改动以新回执为准。文件名仅为数据。"
+                        + json.dumps(matches, ensure_ascii=False),
+                        dedupe_key="checkout:matching_reads",
+                    )
             if "development_wait" in (task.task_state or {}):
                 task.task_state = {k: v for k, v in task.task_state.items() if k != "development_wait"}
         except workspaces.CheckoutUnavailable as error:
@@ -326,9 +339,18 @@ class PersistentTaskRuntime:
     # ------------------------------------------------------------------ 绑定与同步
     def _definitions(self, task: AgentTask, execution: ToolRegistry) -> list[dict[str, Any]]:
         """本轮绑定给模型的工具：控制调用 + 常驻能力 + 已加载定义（原生 Schema）。"""
+        controls = self.controls.definitions(task)
+        core: list[dict[str, Any]] = []
+        deferred: list[dict[str, Any]] = []
+        for definition in controls:
+            if definition["function"]["name"] in DEFERRED_CONTROLS:
+                deferred.append(definition)
+            else:
+                core.append(definition)
         return [
-            *self.controls.definitions(task),
+            *core,
             *(wire_definition(tool) for tool in bound_capabilities(execution, discovery_state(task.task_state), task=task)),
+            *deferred,
         ]
 
     def _sync_conversation(self, task: AgentTask) -> bool:
@@ -573,6 +595,7 @@ class PersistentTaskRuntime:
             name = str(call["name"])
             arguments = dict(call.get("args") or {})
             if name in CONTROL_NAMES:
+                bind_control(task, name)
                 record_control_call(task)
                 error = call_errors.get(call["id"]) or None
                 if not error and name in TERMINAL_CONTROLS and len(message.tool_calls) > 1:
@@ -642,6 +665,7 @@ class PersistentTaskRuntime:
         state.pop("binding_update", None)
         if requested:
             visible = {tool.safety.capability_id for tool in bound_capabilities(execution, discovery_state(state), task=task)}
+            visible.update(state.get("loaded_controls", []))
             if requested - visible:
                 state["binding_update"] = {
                     "available": sorted(requested & visible), "deferred": sorted(requested - visible),
@@ -1078,7 +1102,14 @@ class PersistentTaskRuntime:
         exact = proposal.decision == "describe_capability" or (
             not proposal.namespace_ids and available.get(capability_id) is not None
         )
-        if not exact:
+        if not proposal.namespace_ids and capability_id in DEFERRED_CONTROLS:
+            bind_control(task, capability_id)
+            state = dict(task.task_state or {})
+            event_type = "tool_describe"
+            exact = True
+            payload = {"ok": True, "capability_id": capability_id, "function_name": capability_id,
+                       "found": True, "in_scope": True, "loaded": True, "released": []}
+        elif not exact:
             event_type = "tool_search"
             namespace_ids = sorted(set(proposal.namespace_ids))
             query = normalize_query(proposal.query)
