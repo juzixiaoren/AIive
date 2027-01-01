@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 # 匹配开头的代码围栏（可选语言标签，如 ```json / ```），含其后换行
 _LEADING_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\n?")
 # 匹配结尾的代码围栏
 _TRAILING_FENCE = re.compile(r"\n?```$")
+
+
+def prompt_json(value: object) -> str:
+    """Serialize structured prompt data without changing field order or string contents."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def strip_code_fence(text: str) -> str:

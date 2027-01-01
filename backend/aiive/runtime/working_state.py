@@ -17,6 +17,7 @@ from sqlalchemy import tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Query, Session
 
+from aiive.core.text_utils import prompt_json
 from aiive.db.models import ToolOperation, TurnRecord, WorkingState
 
 logger = logging.getLogger(__name__)
@@ -374,4 +375,4 @@ class WorkingStateService:
         selected = {key: fields[key] for key in keys if fields.get(key)}
         if not selected:
             return ""
-        return "## Working State（当前操作上下文）\n" + _json.dumps(selected, ensure_ascii=False, default=str)
+        return "## Working State（当前操作上下文）\n" + prompt_json(selected)

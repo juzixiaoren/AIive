@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 from time import perf_counter
-import json
 from collections.abc import Iterable
 from typing import Any, cast
 
@@ -37,6 +36,7 @@ from aiive.retrieval.retrieval_types import (
 from aiive.retrieval.source_version import epoch_checkpoint_source_hashes_hash
 from aiive.runtime.token_counter import LiteLLMTokenCounter
 from aiive.core.message_time import timestamp
+from aiive.core.text_utils import prompt_json
 
 logger = logging.getLogger(__name__)
 
@@ -247,8 +247,7 @@ class UnifiedRetriever:
                 hit.canonical_key = source.canonical_key
                 hit.provenance["memory_type"] = source.memory_type
             else:
-                text = json.dumps({key: getattr(source, key, None) for key in fields[hit.source_type]},
-                                  ensure_ascii=False, default=str)
+                text = prompt_json({key: getattr(source, key, None) for key in fields[hit.source_type]})
             hit.snippet = text
             hit.token_count = LiteLLMTokenCounter.count_text(text)
             complete.append(hit)

@@ -45,6 +45,7 @@ from aiive.runtime.token_models import (
 )
 from aiive.runtime.token_counter import TokenCounter
 from aiive.core.function_calling import function_definitions
+from aiive.core.text_utils import prompt_json
 from aiive.core.message_time import AssistantPrefix, timestamp, tool_timing, with_message_stamp
 from aiive.core.scheduling_time import user_timezone as resolve_user_timezone
 from aiive.runtime.tool_normalizer import ToolResultNormalizer
@@ -871,8 +872,8 @@ class ContextAssembler:
             return ""
         fields = ("current_goal", "open_loops", "active_constraints", "completed_milestones",
                   "current_decisions", "relevant_entities", "referenced_artifacts", "source_segment_ids")
-        return "## Epoch Checkpoint（阶段性工作检查点）\n" + _json.dumps(
-            {key: getattr(cp, key, None) for key in fields}, ensure_ascii=False, default=str,
+        return "## Epoch Checkpoint（阶段性工作检查点）\n" + prompt_json(
+            {key: getattr(cp, key, None) for key in fields}
         )
 
     def _recent_visible_segment_summaries(
@@ -909,7 +910,7 @@ class ContextAssembler:
                   "unresolved_failures", "important_tool_results", "entities", "artifacts",
                   "verified_tool_states", "pending_approvals", "uncommitted_side_effects")
         data = {key: getattr(summary, key, None) for key in fields if getattr(summary, key, None)}
-        return _json.dumps(data, ensure_ascii=False, default=str)
+        return prompt_json(data)
 
     def _load_segment_summaries(self, db: Session, thread_id: str) -> str:
         summaries = self._recent_visible_segment_summaries(db, thread_id, RecallConfig().max_segment_summaries)

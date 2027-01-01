@@ -1,5 +1,6 @@
 """长期单会话的压缩、检查点与历史检索回归测试。"""
 
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -18,6 +19,23 @@ from aiive.worker.outbox_handlers import (
     _build_extract_fallback_summary,
     _reconstruct_source_turns,
 )
+
+
+def test_compact_context_preserves_strings_and_distinct_tool_receipts():
+    from aiive.runtime.context_assembler import ContextAssembler
+    from aiive.runtime.working_state import WorkingStateService
+
+    goal = '检查 a, b:  保留空格与换行\n"中文"'
+    receipts = [{"tool_call_id": key, "state": "ok"} for key in ("b", "a")]
+    summary = SegmentSummary(goal=goal, important_tool_results=receipts)
+    body = ContextAssembler._render_segment_summary_block(summary)  # pyright: ignore[reportPrivateUsage]
+    state = WorkingStateService.render_context_fields({"verified_tool_states": receipts})
+    for raw, expected in (
+        (body, {"goal": goal, "important_tool_results": receipts}),
+        (state.split("\n", 1)[1], {"verified_tool_states": receipts}),
+    ):
+        assert json.loads(raw) == expected
+        assert raw == json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_reconstruct_source_turns_follows_frozen_manifest_order():
