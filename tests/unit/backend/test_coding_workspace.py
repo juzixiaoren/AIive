@@ -302,7 +302,7 @@ def test_worker_whole_file_rejection_and_explicit_pages(db_session, tmp_path, mo
         thread_id=thread.id, goal="Read the file",
         task_brief={"scope": {"capability_policy": "unified"}}, enqueue=False,
     )
-    page = {"limit": 8000} if tool == "read_file" else {"offset": 0, "max_chars": 8000}
+    page = {"max_chars": 8000} if tool == "read_file" else {"offset": 0, "max_chars": 8000}
     steps = [
         _call(tool, path=str(target)),
         _call(tool, path=str(target), **page),
@@ -336,7 +336,7 @@ def test_exact_boundary_and_escaped_page_are_not_shortened(tmp_path):
     page = read_page(target)
     assert page["total_chars"] == 8000 and page["content"].endswith("\r\n")
     target.write_bytes(b"\x01" * 16000)
-    page = read_page(target, start_line=1, limit=16000)
+    page = read_page(target, start_line=1, max_chars=16000)
     assert json.loads(guard_tool_output("read_file", {"result": page}).content)["result"] == page
 
 

@@ -266,8 +266,8 @@ def test_long_line_pages_and_stale_edit_precondition(tmp_path):
 
     path = tmp_path / "sample.txt"
     path.write_bytes(b"x" * 65_535 + b"\r\nsecond\n")
-    first = read_page(path, limit=8000)
-    second = read_page(path, start_line=first["next_start_line"], char_offset=first["next_char_offset"], limit=100)
+    first = read_page(path, max_chars=8000)
+    second = read_page(path, start_line=first["next_start_line"], char_offset=first["next_char_offset"], max_chars=100)
     assert (first["next_start_line"], first["next_char_offset"]) == (1, 8000)
     assert first["line_count"] == 2 and second["content"] == "x" * 100
     rejected = invoke_test_tool(EditFileTool, str(path), "second", "updated",

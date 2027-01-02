@@ -4,12 +4,15 @@ from __future__ import annotations
 import ast
 import io
 import json
-import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from copy import copy
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
+import regex
+
+from aiive.config import settings
 from aiive.tools.page_limits import EDIT_MATCH_LOCATIONS, SEARCH_FILE_BYTES, SEARCH_LINE_CHARS, SEARCH_PAGE_CHARS
 
 
@@ -64,50 +67,46 @@ def _snippet(line: str, index: int) -> tuple[int, str]:
     return start, line[start:start + SEARCH_LINE_CHARS].rstrip("\r\n")
 
 
-def _rows(path: Path, text: str, needles: tuple[str, ...], sensitive: bool, mode: str,
-          matcher: re.Pattern[str] | None) -> Iterator[dict[str, Any]]:
-    source = text if sensitive else text.casefold()
+def _matcher(patterns: list[str], literal: bool, case_sensitive: bool) -> Callable[[str], int]:
+    # VERSION1 preserves full Unicode case folding and offsets in the original string.
+    flags = regex.VERSION1 if case_sensitive else regex.VERSION1 | regex.IGNORECASE
+    expression = "|".join(f"(?:{regex.escape(p) if literal else p})" for p in patterns)
+    try:
+        compiled = regex.compile(expression, flags)
+    except regex.error as exc:
+        raise ValueError(f"Invalid regular expression: {exc}. Use literal=true for exact text.") from exc
+    deadline = monotonic() + settings.tool_default_timeout_seconds
+
+    def column(line: str) -> int:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Search timed out. Narrow path or glob, or simplify patterns.")
+        hit = compiled.search(line, timeout=remaining)
+        return hit.start() if hit else -1
+
+    return column
+
+
+def _rows(text: str, mode: str, column: Callable[[str], int]) -> Iterator[dict[str, Any]]:
     if mode == "symbols":
-        if not any(term == "*" or term.rsplit(".", 1)[-1] in source for term in needles):
-            return
         for entry, node in python_symbols(text):
-            name = str(entry["symbol"])
-            name = name if sensitive else name.casefold()
-            leaf = name.rsplit(".", 1)[-1]
-            if any(term == "*" or term in (name if "." in term else leaf) for term in needles):
-                yield {"path": str(path), **entry, "signature": _signature(node)}
+            if column(entry["symbol"]) >= 0:
+                yield {**entry, "signature": _signature(node)}
         return
 
-    if not any(term in source for term in needles):
-        return
     first = count = 0
     for number, line in enumerate(io.StringIO(text), 1):
-        normalized = line if sensitive else line.casefold()
-        if matcher is None:
-            column = normalized.find(needles[0])
-            if column < 0:
-                continue
-        else:
-            match = matcher.search(normalized)
-            if match is None:
-                continue
-            column = match.start()
+        index = column(line.removesuffix("\n"))
+        if index < 0:
+            continue
         if mode == "files":
             first = first or number
             count += 1
             continue
-        if len(normalized) != len(line):
-            # Case folding may expand one character into several (e.g. ß).
-            folded = 0
-            for index, character in enumerate(line):
-                folded += len(character.casefold())
-                if folded > column:
-                    column = index
-                    break
-        start, preview = _snippet(line, column)
-        yield {"path": str(path), "line": number, "char_offset": start, "preview": preview}
+        start, preview = _snippet(line, index)
+        yield {"line": number, "char_offset": start, "preview": preview}
     if count:
-        yield {"path": str(path), "first_line": first, "matching_lines": count}
+        yield {"first_line": first, "matching_lines": count}
 
 
 def _with_context(row: dict[str, Any], lines: list[str], radius: int,
@@ -115,7 +114,7 @@ def _with_context(row: dict[str, Any], lines: list[str], radius: int,
     """Return one window, replacing the previous window if their ranges touch."""
     number = row["line"]
     start, end = max(1, number - radius), min(len(lines), number + radius)
-    if previous and previous["path"] == row["path"] and start <= previous["end_line"] + 1:
+    if previous and start <= previous["end_line"] + 1:
         merged = {**previous, "end_line": end, "match_lines": [*previous["match_lines"], number]}
         preview = previous["preview"].split("\n")
         preview.extend(line[:SEARCH_LINE_CHARS] for line in lines[previous["end_line"]:end])
@@ -127,22 +126,19 @@ def _with_context(row: dict[str, Any], lines: list[str], radius: int,
 
 
 def search_page(
-    paths: Iterable[Path], query: str | list[str], *, mode: str, case_sensitive: bool,
-    offset: int, limit: int, context_lines: int,
+    root: Path, paths: Iterable[Path], patterns: list[str], *, mode: str, literal: bool,
+    case_sensitive: bool, offset: int, max_results: int, context_lines: int,
 ) -> dict[str, Any]:
-    """Page by hits before merging context, so the cursor never skips adjacent matches."""
-    terms = [query] if isinstance(query, str) else query
-    if not terms or not all(terms):
-        raise ValueError("Supply a non-empty search string or list of non-empty strings")
-    needles = tuple(dict.fromkeys(term if case_sensitive else term.casefold() for term in terms))
-    # Only literal alternatives. Match each source line once, at its leftmost hit.
-    matcher = re.compile("|".join(map(re.escape, needles))) if len(needles) > 1 and mode != "symbols" else None
-    items: list[dict[str, Any]] = []
-    seen = consumed = chars = last_size = 0
+    """Group by file, paging by hits before merging adjacent context windows."""
+    if context_lines and mode != "matches":
+        raise ValueError("context_lines requires mode=matches")
+    column = _matcher(patterns, literal, case_sensitive)
+    files: list[dict[str, Any]] = []
+    seen = consumed = chars = 0
     skipped: dict[str, int] = {}
 
     def page(more: bool) -> dict[str, Any]:
-        result: dict[str, Any] = {"items": items, "next_offset": offset + consumed if more else None}
+        result: dict[str, Any] = {"root": str(root), "files": files, "next_offset": offset + consumed if more else None}
         if skipped:
             result["skipped"] = skipped
         return result
@@ -159,29 +155,45 @@ def search_page(
             text = path.read_text(encoding="utf-8-sig")
             if "\0" in text:
                 continue
+            group: dict[str, Any] = {"path": path.relative_to(root).as_posix()}
             lines: list[str] = []
-            for row in _rows(path, text, needles, case_sensitive, mode, matcher):
+            matches: list[dict[str, Any]] = []
+            last_size = 0
+            for row in _rows(text, mode, column):
                 seen += 1
                 if seen <= offset:
                     continue
-                if consumed == limit:
+                if consumed == max_results:
                     return page(True)
                 replace = False
-                if context_lines and mode == "matches":
+                if context_lines:
                     if not lines:
                         lines = text.removesuffix("\n").split("\n")
-                    row, replace = _with_context(row, lines, context_lines, items[-1] if items else None)
-                size = len(json.dumps(row, ensure_ascii=False))
-                added = size - last_size if replace else size
+                    row, replace = _with_context(row, lines, context_lines, matches[-1] if matches else None)
+                if mode == "files":
+                    group.update(row)
+                    added = len(json.dumps(group, ensure_ascii=False))
+                else:
+                    size = len(json.dumps(row, ensure_ascii=False))
+                    added = size - last_size if replace else size
+                    last_size = size
+                    if not matches:
+                        group["matches"] = matches
+                        added += len(json.dumps(group, ensure_ascii=False))
                 if consumed and chars + added > SEARCH_PAGE_CHARS:
                     return page(True)
                 chars += added
-                last_size = size
                 consumed += 1
+                if not matches:
+                    files.append(group)
+                if mode == "files":
+                    break
                 if replace:
-                    items[-1] = row
+                    matches[-1] = row
                 else:
-                    items.append(row)
+                    matches.append(row)
+        except TimeoutError:
+            raise
         except (OSError, UnicodeDecodeError, SyntaxError, RecursionError) as exc:
             key = type(exc).__name__
             skipped[key] = skipped.get(key, 0) + 1

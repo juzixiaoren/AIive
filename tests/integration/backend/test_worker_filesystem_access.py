@@ -42,13 +42,13 @@ def test_source_search_includes_root_matches_and_shows_long_line_hits(tmp_path):
     (tmp_path / "main.py").write_text("x" * 800 + "match_here", encoding="utf-8")
     (tmp_path / ".venv").mkdir()
     (tmp_path / ".venv" / "lib.py").write_text("match_here", encoding="utf-8")
-    args = {"query": "match_here", "path": str(tmp_path), "pattern": "**/*.py"}
-    hit, = tool._run(**args)["items"]
+    args = {"patterns": ["match_here"], "mode": "matches", "path": str(tmp_path), "glob": "**/*.py"}
+    hit, = tool._run(**args)["files"][0]["matches"]
     assert "match_here" in hit["preview"] and hit["char_offset"] > 0
-    page = tool._run(**args, include_dependencies=True, limit=1)
+    page = tool._run(**args, include_dependencies=True, max_results=1)
     assert page["next_offset"] == 1
     last = tool._run(**args, include_dependencies=True, offset=page["next_offset"])
-    assert last["items"][0]["path"].endswith("lib.py") and last["next_offset"] is None
+    assert last["files"][0]["path"].endswith("lib.py") and last["next_offset"] is None
 
 
 def test_worker_environment_follows_current_trust_unless_explicitly_restricted(db_session):
@@ -94,7 +94,7 @@ def test_read_aiive_source_root(db_session):
     source = source_root() / "backend" / "aiive" / "tools" / "builtin_files.py"
     assert source.is_file()
     result, task = _run(db_session, (
-        worker_call("read_file", {"path": str(source), "start_line": 1, "limit": 8000}),
+        worker_call("read_file", {"path": str(source), "start_line": 1, "max_chars": 8000}),
         worker_call("finish", {"summary": "done"}),
     ))
     assert result["status"] == "succeeded"
@@ -274,13 +274,13 @@ def test_worker_reads_exact_symbol_and_continues_only_to_requested_end(db_sessio
     target.write_text("class Handler:\n" + body + "\ndef unrelated():\n    pass\n", encoding="utf-8")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {"capability_policy": "unified"}})
     agent = ScriptedWorkerAgent(
-        worker_call("search_files", {"path": str(target), "mode": "symbols", "query": "serve"}),
-        worker_call("read_file", {"path": str(target), "symbol": "Handler.serve", "limit": 24}),
+        worker_call("search_files", {"path": str(target), "mode": "symbols", "patterns": ["serve"]}),
+        worker_call("read_file", {"path": str(target), "symbol": "Handler.serve", "max_chars": 24}),
         worker_call("finish", {"summary": "Read the declaration"}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     found, read = [json.loads(msg.content) for msg in agent.contexts[-1] if msg.type == "tool"]
-    assert found["result"]["items"][0]["symbol"] == "Handler.serve"
+    assert found["result"]["files"][0]["matches"][0]["symbol"] == "Handler.serve"
     assert read["result"]["content"] == body[:24] and read["truncated"]
     assert read["continuation"]["end_line"] == 4
     from aiive.tools.workspace_files import read_page
@@ -296,13 +296,13 @@ def test_worker_searches_multiple_literals_then_reads_only_selected_ranges(db_se
     target.write_bytes(b"alpha\nskip\nbeta\n")
     task = _task(db_session, _thread(db_session), task_brief={"scope": {"capability_policy": "unified"}})
     agent = ScriptedWorkerAgent(
-        worker_call("search_files", {"path": str(target), "query": ["alpha", "beta"]}),
-        worker_call("read_file", {"path": str(target), "ranges": [[1, 1], [3, 3]], "limit": 8}),
+        worker_call("search_files", {"path": str(target), "patterns": ["alpha", "beta"], "literal": True, "mode": "matches"}),
+        worker_call("read_file", {"path": str(target), "ranges": [[1, 1], [3, 3]], "max_chars": 8}),
         worker_call("finish", {"summary": "Located both entries"}),
     )
     assert PersistentTaskRuntime(db_session, agent_executor=agent).run(task.id)["status"] == "succeeded"
     found, read = [json.loads(msg.content) for msg in agent.contexts[-1] if msg.type == "tool"]
-    assert [row["line"] for row in found["result"]["items"]] == [1, 3]
+    assert [row["line"] for row in found["result"]["files"][0]["matches"]] == [1, 3]
     assert [row["content"] for row in read["result"]["sections"]] == ["alpha\n", "be"]
     assert read["truncated"] and "continuation" not in read["result"]
     rest = read_page(target, **read["continuation"])

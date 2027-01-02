@@ -50,7 +50,7 @@ def _decode(data: bytes, encoding: str | None) -> tuple[str, str, bytes]:
 def read_page(
     path: Path, *, start_line: int | None = None, end_line: int | None = None,
     char_offset: int | None = None, byte_offset: int | None = None, byte_length: int = DEFAULT_BINARY_PAGE_BYTES,
-    limit: int | None = None, encoding: str | None = None, symbol: str | None = None,
+    max_chars: int | None = None, encoding: str | None = None, symbol: str | None = None,
     ranges: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     if not path.is_file():
@@ -88,8 +88,8 @@ def read_page(
                     result.update(selected)
                     start_line, end_line = selected["start_line"], selected["end_line"]
                     content.seek(len(bom))
-                paged = any(value is not None for value in (start_line, end_line, char_offset, limit, ranges))
-                page = _text_page(content, start_line or 1, end_line, char_offset or 0, limit or WHOLE_FILE_CHARS, ranges)
+                paged = any(value is not None for value in (start_line, end_line, char_offset, max_chars, ranges))
+                page = _text_page(content, start_line or 1, end_line, char_offset or 0, max_chars or WHOLE_FILE_CHARS, ranges)
                 if not paged and not page["complete"]:
                     total = page["total_chars"]
                     return {
@@ -98,7 +98,7 @@ def read_page(
                         "total_chars": total, "line_count": page["line_count"], "encoding": codec,
                         "retry_hint": "correct_arguments", "complete": False,
                         "next_start_line": 1, "next_char_offset": 0,
-                        "instruction": f"用 read_file 读取同一路径，指定 start_line=1, limit={WHOLE_FILE_CHARS}，"
+                        "instruction": f"用 read_file 读取同一路径，指定 start_line=1, max_chars={WHOLE_FILE_CHARS}，"
                                        + "之后按 next_start_line 和 next_char_offset 续读。",
                     }
                 if end_line is not None:
@@ -123,7 +123,7 @@ def _merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
 
 
 def _text_page(
-    content: io.TextIOWrapper, start: int, end: int | None, offset: int, limit: int,
+    content: io.TextIOWrapper, start: int, end: int | None, offset: int, max_chars: int,
     ranges: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     if end is not None and end < start:
@@ -136,7 +136,7 @@ def _text_page(
     if ranges:
         start, end = ranges[0]
     total_chars = 0
-    remaining = limit
+    remaining = max_chars
     complete = True
     while chunk := content.readline(65536):
         if len(chunk) == 65536 and chunk.endswith("\r"):
@@ -161,7 +161,7 @@ def _text_page(
                 complete = False
                 if ranges:
                     continuation = {"ranges": [[line, end], *ranges[index + 1:]],
-                                    "char_offset": column + skip + remaining, "limit": limit}
+                                    "char_offset": column + skip + remaining, "max_chars": max_chars}
             if piece and remaining > 0:
                 taken = piece[:remaining]
                 parts.append(taken)
@@ -222,29 +222,31 @@ class ReadFileTool(BaseTool):
 class ListFilesTool(BaseTool):
     @override
     def _run(
-        self, path: str = ".", pattern: str = "*", recursive: bool = False,
-        offset: int = 0, limit: int = 100,
+        self, path: str = ".", glob: str = "*", recursive: bool = False,
+        offset: int = 0, max_results: int = 100,
     ) -> dict[str, Any]:
         root = resolve_path(path)
-        rows = islice(_entries(root, pattern, recursive=recursive), offset, offset + limit + 1)
-        items = [{"path": str(item), "type": "directory" if item.is_dir() else "file"}
+        rows = islice(_entries(root, glob, recursive=recursive), offset, offset + max_results + 1)
+        items = [{"path": item.relative_to(root).as_posix(), "type": "directory" if item.is_dir() else "file"}
                  for item in rows]
-        return {"root": str(root), "items": items[:limit], "next_offset": offset + limit if len(items) > limit else None}
+        return {"root": str(root), "items": items[:max_results], "next_offset": offset + max_results if len(items) > max_results else None}
 
 
 class SearchFilesTool(BaseTool):
     @override
     def _run(
-        self, query: str | list[str], path: str = ".", pattern: str = "*", case_sensitive: bool = False,
-        offset: int = 0, limit: int = 50, include_dependencies: bool = False,
-        mode: str = "matches", context_lines: int = 0,
+        self, patterns: list[str], path: str = ".", glob: str = "*", literal: bool = False,
+        case_sensitive: bool = False, offset: int = 0, max_results: int = 50,
+        include_dependencies: bool = False, mode: str = "files", context_lines: int = 0,
     ) -> dict[str, Any]:
-        root = resolve_path(path)
+        target = resolve_path(path)
         ignored = set() if include_dependencies else {".venv", "node_modules", "__pycache__", ".pytest_cache"}
-        paths = [root] if root.is_file() else _entries(root, pattern, recursive=True, ignored=ignored)
-        page = search_page(paths, query, mode=mode, case_sensitive=case_sensitive,
-                           offset=offset, limit=limit, context_lines=context_lines)
-        return {"root": str(root), **page}
+        single = target.is_file()
+        paths = [target] if single else _entries(target, glob, recursive=True, ignored=ignored)
+        return search_page(
+            target.parent if single else target, paths, patterns, mode=mode, literal=literal,
+            case_sensitive=case_sensitive, offset=offset, max_results=max_results, context_lines=context_lines,
+        )
 
 
 def _entries(root: Path, pattern: str, *, recursive: bool, ignored: set[str] | None = None):
