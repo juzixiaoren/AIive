@@ -6,7 +6,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage
 
-from aiive.core.function_calling import normalize_calls
+from aiive.core.function_calling import invoke_model, normalize_calls
 from aiive.tool_discovery.service import get_discovery_service
 from sqlalchemy.orm import Session
 from aiive.tools.registry import ToolRegistry
@@ -36,7 +36,7 @@ def discover_capabilities(
 
 def model_decision(bound: Any, messages: list[Any], **options: Any) -> AIMessage:
     started = perf_counter()
-    response = bound.invoke(messages, **options)
+    response = invoke_model(bound, messages, **options)
     elapsed = (perf_counter() - started) * 1000
     result = normalize_calls(response)
     result.response_metadata = {**result.response_metadata, "aiive_latency_ms": elapsed}

@@ -3,7 +3,7 @@
 from aiive.tools.base import BaseTool
 from datetime import timedelta
 import json
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from aiive.task_runtime.control_tools import ControlRegistry
 from aiive.task_runtime.tool_injection import activate_tools, bound_capabilities, discovery_state, merge_state
 import uuid
@@ -110,6 +110,11 @@ class Model:
                           "max_tokens": ContextBudget.default().reserved_output_tokens}
         return self
 
+    def stream(self, messages, **kwargs):
+        response = self.invoke(messages, **kwargs)
+        response.response_metadata.setdefault("finish_reason", "tool_calls" if response.tool_calls else "stop")
+        yield AIMessageChunk(**response.model_dump(exclude={"type"}))
+
     def invoke(self, messages, **kwargs):
         self.messages.append(messages)
         output = next(self.outputs)
@@ -136,7 +141,7 @@ class Model:
 
 def wire_model(monkeypatch, outputs):
     model = Model(outputs)
-    monkeypatch.setattr("aiive.task_runtime.agent_executor.build_chat_model", lambda _: model)
+    monkeypatch.setattr("aiive.task_runtime.agent_executor.build_chat_model", lambda _, **kwargs: model)
     return model
 
 

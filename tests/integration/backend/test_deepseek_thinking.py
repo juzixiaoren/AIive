@@ -636,6 +636,9 @@ def test_worker_keeps_both_native_deepseek_tool_calls(db, wire):
     ]))
     definitions = [{"type": "function", "function": function_definition(registration)}]
     decision = TaskAgentExecutor(db, client).decide(task, definitions)
+    assert requests[0]["stream"] is True
+    assert requests[0]["stream_options"]["include_usage"] is True
+    assert decision.token_usage["total_tokens"] == USAGE["total_tokens"]
     assert requests[0]["parallel_tool_calls"] is True
     assert [item["args"]["evidence_id"] for item in decision.message.tool_calls] == ["first", "second"]
     assert [entry["id"] for entry in decision.input_snapshot["model_tool_calls"]] == ["wire-first", "wire-second"]

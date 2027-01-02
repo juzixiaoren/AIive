@@ -9,16 +9,20 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import httpx
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolCall, ToolMessage, message_to_dict
+from langchain_core.messages import (
+    AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolCall, ToolMessage, message_chunk_to_message, message_to_dict,
+)
+from langchain_core.messages.ai import add_ai_message_chunks
+from langchain_core.messages.tool import invalid_tool_call, tool_call
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
 from aiive.core.function_spec import FunctionSpec, FunctionSpecs
 from aiive.config import settings
-from aiive.core.llm_client import LLMClient
+from aiive.core.llm_client import LLMClient, LLMClientError
 from aiive.core.assistant_protocol import assistant_message_kwargs, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
 from aiive.tools.base import BaseTool
@@ -65,6 +69,34 @@ def build_chat_model(
                       base_url=client.base_url, temperature=0, timeout=client.timeout_seconds,
                       streaming=streaming, stream_usage=settings.aiive_llm_stream_usage,
                       max_retries=0, **transport)  # Infrastructure retries belong to the host/Outbox.
+
+
+def invoke_model(bound: Any, messages: list[BaseMessage], *, streaming: bool = False, **options: Any) -> AIMessage:
+    """Consume the entire model turn, including usage after the final choice, before dispatch."""
+    if not streaming:
+        return bound.invoke(messages, **options)
+
+    chunks = iter(bound.stream(messages, **options))
+    first: AIMessageChunk | None = next(chunks, None)
+    merged = add_ai_message_chunks(first, *chunks) if first is not None else None
+    if merged is None or not merged.response_metadata.get("finish_reason"):
+        raise LLMClientError("模型响应流提前结束，请稍后重试", code="llm_stream_incomplete")
+
+    message = cast(AIMessage, message_chunk_to_message(merged))
+    # LangChain parses partial JSON for live previews. Only exact JSON objects are executable.
+    if merged.tool_call_chunks:
+        message.tool_calls = []
+        message.invalid_tool_calls = []
+        for raw in merged.tool_call_chunks:
+            try:
+                args = json.loads(raw["args"] or "")
+            except json.JSONDecodeError:
+                args = None
+            if isinstance(args, dict):
+                message.tool_calls.append(tool_call(name=raw["name"] or "", args=args, id=raw["id"]))
+            else:
+                message.invalid_tool_calls.append(invalid_tool_call(name=raw["name"], id=raw["id"]))
+    return message
 
 
 def function_definition(registration: BaseTool | FunctionSpec) -> dict[str, Any]:

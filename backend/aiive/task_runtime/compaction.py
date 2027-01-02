@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from aiive.config import settings
 from aiive.db.models import AgentAction, AgentRun, AgentTaskEvent
 from aiive.forget.concurrency import forget_revision
-from aiive.core.llm_client import LLMClientError, normalize_llm_error
+from aiive.core.llm_client import normalize_llm_error
 from aiive.runtime.context_budget import ContextBudget
 from aiive.runtime.token_models import TokenCount
 from aiive.task_runtime.conversation import CONVERSATION_VISIBILITY, MESSAGE_SCHEMA_VERSION, ConversationStore
@@ -128,7 +128,7 @@ def _summarize_batch(
             except Exception as error:
                 normalized = normalize_llm_error(error, trace_id=store.task.id)
                 if normalized.code != "llm_context_window_exceeded":
-                    if isinstance(error, LLMClientError) or getattr(error, "response", None) is not None:
+                    if normalized is not error and getattr(error, "response", None) is not None:
                         raise normalized from error
                     raise
             else:

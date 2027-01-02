@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from aiive.core.assistant_protocol import PROVIDER_METADATA, assistant_metadata
 from aiive.core.deepseek_chat import AIiveChatDeepSeek
-from aiive.core.function_calling import build_chat_model, response_usage
+from aiive.core.function_calling import build_chat_model, invoke_model, response_usage
 from aiive.core.llm_client import LLMClient, default_llm_client, normalize_llm_error
 from aiive.db.models import AgentTask
 from aiive.runtime.agent_core import model_decision
@@ -77,8 +77,9 @@ class TaskAgentExecutor:
         prefix, events = context.prefix, context.events
         prompt_refs, experience = context.prompt_refs, context.experience
         model: Any = self.chat_model
-        if model is None:
-            model = build_chat_model(self.llm, http_client=trace.client) if trace.client else build_chat_model(self.llm)
+        streaming = model is None
+        if streaming:
+            model = build_chat_model(self.llm, streaming=True, http_client=trace.client)
         trace.metadata.update(
             prompt_refs=prompt_refs, window=budget.model_context_window, hard_input_limit=budget.hard_input_limit,
             compression_trigger=budget.worker_compaction_trigger,
@@ -95,8 +96,8 @@ class TaskAgentExecutor:
             # A private model copy keeps thinking enabled for normal decisions.
             summarizer = (model.model_copy(update={"thinking_mode": "disabled"})
                           if isinstance(model, AIiveChatDeepSeek) else model)
-            response = summarizer.invoke(
-                current, max_tokens=output_limit,
+            response = invoke_model(
+                summarizer, current, streaming=streaming, max_tokens=output_limit,
                 config={"metadata": {"task_id": task_id}, "run_name": "task_context_compaction"},
             )
             return response, self._response_usage(response, estimated_input)
@@ -146,7 +147,7 @@ class TaskAgentExecutor:
             self.db.commit()
             try:
                 response = model_decision(
-                    bound, context.request(messages),
+                    bound, context.request(messages), streaming=streaming,
                     config={"metadata": {"task_id": task_id}, "run_name": "task_decision"},
                 )
                 break
@@ -156,6 +157,8 @@ class TaskAgentExecutor:
                 self._account_request_failure(task, error)
                 normalized = normalize_llm_error(error, trace_id=task_id)
                 if normalized.code != "llm_context_window_exceeded" or attempt:
+                    if normalized is error:
+                        raise
                     raise normalized from error
                 messages, input_count, events = fit_conversation(
                     store, prefix, events, budget=budget, revision=revision, count=count,

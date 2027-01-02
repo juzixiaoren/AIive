@@ -3,14 +3,15 @@
 from unittest.mock import Mock
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from aiive.tools.base import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from aiive.core.function_calling import (
-    build_chat_model, correction_allowed, function_definition, normalize_calls, response_usage, validate_calls,
+    build_chat_model, correction_allowed, function_definition, invoke_model, normalize_calls, response_usage, validate_calls,
 )
+from aiive.core.llm_client import LLMClientError
 from tests.support import FakeLLMClient
 from aiive.task_runtime.control_tools import CONTROL_NAMES, ControlRegistry
 from aiive.tools.registry import ToolDefinition, CapabilitySafetySchema, ToolRegistry
@@ -37,6 +38,44 @@ def test_model_factory_explicitly_disables_hidden_infrastructure_retries():
     assert model.max_retries == 0
     assert not model.streaming
     assert build_chat_model(FakeLLMClient(), streaming=True).streaming
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_stream_eof_discards_entire_turn_without_finish_reason(partial):
+    bound = Mock()
+    bound.stream.return_value = [AIMessageChunk(content="", tool_call_chunks=[
+        {"id": "first", "index": 0, "name": "probe", "args": "{}"},
+        {"id": "second", "index": 1, "name": "probe", "args": '{"id":42' if partial else '{"id":42}'},
+    ])]
+    with pytest.raises(LLMClientError) as error:
+        invoke_model(bound, [], streaming=True)
+    assert error.value.code == "llm_stream_incomplete" and error.value.retryable
+    bound.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(("finish", "issue"), [
+    ("tool_calls", "invalid_tool_arguments"), ("length", "output_truncated"),
+])
+def test_stream_never_executes_auto_completed_json(finish, issue):
+    bound = Mock()
+    bound.stream.return_value = [
+        AIMessageChunk(content="", tool_call_chunks=[
+            {"id": "first", "index": 0, "name": "probe", "args": '{"id":'},
+            {"id": "second", "index": 1, "name": "probe", "args": '{"secret":'},
+        ]),
+        AIMessageChunk(content="", tool_call_chunks=[
+            {"index": 0, "args": "42}"}, {"index": 1, "args": '"private"'},
+        ]),
+        AIMessageChunk(content="", response_metadata={"finish_reason": finish}),
+        AIMessageChunk(content="", usage_metadata={
+            "input_tokens": 8, "output_tokens": 2, "total_tokens": 10, "input_token_details": {"cache_read": 5},
+        }),
+    ]
+    result = normalize_calls(invoke_model(bound, [], streaming=True))
+    assert [call["args"] for call in result.tool_calls] == [{"id": 42}, {}]
+    assert result.additional_kwargs["aiive_call_errors"]["second"]["issues"][0]["code"] == issue
+    assert "private" not in str(result)
+    assert response_usage(result)["cache_read_tokens"] == 5
 
 
 def test_main_and_worker_share_one_native_contract_without_execution():
